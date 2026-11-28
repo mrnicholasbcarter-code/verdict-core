@@ -8,6 +8,22 @@ installed CLI was 2.4.2). A second agent CLI is installed, also with an `acp` co
 Agent Client Protocol. The operator decided on 2026-11-28 to target ACP instead of one adapter per
 tool (#1421, ADR-054).
 
+## Goals / Non-Goals
+
+- **Goal:** one `ACPExecutor` drives any ACP-speaking agent through `verdict serve`, registered as
+  harness `acp`, not the default.
+- **Goal:** ADR-054 decisions 5, 6, 7, 8, 10 implemented faithfully.
+- **Non-goal:** making ACP the default executor (a later change after the live check passes).
+- **Non-goal:** per-agent profiles beyond OpenCode (the first profile; others follow in their own changes).
+
+## ADR impact
+
+Implements ADR-054 (Proposed): one ACP worker executor beside the existing OpenCode executor.
+Decisions 1 (one executor), 5 (permission by tool kind), 6 (terminal mapping), 7 (Verdict's own
+timeout, cancel then kill), 8 (env vars to stop model-list fetch and autoupdate), and 10 (not the
+default until the live check passes) are implemented here. Decisions 2, 3, 4, and 9 are unchanged
+from ADR-053. The existing OpenCode executor remains `default=True`.
+
 ## Decisions
 
 - **One executor, no per-tool adapter.** One `ACPExecutor` drives every ACP-speaking agent; agents

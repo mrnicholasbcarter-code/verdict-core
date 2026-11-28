@@ -267,6 +267,7 @@ class ACPExecutor:
                 timeout_seconds=timeout_seconds,
                 config_dir=config_dir,
                 secrets=[s for s in secrets if s],
+                assignment=assignment,
             )
             if (
                 terminal.error
@@ -320,11 +321,13 @@ class ACPExecutor:
         timeout_seconds: float,
         config_dir: Path,
         secrets: Sequence[str],
+        assignment: str,
     ) -> WorkerTerminal:
         env = self._base_env()
         env.update(
             {
                 "VERDICT_WORKER_ROUTE": route_id,
+                "VERDICT_WORKER_API_KEY": assignment,
                 "OPENCODE_CONFIG_DIR": str(config_dir),
                 "OPENCODE_DISABLE_MODELS_FETCH": "1",
                 "OPENCODE_DISABLE_FREE_MODELS": "1",
@@ -414,6 +417,38 @@ class ACPExecutor:
         usage = self._map_usage(turn.usage)
         output = turn.text or ""
 
+        # A refused permission (ADR-054 Decision 6): Verdict's own refusal takes
+        # priority over whatever stop reason the agent then gave.
+        refused = [p for p in turn.permissions if not p.allowed]
+        if refused:
+            first = refused[0]
+            kind = first.request.get("kind", "unknown")
+            paths = tuple(first.request.get("locations", ())) + tuple(
+                first.request.get("rawInput", {}).get("paths", ())
+                if isinstance(first.request.get("rawInput"), dict)
+                else ()
+            )
+            path_parts: list[str] = []
+            for loc in paths:
+                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                    path_parts.append(loc["path"])
+                elif isinstance(loc, str):
+                    path_parts.append(loc)
+            path_str = ", ".join(path_parts)
+            return WorkerTerminal(
+                executor_kind="live",
+                ok=False,
+                model=route_id,
+                harness="acp",
+                error=f"worker_blocked: {kind} {path_str}".strip(),
+                status_code=None,
+                retry_after_seconds=None,
+                duration_seconds=0.0,
+                stop_reason=stop_reason,
+                output=output,
+                usage=usage,
+            )
+
         if turn.cancel_sent:
             return WorkerTerminal(
                 executor_kind="live",
@@ -424,7 +459,7 @@ class ACPExecutor:
                 status_code=None,
                 retry_after_seconds=None,
                 duration_seconds=0.0,
-                stop_reason=stop_reason or "cancelled",
+                stop_reason="cancelled",
                 output=output,
                 usage=usage,
             )

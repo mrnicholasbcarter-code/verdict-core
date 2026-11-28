@@ -89,6 +89,12 @@ ruff check verdict/orchestration/acp_executor.py tests/test_acp_executor.py` exi
 
 ## 7. Gates
 
+Verification: `uv run ruff check verdict/orchestration/acp_executor.py tests/test_acp_executor.py`
+and `uv run ruff format --check verdict/orchestration/acp_executor.py tests/test_acp_executor.py`
+pass; `uv run mypy verdict/orchestration/acp_executor.py --strict` is clean;
+`uv run python scripts/check_reachability.py --ratchet-base origin/main` reports 0 NEW;
+`uv run python scripts/check_lint_gates.py` passes.
+
 - [x] 7.1 ruff check passes on the changed files.
 - [x] 7.2 ruff format --check passes on the changed files.
 - [x] 7.3 mypy --strict passes on `verdict/orchestration/acp_executor.py`.
@@ -97,6 +103,10 @@ ruff check verdict/orchestration/acp_executor.py tests/test_acp_executor.py` exi
 - [x] 7.5 OpenSpec validate passes for this change.
 
 ## 8. Live check (post-merge)
+
+Verification/test: operator runs `verdict orchestrate --executor acp` on installed main; raw output
+shows an edit landing, the served model verified by serve, token counts in the receipt, and a
+write outside the worktree refused.
 
 - [ ] (post-merge) Run `verdict orchestrate` with `--executor acp` on installed main: an edit
   lands, the served model is verified by serve, token counts are in the receipt, a write outside

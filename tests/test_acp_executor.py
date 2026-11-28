@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,14 @@ from unittest.mock import patch
 
 import pytest
 
-from verdict.orchestration.acp_client import AcpTurn, AgentInfo, Failure, FailureKind, Usage
+from verdict.orchestration.acp_client import (
+    AcpTurn,
+    AgentInfo,
+    Failure,
+    FailureKind,
+    PermissionRecord,
+    Usage,
+)
 from verdict.orchestration.acp_executor import (
     ASSIGNMENT_MARGIN_SECONDS,
     MAX_IDENTITY_BUMP_SECONDS,
@@ -240,13 +248,38 @@ def test_terminal_malformed_result() -> None:
 
 
 def test_terminal_cancel_sent_but_empty() -> None:
-    """Cancel sent with empty output → ok=True, keeps the agent's stop_reason."""
+    """Cancel sent with empty output → ok=True, stop_reason cancelled."""
     executor = _make_executor()
     terminal = executor._map_result(_turn(cancel_sent=True, text=""), ROUTE, 900.0)
     assert terminal.ok is True
-    assert terminal.stop_reason == "end_turn"
+    assert terminal.stop_reason == "cancelled"
     assert terminal.output == ""
     assert terminal.error == ""
+
+
+def test_terminal_permission_refused() -> None:
+    """Refused permission → worker_blocked: <kind> <path>, not ok, no status."""
+    executor = _make_executor()
+    turn = replace(
+        _turn(stop_reason="cancelled", text=""),
+        permissions=(
+            PermissionRecord(
+                request={
+                    "kind": "edit",
+                    "locations": [{"path": "/tmp/outside.txt"}],
+                    "rawInput": {},
+                },
+                allowed=False,
+                option_id=None,
+            ),
+        ),
+    )
+    terminal = executor._map_result(turn, ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.error.startswith("worker_blocked: edit")
+    assert "/tmp/outside.txt" in terminal.error
+    assert terminal.status_code is None
+    assert terminal.stop_reason == "cancelled"
 
 
 def test_terminal_cancel_sent_with_output() -> None:
@@ -455,8 +488,9 @@ async def test_run_passes_expected_args_to_run_turn(tmp_path: Path) -> None:
     assert env["OPENCODE_DISABLE_MODELS_FETCH"] == "1"
     assert env["OPENCODE_DISABLE_FREE_MODELS"] == "1"
     assert env["OPENCODE_DISABLE_AUTOUPDATE"] == "1"
-    # The signed assignment is the worker API key
+    # The signed assignment is the worker API key (reaches the agent)
     assert env["VERDICT_WORKER_ROUTE"] == ROUTE
+    assert env["VERDICT_WORKER_API_KEY"].count(".") == 2  # JWS: header.payload.signature
     assert call["secrets"] and any("VERDICT_WORKER_ROUTE" in s or s for s in call["secrets"])
 
 
