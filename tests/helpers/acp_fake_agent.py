@@ -66,11 +66,20 @@ def read() -> dict | None:
     return json.loads(line) if line else None
 
 
+OPTIONS = [
+    {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
+    {"optionId": "always", "kind": "allow_always", "name": "Always"},
+    {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
+]
+
+
 def ask_client(request_id: int, method: str, params: dict) -> dict:
     out({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-    reply_msg = read()
-    assert reply_msg is not None and reply_msg["id"] == request_id
-    return reply_msg
+    while (reply_msg := read()) is not None:
+        if "method" not in reply_msg:  # skip notifications (a cancel) that cross our request
+            assert reply_msg["id"] == request_id
+            return reply_msg
+    raise SystemExit(0)
 
 
 def prompt(i: int, cwd: str) -> None:
@@ -100,16 +109,11 @@ def prompt(i: int, cwd: str) -> None:
             },
         )
     elif MODE == "permission":
-        options = [
-            {"optionId": "once", "kind": "allow_once", "name": "Allow once"},
-            {"optionId": "always", "kind": "allow_always", "name": "Always"},
-            {"optionId": "reject", "kind": "reject_once", "name": "Reject"},
-        ]
         tool = {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": "/work/a.txt"}]}
         answer = ask_client(
             PERM_ID,
             "session/request_permission",
-            {"sessionId": "ses_fake", "toolCall": tool, "options": options},
+            {"sessionId": "ses_fake", "toolCall": tool, "options": OPTIONS},
         )
         chunk("outcome=" + json.dumps(answer["result"]["outcome"], sort_keys=True))
         reply(i, {"stopReason": "end_turn"})
@@ -125,7 +129,7 @@ def prompt(i: int, cwd: str) -> None:
             answer = ask_client(
                 PERM_ID,
                 "session/request_permission",
-                {"sessionId": "ses_fake", "toolCall": {}, "options": []},
+                {"sessionId": "ses_fake", "toolCall": {}, "options": OPTIONS},
             )
             stop = (
                 "cancelled"
@@ -150,6 +154,15 @@ def prompt(i: int, cwd: str) -> None:
     elif MODE == "malformed":
         sys.stdout.write("this is not json\n")
         sys.stdout.flush()
+    elif MODE == "malformed-secret":
+        sys.stdout.write("x" * 1995 + "vwa1.literal-secret-value\n")  # straddles the 2000 clip
+        sys.stdout.flush()
+    elif MODE == "deep":  # valid JSON, nested far past what the recording keeps
+        deep = "[" * 200 + "]" * 200
+        sys.stdout.write('{"jsonrpc": "2.0", "method": "x/deep", "params": ' + deep + "}\n")
+        sys.stdout.flush()
+        chunk("after")
+        reply(i, {"stopReason": "end_turn"})
     elif MODE == "not-object":
         sys.stdout.write("[1, 2]\n")
         sys.stdout.flush()
@@ -158,6 +171,8 @@ def prompt(i: int, cwd: str) -> None:
         sys.stderr.flush()
         os._exit(3)
     elif MODE == "secrets":
+        sys.stderr.write("e" * 1995 + "vwa1.literal-secret-value\n")  # straddles the 2000 clip
+        sys.stderr.flush()
         chunk(SECRET_TEXT)
         reply(i, {"stopReason": "end_turn"})
     elif MODE == "big-line":  # over asyncio's default 64 KiB stream limit, under ours

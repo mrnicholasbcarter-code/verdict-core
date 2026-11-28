@@ -10,8 +10,9 @@ typed ``AcpTurn``. It knows nothing about any particular agent. Standard library
   otherwise ignored. Only the recording and failure messages are scrubbed: the fields of
   ``AcpTurn`` hold the agent's own output.
 * A permission request is answered by the caller's rule (a function or a coroutine
-  function); the default refuses. A synchronous rule or sink runs on the event loop and
-  must return promptly.
+  function) running as its own task: the deadline and a cancel never wait for it, and the
+  default refuses. A synchronous rule or sink runs on the event loop and must return
+  promptly.
 * ``turn_timeout`` is the caller's. On timeout (or when the caller sets the ``cancel``
   event) the client sends ``session/cancel`` and waits ``cancel_grace`` for the stop
   reason. Cancelling the task that awaits ``run_turn`` is the hard stop: nothing is sent.
@@ -41,6 +42,8 @@ from verdict.orchestration.receipt import REDACTED, scrub_secrets
 
 PROTOCOL_VERSION = 1
 _RAW_LIMIT = 2000  # characters of a malformed line or stderr line kept in the recording
+_MAX_DEPTH = 64  # nesting kept in the recording
+_RAW_DIRECTIONS = ("agent-stderr", "agent-stdout-malformed")
 _STREAM_LIMIT = 8 * 1024 * 1024  # bytes per line; asyncio's default of 64 KiB is too small
 
 Sink = Callable[[dict[str, Any]], None]
@@ -134,16 +137,32 @@ class AcpTurn:
         )
 
 
-def _scrub(value: Any, secrets: Sequence[str]) -> Any:
+def _scrub(value: Any, secrets: Sequence[str], depth: int = 0) -> Any:
+    """``value`` with the caller's literals and credential patterns removed from every string.
+
+    Nesting past ``_MAX_DEPTH`` is replaced by a marker, so hostile depth cannot raise."""
     if isinstance(value, str):
         for secret in secrets:
             if secret:
                 value = value.replace(secret, REDACTED)
         return scrub_secrets(value)
+    if isinstance(value, list | dict) and depth >= _MAX_DEPTH:
+        return "[nested too deeply to record]"
     if isinstance(value, list):
-        return [_scrub(item, secrets) for item in value]
+        return [_scrub(item, secrets, depth + 1) for item in value]
     if isinstance(value, dict):
-        return {_scrub(key, secrets): _scrub(item, secrets) for key, item in value.items()}
+        return {
+            _scrub(k, secrets, depth + 1): _scrub(v, secrets, depth + 1) for k, v in value.items()
+        }
+    return value
+
+
+def _clip(value: Any) -> Any:
+    """Cap a recorded raw line, after it was scrubbed whole (a cut must not split a secret)."""
+    if isinstance(value, str):
+        return value[:_RAW_LIMIT]
+    if isinstance(value, dict) and isinstance(value.get("raw"), str):
+        return {**value, "raw": value["raw"][:_RAW_LIMIT]}
     return value
 
 
@@ -236,16 +255,18 @@ class _Run:
         self.permissions: list[PermissionRecord] = []
         self.updates: list[Mapping[str, Any]] = []
         self.tasks: list[asyncio.Future[Any]] = []
+        self.pending: dict[asyncio.Future[bool], tuple[Any, Mapping[str, Any], list[Any]]] = {}
+        self.stderr_task: asyncio.Future[None] | None = None
         self.read_task: asyncio.Future[bytes] | None = None
         self.exit_task: asyncio.Future[int] | None = None
         self.cancel_task: asyncio.Future[Any] | None = None
 
     def start(self) -> None:
         self.exit_task = asyncio.ensure_future(self.proc.wait())
-        self.tasks.append(asyncio.ensure_future(self._drain_stderr()))
+        self.stderr_task = asyncio.ensure_future(self._drain_stderr())
         if self.cancel_event is not None:
             self.cancel_task = asyncio.ensure_future(self.cancel_event.wait())
-        self.tasks.extend(t for t in (self.exit_task, self.cancel_task) if t is not None)
+        self.tasks.extend(t for t in (self.exit_task, self.stderr_task, self.cancel_task) if t)
 
     async def _drain_stderr(self) -> None:
         # Always drained: an agent that fills its stderr pipe would block.
@@ -258,17 +279,17 @@ class _Run:
                 return
             if not line:
                 return
-            text = line.decode("utf-8", "replace").rstrip()[:_RAW_LIMIT]
-            self._record("agent-stderr", text, strict=False)
+            self._record("agent-stderr", line.decode("utf-8", "replace").rstrip(), strict=False)
 
     # --- recording and sending ---------------------------------------------------------
     def _record(self, direction: str, message: Any, *, strict: bool = True) -> None:
         self.seq += 1
+        scrubbed = _scrub(message, self.secrets)
         record = {
             "seq": self.seq,
             "ts": datetime.now(timezone.utc).isoformat(),
             "direction": direction,
-            "message": _scrub(message, self.secrets),
+            "message": _clip(scrubbed) if direction in _RAW_DIRECTIONS else scrubbed,
         }
         try:
             self.sink(record)
@@ -294,23 +315,29 @@ class _Run:
         self.cancel_deadline = time.monotonic() + self.cancel_grace
         params = {"sessionId": self.session_id}
         self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": params})
+        # The protocol requires every pending permission request to be answered cancelled.
+        # The rule is told to stop but never awaited: a rule that ignores that cannot hold us.
+        for task, (request_id, request, offered) in list(self.pending.items()):
+            task.cancel()
+            self._answer(request_id, request, offered, None)
+        self.pending.clear()
 
     # --- reading -----------------------------------------------------------------------
     async def _next(self, limit: float) -> tuple[str, bytes]:
-        """The next event before ``limit`` (a monotonic time): line, eof, toolong, exit,
-        cancel or idle. A leader that exited is noticed even if a helper holds the pipes."""
+        """The next event before ``limit`` (a monotonic time): line, eof, toolong, rule,
+        cancel, exit or idle. A leader that exited is noticed even if a helper holds the pipes."""
         assert self.exit_task is not None
         if self.read_task is None:
             self.read_task = asyncio.ensure_future(self.stdout.readline())
-        waiting: set[asyncio.Future[Any]] = {self.read_task, self.exit_task}
+        waiting: set[asyncio.Future[Any]] = {self.read_task, self.exit_task, *self.pending}
         if self.cancel_task is not None:
             waiting.add(self.cancel_task)
         done, _ = await asyncio.wait(
             waiting, timeout=max(0.0, limit - time.monotonic()), return_when=asyncio.FIRST_COMPLETED
         )
-        if self.exit_task in done and self.read_task not in done:
-            await asyncio.wait({self.read_task}, timeout=0.2)  # what it wrote before dying
-            done = {self.read_task} if self.read_task.done() else {self.exit_task}
+        if done == {self.exit_task}:  # give the pipe a moment: what it wrote before dying
+            await asyncio.wait({self.read_task}, timeout=0.2)
+            done = {self.read_task} if self.read_task.done() else done
         if self.read_task in done:
             task, self.read_task = self.read_task, None
             try:
@@ -320,6 +347,8 @@ class _Run:
             except OSError:
                 return "eof", b""
             return ("line", line) if line else ("eof", b"")
+        if done & set(self.pending):
+            return "rule", b""
         if self.cancel_task is not None and self.cancel_task in done:
             self.cancel_task = None
             return "cancel", b""
@@ -342,7 +371,7 @@ class _Run:
         except (ValueError, RecursionError):
             message = None
         if not isinstance(message, dict):
-            self._record("agent-stdout-malformed", {"raw": line.rstrip()[:_RAW_LIMIT]})
+            self._record("agent-stdout-malformed", {"raw": line.rstrip()})
             raise _fail(
                 FailureKind.MALFORMED, self.stage, "agent wrote a line that is not a JSON object"
             )
@@ -375,9 +404,12 @@ class _Run:
                     raise _fail(FailureKind.CANCELLED, method, "cancelled before the turn started")
                 if self.cancel_deadline is None:
                     self._begin_cancel("caller")
+            elif kind == "rule":
+                for task in [t for t in self.pending if t.done()]:
+                    self._finish_rule(task)
             elif kind == "line":
                 if raw.strip():
-                    result = await self._dispatch(self._parse(raw), request_id, limit)
+                    result = self._dispatch(self._parse(raw), request_id)
                     if result is not None:
                         return result
             elif kind == "toolong":
@@ -388,13 +420,11 @@ class _Run:
             elif kind in ("eof", "exit"):
                 raise await self._early_exit("closed its output" if kind == "eof" else "exited")
 
-    async def _dispatch(
-        self, message: dict[str, Any], request_id: int, limit: float
-    ) -> Mapping[str, Any] | None:
+    def _dispatch(self, message: dict[str, Any], request_id: int) -> Mapping[str, Any] | None:
         method = message.get("method")
         if isinstance(method, str):  # a request or notification: classify by method, never by id
             if "id" in message:
-                await self._on_request(method, message["id"], message.get("params"), limit)
+                self._on_request(method, message["id"], message.get("params"))
             elif method == "session/update":
                 self._on_update(message.get("params"))
             return None  # unknown notifications stay in the recording only
@@ -411,9 +441,8 @@ class _Run:
 
     def _rpc_failure(self, error: Any) -> Failure:
         body = error if isinstance(error, dict) else {"message": error}
-        message = str(_scrub(str(body.get("message")), self.secrets))[:_RAW_LIMIT]
-        code, data = _count(body.get("code")), _scrub(body.get("data"), self.secrets)
-        return Failure(FailureKind.RPC_ERROR, self.stage, message, code, data)
+        message, code = str(body.get("message")), _count(body.get("code"))
+        return Failure(FailureKind.RPC_ERROR, self.stage, message, code, body.get("data"))
 
     def _on_update(self, params: Any) -> None:
         update = params.get("update") if isinstance(params, dict) else None
@@ -446,42 +475,49 @@ class _Run:
                 )
             )
 
-    async def _ask_rule(self, request: Mapping[str, Any], limit: float) -> bool:
-        try:
-            verdict: Any = self.rule(request)
-            if inspect.isawaitable(verdict):
-                verdict = await asyncio.wait_for(verdict, max(0.0, limit - time.monotonic()))
-            return bool(verdict)
-        except asyncio.TimeoutError:
-            message = "the permission rule had not answered when the time ran out"
-            raise _fail(FailureKind.TIMEOUT, self.stage, message) from None
-        except Exception as exc:
-            message = f"permission rule raised {type(exc).__name__}"
-            raise _fail(FailureKind.CALLBACK_ERROR, self.stage, message) from exc
+    async def _decide(self, request: Mapping[str, Any]) -> bool:
+        verdict: Any = self.rule(request)
+        if inspect.isawaitable(verdict):
+            verdict = await verdict
+        return bool(verdict)
 
-    async def _on_request(self, method: str, request_id: Any, params: Any, limit: float) -> None:
+    def _on_request(self, method: str, request_id: Any, params: Any) -> None:
         if method != "session/request_permission":  # fs/* and terminal/* are not advertised
             self._reply(request_id, error={"code": -32601, "message": "Method not found"})
             return
         request = params if isinstance(params, dict) else {}
         options = request.get("options")
         offered = [o for o in options if isinstance(o, dict)] if isinstance(options, list) else []
-        # After session/cancel every pending request is answered cancelled, unasked.
-        allowed = False if self.cancel_sent else await self._ask_rule(request, limit)
-        wanted = ("allow_once",) if allowed else ("reject_once", "reject_always")
+        if self.cancel_sent:  # after session/cancel every request is answered cancelled, unasked
+            self._answer(request_id, request, offered, None)
+        else:  # its own task: the pump keeps reading, and still sees the deadline and a cancel
+            self.pending[asyncio.ensure_future(self._decide(request))] = (
+                request_id,
+                request,
+                offered,
+            )
+
+    def _finish_rule(self, task: asyncio.Future[bool]) -> None:
+        request_id, request, offered = self.pending.pop(task)
+        try:
+            allowed = task.result()
+        except Exception as exc:
+            message = f"permission rule raised {type(exc).__name__}"
+            raise _fail(FailureKind.CALLBACK_ERROR, self.stage, message) from exc
+        self._answer(request_id, request, offered, allowed)
+
+    def _answer(
+        self, request_id: Any, request: Mapping[str, Any], offered: list[Any], allowed: bool | None
+    ) -> None:
+        """Answer a permission request: allow_once or reject_once by kind; None is cancelled."""
+        kind = None if allowed is None else "allow_once" if allowed else "reject_once"
         chosen = next(
-            (
-                _text(o.get("optionId"))
-                for kind in wanted
-                for o in offered
-                if o.get("kind") == kind and _text(o.get("optionId"))
-            ),
-            None,
+            (_text(o.get("optionId")) for o in offered if kind and o.get("kind") == kind), None
         )
         outcome = (
             {"outcome": "selected", "optionId": chosen} if chosen else {"outcome": "cancelled"}
         )
-        self.permissions.append(PermissionRecord(request, allowed and chosen is not None, chosen))
+        self.permissions.append(PermissionRecord(request, bool(allowed and chosen), chosen))
         self._reply(request_id, {"outcome": outcome})
 
     # --- the turn ----------------------------------------------------------------------
@@ -558,11 +594,17 @@ class _Run:
                 os.killpg(self.proc.pid, signal.SIGKILL)  # helpers the agent started included
             with contextlib.suppress(OSError, RuntimeError, AttributeError):
                 self.stdin.transport.abort()
-            for task in (*self.tasks, self.read_task):
-                if task is not None and task is not self.exit_task:
+            # Rules are told to stop and never awaited: one that ignores it cannot hold us.
+            for task in (*self.pending, self.read_task, self.cancel_task):
+                if task is not None:
                     task.cancel()
-        if self.tasks:
-            await asyncio.wait(self.tasks, timeout=5)  # bounded: reaps the agent, ends the readers
+        # Bounded: reap the agent, and let the stderr reader take what the pipe still holds.
+        ending = {t for t in (self.exit_task, self.stderr_task) if t is not None}
+        if ending:
+            await asyncio.wait(ending, timeout=1)
+            for task in ending:
+                task.cancel()
+            await asyncio.wait(ending, timeout=1)
 
     def snapshot(self, failure: Failure | None) -> AcpTurn:
         return AcpTurn(
@@ -640,4 +682,7 @@ async def run_turn(
             failure = replace(failure, kind=FailureKind.TIMEOUT, message=message)
     finally:
         await run.shutdown(polite=finished)
+    if failure is not None:  # one place, so no failure message or data can skip the scrubber
+        message = str(_scrub(failure.message, secrets))[:_RAW_LIMIT]
+        failure = replace(failure, message=message, data=_scrub(failure.data, secrets))
     return run.snapshot(failure)

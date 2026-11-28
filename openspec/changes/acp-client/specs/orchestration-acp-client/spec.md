@@ -33,7 +33,7 @@ The ACP client SHALL run one turn as one awaitable call. It SHALL start the agen
 
 ### Requirement: Permission requests are answered by the caller's rule
 
-The client SHALL answer each `session/request_permission` request by calling the caller's rule (a function or a coroutine function, which SHALL be bounded by the turn deadline) and selecting the offered option of kind `allow_once` (rule allows) or `reject_once` (rule refuses). The default rule SHALL refuse. A request for which no suitable option is offered SHALL be answered `cancelled`. After the client has sent `session/cancel`, it SHALL answer every permission request `cancelled` without calling the rule. The answer SHALL be recorded and returned in the result. Any other request from the agent SHALL be answered with JSON-RPC method-not-found.
+The client SHALL answer each `session/request_permission` request by running the caller's rule (a function or a coroutine function) in its own task, so that the rule SHALL NOT delay the turn deadline or a cancel, and selecting the offered option of kind `allow_once` (rule allows) or `reject_once` (rule refuses). The default rule SHALL refuse. A request for which no suitable option is offered SHALL be answered `cancelled`. When the client sends `session/cancel`, it SHALL answer every pending permission request `cancelled`, stop its rule task without awaiting it, and answer every later permission request `cancelled` without calling the rule and without selecting an option. The answer SHALL be recorded and returned in the result. Any other request from the agent SHALL be answered with JSON-RPC method-not-found.
 
 #### Scenario: the rule allows
 
@@ -52,8 +52,13 @@ The client SHALL answer each `session/request_permission` request by calling the
 
 #### Scenario: a request after cancel
 
-- **WHEN** the agent asks for permission after the client sent `session/cancel`
-- **THEN** the rule is not called and the answer is `cancelled`
+- **WHEN** the agent asks for permission, offering once, always and reject options, after the client sent `session/cancel`
+- **THEN** the rule is not called and the answer is `cancelled`, not a selected option
+
+#### Scenario: a rule that never answers
+
+- **WHEN** the rule is still running when the turn timeout passes or the caller cancels
+- **THEN** the client sends `session/cancel`, answers the pending request `cancelled`, and returns within the grace period even if the rule ignores being stopped
 
 ### Requirement: A turn is bounded and leaves no process behind
 
@@ -81,7 +86,7 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 
 ### Requirement: Failures are typed
 
-The client SHALL report each of these as a `Failure` with its kind, the request in flight and a message, keeping the partial state: a JSON-RPC error answer (with its code and data), a line that is not a JSON object, an agent that exits or closes its output before answering, no answer within the time, a protocol version other than the integer 1 (not `true`, `1.0` or `"1"`), a line longer than the client's line limit, an answer without the required field, a process that could not be started, and an exception raised by the caller's sink or permission rule. A failure message built from agent output SHALL pass through the scrubber.
+The client SHALL report each of these as a `Failure` with its kind, the request in flight and a message, keeping the partial state: a JSON-RPC error answer (with its code and data), a line that is not a JSON object, an agent that exits or closes its output before answering, no answer within the time, a protocol version other than the integer 1 (not `true`, `1.0` or `"1"`), a line longer than the client's line limit, an answer without the required field, a process that could not be started, and an exception raised by the caller's sink or permission rule. Every failure message and its data SHALL pass through the scrubber (the caller's literals and `scrub_secrets`), however the message was built.
 
 #### Scenario: JSON-RPC error
 
@@ -100,7 +105,7 @@ The client SHALL report each of these as a `Failure` with its kind, the request 
 
 ### Requirement: Every message is recorded with secrets removed
 
-The client SHALL pass every message in both directions, and each line the agent writes to stderr, to the caller's sink in order, each with a sequence number, a UTC timestamp with offset and its direction, after applying `scrub_secrets` and the caller's named literals to every string. A malformed line SHALL be recorded, truncated, in its own direction. A failing sink SHALL end the turn with a typed failure.
+The client SHALL pass every message in both directions, and each line the agent writes to stderr until its pipe closes (for at most one second after the process is killed), to the caller's sink in order, each with a sequence number, a UTC timestamp with offset and its direction, after applying `scrub_secrets` and the caller's named literals to every string. A malformed line SHALL be recorded in its own direction, scrubbed whole and then cut at 2,000 characters; stderr lines likewise. Nesting deeper than 64 levels SHALL be replaced by a marker. Messages the agent sends after its prompt response are not read. A failing sink SHALL end the turn with a typed failure.
 
 #### Scenario: secrets in both directions
 

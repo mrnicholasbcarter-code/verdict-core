@@ -210,7 +210,7 @@ async def test_an_agent_that_stops_reading_cannot_block_the_deadline(drive: Driv
     assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
 
 
-async def test_a_permission_rule_that_never_answers_is_bounded_by_the_deadline(
+async def test_a_permission_rule_that_never_answers_ends_in_cancel_then_timeout(
     drive: Drive,
 ) -> None:
     async def hangs(request: Mapping[str, Any]) -> bool:
@@ -218,9 +218,39 @@ async def test_a_permission_rule_that_never_answers_is_bounded_by_the_deadline(
         return True
 
     started = time.monotonic()
-    turn, _ = await drive("permission", permission_rule=hangs, turn_timeout=0.5)
+    turn, records = await drive("permission", permission_rule=hangs, turn_timeout=0.5)
     assert time.monotonic() - started < 5
     assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
+    assert turn.cancel_sent and "session/cancel" in _sent(records)
+    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    assert turn.text.endswith('outcome={"outcome": "cancelled"}')  # the pending request, answered
+
+
+async def test_a_rule_that_resists_cancellation_cannot_hold_the_turn(drive: Drive) -> None:
+    async def stubborn(request: Mapping[str, Any]) -> bool:
+        try:
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            await asyncio.sleep(3)  # carries on for a while after it was told to stop
+        return True
+
+    started = time.monotonic()
+    turn, _ = await drive("permission", permission_rule=stubborn, turn_timeout=0.5)
+    assert time.monotonic() - started < 2.5  # not waiting for the rule to finish
+    assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
+
+
+async def test_a_slow_rule_does_not_delay_the_callers_cancel(drive: Drive) -> None:
+    async def hangs(request: Mapping[str, Any]) -> bool:
+        await asyncio.sleep(300)
+        return True
+
+    cancel = asyncio.Event()
+    asyncio.get_running_loop().call_later(0.5, cancel.set)
+    started = time.monotonic()
+    turn, _ = await drive("permission", permission_rule=hangs, cancel=cancel, turn_timeout=60)
+    assert time.monotonic() - started < 5 and turn.ok and turn.cancel_sent
+    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
 
 
 async def test_json_rpc_error_is_typed_scrubbed_and_keeps_partial_text(drive: Drive) -> None:
@@ -252,6 +282,9 @@ async def test_agent_that_exits_early_is_typed_and_the_prompt_is_never_resent(
     assert turn.failure is not None and turn.failure.kind is FailureKind.EARLY_EXIT
     assert "status 3" in turn.failure.message and turn.failure.stage == "session/prompt"
     assert _sent(records).count("session/prompt") == 1
+    assert any(
+        r["direction"] == "agent-stderr" and r["message"] == "agent crashed" for r in records
+    )  # the last words are kept
 
 
 @pytest.mark.parametrize("version", ["2", "true", '"1"', "1.0"])  # only the integer 1 is accepted
@@ -325,7 +358,8 @@ async def test_recording_has_every_message_in_both_directions_with_secrets_remov
     flat = json.dumps(records)
     for secret in ("sk-abcdefgh12345678", "vwa1.literal-secret-value"):
         assert secret not in flat  # the pattern scrubber and the named literal, each once
-    assert "[REDACTED]" in flat
+    assert "[REDACTED]" in flat and "vwa1" not in flat
+    assert any(r["direction"] == "agent-stderr" for r in records)  # cut after scrubbing, not before
     kinds = [
         (r["direction"], r["message"].get("method") or "result")
         for r in records
@@ -343,6 +377,25 @@ async def test_recording_has_every_message_in_both_directions_with_secrets_remov
     ]
     assert [r["seq"] for r in records] == list(range(1, len(records) + 1))
     assert all(r["ts"].endswith("+00:00") for r in records)
+
+
+async def test_a_malformed_line_is_scrubbed_before_it_is_cut(drive: Drive) -> None:
+    turn, records = await drive("malformed-secret", secrets=["vwa1.literal-secret-value"])
+    assert turn.failure is not None and turn.failure.kind is FailureKind.MALFORMED
+    assert "vwa1" not in json.dumps(records)
+
+
+async def test_failure_messages_never_carry_a_named_secret(drive: Drive) -> None:
+    secret = "vwa1.literal-secret-value"
+    turn, _ = await drive("normal", config={"model": secret}, secrets=[secret])
+    assert turn.failure is not None and turn.failure.kind is FailureKind.PROTOCOL
+    assert secret not in turn.failure.message and "[REDACTED]" in turn.failure.message
+
+
+async def test_hostile_nesting_is_recorded_with_a_marker_not_raised(drive: Drive) -> None:
+    turn, records = await drive("deep")
+    assert turn.ok and turn.text.endswith("after")
+    assert "[nested too deeply to record]" in json.dumps(records)
 
 
 @pytest.mark.parametrize("broken", ["sink", "rule", "async-rule"])
