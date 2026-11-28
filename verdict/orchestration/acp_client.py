@@ -28,7 +28,7 @@ import inspect
 import json
 import os
 import signal
-import subprocess  # nosec B404 - for the PIPE constants; the process is started by asyncio
+import subprocess  # only for the PIPE constants: asyncio starts the process
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
