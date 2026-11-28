@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import select
 import subprocess
 import sys
 import time
@@ -137,6 +138,12 @@ def prompt(i: int, cwd: str) -> None:
                 else "end_turn"
             )
         reply(i, {"stopReason": stop})
+    elif MODE == "flood":  # notifications without end, until a cancel arrives
+        while not select.select([sys.stdin], [], [], 0)[0]:
+            chunk("x")
+        while (msg := read()) is not None and msg.get("method") != "session/cancel":
+            pass
+        reply(i, {"stopReason": "cancelled"})
     elif MODE == "deaf":
         time.sleep(300)
     elif MODE == "rpc-error":

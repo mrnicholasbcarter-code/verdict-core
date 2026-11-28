@@ -74,6 +74,11 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 - **WHEN** the task awaiting the turn is cancelled
 - **THEN** `CancelledError` propagates and the agent process and its helper are gone before it does
 
+#### Scenario: a stream of notifications
+
+- **WHEN** the agent sends notifications without pause and the caller sets the cancel event
+- **THEN** the client sends `session/cancel` without waiting for the stream to pause
+
 #### Scenario: the agent ignores the cancel
 
 - **WHEN** the turn timeout passes, the client sends `session/cancel`, and the agent does not answer within the grace
@@ -105,7 +110,7 @@ The client SHALL report each of these as a `Failure` with its kind, the request 
 
 ### Requirement: Every message is recorded with secrets removed
 
-The client SHALL pass every message in both directions, and each line the agent writes to stderr until its pipe closes (for at most one second after the process is killed), to the caller's sink in order, each with a sequence number, a UTC timestamp with offset and its direction, after applying `scrub_secrets` and the caller's named literals to every string. A malformed line SHALL be recorded in its own direction, scrubbed whole and then cut at 2,000 characters; stderr lines likewise. Nesting deeper than 64 levels SHALL be replaced by a marker. Messages the agent sends after its prompt response are not read. A failing sink SHALL end the turn with a typed failure.
+The client SHALL pass every message in both directions, and each line the agent writes to stderr until its pipe closes (for at most one second after the process is killed), to the caller's sink in order, each with a sequence number, a UTC timestamp with offset and its direction, after applying `scrub_secrets` and the caller's named literals to every string. A malformed line SHALL be recorded in its own direction, scrubbed whole and then cut at 2,000 characters; stderr lines likewise. Nesting deeper than 64 levels SHALL be replaced by a marker. Messages the agent sends after its prompt response are not read. A failing sink SHALL end the turn with a typed failure, including a sink that fails only while the agent's stderr is being read.
 
 #### Scenario: secrets in both directions
 

@@ -43,6 +43,7 @@ from verdict.orchestration.receipt import REDACTED, scrub_secrets
 PROTOCOL_VERSION = 1
 _RAW_LIMIT = 2000  # characters of a malformed line or stderr line kept in the recording
 _MAX_DEPTH = 64  # nesting kept in the recording
+_EXIT_POLL = 0.05  # seconds between looks at whether the agent process has exited
 _RAW_DIRECTIONS = ("agent-stderr", "agent-stdout-malformed")
 _STREAM_LIMIT = 8 * 1024 * 1024  # bytes per line; asyncio's default of 64 KiB is too small
 
@@ -216,6 +217,12 @@ def _current(options: Any, config_id: str) -> Any:
     return _option(options, config_id).get("currentValue")
 
 
+def _consume(task: asyncio.Future[Any]) -> None:
+    """Retrieve a finished task's exception, so asyncio does not log it as never retrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
 class _TurnError(Exception):
     def __init__(self, failure: Failure) -> None:
         super().__init__(failure.message)
@@ -257,16 +264,24 @@ class _Run:
         self.tasks: list[asyncio.Future[Any]] = []
         self.pending: dict[asyncio.Future[bool], tuple[Any, Mapping[str, Any], list[Any]]] = {}
         self.stderr_task: asyncio.Future[None] | None = None
+        self.sink_failure: str | None = None
         self.read_task: asyncio.Future[bytes] | None = None
         self.exit_task: asyncio.Future[int] | None = None
         self.cancel_task: asyncio.Future[Any] | None = None
 
     def start(self) -> None:
-        self.exit_task = asyncio.ensure_future(self.proc.wait())
+        self.exit_task = asyncio.ensure_future(self._watch_exit())
         self.stderr_task = asyncio.ensure_future(self._drain_stderr())
         if self.cancel_event is not None:
             self.cancel_task = asyncio.ensure_future(self.cancel_event.wait())
         self.tasks.extend(t for t in (self.exit_task, self.stderr_task, self.cancel_task) if t)
+
+    async def _watch_exit(self) -> int:
+        # Not Process.wait(): on Python 3.11 and 3.12 that does not return while a helper
+        # the agent started still holds its pipes open, and returncode is set at once.
+        while self.proc.returncode is None:
+            await asyncio.sleep(_EXIT_POLL)
+        return self.proc.returncode
 
     async def _drain_stderr(self) -> None:
         # Always drained: an agent that fills its stderr pipe would block.
@@ -294,9 +309,11 @@ class _Run:
         try:
             self.sink(record)
         except Exception as exc:
+            # Remembered, so a failure met off the main path (the stderr reader) still ends
+            # the turn as callback_error: an incomplete recording is never a quiet success.
+            self.sink_failure = self.sink_failure or f"sink raised {type(exc).__name__}"
             if strict:
-                message = f"sink raised {type(exc).__name__}"
-                raise _fail(FailureKind.CALLBACK_ERROR, self.stage, message) from exc
+                raise _fail(FailureKind.CALLBACK_ERROR, self.stage, self.sink_failure) from exc
 
     def _send(self, message: dict[str, Any]) -> None:
         self._record("client->agent", message)
@@ -338,6 +355,13 @@ class _Run:
         if done == {self.exit_task}:  # give the pipe a moment: what it wrote before dying
             await asyncio.wait({self.read_task}, timeout=0.2)
             done = {self.read_task} if self.read_task.done() else done
+        # A finished rule and a cancel come before a ready line, so a stream of notifications
+        # cannot starve them.
+        if done & set(self.pending):
+            return "rule", b""
+        if self.cancel_task is not None and self.cancel_task in done:
+            self.cancel_task = None
+            return "cancel", b""
         if self.read_task in done:
             task, self.read_task = self.read_task, None
             try:
@@ -347,11 +371,6 @@ class _Run:
             except OSError:
                 return "eof", b""
             return ("line", line) if line else ("eof", b"")
-        if done & set(self.pending):
-            return "rule", b""
-        if self.cancel_task is not None and self.cancel_task in done:
-            self.cancel_task = None
-            return "cancel", b""
         return ("exit", b"") if self.exit_task in done else ("idle", b"")
 
     async def _early_exit(self, what: str) -> _TurnError:
@@ -387,6 +406,8 @@ class _Run:
         self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
         deadline = time.monotonic() + timeout
         while True:
+            if self.sink_failure:
+                raise _fail(FailureKind.CALLBACK_ERROR, method, self.sink_failure)
             limit = deadline if self.cancel_deadline is None else self.cancel_deadline
             if time.monotonic() >= limit:
                 if self.cancel_deadline is not None:
@@ -491,11 +512,9 @@ class _Run:
         if self.cancel_sent:  # after session/cancel every request is answered cancelled, unasked
             self._answer(request_id, request, offered, None)
         else:  # its own task: the pump keeps reading, and still sees the deadline and a cancel
-            self.pending[asyncio.ensure_future(self._decide(request))] = (
-                request_id,
-                request,
-                offered,
-            )
+            task = asyncio.ensure_future(self._decide(request))
+            task.add_done_callback(_consume)
+            self.pending[task] = (request_id, request, offered)
 
     def _finish_rule(self, task: asyncio.Future[bool]) -> None:
         request_id, request, offered = self.pending.pop(task)
@@ -568,6 +587,8 @@ class _Run:
             await self._set_config(new, config_id, value, setup_timeout)
         params = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}
         result = await self._request("session/prompt", params, turn_timeout, turn=True)
+        for task in [t for t in self.pending if t.done()]:  # a rule that failed before the response
+            self._finish_rule(task)
         stop = _text(result.get("stopReason"))
         if stop is None:
             raise _fail(
@@ -682,6 +703,8 @@ async def run_turn(
             failure = replace(failure, kind=FailureKind.TIMEOUT, message=message)
     finally:
         await run.shutdown(polite=finished)
+    if failure is None and run.sink_failure:  # failed while the stderr reader was draining
+        failure = Failure(FailureKind.CALLBACK_ERROR, run.stage, run.sink_failure)
     if failure is not None:  # one place, so no failure message or data can skip the scrubber
         message = str(_scrub(failure.message, secrets))[:_RAW_LIMIT]
         failure = replace(failure, message=message, data=_scrub(failure.data, secrets))

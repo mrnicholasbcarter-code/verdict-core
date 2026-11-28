@@ -7,6 +7,7 @@ helper it started in its process group are gone when the call returns.
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import os
 import signal
@@ -40,18 +41,19 @@ def drive(tmp_path: Path) -> Iterator[Drive]:
 
     async def _drive(mode: str, **kwargs: Any) -> tuple[AcpTurn, Records]:
         records: Records = []
+        hook: Callable[[dict[str, Any]], None] = kwargs.pop("on_record", lambda record: None)
+
+        def sink(record: dict[str, Any]) -> None:
+            records.append(record)
+            hook(record)
+
         env = {"PATH": os.environ["PATH"], "FAKE_ACP_MODE": mode, "FAKE_ACP_PIDS": str(pidfile)}
         env.update(kwargs.pop("env", {}))
         options: dict[str, Any] = {"turn_timeout": 10.0, "cancel_grace": 0.3, "setup_timeout": 5.0}
         options.update(kwargs)
         prompt = options.pop("prompt_text", "do it")
         turn = await run_turn(
-            [sys.executable, str(FAKE)],
-            cwd=str(work),
-            env=env,
-            prompt=prompt,
-            sink=records.append,
-            **options,
+            [sys.executable, str(FAKE)], cwd=str(work), env=env, prompt=prompt, sink=sink, **options
         )
         return turn, records
 
@@ -64,6 +66,16 @@ def drive(tmp_path: Path) -> Iterator[Drive]:
     for pid in left:
         os.kill(pid, signal.SIGKILL)
     assert not left, f"processes left behind: {left}"
+
+
+def _when(cancel: asyncio.Event, direction: str, method: str) -> Callable[[dict[str, Any]], None]:
+    """A sink hook that sets ``cancel`` the moment a message of ``method`` is recorded."""
+
+    def hook(record: dict[str, Any]) -> None:
+        if record["direction"] == direction and record["message"].get("method") == method:
+            cancel.set()
+
+    return hook
 
 
 def _sent(records: Records) -> list[str]:
@@ -153,8 +165,8 @@ async def test_unknown_agent_request_gets_method_not_found(drive: Drive) -> None
 
 async def test_caller_cancel_ends_the_turn_with_the_cancelled_stop_reason(drive: Drive) -> None:
     cancel = asyncio.Event()
-    asyncio.get_running_loop().call_later(0.5, cancel.set)
-    turn, records = await drive("cancel", cancel=cancel)
+    hook = _when(cancel, "client->agent", "session/prompt")  # once the turn is under way
+    turn, records = await drive("cancel", cancel=cancel, on_record=hook)
     assert turn.ok and turn.stop_reason == "cancelled" and turn.cancel_sent
     assert _sent(records)[-1] == "session/cancel"
 
@@ -163,9 +175,11 @@ async def test_permission_asked_after_cancel_is_answered_cancelled_without_the_r
     drive: Drive,
 ) -> None:
     cancel, asked = asyncio.Event(), []
-    asyncio.get_running_loop().call_later(0.5, cancel.set)
     turn, _ = await drive(
-        "cancel-permission", cancel=cancel, permission_rule=lambda req: asked.append(req) or True
+        "cancel-permission",
+        cancel=cancel,
+        on_record=_when(cancel, "client->agent", "session/prompt"),
+        permission_rule=lambda req: asked.append(req) or True,
     )
     assert asked == [] and turn.ok and turn.stop_reason == "cancelled"
     assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
@@ -234,9 +248,14 @@ async def test_a_rule_that_resists_cancellation_cannot_hold_the_turn(drive: Driv
             await asyncio.sleep(3)  # carries on for a while after it was told to stop
         return True
 
-    started = time.monotonic()
-    turn, _ = await drive("permission", permission_rule=stubborn, turn_timeout=0.5)
-    assert time.monotonic() - started < 2.5  # not waiting for the rule to finish
+    asked_at: list[float] = []
+
+    def note(record: dict[str, Any]) -> None:
+        if record["message"].get("method") == "session/request_permission":
+            asked_at.append(time.monotonic())
+
+    turn, _ = await drive("permission", permission_rule=stubborn, turn_timeout=0.5, on_record=note)
+    assert time.monotonic() - asked_at[0] < 2.5  # not waiting for the rule to finish
     assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
 
 
@@ -246,9 +265,14 @@ async def test_a_slow_rule_does_not_delay_the_callers_cancel(drive: Drive) -> No
         return True
 
     cancel = asyncio.Event()
-    asyncio.get_running_loop().call_later(0.5, cancel.set)
     started = time.monotonic()
-    turn, _ = await drive("permission", permission_rule=hangs, cancel=cancel, turn_timeout=60)
+    turn, _ = await drive(
+        "permission",
+        permission_rule=hangs,
+        cancel=cancel,
+        on_record=_when(cancel, "agent->client", "session/request_permission"),
+        turn_timeout=60,
+    )
     assert time.monotonic() - started < 5 and turn.ok and turn.cancel_sent
     assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
 
@@ -396,6 +420,48 @@ async def test_hostile_nesting_is_recorded_with_a_marker_not_raised(drive: Drive
     turn, records = await drive("deep")
     assert turn.ok and turn.text.endswith("after")
     assert "[nested too deeply to record]" in json.dumps(records)
+
+
+async def test_a_stream_of_notifications_cannot_starve_the_callers_cancel(drive: Drive) -> None:
+    cancel, seen = asyncio.Event(), []
+
+    def hook(record: dict[str, Any]) -> None:
+        seen.append(record)
+        if len(seen) == 50:  # the flood is on, and a ready line is always waiting
+            cancel.set()
+
+    turn, _ = await drive("flood", cancel=cancel, on_record=hook, turn_timeout=5)
+    assert turn.ok and turn.stop_reason == "cancelled" and turn.cancel_sent
+
+
+async def test_a_sink_that_fails_only_on_stderr_still_ends_in_callback_error(drive: Drive) -> None:
+    def hook(record: dict[str, Any]) -> None:
+        if record["direction"] == "agent-stderr":
+            raise RuntimeError("disk full")
+
+    turn, _ = await drive("secrets", on_record=hook)  # the agent writes a stderr line
+    assert turn.failure is not None and turn.failure.kind is FailureKind.CALLBACK_ERROR
+
+
+async def test_an_abandoned_rule_that_fails_later_is_never_logged_as_unretrieved(
+    drive: Drive,
+) -> None:
+    async def fails_when_stopped(request: Mapping[str, Any]) -> bool:
+        try:
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            raise RuntimeError("late failure") from None
+        return True
+
+    loop = asyncio.get_running_loop()
+    logged: list[str] = []
+    loop.set_exception_handler(lambda _loop, context: logged.append(str(context.get("message"))))
+    turn, _ = await drive("permission", permission_rule=fails_when_stopped, turn_timeout=0.5)
+    await asyncio.sleep(0.1)
+    gc.collect()
+    loop.set_exception_handler(None)
+    assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
+    assert not [m for m in logged if "never retrieved" in m]
 
 
 @pytest.mark.parametrize("broken", ["sink", "rule", "async-rule"])
