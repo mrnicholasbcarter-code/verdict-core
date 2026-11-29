@@ -548,7 +548,9 @@ async def test_cancellation_during_spawn_reaps_the_new_process_group(
             await release.wait()
         except asyncio.CancelledError:
             # The caller was cancelled while we were holding the new process: kill
-            # its whole group before re-raising so nothing leaks.
+            # its whole group before re-raising so nothing leaks.  run_turn cannot do
+            # this because cancelling the awaiting task also cancels the spawn, so we
+            # never hold a handle on the new process.
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             await proc.communicate()

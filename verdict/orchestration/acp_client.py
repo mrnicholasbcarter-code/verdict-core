@@ -369,6 +369,15 @@ class _Run:
         waiting: set[asyncio.Future[Any]] = {self.read_task, self.exit_task, *self.pending}
         if self.cancel_task is not None:
             waiting.add(self.cancel_task)
+        # The wait is bounded by the turn/cancel deadline, and by the idle bound once
+        # we have heard from the agent: silence past idle_output_seconds ends as stalled.
+        if (
+            self.idle_output_seconds is not None
+            and self.last_message_at is not None
+            and not self.cancel_sent
+        ):
+            idle_deadline = self.last_message_at + self.idle_output_seconds
+            limit = min(limit, idle_deadline)
         done, _ = await asyncio.wait(
             waiting, timeout=max(0.0, limit - time.monotonic()), return_when=asyncio.FIRST_COMPLETED
         )
@@ -376,13 +385,14 @@ class _Run:
             await asyncio.wait({self.read_task}, timeout=0.2)
             done = {self.read_task} if self.read_task.done() else done
         # A finished rule and a cancel come before a ready line, so a stream of notifications
-        # cannot starve them.
-        if done & set(self.pending):
-            self.last_message_at = time.monotonic()
-            return "rule", b""
+        # cannot starve them. A caller cancel always wins: an allow_once answered just before
+        # the cancel is processed is still revoked by the cancel below.
         if self.cancel_task is not None and self.cancel_task in done:
             self.cancel_task = None
             return "cancel", b""
+        if done & set(self.pending):
+            self.last_message_at = time.monotonic()
+            return "rule", b""
         if self.read_task in done:
             task, self.read_task = self.read_task, None
             try:
@@ -648,6 +658,10 @@ class _Run:
         for config_id, value in config.items():
             await self._set_config(new, config_id, value, setup_timeout)
         params = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}
+        # Seed idle tracking from the moment the prompt is sent: a silent agent
+        # that never speaks again must be cut at the idle bound, not the turn timeout.
+        if self.idle_output_seconds is not None:
+            self.last_message_at = time.monotonic()
         result = await self._request("session/prompt", params, turn_timeout, turn=True)
         for task in [t for t in self.pending if t.done()]:  # a rule that failed before the response
             self._finish_rule(task)
