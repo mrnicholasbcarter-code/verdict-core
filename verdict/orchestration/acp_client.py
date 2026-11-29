@@ -350,8 +350,11 @@ class _Run:
 
     def _cancel_pending_permissions(self) -> None:
         """Answer every still-pending permission request cancelled, so we never return success
-        with an unanswered request (ADR-054 decision 6: Verdict's own record wins)."""
-        for request_id, request, offered in self.pending.values():
+        with an unanswered request (ADR-054 decision 6: Verdict's own record wins).
+        Also cancel the rule tasks: leaving them running can answer after we have already
+        stopped caring."""
+        for task, (request_id, request, offered) in list(self.pending.items()):
+            task.cancel()
             self._answer(request_id, request, offered, None)
         self.pending.clear()
 
@@ -755,16 +758,45 @@ async def run_turn(
     failure: Failure | None = None
     finished = False
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=cwd,
-            env=dict(env),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            start_new_session=True,  # its own group: one killpg takes the agent and its helpers
-            limit=_STREAM_LIMIT,
-        )
+        # Run the spawn in a separately owned task so that cancellation of this turn
+        # cannot cancel the child before we can kill its whole group.
+        spawn_done = asyncio.Event()
+        spawn_result: dict[str, Any] = {}
+
+        async def _spawn() -> None:
+            try:
+                spawn_result["proc"] = await asyncio.create_subprocess_exec(
+                    *argv,
+                    cwd=cwd,
+                    env=dict(env),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,  # its own group: one killpg takes the agent and its helpers
+                    limit=_STREAM_LIMIT,
+                )
+            except BaseException as exc:  # capture OSError etc. so the main path can re-raise
+                spawn_result["exc"] = exc
+            finally:
+                spawn_done.set()
+
+        spawn_task = asyncio.ensure_future(_spawn())  # noqa: F841, RUF006 -- reference prevents GC
+        try:
+            await spawn_done.wait()
+            exc = spawn_result.get("exc")
+            if exc is not None:
+                raise exc
+            proc = spawn_result["proc"]
+        except asyncio.CancelledError:
+            # The caller cancelled while spawn was in flight: _spawn keeps running
+            # (it owns itself). Wait for the handle, kill the group, then re-raise.
+            await asyncio.wait_for(spawn_done.wait(), 10)
+            proc = spawn_result["proc"]
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), 5)
+            raise
         run = _Run(
             proc,
             sink,
