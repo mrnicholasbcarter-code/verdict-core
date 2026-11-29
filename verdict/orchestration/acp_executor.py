@@ -43,7 +43,7 @@ from typing import Any
 
 from verdict.orchestration.acp_client import AcpTurn, FailureKind, run_turn
 from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, WorkerTerminal
-from verdict.orchestration.executor_opencode import _UnsignableError
+from verdict.orchestration.executor_opencode import _build_child_env, _UnsignableError
 from verdict.orchestration.executors import idle_output_seconds_from_env
 from verdict.orchestration.serve_evidence import EvidenceMark, SeenDatabases, take_mark
 from verdict.worker_assignment import (
@@ -70,6 +70,10 @@ REDACTED = "[REDACTED]"
 
 #: The one message ``verdict serve`` answers any refused worker assignment with.
 _SERVE_REFUSAL_MESSAGE = "authentication failed"
+
+#: Setup-stage ACP failures (initialize, session/new, set_config_option) are
+#: non-retryable harness_configuration per ADR-054 Decision 6.
+_SETUP_STAGES = frozenset({"initialize", "session/new", "session/set_config_option"})
 
 
 def _looks_like_serve_refusal(status: int | None, message: str) -> bool:
@@ -115,6 +119,7 @@ class ACPExecutor:
         clock: Callable[[], Any] | None = None,
         receipts_db_provider: Callable[[], Path | str | None] | None = None,
         env: dict[str, str] | None = None,
+        argv: Sequence[str] | None = None,
     ) -> None:
         from verdict.serve_service import resolve_serve_origin
 
@@ -124,6 +129,7 @@ class ACPExecutor:
         self._clock = clock
         self._receipts_db_provider = receipts_db_provider
         self._env = dict(env) if env is not None else None
+        self._argv: list[str] = list(argv) if argv is not None else ["opencode", "acp"]
         self.max_output_bytes: int = (
             max_output_bytes if max_output_bytes is not None else MAX_OUTPUT_BYTES
         )
@@ -247,6 +253,7 @@ class ACPExecutor:
         except _UnsignableError as exc:
             return self._failure(route_id, time.monotonic(), f"harness_configuration: {exc}")
         attempt.digest = assignment_digest(assignment)
+        attempt.mark = self._mark_receipts()
         _, payload_text, tag_text = assignment.split(".")
         serve_token_provider = self._serve_token_provider
         serve_token = serve_token_provider() if serve_token_provider else None
@@ -305,7 +312,7 @@ class ACPExecutor:
         if not paths:
             return False
         for p in paths:
-            resolved = os.path.realpath(str(p))
+            resolved = os.path.realpath(os.path.join(str(cwd), p))
             if resolved != worktree_resolved and not resolved.startswith(
                 worktree_resolved + os.sep
             ):
@@ -323,17 +330,25 @@ class ACPExecutor:
         secrets: Sequence[str],
         assignment: str,
     ) -> WorkerTerminal:
-        env = self._base_env()
-        env.update(
-            {
-                "VERDICT_WORKER_ROUTE": route_id,
-                "VERDICT_WORKER_API_KEY": assignment,
-                "OPENCODE_CONFIG_DIR": str(config_dir),
-                "OPENCODE_DISABLE_MODELS_FETCH": "1",
-                "OPENCODE_DISABLE_FREE_MODELS": "1",
-                "OPENCODE_DISABLE_AUTOUPDATE": "1",
-            }
+        env = _build_child_env(
+            config_dir=config_dir,
+            data_dir=config_dir,
+            state_dir=config_dir,
+            api_key_env="VERDICT_WORKER_API_KEY",
+            api_key_value=assignment,
+            base_env=self._base_env(),
         )
+        env["VERDICT_WORKER_ROUTE"] = route_id
+        env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+        env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        # Pass through the fake-agent mode indicator for executor-level tests.
+        fake_mode = os.environ.get("FAKE_ACP_MODE")
+        if fake_mode:
+            env["FAKE_ACP_MODE"] = fake_mode
+        fake_pids = os.environ.get("FAKE_ACP_PIDS")
+        if fake_pids:
+            env["FAKE_ACP_PIDS"] = fake_pids
 
         cancel = asyncio.Event()
 
@@ -344,7 +359,7 @@ class ACPExecutor:
             return self.permission_rule(request, cwd=cwd)
 
         turn = await run_turn(
-            argv=["opencode", "acp"],
+            argv=self._argv,
             cwd=str(cwd),
             env=env,
             prompt=prompt,
@@ -356,6 +371,7 @@ class ACPExecutor:
             secrets=secrets,
             cancel_grace=2.0,
             exit_grace=2.0,
+            idle_output_seconds=self.idle_output_seconds,
         )
 
         return self._map_result(turn, route_id, timeout_seconds)
@@ -365,6 +381,25 @@ class ACPExecutor:
             failure = turn.failure
             kind = failure.kind
             message = failure.message or ""
+
+            # Setup-stage RPC/protocol failures are non-retryable harness_configuration
+            # per ADR-054 Decision 6: the agent never got started, so nothing to retry.
+            if failure.stage in _SETUP_STAGES and kind in {
+                FailureKind.RPC_ERROR,
+                FailureKind.PROTOCOL,
+            }:
+                return WorkerTerminal(
+                    executor_kind="live",
+                    ok=False,
+                    model=route_id,
+                    harness="acp",
+                    error=f"harness_configuration: acp setup failure ({kind.value}: {message})",
+                    status_code=None,
+                    retry_after_seconds=None,
+                    duration_seconds=0.0,
+                    stop_reason="",
+                )
+
             if kind == FailureKind.TIMEOUT:
                 return WorkerTerminal(
                     executor_kind="live",
@@ -449,21 +484,31 @@ class ACPExecutor:
                 usage=usage,
             )
 
+        # Verdict cancelled the turn: never success, even without output.
+        # An idle (no output) cancel is reported as stalled.
         if turn.cancel_sent:
+            stop_reason = "stalled" if turn.cancel_reason == "idle" else "cancelled"
+            error = (
+                "stalled: no worker output within the idle bound"
+                if turn.cancel_reason == "idle"
+                else "cancelled: no final answer"
+            )
             return WorkerTerminal(
                 executor_kind="live",
-                ok=turn.empty,
+                ok=False,
                 model=route_id,
                 harness="acp",
-                error="" if turn.empty else "cancelled: no final answer",
+                error=error,
                 status_code=None,
                 retry_after_seconds=None,
                 duration_seconds=0.0,
-                stop_reason="cancelled",
+                stop_reason=stop_reason,
                 output=output,
                 usage=usage,
             )
 
+        # An empty end_turn (no work at all) is not a failure at executor level;
+        # recovery classifies it as empty_output and reroutes.
         if turn.empty:
             return WorkerTerminal(
                 executor_kind="live",
@@ -474,17 +519,34 @@ class ACPExecutor:
                 status_code=None,
                 retry_after_seconds=None,
                 duration_seconds=0.0,
-                stop_reason=stop_reason or "end_turn",
+                stop_reason="end_turn",
                 output="",
+                usage=usage,
+            )
+
+        # end_turn with work is success; any other stop reason (max_tokens,
+        # refusal, unknown) without a local cancel is not.
+        if stop_reason == "end_turn" and (output.strip() or turn.tool_calls):
+            return WorkerTerminal(
+                executor_kind="live",
+                ok=True,
+                model=route_id,
+                harness="acp",
+                error="",
+                status_code=None,
+                retry_after_seconds=None,
+                duration_seconds=0.0,
+                stop_reason=stop_reason,
+                output=output,
                 usage=usage,
             )
 
         return WorkerTerminal(
             executor_kind="live",
-            ok=True,
+            ok=False,
             model=route_id,
             harness="acp",
-            error="",
+            error="no_final_answer",
             status_code=None,
             retry_after_seconds=None,
             duration_seconds=0.0,

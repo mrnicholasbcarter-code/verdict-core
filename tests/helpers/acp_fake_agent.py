@@ -109,6 +109,32 @@ def prompt(i: int, cwd: str) -> None:
                 "usage": {"inputTokens": 11, "outputTokens": 7, "totalTokens": 18},
             },
         )
+    elif MODE == "pending-permission":
+        out(
+            {
+                "jsonrpc": "2.0",
+                "id": PERM_ID,
+                "method": "session/request_permission",
+                "params": {"toolCall": {"kind": "edit"}, "options": OPTIONS},
+            }
+        )
+        reply(i, {"stopReason": "end_turn"})
+    elif MODE in ("bad-jsonrpc", "bad-method"):
+        message = {
+            "jsonrpc": "1.0" if MODE == "bad-jsonrpc" else "2.0",
+            "id": i,
+            "result": {"stopReason": "end_turn"},
+        }
+        if MODE == "bad-method":
+            message["method"] = None
+        out(message)
+    elif MODE in ("cancel-eof", "cancel-malformed"):
+        while (msg := read()) is not None and msg.get("method") != "session/cancel":
+            pass
+        if MODE == "cancel-eof":
+            os._exit(0)
+        sys.stdout.write("not json after cancel\n")
+        sys.stdout.flush()
     elif MODE == "permission":
         tool = {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": "/work/a.txt"}]}
         answer = ask_client(

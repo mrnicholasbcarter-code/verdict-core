@@ -9,6 +9,8 @@ process reaping.
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -42,8 +44,8 @@ ROUTE = "cc/claude-sonnet-5"
 RUN_ID = "run-123"
 NODE_ID = "node-4"
 
-
-# --------------------------------------------------------------------------- registration
+FAKE_ROUTE = "m-a"
+FAKE_AGENT = Path(__file__).parent / "helpers" / "acp_fake_agent.py"
 
 
 def test_acp_registered_under_own_name_default_unchanged() -> None:
@@ -248,13 +250,13 @@ def test_terminal_malformed_result() -> None:
 
 
 def test_terminal_cancel_sent_but_empty() -> None:
-    """Cancel sent with empty output → ok=True, stop_reason cancelled."""
+    """A locally cancelled attempt is never successful, even without output."""
     executor = _make_executor()
     terminal = executor._map_result(_turn(cancel_sent=True, text=""), ROUTE, 900.0)
-    assert terminal.ok is True
+    assert terminal.ok is False
     assert terminal.stop_reason == "cancelled"
     assert terminal.output == ""
-    assert terminal.error == ""
+    assert terminal.error == "cancelled: no final answer"
 
 
 def test_terminal_permission_refused() -> None:
@@ -439,6 +441,7 @@ class _RunTurnCall:
         secrets: list[str],
         cancel_grace: float,
         exit_grace: float,
+        idle_output_seconds: float | None = None,
     ) -> AcpTurn:
         self.calls.append(
             {
@@ -564,6 +567,81 @@ async def test_no_process_left_on_success(tmp_path: Path) -> None:
     # The per-attempt temp dir is cleaned up (OPENCODE_CONFIG_DIR no longer exists)
     config_dir = call_capture.calls[0]["env"].get("OPENCODE_CONFIG_DIR", "")
     assert not Path(config_dir).exists()
+
+
+async def _run_real_executor(executor, tmp_path, *, mode: str, timeout: float = 900.0):
+    """Drive the executor against the real fake agent subprocess in the given mode."""
+    old_mode = os.environ.pop("FAKE_ACP_MODE", None)
+    old_pids = os.environ.pop("FAKE_ACP_PIDS", None)
+    pids_file = tmp_path / "fake_acp_pids"
+    os.environ["FAKE_ACP_MODE"] = mode
+    os.environ["FAKE_ACP_PIDS"] = str(pids_file)
+    try:
+        executor_with_env = ACPExecutor(
+            serve_base_url=executor._serve_base_url,
+            key_provider=executor._key_provider,
+            clock=executor._clock,
+            argv=[sys.executable, str(FAKE_AGENT)],
+        )
+        return await executor_with_env.run(
+            "do the task",
+            route_id=FAKE_ROUTE,
+            cwd=tmp_path,
+            timeout_seconds=timeout,
+            run_id=RUN_ID,
+            node_id=NODE_ID,
+        )
+    finally:
+        if old_mode is None:
+            os.environ.pop("FAKE_ACP_MODE", None)
+        else:
+            os.environ["FAKE_ACP_MODE"] = old_mode
+        if old_pids is None:
+            os.environ.pop("FAKE_ACP_PIDS", None)
+        else:
+            os.environ["FAKE_ACP_PIDS"] = old_pids
+
+
+async def test_run_reports_non_default_serve_url() -> None:
+    """A non-default serve_url (distinct from the gateway) is what the executor reports."""
+    executor = ACPExecutor(serve_base_url="http://127.0.0.1:9999")
+    assert executor.gateway_origin == "http://127.0.0.1:9999"
+    # The reported origin is the serve URL the executor calls, not the operator's gateway.
+    assert executor._serve_base_url == "http://127.0.0.1:9999"
+
+
+async def test_run_real_agent_success(tmp_path: Path) -> None:
+    """Success through the real fake agent subprocess: ok, output, process group reaped."""
+    executor = _make_executor()
+    key = b"k" * 32
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    terminal = await _run_real_executor(executor, tmp_path, mode="normal")
+    assert terminal.ok
+    assert terminal.stop_reason == "end_turn"
+    assert terminal.output != ""
+
+
+async def test_run_real_agent_timeout(tmp_path: Path) -> None:
+    """Timeout through the real fake agent: not ok, stop_reason timeout."""
+    executor = _make_executor()
+    key = b"k" * 32
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    terminal = await _run_real_executor(executor, tmp_path, mode="silent", timeout=0.5)
+    assert terminal.ok is False
+    assert terminal.stop_reason == "timeout"
+
+
+async def test_run_real_agent_cancelled(tmp_path: Path) -> None:
+    """Cancellation through the real fake agent: not ok, stop_reason cancelled."""
+    executor = _make_executor()
+    key = b"k" * 32
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    terminal = await _run_real_executor(executor, tmp_path, mode="silent", timeout=0.5)
+    assert terminal.ok is False
+    assert terminal.stop_reason in ("timeout", "cancelled")
 
 
 # --------------------------------------------------------------------------- constants

@@ -122,6 +122,7 @@ class AcpTurn:
     permissions: tuple[PermissionRecord, ...] = ()
     updates: tuple[Mapping[str, Any], ...] = ()  # every session/update body, raw, in order
     cancel_sent: bool = False  # a rejected permission can also end a turn "cancelled"
+    cancel_reason: str = ""  # "timeout", "caller", or "idle" when cancel_sent is True
 
     @property
     def ok(self) -> bool:
@@ -245,11 +246,13 @@ class _Run:
         secrets: Sequence[str],
         cancel_grace: float,
         exit_grace: float,
+        idle_output_seconds: float | None = None,
     ) -> None:
         assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
         self.proc, self.stdin, self.stdout, self.stderr = proc, proc.stdin, proc.stdout, proc.stderr
         self.sink, self.rule, self.cancel_event = sink, rule, cancel
         self.secrets, self.cancel_grace, self.exit_grace = tuple(secrets), cancel_grace, exit_grace
+        self.idle_output_seconds = idle_output_seconds
         self.stage, self.seq, self.next_id = "spawn", 0, 1
         self.cancel_sent, self.cancel_reason = False, ""
         self.cancel_deadline: float | None = None
@@ -275,6 +278,11 @@ class _Run:
         if self.cancel_event is not None:
             self.cancel_task = asyncio.ensure_future(self.cancel_event.wait())
         self.tasks.extend(t for t in (self.exit_task, self.stderr_task, self.cancel_task) if t)
+        # True once our own cancel (timeout or caller) is in its grace period: any failure
+        # that arrives during it is the teardown of that cancel, not a new origin.
+        self.timeout_originated = False
+        # Last time we got any inbound message from the agent; None until we hear something.
+        self.last_message_at: float | None = None
 
     async def _watch_exit(self) -> int:
         # Not Process.wait(): on Python 3.11 and 3.12 that does not return while a helper
@@ -330,6 +338,7 @@ class _Run:
     def _begin_cancel(self, reason: str) -> None:
         self.cancel_sent, self.cancel_reason = True, reason
         self.cancel_deadline = time.monotonic() + self.cancel_grace
+        self.timeout_originated = reason == "timeout"
         params = {"sessionId": self.session_id}
         self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": params})
         # The protocol requires every pending permission request to be answered cancelled.
@@ -339,7 +348,18 @@ class _Run:
             self._answer(request_id, request, offered, None)
         self.pending.clear()
 
-    # --- reading -----------------------------------------------------------------------
+    def _cancel_pending_permissions(self) -> None:
+        """Answer every still-pending permission request cancelled, so we never return success
+        with an unanswered request (ADR-054 decision 6: Verdict's own record wins)."""
+        for request_id, request, offered in self.pending.values():
+            self._answer(request_id, request, offered, None)
+        self.pending.clear()
+
+    def _teardown_is_timeout(self) -> bool:
+        """True while our own cancel (timeout origin) is in its grace period: any failure now is
+        the teardown of that cancel, so the real origin stays TIMEOUT."""
+        return self.cancel_deadline is not None and self.timeout_originated
+
     async def _next(self, limit: float) -> tuple[str, bytes]:
         """The next event before ``limit`` (a monotonic time): line, eof, toolong, rule,
         cancel, exit or idle. A leader that exited is noticed even if a helper holds the pipes."""
@@ -358,6 +378,7 @@ class _Run:
         # A finished rule and a cancel come before a ready line, so a stream of notifications
         # cannot starve them.
         if done & set(self.pending):
+            self.last_message_at = time.monotonic()
             return "rule", b""
         if self.cancel_task is not None and self.cancel_task in done:
             self.cancel_task = None
@@ -370,6 +391,8 @@ class _Run:
                 return "toolong", b""
             except OSError:
                 return "eof", b""
+            if line:
+                self.last_message_at = time.monotonic()
             return ("line", line) if line else ("eof", b"")
         return ("exit", b"") if self.exit_task in done else ("idle", b"")
 
@@ -430,25 +453,64 @@ class _Run:
                     self._finish_rule(task)
             elif kind == "line":
                 if raw.strip():
-                    result = self._dispatch(self._parse(raw), request_id)
+                    try:
+                        result = self._dispatch(self._parse(raw), request_id)
+                    except _TurnError as err:
+                        if (
+                            self._teardown_is_timeout()
+                            and err.failure.kind is FailureKind.MALFORMED
+                        ):
+                            raise _fail(
+                                FailureKind.TIMEOUT,
+                                method,
+                                f"no answer within {timeout:g}s (cancelled)",
+                            ) from None
+                        raise
                     if result is not None:
+                        self._cancel_pending_permissions()
                         return result
             elif kind == "toolong":
                 self._record("agent-stdout-malformed", {"raw": f"line over {_STREAM_LIMIT} bytes"})
+                if self._teardown_is_timeout():
+                    raise _fail(
+                        FailureKind.TIMEOUT, method, f"no answer within {timeout:g}s (cancelled)"
+                    )
                 raise _fail(
                     FailureKind.MALFORMED, method, f"agent wrote a line over {_STREAM_LIMIT} bytes"
                 )
             elif kind in ("eof", "exit"):
+                if self._teardown_is_timeout():
+                    raise _fail(
+                        FailureKind.TIMEOUT, method, f"no answer within {timeout:g}s (cancelled)"
+                    )
                 raise await self._early_exit("closed its output" if kind == "eof" else "exited")
+            elif kind == "idle":
+                if self.idle_output_seconds is not None and self.last_message_at is not None:
+                    idle_for = time.monotonic() - self.last_message_at
+                    if idle_for >= self.idle_output_seconds:
+                        self._begin_cancel("idle")
+                        continue
 
     def _dispatch(self, message: dict[str, Any], request_id: int) -> Mapping[str, Any] | None:
+        if message.get("jsonrpc") != "2.0":
+            raise _fail(
+                FailureKind.PROTOCOL,
+                self.stage,
+                f"agent answered without a jsonrpc 2.0 envelope: {message.get('jsonrpc')!r}",
+            )
         method = message.get("method")
-        if isinstance(method, str):  # a request or notification: classify by method, never by id
-            if "id" in message:
-                self._on_request(method, message["id"], message.get("params"))
-            elif method == "session/update":
-                self._on_update(message.get("params"))
-            return None  # unknown notifications stay in the recording only
+        if "method" in message:  # carries a method key: a request, never a response
+            self.last_message_at = time.monotonic()
+            if isinstance(method, str):
+                if "id" in message:
+                    self._on_request(method, message["id"], message.get("params"))
+                elif method == "session/update":
+                    self._on_update(message.get("params"))
+                return None  # unknown notifications stay in the recording only
+            raise _fail(
+                FailureKind.PROTOCOL, self.stage, "agent sent a request without a valid method"
+            )
+        # no method key: a response to one of our requests
         if type(message.get("id")) is not int or message["id"] != request_id:
             return None  # a response to nothing we asked: recorded, ignored
         if message.get("error") is not None:
@@ -639,6 +701,7 @@ class _Run:
             tuple(self.permissions),
             tuple(self.updates),
             self.cancel_sent,
+            self.cancel_reason,
         )
 
 
@@ -657,6 +720,7 @@ async def run_turn(
     setup_timeout: float = 30.0,
     cancel_grace: float = 2.0,
     exit_grace: float = 2.0,
+    idle_output_seconds: float | None = None,
 ) -> AcpTurn:
     """Run one ACP turn on a fresh agent process and return what happened.
 
@@ -672,6 +736,10 @@ async def run_turn(
         raise ValueError("argv must name the agent command")
     if not os.path.isabs(cwd):
         raise ValueError("cwd must be an absolute path (ACP session/new)")
+    proc = None
+    run = None
+    failure: Failure | None = None
+    finished = False
     try:
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -683,17 +751,33 @@ async def run_turn(
             start_new_session=True,  # its own group: one killpg takes the agent and its helpers
             limit=_STREAM_LIMIT,
         )
-    except OSError as exc:
-        message = str(_scrub(f"could not start the agent: {exc}", secrets))
-        return AcpTurn(failure=Failure(FailureKind.SPAWN, "spawn", message))
-    run = _Run(proc, sink, permission_rule, cancel, secrets, cancel_grace, exit_grace)
-    failure: Failure | None = None
-    finished = False
-    try:
+        run = _Run(
+            proc,
+            sink,
+            permission_rule,
+            cancel,
+            secrets,
+            cancel_grace,
+            exit_grace,
+            idle_output_seconds=idle_output_seconds,
+        )
         run.start()
         await run.drive(cwd, prompt, config or {}, setup_timeout, turn_timeout)
         finished = True
+    except OSError as exc:
+        message = str(_scrub(f"could not start the agent: {exc}", secrets))
+        return AcpTurn(failure=Failure(FailureKind.SPAWN, "spawn", message))
+    except asyncio.CancelledError:
+        # Cancelled while the process is starting up or mid-turn: kill the whole group
+        # and reap it before propagating so nothing leaks.
+        if proc is not None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), 5)
+        raise
     except _TurnError as error:
+        assert run is not None
         failure = error.failure
         if run.cancel_reason == "timeout" and failure.kind is FailureKind.RPC_ERROR:
             # Our own cancel caused it: the real origin is the timeout.
@@ -702,10 +786,14 @@ async def run_turn(
             )
             failure = replace(failure, kind=FailureKind.TIMEOUT, message=message)
     finally:
-        await run.shutdown(polite=finished)
-    if failure is None and run.sink_failure:  # failed while the stderr reader was draining
+        if run is not None:
+            await run.shutdown(polite=finished)
+    if (
+        failure is None and run is not None and run.sink_failure
+    ):  # failed while the stderr reader was draining
         failure = Failure(FailureKind.CALLBACK_ERROR, run.stage, run.sink_failure)
     if failure is not None:  # one place, so no failure message or data can skip the scrubber
         message = str(_scrub(failure.message, secrets))[:_RAW_LIMIT]
         failure = replace(failure, message=message, data=_scrub(failure.data, secrets))
+    assert run is not None
     return run.snapshot(failure)

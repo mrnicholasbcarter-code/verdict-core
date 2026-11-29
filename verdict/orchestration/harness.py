@@ -354,14 +354,12 @@ class ACPAdapter:
                 HarnessCapability.MCP: CapabilityLevel.UNSUPPORTED,
                 HarnessCapability.HOOKS: CapabilityLevel.UNSUPPORTED,
                 HarnessCapability.TOOL_INTERCEPTION: CapabilityLevel.UNSUPPORTED,
-                HarnessCapability.EVENT_STREAM: CapabilityLevel.PARTIAL,
+                HarnessCapability.EVENT_STREAM: CapabilityLevel.UNSUPPORTED,
             },
             notes=(
                 "Full edit-test-fix loop through the Agent Client Protocol",
                 "Per-attempt config directory isolation; API key referenced by env var only",
                 "MODEL_SWITCHING: per-attempt config pins the exact admitted route",
-                "CONTEXT_INJECTION: instructions file written to worktree before each attempt",
-                "EVENT_STREAM: NDJSON collected after completion, not streamed live",
             ),
         )
 

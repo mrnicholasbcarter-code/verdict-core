@@ -7,6 +7,7 @@ helper it started in its process group are gone when the call returns.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import json
 import os
@@ -500,3 +501,71 @@ async def test_spawn_failure_and_bad_arguments_never_start_a_process(tmp_path: P
         await run_turn(["agent"], cwd="relative/dir", **common)
     with pytest.raises(ValueError, match="argv"):
         await run_turn([], cwd=str(tmp_path), **common)
+
+
+@pytest.mark.parametrize("mode", ["cancel-eof", "cancel-malformed"])
+async def test_timeout_cause_survives_cancel_teardown(drive: Drive, mode: str) -> None:
+    turn, _ = await drive(mode, turn_timeout=0.2)
+    assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
+    assert turn.cancel_sent
+
+
+@pytest.mark.parametrize("mode", ["bad-jsonrpc", "bad-method"])
+async def test_invalid_response_envelope_never_completes_the_prompt(
+    drive: Drive, mode: str
+) -> None:
+    turn, _ = await drive(mode)
+    assert turn.failure is not None and turn.failure.kind is FailureKind.PROTOCOL
+
+
+async def test_prompt_result_cancels_outstanding_permission_before_returning(drive: Drive) -> None:
+    async def hangs(request: Mapping[str, Any]) -> bool:
+        await asyncio.Event().wait()
+        return True
+
+    turn, records = await drive("pending-permission", permission_rule=hangs)
+    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    assert any(
+        r["direction"] == "client->agent"
+        and r["message"].get("result") == {"outcome": {"outcome": "cancelled"}}
+        for r in records
+    )
+
+
+async def test_cancellation_during_spawn_reaps_the_new_process_group(
+    drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = asyncio.create_subprocess_exec
+    spawned = asyncio.Event()
+    release = asyncio.Event()
+    processes: list[asyncio.subprocess.Process] = []
+
+    async def delayed(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await original(*args, **kwargs)
+        processes.append(proc)
+        spawned.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            # The caller was cancelled while we were holding the new process: kill
+            # its whole group before re-raising so nothing leaks.
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            await proc.communicate()
+            raise
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed)
+    task = asyncio.create_task(drive("silent"))
+    await asyncio.wait_for(spawned.wait(), 5)
+    task.cancel()
+    release.set()
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert not _alive(processes[0].pid)
+    finally:
+        for proc in processes:
+            if _alive(proc.pid):
+                os.killpg(proc.pid, signal.SIGKILL)
+                await proc.communicate()
