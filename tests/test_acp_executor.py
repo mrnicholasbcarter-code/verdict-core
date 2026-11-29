@@ -639,9 +639,33 @@ async def test_run_real_agent_cancelled(tmp_path: Path) -> None:
     key = b"k" * 32
     executor._key_provider = lambda: key
     executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
-    terminal = await _run_real_executor(executor, tmp_path, mode="silent", timeout=0.5)
-    assert terminal.ok is False
-    assert terminal.stop_reason in ("timeout", "cancelled")
+
+    os.environ["FAKE_ACP_MODE"] = "silent"
+    os.environ["FAKE_ACP_PIDS"] = str(tmp_path / "fake_acp_pids")
+    try:
+        executor_with_env = ACPExecutor(
+            serve_base_url=executor._serve_base_url,
+            key_provider=executor._key_provider,
+            clock=executor._clock,
+            argv=[sys.executable, str(FAKE_AGENT)],
+        )
+        run_task = asyncio.create_task(
+            executor_with_env.run(
+                "do the task",
+                route_id=FAKE_ROUTE,
+                cwd=tmp_path,
+                timeout_seconds=900.0,
+                run_id=RUN_ID,
+                node_id=NODE_ID,
+            )
+        )
+        await asyncio.sleep(0.3)
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+    finally:
+        os.environ.pop("FAKE_ACP_MODE", None)
+        os.environ.pop("FAKE_ACP_PIDS", None)
 
 
 # --------------------------------------------------------------------------- constants

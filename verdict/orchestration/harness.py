@@ -476,9 +476,8 @@ DEFAULT_REGISTRY.register(
 # ACP worker executor (ADR-054): drives workers through the Agent Client Protocol
 # instead of one adapter per tool. Registered but not the default until its live check passes.
 DEFAULT_REGISTRY.register(ACPAdapter(), executor_class=ACPExecutor, executor_label="acp")
-# The executor class on its own (tests and other callers build it directly) keeps its label.
+# OpenCodeExecutor (not OpenCodeWorkerExecutor) is built directly by tests and callers.
 DEFAULT_REGISTRY._executor_labels[OpenCodeExecutor] = "opencode"
-DEFAULT_REGISTRY._executor_labels[ACPExecutor] = "acp"
 # Wrapper labels so run.py's receipt table can be fully delegated to the registry.
 DEFAULT_REGISTRY._executor_labels[FaultInjectingExecutor] = "fault-injecting"
 DEFAULT_REGISTRY._executor_labels[MixedExecutor] = "mixed"

@@ -762,6 +762,9 @@ async def run_turn(
         # cannot cancel the child before we can kill its whole group.
         spawn_done = asyncio.Event()
         spawn_result: dict[str, Any] = {}
+        # True once this turn has been cancelled while spawn is in flight; the spawn
+        # completion callback below owns cleanup in that case.
+        spawn_cancelled = False
 
         async def _spawn() -> None:
             try:
@@ -778,6 +781,15 @@ async def run_turn(
             except BaseException as exc:  # capture OSError etc. so the main path can re-raise
                 spawn_result["exc"] = exc
             finally:
+                # If this turn was cancelled while spawn was in flight, the completion
+                # callback owns cleanup: nobody else will hold the process handle.
+                if spawn_cancelled:
+                    proc = spawn_result.get("proc")
+                    if proc is not None:
+                        with contextlib.suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        with contextlib.suppress(Exception):
+                            asyncio.ensure_future(proc.wait())  # noqa: RUF006 -- reference prevents GC
                 spawn_done.set()
 
         spawn_task = asyncio.ensure_future(_spawn())  # noqa: F841, RUF006 -- reference prevents GC
@@ -789,13 +801,9 @@ async def run_turn(
             proc = spawn_result["proc"]
         except asyncio.CancelledError:
             # The caller cancelled while spawn was in flight: _spawn keeps running
-            # (it owns itself). Wait for the handle, kill the group, then re-raise.
-            await asyncio.wait_for(spawn_done.wait(), 10)
-            proc = spawn_result["proc"]
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), 5)
+            # (it owns itself). Mark cancellation so its completion callback kills the
+            # group, then re-raise so the cancellation still propagates.
+            spawn_cancelled = True
             raise
         run = _Run(
             proc,

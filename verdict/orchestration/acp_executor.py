@@ -279,9 +279,9 @@ class ACPExecutor:
             if (
                 terminal.error
                 and attempt.refusal_candidate is None
-                and _looks_like_serve_refusal(terminal.status_code, terminal.error)
+                and _SERVE_REFUSAL_MESSAGE in terminal.error.lower()
             ):
-                attempt.refusal_candidate = terminal.status_code
+                attempt.refusal_candidate = 401
             return terminal
         finally:
             shutil.rmtree(config_dir, ignore_errors=True)
@@ -295,6 +295,11 @@ class ACPExecutor:
         rejected.
         """
         kind = request.get("kind")
+        tool_call: Any = None
+        if kind is None:
+            tool_call = request.get("toolCall")
+            if isinstance(tool_call, dict):
+                kind = tool_call.get("kind")
         if kind == "execute":
             return True
         paths: list[str] = []
@@ -303,6 +308,12 @@ class ACPExecutor:
                 paths.append(loc["path"])
             elif isinstance(loc, str):
                 paths.append(loc)
+        if not paths and isinstance(tool_call, dict):
+            for loc in tool_call.get("locations", ()) or ():
+                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                    paths.append(loc["path"])
+                elif isinstance(loc, str):
+                    paths.append(loc)
         raw = request.get("rawInput")
         if isinstance(raw, dict):
             for p in raw.get("paths", ()) or ():
@@ -451,18 +462,40 @@ class ACPExecutor:
         stop_reason = turn.stop_reason or ""
         usage = self._map_usage(turn.usage)
         output = turn.text or ""
+        # Cap output at the ADR-054 maximum so a runaway agent cannot exhaust memory.
+        if len(output) > self.max_output_bytes:
+            output = output[: self.max_output_bytes] + "\n[output truncated by verdict]"
 
         # A refused permission (ADR-054 Decision 6): Verdict's own refusal takes
         # priority over whatever stop reason the agent then gave.
         refused = [p for p in turn.permissions if not p.allowed]
         if refused:
             first = refused[0]
-            kind = first.request.get("kind", "unknown")
-            paths = tuple(first.request.get("locations", ())) + tuple(
-                first.request.get("rawInput", {}).get("paths", ())
-                if isinstance(first.request.get("rawInput"), dict)
-                else ()
-            )
+            req = first.request
+            kind = req.get("kind", "unknown")
+            if kind == "unknown":
+                tool_call = req.get("toolCall")
+                if isinstance(tool_call, dict):
+                    kind = tool_call.get("kind", "unknown")
+            paths: list[str] = []
+            for loc in req.get("locations", ()) or ():
+                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                    paths.append(loc["path"])
+                elif isinstance(loc, str):
+                    paths.append(loc)
+            if not paths:
+                tool_call = req.get("toolCall")
+                if isinstance(tool_call, dict):
+                    for loc in tool_call.get("locations", ()) or ():
+                        if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                            paths.append(loc["path"])
+                        elif isinstance(loc, str):
+                            paths.append(loc)
+            raw = req.get("rawInput")
+            if isinstance(raw, dict):
+                for p in raw.get("paths", ()) or ():
+                    if isinstance(p, str):
+                        paths.append(p)
             path_parts: list[str] = []
             for loc in paths:
                 if isinstance(loc, dict) and isinstance(loc.get("path"), str):
