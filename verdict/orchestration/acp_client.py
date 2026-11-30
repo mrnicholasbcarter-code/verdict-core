@@ -501,8 +501,7 @@ class _Run:
                 if (
                     self.idle_output_seconds is not None
                     and self.last_message_at is not None
-                    and time.monotonic() - self.last_message_at
-                    >= self.idle_output_seconds
+                    and time.monotonic() - self.last_message_at >= self.idle_output_seconds
                 ):
                     self._begin_cancel("idle")
                     continue
