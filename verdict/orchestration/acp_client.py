@@ -498,11 +498,14 @@ class _Run:
                     )
                 raise await self._early_exit("closed its output" if kind == "eof" else "exited")
             elif kind == "idle":
-                if self.idle_output_seconds is not None and self.last_message_at is not None:
-                    idle_for = time.monotonic() - self.last_message_at
-                    if idle_for >= self.idle_output_seconds:
-                        self._begin_cancel("idle")
-                        continue
+                if (
+                    self.idle_output_seconds is not None
+                    and self.last_message_at is not None
+                    and time.monotonic() - self.last_message_at
+                    >= self.idle_output_seconds
+                ):
+                    self._begin_cancel("idle")
+                    continue
 
     def _dispatch(self, message: dict[str, Any], request_id: int) -> Mapping[str, Any] | None:
         if message.get("jsonrpc") != "2.0":
