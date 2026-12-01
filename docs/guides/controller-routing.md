@@ -4,6 +4,10 @@ Verdict selects the exact Prime root/controller provider, model, reasoning contr
 and initial context **before** a fresh autonomous session launches. The supervisor
 executes and verifies that decision. It never ranks, substitutes, or falls back.
 
+This page covers the controller launch for Prime Agent, a supported harness that is not the
+default. Workers of `verdict orchestrate` run on OpenCode by default, and ACP is opt-in; see
+[harnesses.md](harnesses.md).
+
 ## Authority boundaries
 
 | Authority | Role |

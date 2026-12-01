@@ -1,5 +1,8 @@
 # Prime autonomous Verdict workflow
 
+> **Note:** This page describes a supported harness that is not the default. `verdict orchestrate`
+> runs workers on OpenCode by default, and ACP is opt-in. See [harnesses.md](harnesses.md).
+
 This repository owns five workflows, discovered by Prime 0.9.4 at
 `.prime/agent/skills`. The `/verdict-resume` prompt loads the same full skill as
 `/skill:verdict-resume`. Existing model chooser, Linear, GitHub, git, context,

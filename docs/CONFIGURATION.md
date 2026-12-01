@@ -39,10 +39,12 @@ and its workers call `verdict serve` with a signed per-attempt assignment (see
 `verdict setup --apply --allow host.serve` creates. A host without them does not fall back to
 another executor: the node ends in one `harness_configuration:` block that names what is
 missing and the way out. `--executor direct-gateway` selects the previous default: each worker
-request goes straight to the gateway, so no agent harness has to be installed. Prime Agent is an
-optional harness. Select it with `--executor prime-headless` (alias `prime`), or per node with
-`--executor-map node-1=prime-headless`; unmapped nodes use `--executor`, which is OpenCode when it
-is not given. The planner is its own role (`--planner-executor`, answer-only,
+request goes straight to the gateway, so no agent harness has to be installed. `--executor acp` is
+opt-in: it drives the worker over the Agent Client Protocol, with a signed per-attempt assignment
+through `verdict serve` like OpenCode, and is not yet recommended for unattended runs. Prime Agent is a
+supported harness that is not the default. Select it with `--executor prime-headless` (alias
+`prime`), or per node with `--executor-map node-1=prime-headless`; unmapped nodes use
+`--executor`, which is OpenCode when it is not given. The planner is its own role (`--planner-executor`, answer-only,
 `direct-gateway`) and is not affected by `--executor`.
 
 - Route visibility follows the executor. Plain `verdict eligibility` and the

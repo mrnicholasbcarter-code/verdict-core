@@ -152,8 +152,8 @@ Implementation roles are split as follows:
   controller; `tui` renders live state; `cli` provides the command handlers.
 
 Workers run on OpenCode by default (`--executor direct-gateway` selects the built-in gateway
-executor). Prime Agent is
-an optional worker harness (`--executor prime-headless`); no harness is the
+executor, and `--executor acp` is opt-in). Prime Agent is
+a supported worker harness that is not the default (`--executor prime-headless`); no harness is the
 orchestration authority.
 OmniRoute supplies inventory and transport only. Orchestration is specified in
 [ADR-036](adr/ADR-036-goal-to-receipt-orchestration.md).
