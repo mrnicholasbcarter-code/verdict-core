@@ -146,6 +146,8 @@ def prompt(i: int, cwd: str) -> None:
     elif MODE == "env-echo":
         chunk("env=" + json.dumps(sorted(os.environ)))
         reply(i, {"stopReason": "end_turn"})
+    elif MODE == "slow-new":  # session/new was slow; the turn itself is quick
+        reply(i, {"stopReason": "end_turn"})
     elif MODE == "snake-usage":
         reply(i, {"stopReason": "end_turn", "usage": {"input_tokens": 4, "output_tokens": 2}})
     elif MODE == "normal":
@@ -312,6 +314,8 @@ def main() -> None:
             )
         elif method == "session/new":
             cwd = msg["params"]["cwd"]
+            if MODE == "slow-new":  # longer than the idle bound, well inside setup
+                time.sleep(1.0)
             reply(i, {"sessionId": "ses_fake", "configOptions": config_options()})
             if MODE == "deaf-reader":
                 time.sleep(300)

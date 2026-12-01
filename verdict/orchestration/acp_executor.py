@@ -538,7 +538,12 @@ class ACPExecutor:
         *,
         secrets: Sequence[str] = (),
     ) -> WorkerTerminal:
-        if turn.failure is not None:
+        # When only the local idle bound expired, the idle reason decides (#1443):
+        # an agent that then ignores session/cancel makes the client report a
+        # cancel timeout or an exit, but the attempt deadline never passed. Such a
+        # turn falls through to the stalled result below.
+        idle_stall = turn.cancel_sent and turn.cancel_reason == "idle"
+        if turn.failure is not None and not idle_stall:
             failure = turn.failure
             kind = failure.kind
             message = failure.message or ""

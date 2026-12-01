@@ -195,6 +195,34 @@ async def test_cancelling_the_awaiting_task_is_the_hard_stop_and_leaves_nothing(
         await task
 
 
+async def test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound(
+    drive: Drive,
+) -> None:
+    """#1443: the cancel grace starts once. An agent that ignores ``session/cancel``
+    after the idle bound cannot restart it, so the turn ends near idle + grace, far
+    inside the turn timeout, with one cancel sent."""
+    started = time.monotonic()
+    turn, records = await asyncio.wait_for(
+        drive("deaf", turn_timeout=60, idle_output_seconds=0.3, cancel_grace=0.3),
+        timeout=15,
+    )
+    assert time.monotonic() - started < 10  # idle 0.3 + grace 0.3 + kill; never the turn timeout
+    assert turn.cancel_sent and turn.cancel_reason == "idle"
+    assert _sent(records).count("session/cancel") == 1
+    assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
+    assert "session/cancel" in turn.failure.message
+
+
+async def test_the_idle_bound_does_not_run_during_setup(drive: Drive) -> None:
+    """#1443: a ``session/new`` slower than the idle bound is bounded by the setup
+    timeout only; no ``session/cancel`` is sent before the turn starts."""
+    turn, records = await drive("slow-new", idle_output_seconds=0.2)
+    assert "session/cancel" not in _sent(records)
+    assert turn.failure is None
+    assert turn.stop_reason == "end_turn"
+    assert not turn.cancel_sent
+
+
 async def test_turn_timeout_cancels_then_kills_and_keeps_partial_state(drive: Drive) -> None:
     started = time.monotonic()
     turn, records = await drive("deaf", turn_timeout=0.5)

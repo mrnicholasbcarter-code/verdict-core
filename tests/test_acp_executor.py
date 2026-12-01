@@ -435,6 +435,17 @@ def test_classifier_stalled_row() -> None:
     assert classification.scope == "route"
 
 
+def test_classifier_idle_cancel_the_agent_ignored_is_stalled_not_a_deadline() -> None:
+    """#1443: only the idle bound expired. The agent then ignored ``session/cancel``,
+    so the client reports a cancel timeout; the local idle reason still decides."""
+    failure = Failure(FailureKind.TIMEOUT, "session/prompt", "no answer to session/cancel within 2s")
+    turn = replace(_turn(failure=failure, text=""), cancel_sent=True, cancel_reason="idle")
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.stop_reason == "stalled"
+    assert terminal.error is not None and terminal.error.startswith("stalled:")
+    assert _classify(terminal).category == "stalled"
+
+
 def test_classifier_worker_blocked_row() -> None:
     """Refused permission → worker_blocked, CORRECT_IMPLEMENTATION, no cooldown."""
     terminal = WorkerTerminal(
@@ -676,7 +687,9 @@ async def test_no_process_left_on_success(tmp_path: Path) -> None:
     assert not Path(config_dir).exists()
 
 
-async def _run_real_executor(executor, tmp_path, *, mode: str, timeout: float = 900.0):
+async def _run_real_executor(
+    executor, tmp_path, *, mode: str, timeout: float = 900.0, idle_output_seconds=None
+):
     """Drive the executor against the real fake agent subprocess in the given mode."""
     old_mode = os.environ.pop("FAKE_ACP_MODE", None)
     old_pids = os.environ.pop("FAKE_ACP_PIDS", None)
@@ -689,6 +702,7 @@ async def _run_real_executor(executor, tmp_path, *, mode: str, timeout: float = 
             key_provider=executor._key_provider,
             clock=executor._clock,
             argv=[sys.executable, str(FAKE_AGENT)],
+            idle_output_seconds=idle_output_seconds,
         )
         return await executor_with_env.run(
             "do the task",
@@ -727,6 +741,21 @@ async def test_run_real_agent_success(tmp_path: Path) -> None:
     assert terminal.ok
     assert terminal.stop_reason == "end_turn"
     assert terminal.output != ""
+
+
+async def test_run_real_agent_silent_past_the_idle_bound_is_stalled(tmp_path: Path) -> None:
+    """#1443: a silent agent that ignores the idle-triggered cancel is a stall, not
+    an attempt deadline, and the turn still ends within the idle bound plus grace."""
+    executor = _make_executor()
+    executor._key_provider = lambda: b"k" * 32
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    terminal = await asyncio.wait_for(
+        _run_real_executor(executor, tmp_path, mode="deaf", idle_output_seconds=0.3),
+        timeout=30,
+    )
+    assert terminal.stop_reason == "stalled"
+    assert terminal.error is not None and terminal.error.startswith("stalled:")
+    assert _classify(terminal).category == "stalled"
 
 
 async def test_run_scrubs_the_assignment_from_output_and_permission_diagnostics(

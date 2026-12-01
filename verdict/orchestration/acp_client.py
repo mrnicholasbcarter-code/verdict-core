@@ -283,6 +283,9 @@ class _Run:
         self.timeout_originated = False
         # Last time we got any inbound message from the agent; None until we hear something.
         self.last_message_at: float | None = None
+        # The idle bound covers the turn only: setup has its own timeout, and a
+        # session/cancel before session/prompt has no session to cancel.
+        self.turn_started = False
 
     async def _watch_exit(self) -> int:
         # Not Process.wait(): on Python 3.11 and 3.12 that does not return while a helper
@@ -336,6 +339,10 @@ class _Run:
         self._send(body)
 
     def _begin_cancel(self, reason: str) -> None:
+        # Cancel once. A second call must not move the deadline: an agent that
+        # ignores session/cancel would otherwise hold the turn open for ever.
+        if self.cancel_sent:
+            return
         self.cancel_sent, self.cancel_reason = True, reason
         self.cancel_deadline = time.monotonic() + self.cancel_grace
         self.timeout_originated = reason == "timeout"
@@ -376,6 +383,7 @@ class _Run:
         # we have heard from the agent: silence past idle_output_seconds ends as stalled.
         if (
             self.idle_output_seconds is not None
+            and self.turn_started
             and self.last_message_at is not None
             and not self.cancel_sent
         ):
@@ -499,6 +507,8 @@ class _Run:
                 raise await self._early_exit("closed its output" if kind == "eof" else "exited")
             elif (
                 kind == "idle"
+                and turn
+                and not self.cancel_sent
                 and self.idle_output_seconds is not None
                 and self.last_message_at is not None
                 and time.monotonic() - self.last_message_at >= self.idle_output_seconds
@@ -665,6 +675,7 @@ class _Run:
         params = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}
         # Seed idle tracking from the moment the prompt is sent: a silent agent
         # that never speaks again must be cut at the idle bound, not the turn timeout.
+        self.turn_started = True
         if self.idle_output_seconds is not None:
             self.last_message_at = time.monotonic()
         result = await self._request("session/prompt", params, turn_timeout, turn=True)
