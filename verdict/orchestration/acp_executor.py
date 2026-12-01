@@ -123,6 +123,13 @@ def _write_attempt_files(
 
 _MAX_RAW_INPUT_DEPTH = 8
 
+# The stop reasons ACP defines for session/prompt. Any other value the agent sends
+# is replaced with ``unknown``: it is agent text, which can carry a secret or claim
+# one of Verdict's own labels (``stalled``, ``timeout``).
+ACP_STOP_REASONS = frozenset(
+    {"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"}
+)
+
 
 def _path_field(key: str) -> str | None:
     """``"one"`` or ``"many"`` when a rawInput key names a path, else ``None``.
@@ -167,8 +174,6 @@ def _raw_input_paths(value: Any, paths: list[str], depth: int = 0) -> bool:
 
 def _location_paths(locations: Any, paths: list[str]) -> bool:
     """Collect ACP ``locations`` paths; ``False`` on a shape that cannot be checked."""
-    if locations is None:
-        return True
     if not isinstance(locations, list):
         return False
     for loc in locations:
@@ -191,25 +196,28 @@ def _permission_request_facts(request: Any) -> tuple[str | None, list[str]] | No
     """
     if not isinstance(request, Mapping):
         return None
+    # Presence first, then type: an explicit null is a field of the wrong type,
+    # never the same as leaving the field out.
     views: list[Mapping[str, Any]] = [request]
-    tool_call = request.get("toolCall")
-    if tool_call is not None:
+    if "toolCall" in request:
+        tool_call = request["toolCall"]
         if not isinstance(tool_call, Mapping):
             return None
         views.append(tool_call)
     kinds: set[str] = set()
     paths: list[str] = []
     for view in views:
-        kind = view.get("kind")
-        if kind is not None:
+        if "kind" in view:
+            kind = view["kind"]
             if not isinstance(kind, str):
                 return None
             kinds.add(kind)
-        if not _location_paths(view.get("locations"), paths):
+        if "locations" in view and not _location_paths(view["locations"], paths):
             return None
-        raw = view.get("rawInput")
-        if raw is not None and not (isinstance(raw, Mapping) and _raw_input_paths(raw, paths)):
-            return None
+        if "rawInput" in view:
+            raw = view["rawInput"]
+            if not (isinstance(raw, Mapping) and _raw_input_paths(raw, paths)):
+                return None
     if len(kinds) > 1:
         return None
     return (next(iter(kinds)) if kinds else None), paths
@@ -612,6 +620,8 @@ class ACPExecutor:
             )
 
         stop_reason = turn.stop_reason or ""
+        if stop_reason and stop_reason not in ACP_STOP_REASONS:
+            stop_reason = "unknown"
         usage = self._map_usage(turn.usage)
         # The agent holds the assignment in its environment, so anything it says
         # may echo it: scrub before the cap, so a cut cannot split a secret.
@@ -619,6 +629,32 @@ class ACPExecutor:
         # Cap output at the ADR-054 maximum so a runaway agent cannot exhaust memory.
         if len(output) > self.max_output_bytes:
             output = output[: self.max_output_bytes] + "\n[output truncated by verdict]"
+
+        # Verdict cancelled the turn: never success, even without output.
+        # An idle (no output) cancel is reported as stalled. Verdict's own cancel
+        # comes before a refusal (#1443): cancelling answers every permission
+        # request still pending as cancelled, and records it as not allowed,
+        # which is not a refusal the permission rule made.
+        if turn.cancel_sent:
+            stop_reason = "stalled" if turn.cancel_reason == "idle" else "cancelled"
+            error = (
+                "stalled: no worker output within the idle bound"
+                if turn.cancel_reason == "idle"
+                else "cancelled: no final answer"
+            )
+            return WorkerTerminal(
+                executor_kind="live",
+                ok=False,
+                model=route_id,
+                harness="acp",
+                error=error,
+                status_code=None,
+                retry_after_seconds=None,
+                duration_seconds=0.0,
+                stop_reason=stop_reason,
+                output=output,
+                usage=usage,
+            )
 
         # A refused permission (ADR-054 Decision 6): Verdict's own refusal takes
         # priority over whatever stop reason the agent then gave.
@@ -634,29 +670,6 @@ class ACPExecutor:
                 model=route_id,
                 harness="acp",
                 error=f"worker_blocked: {kind_str} {path_str}".strip(),
-                status_code=None,
-                retry_after_seconds=None,
-                duration_seconds=0.0,
-                stop_reason=stop_reason,
-                output=output,
-                usage=usage,
-            )
-
-        # Verdict cancelled the turn: never success, even without output.
-        # An idle (no output) cancel is reported as stalled.
-        if turn.cancel_sent:
-            stop_reason = "stalled" if turn.cancel_reason == "idle" else "cancelled"
-            error = (
-                "stalled: no worker output within the idle bound"
-                if turn.cancel_reason == "idle"
-                else "cancelled: no final answer"
-            )
-            return WorkerTerminal(
-                executor_kind="live",
-                ok=False,
-                model=route_id,
-                harness="acp",
-                error=error,
                 status_code=None,
                 retry_after_seconds=None,
                 duration_seconds=0.0,

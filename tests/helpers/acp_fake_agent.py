@@ -214,7 +214,10 @@ def prompt(i: int, cwd: str) -> None:
             {"sessionId": "ses_fake", "toolCall": tool, "options": OPTIONS},
         )
         chunk(f"my key is {key}")
-        reply(i, {"stopReason": "end_turn"})
+        reply(i, {"stopReason": f"end_turn {key}"})  # and in a stop reason ACP does not define
+    elif MODE == "leak-stop":  # the key only in the stop reason, no permission request
+        chunk("partial answer")
+        reply(i, {"stopReason": "stalled " + os.environ.get("VERDICT_WORKER_API_KEY", "")})
     elif MODE == "unknown-request":
         answer = ask_client(77, "fs/read_text_file", {"path": "/x"})
         chunk(f"err={answer['error']['code']}")

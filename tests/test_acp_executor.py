@@ -243,6 +243,41 @@ def test_permission_rule_fails_closed_on_unrecognised_shapes(
     assert executor.permission_rule(_acp_perm(tool_call), cwd=tmp_path) is False
 
 
+@pytest.mark.parametrize(
+    "request_",
+    [
+        # Each would be approved with the null field left out.
+        {"sessionId": "s", "toolCall": None, "kind": "execute"},
+        {"sessionId": "s", "toolCall": {"toolCallId": "c", "kind": None}, "kind": "execute"},
+        {"sessionId": "s", "kind": None, "toolCall": {"toolCallId": "c", "kind": "execute"}},
+        {
+            "sessionId": "s",
+            "toolCall": {"toolCallId": "c", "kind": None, "locations": [{"path": "IN"}]},
+        },
+        {
+            "sessionId": "s",
+            "toolCall": {"toolCallId": "c", "kind": "edit", "locations": None},
+            "locations": [{"path": "IN"}],
+        },
+        {
+            "sessionId": "s",
+            "toolCall": {
+                "toolCallId": "c",
+                "kind": "edit",
+                "locations": [{"path": "IN"}],
+                "rawInput": None,
+            },
+        },
+    ],
+)
+def test_permission_rule_rejects_explicit_nulls(tmp_path: Path, request_: dict[str, Any]) -> None:
+    """An explicit ``null`` is a field with the wrong type, not a missing field (#1443):
+    ``toolCall``, ``kind``, ``locations`` and ``rawInput`` are checked for presence, then type."""
+    executor = _make_executor()
+    request = json.loads(json.dumps(request_).replace('"IN"', json.dumps(str(tmp_path / "a.txt"))))
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+
+
 def test_permission_rule_rejects_conflicting_kinds(tmp_path: Path) -> None:
     """A top-level kind that disagrees with the nested kind is rejected: execute cannot be smuggled in."""
     executor = _make_executor()
@@ -458,6 +493,34 @@ def test_classifier_idle_cancel_the_agent_ignored_is_stalled_not_a_deadline() ->
     assert terminal.stop_reason == "stalled"
     assert terminal.error is not None and terminal.error.startswith("stalled:")
     assert _classify(terminal).category == "stalled"
+
+
+@pytest.mark.parametrize(
+    ("reason", "stop_reason", "category"),
+    [("idle", "stalled", "stalled"), ("caller", "cancelled", None)],
+)
+def test_verdicts_own_cancel_comes_before_a_permission_it_cancelled(
+    reason: str, stop_reason: str, category: str | None
+) -> None:
+    """#1443: when Verdict cancels, a permission request that was still pending is
+    answered ``cancelled`` and recorded as not allowed. Verdict's own cancel decides
+    the result; that record is not read as a refusal (``worker_blocked``)."""
+    pending = PermissionRecord(
+        request={"toolCall": {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/w/a"}]}},
+        allowed=False,
+        option_id=None,
+    )
+    turn = replace(
+        _turn(stop_reason="cancelled", text=""),
+        cancel_sent=True,
+        cancel_reason=reason,
+        permissions=[pending],
+    )
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.stop_reason == stop_reason
+    assert terminal.error is not None and not terminal.error.startswith("worker_blocked")
+    if category is not None:
+        assert _classify(terminal).category == category
 
 
 def test_classifier_worker_blocked_row() -> None:
@@ -802,6 +865,48 @@ async def test_run_scrubs_the_assignment_from_output_and_permission_diagnostics(
     assert secret not in terminal.error
     assert secret not in repr(terminal)
     assert REDACTED in terminal.output and REDACTED in terminal.error
+    assert terminal.stop_reason == "unknown"  # not an ACP stop reason: never copied
+
+
+async def test_run_never_copies_an_agent_stop_reason_it_does_not_know(tmp_path: Path) -> None:
+    """A stop reason outside ACP's list cannot carry a secret or a label into the
+    terminal (#1443): the fake agent answers ``stalled <assignment>``."""
+    from verdict.orchestration import acp_executor as acp_executor_module
+
+    executor = _make_executor()
+    executor._key_provider = lambda: b"k" * 32
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    seen: dict[str, str] = {}
+    real_run_turn = acp_executor_module.run_turn
+
+    async def spy(*args: Any, **kwargs: Any) -> AcpTurn:
+        seen["key"] = kwargs["env"]["VERDICT_WORKER_API_KEY"]
+        return await real_run_turn(*args, **kwargs)
+
+    with patch("verdict.orchestration.acp_executor.run_turn", spy):
+        terminal = await _run_real_executor(executor, tmp_path, mode="leak-stop")
+    assert len(seen["key"]) > 16
+    assert seen["key"] not in repr(terminal)
+    assert terminal.stop_reason == "unknown"
+    assert terminal.ok is False
+
+
+@pytest.mark.parametrize(
+    "stop_reason", ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]
+)
+def test_map_result_keeps_the_acp_stop_reasons(stop_reason: str) -> None:
+    """The ACP stop reasons pass through unchanged."""
+    terminal = _make_executor()._map_result(_turn(stop_reason=stop_reason), ROUTE, 900.0)
+    assert terminal.stop_reason == stop_reason
+
+
+@pytest.mark.parametrize("stop_reason", ["stalled", "timeout", "end_turn sk-x"])
+def test_map_result_replaces_a_stop_reason_acp_does_not_define(stop_reason: str) -> None:
+    """An agent cannot claim Verdict's own labels (``stalled``, ``timeout``) or put text
+    in the stop reason: anything outside ACP's list becomes ``unknown``."""
+    terminal = _make_executor()._map_result(_turn(stop_reason=stop_reason), ROUTE, 900.0)
+    assert terminal.stop_reason == "unknown"
+    assert terminal.ok is False
 
 
 @pytest.mark.parametrize("key_env", [None, ""])
