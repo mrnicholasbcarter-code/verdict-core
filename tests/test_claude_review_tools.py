@@ -21,9 +21,13 @@ def review_tools(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
     tools.mkdir(parents=True)
     state = tmp_path / "state"
     (state / "reviews").mkdir(parents=True)
-    for name in ("review_pr.sh", "verify_ready.sh"):
+    for name in ("review_pr.sh", "verify_ready.sh", "cross_review.sh"):
         source = (REPO / ".claude" / "tools" / name).read_text()
         (tools / name).write_text(source.replace("/tmp/claude-takeover", str(state)))
+    # The /cross-review wrapper ran the review scripts from /tmp/claude-takeover before #1445.
+    shutil.copy(tools / "review_pr.sh", state / "review_pr.sh")
+    (state / "review_pr.sh").chmod(0o755)
+    (state / "run_review.py").write_text("")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "calls"
@@ -54,10 +58,11 @@ else:
     if args[:2] == ["-I", "-"]:
         sys.exit(0 if os.environ.get("STUB_EXHAUSTED") == "1" else 1)
     model, out = args[4:6]
+    served = os.environ.get("STUB_SERVED") or model
     with open(os.environ["STUB_CALLS"], "a") as stream:
         stream.write(model + "\\n")
     pathlib.Path(out).write_text(json.dumps({
-        "status": "complete", "llm": {"model": model}, "comments": [],
+        "status": "complete", "llm": {"model": served}, "comments": [],
         "manifest": {"coverage": {"selected": ["changed.py"], "completed": ["changed.py"]}},
         "tool_calls": {"total": 1, "failure": 0},
     }))
@@ -241,6 +246,12 @@ BUILDER_AGENTS = ("verdict-builder.md", "verdict-builder-small.md")
 PIPELINE = REPO / ".claude" / "workflows" / "story-pipeline.js"
 
 
+def check_cross_family(reviewer: str, author: str) -> None:
+    """The drift check for a named reviewer route: another family than the author's."""
+    family = review_family(reviewer)
+    assert family != author, f"reviewer {reviewer} is the author's family {author}"
+
+
 def review_family(route: str) -> str:
     """The family review_pr.sh assigns a route, from its own table (sourcing runs no review)."""
     result = subprocess.run(
@@ -287,9 +298,7 @@ def test_pipeline_author_family_matches_builder_pins_and_reviewer_differs():
         f"pipeline AUTHOR_FAMILY={author!r}, builders are {builder_family!r}"
     )
     reviewer = pipeline_constant(source, "REVIEWER_ROUTE")
-    assert review_family(reviewer) != author, (
-        f"pipeline reviewer {reviewer!r} is the author's family"
-    )
+    check_cross_family(reviewer, author)
     reviews = re.findall(r"\$\{REVIEW\} ([^;]*);", source)
     assert reviews, "the pipeline never calls review_pr.sh"
     for args in reviews:
@@ -310,8 +319,166 @@ def test_builder_review_recipe_names_an_other_family_reviewer(name):
         f"{name}: the review recipe names no reviewer, so review_pr.sh uses its default"
     )
     for reviewer in reviewers:
-        assert review_family(reviewer) != family, (
-            f"{name}: reviewer {reviewer} is the builder's family {family}"
-        )
+        check_cross_family(reviewer, family)
     assert "Replace `<your family>`" in text
     assert "If no reviewer from another family is available, stop and report." in text
+
+
+SHA = "a" * 40
+
+
+def record_path(tools: Path, name: str) -> Path:
+    return tools.parents[1] / "state" / "reviews" / f"{SHA}{name}.json"
+
+
+def write_record(path: Path, model: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(
+        {
+            "status": "complete",
+            "llm": {"model": model},
+            "manifest": {"coverage": {"selected": ["x.py"], "completed": ["x.py"]}},
+            "comments": [],
+            "tool_calls": {"total": 1, "failure": 0},
+        }
+    )
+    path.write_text(text)
+    return text
+
+
+def reviewed(calls: Path) -> list[str]:
+    """The reviewer routes the stub review was asked to run, in order."""
+    if not calls.exists():
+        return []
+    return calls.read_text().split()
+
+
+def run_cross(
+    setup: tuple[Path, dict[str, str], Path], *args: str, **settings: str
+) -> subprocess.CompletedProcess[str]:
+    tools, environment, _ = setup
+    result = subprocess.run(
+        ["bash", str(tools / "cross_review.sh"), str(tools.parents[1]), *args],
+        env={**environment, **settings},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    print(result.stdout.strip())
+    print(f"EXIT={result.returncode}")
+    return result
+
+
+def test_stored_record_from_another_model_is_never_reused(review_tools):
+    """#1445 item 1: a stored record counts only when its recorded model is the requested one."""
+    tools, _, calls = review_tools
+    record = record_path(tools, ".independent")
+    before = write_record(record, "cc/claude-sonnet-5-5")
+    result = run_review(
+        review_tools,
+        "agy/gemini-3.8-flash-high",
+        REVIEW_AUTHOR_FAMILY="codex",
+        REVIEW_RECORD_SUFFIX=".independent",
+    )
+    assert result.returncode != 0, "a Claude record passed as a Gemini review"
+    assert "NOT a pass" in result.stdout
+    assert "(stored result" not in result.stdout
+    assert record.read_text() == before, "the stored record is evidence and must not be rewritten"
+    assert reviewed(calls) == []
+
+
+def test_cross_review_does_not_pass_a_claude_record_as_sol(review_tools):
+    """#1445 item 1, the 2026-12-01 case: a Claude record under the plain name is no Sol review."""
+    tools, _, calls = review_tools
+    legacy = record_path(tools, "")
+    before = write_record(legacy, "cc/claude-opus-5-5")
+    result = run_cross(review_tools)
+    assert "(stored result" not in result.stdout
+    assert "cc/claude-opus-5-5" not in result.stdout
+    assert legacy.read_text() == before
+    if result.returncode == 0:
+        assert reviewed(calls)[-1:] == ["cx/gpt-6.2-sol"]
+
+
+def test_served_model_must_equal_requested_route(review_tools):
+    """#1445 item 2: a fresh review served by another model than requested is not a pass."""
+    result = run_review(
+        review_tools,
+        "agy/gemini-3.8-flash-high",
+        REVIEW_AUTHOR_FAMILY="codex",
+        STUB_SERVED="agy/gemini-2.5-flash",
+    )
+    assert result.returncode != 0
+    assert "NOT a pass" in result.stdout
+    assert "agy/gemini-2.5-flash" in result.stdout
+
+
+def test_cross_review_refuses_a_result_served_by_the_author_family(review_tools):
+    """#1445 item 3: a Claude-served result is refused even when a Gemini route was requested."""
+    result = run_cross(
+        review_tools, "--model", "agy/gemini-3.8-flash-high", STUB_SERVED="cc/claude-sonnet-5-5"
+    )
+    assert result.returncode != 0, "/cross-review passed a review served by Claude"
+    assert "same family" in result.stdout
+
+
+def test_review_pr_refuses_a_result_served_by_the_author_family(review_tools):
+    """#1445 item 3 on review_pr.sh: the served model's family decides, not the requested route."""
+    result = run_review(
+        review_tools,
+        "agy/gemini-3.8-flash-high",
+        REVIEW_AUTHOR_FAMILY="claude",
+        STUB_SERVED="cc/claude-sonnet-5-5",
+    )
+    assert result.returncode != 0
+    assert "same family" in result.stdout
+
+
+def test_direct_call_without_author_family_is_refused(review_tools):
+    """#1445 item 4: without the author's family no family refusal can apply, so no review."""
+    _, _, calls = review_tools
+    result = run_review(review_tools, "cx/gpt-6.2-sol")
+    assert result.returncode != 0, "review_pr.sh reviewed without knowing the author's family"
+    assert "REVIEW_AUTHOR_FAMILY" in result.stdout
+    assert reviewed(calls) == []
+
+
+@pytest.mark.parametrize(
+    ("route", "name"),
+    [
+        ("cx/gpt-6.1-sol", ".cx-gpt-6.1-sol"),
+        ("cx/gpt-6.2-sol", ".cx-gpt-6.2-sol"),
+        ("agy/gemini-3.8-flash-high", ".agy-gemini-3.8-flash-high"),
+    ],
+)
+def test_record_name_includes_the_reviewer(review_tools, route, name):
+    """#1445 item 5: every record is named after its reviewer; the plain <sha>.json is not written."""
+    tools, _, _ = review_tools
+    result = run_review(review_tools, route, REVIEW_AUTHOR_FAMILY="claude")
+    assert result.returncode == 0
+    assert record_path(tools, name).exists()
+    assert not record_path(tools, "").exists()
+
+
+def test_cross_review_names_the_sol_record_after_the_reviewer(review_tools):
+    """#1445 item 5 through /cross-review: cx/gpt-6.1-sol no longer gets the plain name."""
+    tools, _, _ = review_tools
+    result = run_cross(review_tools, "--model", "cx/gpt-6.1-sol")
+    assert result.returncode == 0
+    assert record_path(tools, ".cx-gpt-6.1-sol").exists()
+    assert not record_path(tools, "").exists()
+
+
+def test_cross_review_default_chain_starts_with_gpt_6_2_sol(review_tools):
+    """#1445 item 6."""
+    _, _, calls = review_tools
+    result = run_cross(review_tools)
+    assert result.returncode == 0
+    assert reviewed(calls)[:1] == ["cx/gpt-6.2-sol"]
+
+
+@pytest.mark.parametrize("route", ["cxx/gpt-6.2-sol", "gpt-6.2-sol", "sol/gpt-6.2"])
+def test_drift_check_rejects_an_unrecognised_reviewer_route(route):
+    """#1445 item 7: a mistyped reviewer route is in no known family, so the drift check fails."""
+    with pytest.raises(AssertionError):
+        check_cross_family(route, "claude")
