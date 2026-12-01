@@ -2,123 +2,153 @@
 
 ## ADDED Requirements
 
-### Requirement: An ACP agent runs under a subreaper supervisor
+### Requirement: An ACP agent runs only inside its attempt's own cgroup scope
 
-On Linux the ACP client SHALL start every ACP agent as the child of a supervisor process, never directly. The supervisor SHALL use only the Python standard library, SHALL mark itself a child subreaper with `prctl(PR_SET_CHILD_SUBREAPER, 1)` before it starts the agent, and SHALL give the agent the client's stdio, environment and working directory. The supervisor's control and status pipes SHALL NOT be passed to the agent. When the agent exits, or the control pipe carries "kill" or reaches end of file, the supervisor SHALL repeatedly send SIGKILL by pid to each of its own unreaped children and reap them, until `waitpid(-1)` reports ECHILD or 3 seconds have passed. It SHALL exit 0 only after ECHILD, SHALL exit 71 when a child survives the sweep, and SHALL report the agent's exit status on its status pipe.
+On Linux the ACP client SHALL start every ACP agent inside a transient cgroup v2 scope created for that attempt alone, with a unit name that contains a 128-bit random token. The agent SHALL run no code outside the scope. A gate process inside the scope SHALL report its own cgroup path to the client and SHALL exec the agent only after it receives `go` from the client. The client SHALL send `go` only after it has checked all of the following:
 
-#### Scenario: The sweep signals only the supervisor's own children
+- the reported path's last component is the attempt's unit name;
+- the path differs from the client's own cgroup;
+- the directory exists, and the client has recorded its device and inode;
+- `cgroup.kill` exists and is writable;
+- `cgroup.events` is readable.
 
-- **WHEN** the sweep runs with an injected child listing and an injected kill
-- **THEN** every pid it signals is in the listing it was given, and it signals no other pid
+On end of file or any input other than `go`, the gate SHALL exit 70 without starting the agent.
 
-#### Scenario: End of file on the control pipe starts the sweep
+#### Scenario: The agent starts only after go
 
-- **WHEN** the client process that holds the control pipe dies while the agent and a helper are running
-- **THEN** the supervisor sees end of file, kills and reaps the agent and the helper, and exits 0 after ECHILD
+- **WHEN** the gate has reported `ready` and the client has not yet written `go`
+- **THEN** no agent process exists, and when the client closes the control pipe instead, the gate exits 70 and the agent never starts
 
-#### Scenario: A child that survives the sweep is reported
+#### Scenario: A scope that fails a check is refused
 
-- **WHEN** a child of the supervisor is still present after the 3 second sweep
-- **THEN** the supervisor exits 71, not 0
+- **WHEN** the gate reports a path whose last component is not the attempt's unit, or the scope has no writable `cgroup.kill`
+- **THEN** the client does not write `go`, the agent never starts, and the outcome is `containment_unavailable`
 
 ### Requirement: Every descendant of the agent is gone when a turn returns
 
-When `run_turn` returns, on every exit path (the agent ending the turn, the turn deadline, the awaiting task cancelled once or repeatedly, the agent already exited and reaped before shutdown, the awaiting task cancelled during spawn), no descendant of the agent SHALL be alive, or the turn's result SHALL say that cleanup is unverified (`contained` is false). A descendant includes a process in the agent's process group, a process that called `setsid`, and a process that was double-forked. A process started through another daemon (for example `docker` or `systemd-run`) is not a descendant, and this requirement does not cover it.
+When `run_turn` returns, on every exit path, either no descendant of the agent SHALL be alive and the result's `containment` is `verified`, or the result's `containment` SHALL be `unverified`. The exit paths are: the agent ending the turn, the turn deadline, the awaiting task cancelled once or repeatedly, the agent exiting by itself before shutdown, and the awaiting task cancelled during spawn.
 
-#### Scenario: A helper in the agent's group
+A descendant includes a process in the agent's process group, a process that called `setsid`, and a process that was double-forked. Not covered:
 
-- **WHEN** the agent starts a helper in its own process group that sleeps for 30 seconds and writes a file after 1 second, and the agent exits at once
-- **THEN** after `run_turn` returns, the helper's `/proc/<pid>` entry is absent, the file was never written, and the result has `contained` true
+- a process started through another daemon (for example `docker` or `systemd-run`);
+- a same-uid process that deliberately migrates itself out of the scope.
 
-#### Scenario: A helper that called setsid
+Tests that expect `verified` SHALL prove that each helper existed before shutdown began.
 
-- **WHEN** the agent starts the same helper in a new session with `setsid` and exits at once
-- **THEN** after `run_turn` returns, the helper's `/proc/<pid>` entry is absent, the file was never written, and the result has `contained` true
+#### Scenario: Helpers that existed are gone
 
-#### Scenario: A double-forked helper
-
-- **WHEN** the agent starts the same helper through a double fork, so that the helper's parent exits first, and the agent exits at once
-- **THEN** after `run_turn` returns, the helper's `/proc/<pid>` entry is absent, the file was never written, and the result has `contained` true
+- **WHEN** the agent starts one helper in its own process group, one in a new session through `setsid`, and one through a double fork, each helper writes a readiness file once it runs in its final form, the test sees all three readiness files, and the turn then ends normally
+- **THEN** after `run_turn` returns, `containment` is `verified`, no helper's `/proc/<pid>` entry exists, no helper wrote the file it writes after 1 second, and the scope's directory is gone or reports `populated 0`
 
 #### Scenario: The deadline path
 
-- **WHEN** the turn deadline passes while the agent and a `setsid` helper are still running
-- **THEN** after `run_turn` returns, neither the agent nor the helper is alive
+- **WHEN** the turn deadline passes after the same three helpers reported ready
+- **THEN** after `run_turn` returns, `containment` is `verified` and none of the helpers is alive
 
-#### Scenario: Cancel during spawn
+#### Scenario: Cancellation, checked apart from the propagated cancel
 
-- **WHEN** the awaiting task is cancelled while the supervisor is being started
-- **THEN** the cleanup still runs through the supervisor, and once it ends no descendant of the agent is alive
+- **WHEN** the awaiting task is cancelled, once and then again, after the helpers reported ready
+- **THEN** `CancelledError` propagates to the caller, and separately the containment record says `verified`, no helper is alive, and the attempt's marker is deleted
 
-### Requirement: The ACP client sends no process-group signal
+### Requirement: The ACP client signals no process or group by number
 
-The ACP client SHALL NOT call `os.killpg`, and SHALL NOT signal a process group by any other means, on any path. The only signal it MAY send is SIGKILL to the supervisor alone, through a pidfd opened right after the supervisor was spawned and checked to be the client's child, and only when the supervisor has not exited within the client's bound. There SHALL be no fallback to group signalling when the supervisor is unavailable.
+On ACP paths the ACP client SHALL NOT call `os.killpg`, `os.kill`, `signal.pidfd_send_signal`, `asyncio.subprocess.Process.kill` or `Process.terminate`. Processes SHALL be ended only by writing `1` to the scope's `cgroup.kill`. There SHALL be no fallback to group signalling.
 
-#### Scenario: No group signal on any path
+#### Scenario: No signal on any path
 
-- **WHEN** `os.killpg` is patched in the client process to raise, and a turn runs to its normal end, to its deadline, through repeated cancellation, with the agent already reaped before shutdown, and with cancellation during spawn
-- **THEN** `os.killpg` is called zero times on every path
-
-#### Scenario: Only the supervisor is ever signalled
-
-- **WHEN** the targets of `os.kill` and `signal.pidfd_send_signal` in the client process are recorded across those paths
-- **THEN** there are none, or the only target is the supervisor
+- **WHEN** those five calls are patched in the client process to raise and record, and turns run to their normal end, to their deadline, through repeated cancellation, with the agent exiting first, and with cancellation during spawn
+- **THEN** each of them is called zero times on every path
 
 #### Scenario: A bystander survives
 
-- **WHEN** a `sleep` process in its own session, not started by the agent, runs during the turn
+- **WHEN** a process in its own session that the agent did not start runs during the turn
 - **THEN** it is still alive after `run_turn` returns
 
 ### Requirement: ACP shutdown is bounded
 
-Shutdown of an ACP turn SHALL end within a stated bound: the polite exit grace, plus the client's bound for the supervisor to exit, plus the pipe-drain bounds. The `acp-client` spec SHALL state this total as a number for the default graces. Shutdown SHALL NOT use `asyncio.to_thread` or the loop's default executor. After the bounded drain the client SHALL close its read ends of the agent's pipes, even when a surviving process still holds their write ends.
+Shutdown SHALL end within a stated bound: the polite exit grace, plus the kill bound, plus the pipe-drain bound, plus the reap bound. On the refusal path it SHALL also include the spawn bound. The `acp-client` spec SHALL state this total as a number for the default graces. Shutdown SHALL run as exactly one cleanup task per turn, shielded from cancellation. It SHALL NOT use `asyncio.to_thread` or the loop's default executor. It SHALL NOT wait without a bound on stdio end of file or on `Process.wait`. The end of the agent's processes SHALL be learned from the scope's `cgroup.events`, not from stdio end of file.
 
 #### Scenario: Saturated default executor
 
 - **WHEN** the loop's default executor is a one-thread pool occupied by a blocked task, and a turn shuts down
 - **THEN** shutdown returns within the stated bound
 
-#### Scenario: A supervisor that never exits
+#### Scenario: Cleanup that never empties
 
-- **WHEN** the supervisor does not exit after the control pipe says "kill" and is closed
-- **THEN** the client sends SIGKILL to the supervisor through its pidfd, and `run_turn` returns within the client's bound with `contained` false
+- **WHEN** the scope's `cgroup.events` stays at `populated 1` after `cgroup.kill` was written (forced with a fake cgroup directory)
+- **THEN** `run_turn` returns within the stated bound with `containment` `unverified`
 
-#### Scenario: A survivor holds the pipes
+### Requirement: An ACP attempt is refused, as one distinct outcome, where containment cannot be set up
 
-- **WHEN** a process still holds the write ends of the agent's stdout or stderr after the agent is gone
-- **THEN** the client stops draining after the drain bound and closes its read ends, and `run_turn` returns
+The ACP attempt SHALL be refused before the agent runs when any of these holds:
 
-### Requirement: An ACP attempt is refused where containment cannot be set up
+- the platform is not Linux;
+- `systemd-run` is missing or fails to create the scope;
+- the gate does not report `ready` within the spawn bound;
+- a check in the scope requirement fails.
 
-When the supervisor cannot be set up, the ACP attempt SHALL be refused before the agent starts, with a typed failure of kind `containment_unavailable`. On a platform that is not Linux the client SHALL refuse before it starts any process. When `prctl` fails, or `ctypes` cannot load it, the supervisor SHALL exit 70 without starting the agent. The ACP executor SHALL turn this failure into a not-ok terminal whose error starts `containment_unavailable:`.
+The outcome SHALL be `containment_unavailable` only when the agent provably never started (the gate never received `go`) and whatever did start is verified gone. Otherwise the outcome SHALL be `unverified`.
+
+For `containment_unavailable`, the ACP executor SHALL return a not-ok terminal whose error starts `containment_unavailable:` and SHALL delete the attempt's marker. The recovery classifier SHALL map that prefix to BLOCK with no route cooldown, and the runtime SHALL NOT retry the node on another route or quarantine its checkout.
+
+#### Scenario: No user manager
+
+- **WHEN** `systemd-run --user` cannot reach a user manager (forced with a fake `systemd-run` that exits non-zero)
+- **THEN** the outcome is `containment_unavailable`, the agent's readiness file never appears, no marker is left, the node ends BLOCKED with no route cooldown, and no `checkout_quarantined` event is emitted
 
 #### Scenario: Not Linux
 
 - **WHEN** `run_turn` is called and `sys.platform` is not Linux
-- **THEN** it returns a `containment_unavailable` failure and no process was started
+- **THEN** it returns `containment_unavailable` and starts no process
 
-#### Scenario: prctl fails
+#### Scenario: Unverified wins over unavailable
 
-- **WHEN** the supervisor's `prctl` call is forced to fail through an environment switch that only the supervisor reads
-- **THEN** the supervisor exits 70, `run_turn` returns a `containment_unavailable` failure, the agent never started, and the client sent no signal to any process group
+- **WHEN** a check fails after `ready`, and the scope that held the gate cannot be verified empty within the kill bound
+- **THEN** the outcome is `unverified`, not `containment_unavailable`
 
-### Requirement: Unverified cleanup fails the attempt and quarantines its checkout
+### Requirement: Unverified cleanup fails the attempt and leaves a quarantine marker
 
-When a turn's result has `contained` false, the ACP executor SHALL return a not-ok terminal whose error starts `containment_unverified:` and which marks the checkout for quarantine, even when the turn itself ended well. For such a terminal the runtime SHALL NOT save files from that attempt's worktree to the node's salvage directory, SHALL NOT remove that worktree, and SHALL emit a `checkout_quarantined` event that names the node, the attempt and the worktree path. A retry of the node SHALL start in a new worktree and SHALL take no file from the quarantined one.
+Before the client starts anything, the ACP executor SHALL write a marker file `<worktree path>.containment` beside the attempt's worktree, with state `pending`. It SHALL delete the marker only when the outcome is `verified` or `containment_unavailable`. When the outcome is `unverified`, it SHALL set the marker's state to `unverified` and SHALL return a not-ok terminal whose error starts `containment_unverified:`, even when the turn itself ended well. On `CancelledError` it SHALL apply the same rule from the turn's containment record, and SHALL keep the marker when the record is missing, before re-raising. The recovery classifier SHALL give `containment_unverified:` no route cooldown and SHALL allow a retry on the node's attempt budget.
 
 #### Scenario: A successful turn with unverified cleanup fails
 
-- **WHEN** the agent ends its turn normally but the result has `contained` false
-- **THEN** the executor's terminal is not ok, its error starts `containment_unverified:`, and it marks the checkout for quarantine
+- **WHEN** the agent ends its turn normally but the outcome is `unverified`
+- **THEN** the executor's terminal is not ok, its error starts `containment_unverified:`, and the marker exists with state `unverified`
 
-#### Scenario: The retry takes nothing from the quarantined checkout
+#### Scenario: Cancellation keeps the marker without a record
 
-- **WHEN** an attempt that changed an owned file ends with its checkout marked for quarantine, and the node is retried
-- **THEN** the changed file is not in the node's salvage directory and not in the retry's worktree, the quarantined worktree is still on disk, and one `checkout_quarantined` event names it
+- **WHEN** the executor's task is cancelled before the turn produced a containment record
+- **THEN** `CancelledError` propagates and the marker still exists
+
+### Requirement: The runtime never removes, salvages or reuses a quarantined worktree
+
+When `<worktree path>.containment` exists, the runtime SHALL apply all of the following:
+
+- `Git.remove_worktree` SHALL leave the worktree in place;
+- `DagRuntime._fail` SHALL NOT save files from it to the node's salvage directory;
+- `Git.add_worktree` SHALL refuse that path, so that no attempt runs in it;
+- `DagRuntime._attempt` SHALL emit one `checkout_quarantined` event naming the node, the attempt and the worktree path.
+
+This SHALL hold on every way an attempt ends: a terminal, the `worker_blocked:` rebuild of a terminal, an exception, and a cancellation that produces no terminal. A retry SHALL start in a new worktree and SHALL take no file from the quarantined one. Without a marker the runtime SHALL behave as before.
+
+#### Scenario: The retry takes nothing from the quarantined worktree
+
+- **WHEN** an attempt that changed an owned file ends with its marker present, and the node is retried
+- **THEN** the changed file is in neither the salvage directory nor the retry's worktree, the quarantined worktree is still on disk, and one `checkout_quarantined` event names it
+
+#### Scenario: Cancellation without a terminal
+
+- **WHEN** the executor's task is cancelled while a marker exists for its worktree
+- **THEN** after the cancellation has propagated, the worktree is still on disk and no later attempt runs in it
+
+#### Scenario: A worker_blocked rebuild keeps the quarantine
+
+- **WHEN** an ok terminal is rebuilt into a `worker_blocked:` failure while the attempt's marker exists
+- **THEN** the worktree is kept and no salvage is saved from it
 
 ### Requirement: ACP stays opt-in until containment is proven live
 
-The default worker executor SHALL stay the OpenCode executor, and the ACP executor SHALL be chosen only by explicit option, until this change is built and its live check on merged main has passed.
+The default worker executor SHALL stay the OpenCode executor. The ACP executor SHALL be chosen only by explicit option until this change is built and its live check on merged main has passed.
 
 #### Scenario: The default is unchanged
 
