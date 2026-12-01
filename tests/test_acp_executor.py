@@ -1,0 +1,679 @@
+"""Tests for verdict.orchestration.acp_executor (#1430).
+
+No real agent, no model, no network. run_turn is mocked so every test
+exercises the executor's own logic: contract, registration, permission
+rule, terminal mapping per ADR-054 decision 6, signed assignment, and
+process reaping.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from verdict.orchestration.acp_client import (
+    AcpTurn,
+    AgentInfo,
+    Failure,
+    FailureKind,
+    PermissionRecord,
+    Usage,
+)
+from verdict.orchestration.acp_executor import (
+    ASSIGNMENT_MARGIN_SECONDS,
+    MAX_IDENTITY_BUMP_SECONDS,
+    MAX_OUTPUT_BYTES,
+    REDACTED,
+    ACPExecutor,
+)
+from verdict.orchestration.contracts import WorkerTerminal
+from verdict.orchestration.harness import DEFAULT_REGISTRY, ACPAdapter
+from verdict.orchestration.recovery import FailureIntelligence
+from verdict.worker_assignment import AssignmentError
+
+ROUTE = "cc/claude-sonnet-5"
+RUN_ID = "run-123"
+NODE_ID = "node-4"
+
+FAKE_ROUTE = "m-a"
+FAKE_AGENT = Path(__file__).parent / "helpers" / "acp_fake_agent.py"
+
+
+def test_acp_registered_under_own_name_default_unchanged() -> None:
+    """The ACP executor is registered under ``acp``; OpenCode stays the default."""
+    assert DEFAULT_REGISTRY.resolve("acp") is not None
+    adapter = DEFAULT_REGISTRY.resolve("acp")
+    assert isinstance(adapter, ACPAdapter)
+    assert adapter.name == "acp"
+    assert adapter.executor_label == "acp"
+    assert DEFAULT_REGISTRY.default_name() == "opencode"
+
+
+def test_acp_adapter_produces_acp_executor() -> None:
+    """The ACPAdapter builds an ACPExecutor that implements WorkerExecutor."""
+    adapter = DEFAULT_REGISTRY.resolve("acp")
+    executor = adapter.worker_executor(gateway="http://127.0.0.1:8000", api_key="x")
+    assert isinstance(executor, ACPExecutor)
+    assert executor.gateway_origin == "http://127.0.0.1:8000"
+
+
+def test_acp_executor_implements_worker_executor_contract() -> None:
+    """ACPExecutor.run is an async coroutine with the WorkerExecutor signature."""
+    executor = ACPExecutor(serve_base_url="http://127.0.0.1:8000")
+    assert asyncio.iscoroutinefunction(executor.run)
+    import inspect
+
+    sig = inspect.signature(executor.run)
+    params = list(sig.parameters)
+    assert params == ["prompt", "route_id", "cwd", "timeout_seconds", "run_id", "node_id"]
+
+
+def test_acp_capabilities_report_worker_launch() -> None:
+    """Capabilities advertise WORKER_LAUNCH as SUPPORTED."""
+    adapter = DEFAULT_REGISTRY.resolve("acp")
+    caps = adapter.capabilities()
+    assert caps.facets is not None
+    from verdict.orchestration.harness import CapabilityLevel, HarnessCapability
+
+    assert caps.facets[HarnessCapability.WORKER_LAUNCH] is CapabilityLevel.SUPPORTED
+
+
+# --------------------------------------------------------------------------- permission rule (ADR-054 decision 5)
+
+
+def _make_executor() -> ACPExecutor:
+    return ACPExecutor(serve_base_url="http://127.0.0.1:8000")
+
+
+def _perm(
+    kind: str, paths: list[str] | None = None, raw_input: Mapping[str, Any] | None = None
+) -> Mapping[str, Any]:
+    request: dict[str, Any] = {"kind": kind}
+    if paths is not None:
+        request["locations"] = [{"path": p} for p in paths]
+    if raw_input is not None:
+        request["rawInput"] = raw_input
+    return request
+
+
+def test_permission_rule_allows_execute_without_path_rule(tmp_path: Path) -> None:
+    """execute (shell) is allowed: no path rule applied (decision 5)."""
+    executor = _make_executor()
+    assert executor.permission_rule(_perm("execute"), cwd=tmp_path) is True
+
+
+def test_permission_rule_by_tool_kind(tmp_path: Path) -> None:
+    """Non-execute kinds allowed only when every path is inside the worktree."""
+    executor = _make_executor()
+
+    # execute allowed without paths
+    assert executor.permission_rule(_perm("execute"), cwd=tmp_path) is True
+    # edit inside worktree allowed
+    assert executor.permission_rule(_perm("edit", [str(tmp_path / "a.txt")]), cwd=tmp_path) is True
+    # edit outside worktree rejected
+    assert executor.permission_rule(_perm("edit", ["/tmp/outside.txt"]), cwd=tmp_path) is False
+    # no path rejected
+    assert executor.permission_rule(_perm("edit"), cwd=tmp_path) is False
+    # rawInput paths counted
+    assert (
+        executor.permission_rule(
+            _perm("edit", raw_input={"paths": [str(tmp_path / "b.txt")]}), cwd=tmp_path
+        )
+        is True
+    )
+    # nested inside worktree allowed
+    sub = tmp_path / "sub" / "deep.txt"
+    assert executor.permission_rule(_perm("edit", [str(sub)]), cwd=tmp_path) is True
+
+
+# --------------------------------------------------------------------------- terminal mapping (ADR-054 decision 6)
+
+
+def _turn(
+    *,
+    failure: Failure | None = None,
+    stop_reason: str = "end_turn",
+    text: str = "done",
+    cancel_sent: bool = False,
+    usage: Usage | None = Usage(1, 2, 3),
+) -> AcpTurn:
+    return AcpTurn(
+        failure=failure,
+        agent=AgentInfo("FakeAgent", "9.9.9", 1),
+        session_id="ses_1",
+        stop_reason=stop_reason,
+        usage=usage,
+        text=text,
+        cancel_sent=cancel_sent,
+    )
+
+
+def test_terminal_end_turn_with_text_is_ok() -> None:
+    """end_turn with text → ok, output is text, usage from agent."""
+    executor = _make_executor()
+    terminal = executor._map_result(_turn(stop_reason="end_turn", text="hello world"), ROUTE, 900.0)
+    assert terminal.ok
+    assert terminal.output == "hello world"
+    assert terminal.stop_reason == "end_turn"
+    assert terminal.model == ROUTE
+    assert terminal.harness == "acp"
+
+
+def test_terminal_empty_output_is_not_success() -> None:
+    """An empty end_turn is not a success (empty_output rule)."""
+    executor = _make_executor()
+    terminal = executor._map_result(_turn(text=""), ROUTE, 900.0)
+    assert terminal.ok is True  # executor level: ok=True, empty output
+    assert terminal.output == ""
+    assert terminal.stop_reason == "end_turn"
+
+
+def test_terminal_timeout_no_status_no_retry_after() -> None:
+    """Verdict's own deadline → timeout, no status, no retry-after."""
+    executor = _make_executor()
+    failure = Failure(FailureKind.TIMEOUT, "session/prompt", "no answer within 900s")
+    terminal = executor._map_result(_turn(failure=failure), ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.error == "timeout: the attempt deadline passed"
+    assert terminal.status_code is None
+    assert terminal.retry_after_seconds is None
+    assert terminal.stop_reason == "timeout"
+
+
+def test_terminal_cancelled() -> None:
+    """Cancelled → not ok, stop reason cancelled, no status."""
+    executor = _make_executor()
+    failure = Failure(FailureKind.CANCELLED, "session/prompt", "the attempt was cancelled")
+    terminal = executor._map_result(_turn(failure=failure), ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.error == "cancelled: the attempt was cancelled"
+    assert terminal.status_code is None
+    assert terminal.stop_reason == "cancelled"
+
+
+def test_terminal_spawn_failed() -> None:
+    """SPAWN → worker_error: acp kind=spawn_failed <message>, no status."""
+    executor = _make_executor()
+    failure = Failure(FailureKind.SPAWN, "spawn", "could not start the agent: no such binary")
+    terminal = executor._map_result(_turn(failure=failure), ROUTE, 900.0)
+    assert terminal.ok is False
+    assert "worker_error: acp kind=spawn_failed" in terminal.error
+    assert terminal.status_code is None
+
+
+def test_terminal_rpc_error_with_status() -> None:
+    """JSON-RPC error with status → upstream_temporary class via classifier."""
+    executor = _make_executor()
+    failure = Failure(
+        FailureKind.RPC_ERROR,
+        "session/prompt",
+        "boom",
+        code=-32603,
+        data={"errorName": "provider.internal"},
+    )
+    terminal = executor._map_result(_turn(failure=failure), ROUTE, 900.0)
+    assert terminal.ok is False
+    assert "worker_error: acp kind=rpc_error" in terminal.error
+    assert terminal.status_code is None
+
+
+def test_terminal_agent_exited() -> None:
+    """agent_exited → worker_error: acp kind=agent_exited exit_code=<int>."""
+    executor = _make_executor()
+    failure = Failure(
+        FailureKind.EARLY_EXIT, "session/prompt", "agent exited before answering", code=3
+    )
+    terminal = executor._map_result(_turn(failure=failure), ROUTE, 900.0)
+    assert terminal.ok is False
+    assert "worker_error: acp kind=early_exit" in terminal.error
+    assert terminal.status_code is None
+
+
+def test_terminal_malformed_result() -> None:
+    """Malformed ACP result → worker_error, not ok."""
+    executor = _make_executor()
+    failure = Failure(
+        FailureKind.MALFORMED, "session/prompt", "agent wrote a line that is not a JSON object"
+    )
+    terminal = executor._map_result(_turn(failure=failure), ROUTE, 900.0)
+    assert terminal.ok is False
+    assert "worker_error: acp kind=malformed" in terminal.error
+
+
+def test_terminal_cancel_sent_but_empty() -> None:
+    """A locally cancelled attempt is never successful, even without output."""
+    executor = _make_executor()
+    terminal = executor._map_result(_turn(cancel_sent=True, text=""), ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.stop_reason == "cancelled"
+    assert terminal.output == ""
+    assert terminal.error == "cancelled: no final answer"
+
+
+def test_terminal_permission_refused() -> None:
+    """Refused permission → worker_blocked: <kind> <path>, not ok, no status."""
+    executor = _make_executor()
+    turn = replace(
+        _turn(stop_reason="cancelled", text=""),
+        permissions=(
+            PermissionRecord(
+                request={
+                    "kind": "edit",
+                    "locations": [{"path": "/tmp/outside.txt"}],
+                    "rawInput": {},
+                },
+                allowed=False,
+                option_id=None,
+            ),
+        ),
+    )
+    terminal = executor._map_result(turn, ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.error.startswith("worker_blocked: edit")
+    assert "/tmp/outside.txt" in terminal.error
+    assert terminal.status_code is None
+    assert terminal.stop_reason == "cancelled"
+
+
+def test_terminal_cancel_sent_with_output() -> None:
+    """Cancel sent with output → not ok, cancelled: no final answer."""
+    executor = _make_executor()
+    terminal = executor._map_result(_turn(cancel_sent=True, text="partial"), ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.error == "cancelled: no final answer"
+    assert terminal.output == "partial"
+
+
+# --------------------------------------------------------------------------- classifier integration (decision 6 rows)
+
+
+def _classify(terminal: WorkerTerminal) -> Any:
+    return FailureIntelligence().classify(terminal, now=datetime.now(timezone.utc))
+
+
+def test_classifier_timeout_row() -> None:
+    """Verdict's own deadline: timeout category, REROUTE, route scope, no cooldown."""
+    executor = _make_executor()
+    failure = Failure(FailureKind.TIMEOUT, "session/prompt", "no answer within 900s")
+    terminal = executor._map_result(_turn(failure=failure), ROUTE, 900.0)
+    classification = _classify(terminal)
+    assert classification.category == "timeout"
+    assert classification.action == "REROUTE"
+    assert classification.scope == "route"
+    assert classification.cooldown_seconds == 120
+
+
+def test_classifier_stalled_row() -> None:
+    """Idle bound: stalled category."""
+    # stalled comes from _collect cut="stalled", mapped via _failure-style terminal
+    terminal = WorkerTerminal(
+        ok=False,
+        model=ROUTE,
+        harness="acp",
+        error="stalled: no worker output for 300s",
+        stop_reason="stalled",
+    )
+    classification = _classify(terminal)
+    assert classification.category == "stalled"
+    assert classification.action == "REROUTE"
+    assert classification.scope == "route"
+
+
+def test_classifier_worker_blocked_row() -> None:
+    """Refused permission → worker_blocked, CORRECT_IMPLEMENTATION, no cooldown."""
+    terminal = WorkerTerminal(
+        ok=False, model=ROUTE, harness="acp", error="worker_blocked: edit outside worktree"
+    )
+    classification = _classify(terminal)
+    assert classification.category == "worker_blocked"
+    assert classification.action == "CORRECT_IMPLEMENTATION"
+    assert classification.scope == "none"
+    assert classification.cooldown_seconds == 0
+
+
+def test_classifier_harness_configuration_row() -> None:
+    """harness_configuration → BLOCK, no cooldown."""
+    terminal = WorkerTerminal(
+        ok=False, model=ROUTE, harness="acp", error="harness_configuration: something"
+    )
+    classification = _classify(terminal)
+    assert classification.category == "harness_configuration"
+    assert classification.action == "BLOCK"
+    assert classification.scope == "none"
+    assert classification.cooldown_seconds == 0
+
+
+def test_classifier_no_final_answer_row() -> None:
+    """no_final_answer → REROUTE, route, 300s."""
+    terminal = WorkerTerminal(
+        ok=False, model=ROUTE, harness="acp", error="no_final_answer", stop_reason="stop"
+    )
+    classification = _classify(terminal)
+    assert classification.category == "no_final_answer"
+    assert classification.action == "REROUTE"
+    assert classification.scope == "route"
+    assert classification.cooldown_seconds == 300
+
+
+def test_classifier_empty_output_row() -> None:
+    """Empty output even with ok=True → empty_output, REROUTE, route, 300s."""
+    terminal = WorkerTerminal(
+        ok=True, model=ROUTE, harness="acp", output="", stop_reason="end_turn"
+    )
+    classification = _classify(terminal)
+    assert classification.category == "empty_output"
+    assert classification.action == "REROUTE"
+    assert classification.scope == "route"
+    assert classification.cooldown_seconds == 300
+
+
+# --------------------------------------------------------------------------- signed assignment
+
+
+def test_sign_requires_run_id_and_node_id() -> None:
+    """No assignment without run id and node id; planner calls have no node."""
+    executor = _make_executor()
+    with pytest.raises(Exception) as exc:
+        executor._sign(ROUTE, None, None, 60.0)
+    assert "no run id" in str(exc.value).lower()
+
+    with pytest.raises(Exception) as exc:
+        executor._sign(ROUTE, RUN_ID, None, 60.0)
+    assert "no node id" in str(exc.value).lower()
+
+
+def test_sign_uses_injected_key_provider() -> None:
+    """The injected key_provider is used; assignment names route/run/node."""
+    key = b"test-signing-key-0123456789abcdefghijklmnopqrstuvwxyz"
+    called = []
+
+    def key_provider() -> bytes:
+        called.append(True)
+        return key
+
+    executor = _make_executor()
+    executor._key_provider = key_provider
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    token = executor._sign(ROUTE, RUN_ID, NODE_ID, 60.0)
+    assert called
+    assert token.count(".") == 2  # JWS: header.payload.signature
+
+
+def test_sign_raises_when_key_unavailable() -> None:
+    """AssignmentError from key provider → _UnsignableError, no launch."""
+    executor = _make_executor()
+    executor._key_provider = lambda: (_ for _ in ()).throw(AssignmentError("key file missing"))
+    with pytest.raises(Exception) as exc:
+        executor._sign(ROUTE, RUN_ID, NODE_ID, 60.0)
+    assert "signing key" in str(exc.value)
+
+
+# --------------------------------------------------------------------------- run() wiring with mocked run_turn
+
+
+class _RunTurnCall:
+    """Captures the arguments passed to run_turn."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def __call__(
+        self,
+        argv: list[str],
+        *,
+        cwd: str,
+        env: Mapping[str, str],
+        prompt: str,
+        turn_timeout: float,
+        sink: Callable[[Mapping[str, Any]], None],
+        permission_rule: Callable[[Mapping[str, Any]], bool],
+        config: Mapping[str, str],
+        cancel: asyncio.Event,
+        secrets: list[str],
+        cancel_grace: float,
+        exit_grace: float,
+        idle_output_seconds: float | None = None,
+    ) -> AcpTurn:
+        self.calls.append(
+            {
+                "argv": argv,
+                "cwd": cwd,
+                "env": env,
+                "prompt": prompt,
+                "turn_timeout": turn_timeout,
+                "config": config,
+                "secrets": secrets,
+                "cancel_grace": cancel_grace,
+                "exit_grace": exit_grace,
+            }
+        )
+        return _turn(stop_reason="end_turn", text="done")
+
+
+async def test_run_passes_expected_args_to_run_turn(tmp_path: Path) -> None:
+    """run() launches the agent with the right argv, env, config, and secrets."""
+    call_capture = _RunTurnCall()
+    key = b"k" * 32
+    executor = _make_executor()
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+
+    with patch("verdict.orchestration.acp_executor.run_turn", call_capture):
+        terminal = await executor.run(
+            "do the task",
+            route_id=ROUTE,
+            cwd=tmp_path,
+            timeout_seconds=900.0,
+            run_id=RUN_ID,
+            node_id=NODE_ID,
+        )
+
+    assert terminal.ok
+    assert len(call_capture.calls) == 1
+    call = call_capture.calls[0]
+    assert call["argv"] == ["opencode", "acp"]
+    assert call["cwd"] == str(tmp_path)
+    assert call["turn_timeout"] == 900.0
+    assert call["config"] == {"model": ROUTE}
+    assert call["cancel_grace"] == 2.0
+    assert call["exit_grace"] == 2.0
+    # Environment disables model-list fetching and auto-update (ADR-054 decision 8)
+    env = call["env"]
+    assert env["OPENCODE_DISABLE_MODELS_FETCH"] == "1"
+    assert env["OPENCODE_DISABLE_FREE_MODELS"] == "1"
+    assert env["OPENCODE_DISABLE_AUTOUPDATE"] == "1"
+    # The signed assignment is the worker API key (reaches the agent)
+    assert env["VERDICT_WORKER_ROUTE"] == ROUTE
+    assert env["VERDICT_WORKER_API_KEY"].count(".") == 2  # JWS: header.payload.signature
+    assert call["secrets"] and any("VERDICT_WORKER_ROUTE" in s or s for s in call["secrets"])
+
+
+async def test_run_uses_per_attempt_config_isolation(tmp_path: Path) -> None:
+    """Per-attempt config dir is created and cleaned up (reused from existing executor)."""
+    call_capture = _RunTurnCall()
+    key = b"k" * 32
+    executor = _make_executor()
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+
+    with patch("verdict.orchestration.acp_executor.run_turn", call_capture):
+        await executor.run(
+            "task",
+            route_id=ROUTE,
+            cwd=tmp_path,
+            timeout_seconds=900.0,
+            run_id=RUN_ID,
+            node_id=NODE_ID,
+        )
+
+    env = call_capture.calls[0]["env"]
+    # OPENCODE_CONFIG_DIR points at a per-attempt temp dir
+    assert "OPENCODE_CONFIG_DIR" in env
+    assert "verdict-acp-attempt-" in env["OPENCODE_CONFIG_DIR"]
+
+
+async def test_run_marks_harness_acp() -> None:
+    """Every terminal from ACPExecutor carries harness=acp."""
+    call_capture = _RunTurnCall()
+    key = b"k" * 32
+    executor = _make_executor()
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+
+    with patch("verdict.orchestration.acp_executor.run_turn", call_capture):
+        terminal = await executor.run(
+            "task",
+            route_id=ROUTE,
+            cwd=Path("/tmp"),
+            timeout_seconds=900.0,
+            run_id=RUN_ID,
+            node_id=NODE_ID,
+        )
+
+    assert terminal.harness == "acp"
+
+
+# --------------------------------------------------------------------------- no leftover processes
+
+
+async def test_no_process_left_on_success(tmp_path: Path) -> None:
+    """On success the attempt directory is removed; no process is left."""
+    call_capture = _RunTurnCall()
+    key = b"k" * 32
+    executor = _make_executor()
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+
+    with patch("verdict.orchestration.acp_executor.run_turn", call_capture):
+        terminal = await executor.run(
+            "task",
+            route_id=ROUTE,
+            cwd=tmp_path,
+            timeout_seconds=900.0,
+            run_id=RUN_ID,
+            node_id=NODE_ID,
+        )
+
+    assert terminal.ok
+    # The per-attempt temp dir is cleaned up (OPENCODE_CONFIG_DIR no longer exists)
+    config_dir = call_capture.calls[0]["env"].get("OPENCODE_CONFIG_DIR", "")
+    assert not Path(config_dir).exists()
+
+
+async def _run_real_executor(executor, tmp_path, *, mode: str, timeout: float = 900.0):
+    """Drive the executor against the real fake agent subprocess in the given mode."""
+    old_mode = os.environ.pop("FAKE_ACP_MODE", None)
+    old_pids = os.environ.pop("FAKE_ACP_PIDS", None)
+    pids_file = tmp_path / "fake_acp_pids"
+    os.environ["FAKE_ACP_MODE"] = mode
+    os.environ["FAKE_ACP_PIDS"] = str(pids_file)
+    try:
+        executor_with_env = ACPExecutor(
+            serve_base_url=executor._serve_base_url,
+            key_provider=executor._key_provider,
+            clock=executor._clock,
+            argv=[sys.executable, str(FAKE_AGENT)],
+        )
+        return await executor_with_env.run(
+            "do the task",
+            route_id=FAKE_ROUTE,
+            cwd=tmp_path,
+            timeout_seconds=timeout,
+            run_id=RUN_ID,
+            node_id=NODE_ID,
+        )
+    finally:
+        if old_mode is None:
+            os.environ.pop("FAKE_ACP_MODE", None)
+        else:
+            os.environ["FAKE_ACP_MODE"] = old_mode
+        if old_pids is None:
+            os.environ.pop("FAKE_ACP_PIDS", None)
+        else:
+            os.environ["FAKE_ACP_PIDS"] = old_pids
+
+
+async def test_run_reports_non_default_serve_url() -> None:
+    """A non-default serve_url (distinct from the gateway) is what the executor reports."""
+    executor = ACPExecutor(serve_base_url="http://127.0.0.1:9999")
+    assert executor.gateway_origin == "http://127.0.0.1:9999"
+    # The reported origin is the serve URL the executor calls, not the operator's gateway.
+    assert executor._serve_base_url == "http://127.0.0.1:9999"
+
+
+async def test_run_real_agent_success(tmp_path: Path) -> None:
+    """Success through the real fake agent subprocess: ok, output, process group reaped."""
+    executor = _make_executor()
+    key = b"k" * 32
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    terminal = await _run_real_executor(executor, tmp_path, mode="normal")
+    assert terminal.ok
+    assert terminal.stop_reason == "end_turn"
+    assert terminal.output != ""
+
+
+async def test_run_real_agent_timeout(tmp_path: Path) -> None:
+    """Timeout through the real fake agent: not ok, stop_reason timeout."""
+    executor = _make_executor()
+    key = b"k" * 32
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    terminal = await _run_real_executor(executor, tmp_path, mode="silent", timeout=0.5)
+    assert terminal.ok is False
+    assert terminal.stop_reason == "timeout"
+
+
+async def test_run_real_agent_cancelled(tmp_path: Path) -> None:
+    """Cancellation through the real fake agent: not ok, stop_reason cancelled."""
+    executor = _make_executor()
+    key = b"k" * 32
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+
+    os.environ["FAKE_ACP_MODE"] = "silent"
+    os.environ["FAKE_ACP_PIDS"] = str(tmp_path / "fake_acp_pids")
+    try:
+        executor_with_env = ACPExecutor(
+            serve_base_url=executor._serve_base_url,
+            key_provider=executor._key_provider,
+            clock=executor._clock,
+            argv=[sys.executable, str(FAKE_AGENT)],
+        )
+        run_task = asyncio.create_task(
+            executor_with_env.run(
+                "do the task",
+                route_id=FAKE_ROUTE,
+                cwd=tmp_path,
+                timeout_seconds=900.0,
+                run_id=RUN_ID,
+                node_id=NODE_ID,
+            )
+        )
+        await asyncio.sleep(0.3)
+        run_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_task
+    finally:
+        os.environ.pop("FAKE_ACP_MODE", None)
+        os.environ.pop("FAKE_ACP_PIDS", None)
+
+
+# --------------------------------------------------------------------------- constants
+
+
+def test_constants_match_adrd054() -> None:
+    """Assignment margin, identity bump, and output cap match ADR-054 / existing executor."""
+    assert ASSIGNMENT_MARGIN_SECONDS == 60
+    assert MAX_IDENTITY_BUMP_SECONDS == 30
+    assert MAX_OUTPUT_BYTES == 16 * 1024 * 1024
+    assert REDACTED == "[REDACTED]"

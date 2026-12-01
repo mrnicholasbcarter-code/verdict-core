@@ -1,0 +1,652 @@
+"""ACP worker executor for Verdict orchestration.
+
+Runs one task on one exact OmniRoute route through the Agent Client Protocol
+(JSON-RPC over stdio), driven by the asyncio-native ACP client in
+``verdict.orchestration.acp_client`` (#1425).
+
+Each attempt:
+
+0. Signs a per-attempt worker assignment for route, run and node
+   (:func:`verdict.worker_assignment.mint_assignment`).  Any failure is one
+   ``harness_configuration:`` message, treated by recovery as a block, not a retry.
+   The assignment is the worker's only credential for serve.
+1. Writes a per-attempt config directory and task file, then launches the agent
+   binary in ACP mode with its own environment (nothing inherited) and cwd equal
+   to the node's worktree.
+2. Runs ``run_turn``: initialize, session/new, session/set_config_option (model),
+   session/prompt, then shutdown.  Every message in both directions is recorded
+   and scrubbed.
+3. Maps the result to :class:`~verdict.orchestration.contracts.WorkerTerminal`
+   per ADR-054 Decision 6: Verdict's own deadline/idle/refusal rows come first,
+   then the agent's stop reason and any JSON-RPC error.
+4. Kills the agent's process group on every path; deletes the per-attempt dir.
+5. Reads back what serve recorded under the assignment (digest only, never the
+   credential) and puts it on the terminal.
+
+Dispatch origin — workers send through Verdict serve (:8000), not OmniRoute
+(:20128), and the runtime checks the reported origin against the dispatch check.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as _dt
+import os
+import shutil
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+from verdict.orchestration.acp_client import AcpTurn, FailureKind, run_turn
+from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, WorkerTerminal
+from verdict.orchestration.executor_opencode import _build_child_env, _UnsignableError
+from verdict.orchestration.executors import idle_output_seconds_from_env
+from verdict.orchestration.serve_evidence import EvidenceMark, SeenDatabases, take_mark
+from verdict.worker_assignment import (
+    AssignmentError,
+    assignment_digest,
+    load_assignment_key,
+    mint_assignment,
+)
+
+__all__ = ["ACPExecutor"]
+
+#: Seconds a signed assignment stays valid past the attempt's own timeout.
+ASSIGNMENT_MARGIN_SECONDS = 60
+
+#: How many whole seconds a later issue time an assignment may be pushed to keep
+#: its identity unique among this executor's live assignments.
+MAX_IDENTITY_BUMP_SECONDS = 30
+
+#: Cap on worker output kept in memory per attempt.
+MAX_OUTPUT_BYTES = 16 * 1024 * 1024
+
+#: Marker that replaces a secret in any text taken from the worker subprocess.
+REDACTED = "[REDACTED]"
+
+#: The one message ``verdict serve`` answers any refused worker assignment with.
+_SERVE_REFUSAL_MESSAGE = "authentication failed"
+
+#: Setup-stage ACP failures (initialize, session/new, set_config_option) are
+#: non-retryable harness_configuration per ADR-054 Decision 6.
+_SETUP_STAGES = frozenset({"initialize", "session/new", "session/set_config_option"})
+
+
+def _looks_like_serve_refusal(status: int | None, message: str) -> bool:
+    return status in {401, 403} and message.strip().rstrip(".").lower() == _SERVE_REFUSAL_MESSAGE
+
+
+def _serve_never_admitted(serve_receipts: dict[str, Any]) -> bool:
+    return serve_receipts.get("status") == "read" and serve_receipts.get("requests") == 0
+
+
+def _assignment_lifetime(timeout_seconds: float) -> int:
+    return max(int(timeout_seconds) + ASSIGNMENT_MARGIN_SECONDS, 60)
+
+
+@dataclass
+class _Attempt:
+    digest: str = ""
+    mark: EvidenceMark | None = None
+    launched: bool = False
+    refusal_candidate: int | None = None
+
+
+class ACPExecutor:
+    """Run one task through the ACP worker executor.
+
+    ``serve_token_provider``, ``key_provider``, ``clock`` and
+    ``receipts_db_provider`` default to Verdict's own resolvers and exist so
+    tests need no real home, key or database.
+    """
+
+    @property
+    def gateway_origin(self) -> WorkerServeOrigin:
+        return WorkerServeOrigin(self._serve_base_url)
+
+    def __init__(
+        self,
+        *,
+        serve_base_url: str | None = None,
+        idle_output_seconds: float | None = None,
+        max_output_bytes: int | None = None,
+        serve_token_provider: Callable[[], str | None] | None = None,
+        key_provider: Callable[[], bytes] | None = None,
+        clock: Callable[[], Any] | None = None,
+        receipts_db_provider: Callable[[], Path | str | None] | None = None,
+        env: dict[str, str] | None = None,
+        argv: Sequence[str] | None = None,
+    ) -> None:
+        from verdict.serve_service import resolve_serve_origin
+
+        self._serve_base_url = resolve_serve_origin(serve_base_url)
+        self._serve_token_provider = serve_token_provider
+        self._key_provider = key_provider
+        self._clock = clock
+        self._receipts_db_provider = receipts_db_provider
+        self._env = dict(env) if env is not None else None
+        self._argv: list[str] = list(argv) if argv is not None else ["opencode", "acp"]
+        self.max_output_bytes: int = (
+            max_output_bytes if max_output_bytes is not None else MAX_OUTPUT_BYTES
+        )
+        self.idle_output_seconds: float = (
+            idle_output_seconds
+            if idle_output_seconds is not None
+            else idle_output_seconds_from_env(self._base_env())
+        )
+        self._issued: dict[str, Any] = {}
+        self._issued_lock = threading.Lock()
+        self._seen_databases = SeenDatabases()
+
+    def _base_env(self) -> dict[str, str]:
+        return dict(self._env) if self._env is not None else dict(os.environ)
+
+    def _mark_receipts(self) -> EvidenceMark:
+        try:
+            return take_mark(self._receipts_db())
+        except Exception as exc:
+            return EvidenceMark(
+                None, 0, f"serve's receipt database cannot be located ({type(exc).__name__})"
+            )
+
+    def _receipts_db(self) -> Path | str | None:
+        if self._receipts_db_provider is not None:
+            return self._receipts_db_provider()
+        from verdict.serve_service import resolve_serve_receipts_db
+
+        return resolve_serve_receipts_db()
+
+    async def run(
+        self,
+        prompt: str,
+        *,
+        route_id: str,
+        cwd: Path,
+        timeout_seconds: float,
+        run_id: str | None = None,
+        node_id: str | None = None,
+    ) -> WorkerTerminal:
+        started = time.monotonic()
+        attempt = _Attempt()
+        try:
+            terminal = await self._run(
+                prompt,
+                route_id=route_id,
+                cwd=cwd,
+                timeout_seconds=timeout_seconds,
+                run_id=run_id,
+                node_id=node_id,
+                attempt=attempt,
+            )
+        except Exception as exc:
+            terminal = self._failure(route_id, started, f"worker_error: {type(exc).__name__}")
+        if not terminal.harness:
+            terminal = replace(terminal, harness="acp")
+        if attempt.launched and attempt.digest and attempt.mark is not None:
+            record = await self._serve_evidence(attempt.mark, attempt.digest)
+            terminal = replace(terminal, worker_assignment=record)
+            if attempt.refusal_candidate is not None and _serve_never_admitted(
+                record["serve_receipts"]
+            ):
+                terminal = self._serve_refusal(terminal, attempt.refusal_candidate)
+        return terminal
+
+    def _serve_refusal(self, terminal: WorkerTerminal, status: int) -> WorkerTerminal:
+        return replace(
+            terminal,
+            error=(
+                f"harness_configuration: verdict serve refused the worker assignment "
+                f"(HTTP {status}; serve's receipts, which hold an earlier assignment of this run, "
+                f"hold no request under this one); an assignment is "
+                f"refused when it is expired, tampered, or signed with a key serve does not hold, "
+                f"so check that the orchestrator and serve share the signing key and the clock"
+            ),
+            status_code=status,
+            retry_after_seconds=None,
+        )
+
+    async def _serve_evidence(self, mark: EvidenceMark, digest: str) -> dict[str, Any]:
+        try:
+            serve_receipts = await asyncio.to_thread(
+                self._seen_databases.read, origin=self._serve_base_url, mark=mark, digest=digest
+            )
+        except Exception as exc:
+            serve_receipts = {
+                "status": "unavailable",
+                "reason": f"reading serve's receipts failed ({type(exc).__name__})",
+                "requests": None,
+                "requests_waived": None,
+                "requirement_waivers": None,
+            }
+        return {"assignment_digest": digest, "serve_receipts": serve_receipts}
+
+    def _failure(self, route_id: str, started: float, error: str) -> WorkerTerminal:
+        return WorkerTerminal(
+            executor_kind="live",
+            ok=False,
+            model=route_id,
+            harness="acp",
+            error=error,
+            duration_seconds=time.monotonic() - started,
+        )
+
+    async def _run(
+        self,
+        prompt: str,
+        *,
+        route_id: str,
+        cwd: Path,
+        timeout_seconds: float,
+        run_id: str | None,
+        node_id: str | None,
+        attempt: _Attempt,
+    ) -> WorkerTerminal:
+        # --- pre-dispatch: signed assignment ---
+        try:
+            assignment = await asyncio.to_thread(
+                self._sign, route_id, run_id, node_id, timeout_seconds
+            )
+        except _UnsignableError as exc:
+            return self._failure(route_id, time.monotonic(), f"harness_configuration: {exc}")
+        attempt.digest = assignment_digest(assignment)
+        attempt.mark = self._mark_receipts()
+        _, payload_text, tag_text = assignment.split(".")
+        serve_token_provider = self._serve_token_provider
+        serve_token = serve_token_provider() if serve_token_provider else None
+        secrets = [
+            assignment,
+            tag_text,
+            payload_text,
+            serve_token or "",
+            self._base_env().get("VERDICT_WORKER_API_KEY", ""),
+        ]
+        config_dir = Path(tempfile.mkdtemp(prefix="verdict-acp-attempt-"))
+        attempt.launched = True
+        try:
+            terminal = await self._execute_turn(
+                prompt=prompt,
+                route_id=route_id,
+                cwd=cwd,
+                timeout_seconds=timeout_seconds,
+                config_dir=config_dir,
+                secrets=[s for s in secrets if s],
+                assignment=assignment,
+            )
+            if (
+                terminal.error
+                and attempt.refusal_candidate is None
+                and _SERVE_REFUSAL_MESSAGE in terminal.error.lower()
+            ):
+                attempt.refusal_candidate = 401
+            return terminal
+        finally:
+            shutil.rmtree(config_dir, ignore_errors=True)
+
+    def permission_rule(self, request: Mapping[str, Any], *, cwd: Path) -> bool:
+        """Decide an ACP permission request by tool kind, per ADR-054 Decision 5.
+
+        ``execute`` (the shell) is allowed without a path rule. Every other kind
+        is allowed only when at least one path is named and every path, resolved
+        with realpath, is inside the node's worktree. A request with no path is
+        rejected.
+        """
+        kind = request.get("kind")
+        tool_call: Any = None
+        if kind is None:
+            tool_call = request.get("toolCall")
+            if isinstance(tool_call, dict):
+                kind = tool_call.get("kind")
+        if kind == "execute":
+            return True
+        paths: list[str] = []
+        for loc in request.get("locations", ()) or ():
+            if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                paths.append(loc["path"])
+            elif isinstance(loc, str):
+                paths.append(loc)
+        if not paths and isinstance(tool_call, dict):
+            for loc in tool_call.get("locations", ()) or ():
+                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                    paths.append(loc["path"])
+                elif isinstance(loc, str):
+                    paths.append(loc)
+        raw = request.get("rawInput")
+        if isinstance(raw, dict):
+            for p in raw.get("paths", ()) or ():
+                if isinstance(p, str):
+                    paths.append(p)
+        worktree_resolved = os.path.realpath(str(cwd))
+        if not paths:
+            return False
+        for p in paths:
+            resolved = os.path.realpath(os.path.join(str(cwd), p))
+            if resolved != worktree_resolved and not resolved.startswith(
+                worktree_resolved + os.sep
+            ):
+                return False
+        return True
+
+    async def _execute_turn(
+        self,
+        *,
+        prompt: str,
+        route_id: str,
+        cwd: Path,
+        timeout_seconds: float,
+        config_dir: Path,
+        secrets: Sequence[str],
+        assignment: str,
+    ) -> WorkerTerminal:
+        env = _build_child_env(
+            config_dir=config_dir,
+            data_dir=config_dir,
+            state_dir=config_dir,
+            api_key_env="VERDICT_WORKER_API_KEY",
+            api_key_value=assignment,
+            base_env=self._base_env(),
+        )
+        env["VERDICT_WORKER_ROUTE"] = route_id
+        env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+        env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
+        env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
+        # Pass through the fake-agent mode indicator for executor-level tests.
+        fake_mode = os.environ.get("FAKE_ACP_MODE")
+        if fake_mode:
+            env["FAKE_ACP_MODE"] = fake_mode
+        fake_pids = os.environ.get("FAKE_ACP_PIDS")
+        if fake_pids:
+            env["FAKE_ACP_PIDS"] = fake_pids
+
+        cancel = asyncio.Event()
+
+        def sink(message: Mapping[str, Any]) -> None:
+            pass  # recording is internal to the client
+
+        def permission_rule(request: Mapping[str, Any]) -> bool:
+            return self.permission_rule(request, cwd=cwd)
+
+        turn = await run_turn(
+            argv=self._argv,
+            cwd=str(cwd),
+            env=env,
+            prompt=prompt,
+            turn_timeout=timeout_seconds,
+            sink=sink,
+            permission_rule=permission_rule,
+            config={"model": route_id},
+            cancel=cancel,
+            secrets=secrets,
+            cancel_grace=2.0,
+            exit_grace=2.0,
+            idle_output_seconds=self.idle_output_seconds,
+        )
+
+        return self._map_result(turn, route_id, timeout_seconds)
+
+    def _map_result(self, turn: AcpTurn, route_id: str, timeout_seconds: float) -> WorkerTerminal:
+        if turn.failure is not None:
+            failure = turn.failure
+            kind = failure.kind
+            message = failure.message or ""
+
+            # Setup-stage RPC/protocol failures are non-retryable harness_configuration
+            # per ADR-054 Decision 6: the agent never got started, so nothing to retry.
+            if failure.stage in _SETUP_STAGES and kind in {
+                FailureKind.RPC_ERROR,
+                FailureKind.PROTOCOL,
+            }:
+                return WorkerTerminal(
+                    executor_kind="live",
+                    ok=False,
+                    model=route_id,
+                    harness="acp",
+                    error=f"harness_configuration: acp setup failure ({kind.value}: {message})",
+                    status_code=None,
+                    retry_after_seconds=None,
+                    duration_seconds=0.0,
+                    stop_reason="",
+                )
+
+            if kind == FailureKind.TIMEOUT:
+                return WorkerTerminal(
+                    executor_kind="live",
+                    ok=False,
+                    model=route_id,
+                    harness="acp",
+                    error="timeout: the attempt deadline passed",
+                    status_code=None,
+                    retry_after_seconds=None,
+                    duration_seconds=timeout_seconds,
+                    stop_reason="timeout",
+                )
+            if kind == FailureKind.CANCELLED:
+                return WorkerTerminal(
+                    executor_kind="live",
+                    ok=False,
+                    model=route_id,
+                    harness="acp",
+                    error="cancelled: the attempt was cancelled",
+                    status_code=None,
+                    retry_after_seconds=None,
+                    duration_seconds=timeout_seconds,
+                    stop_reason="cancelled",
+                )
+            if kind == FailureKind.SPAWN:
+                return WorkerTerminal(
+                    executor_kind="live",
+                    ok=False,
+                    model=route_id,
+                    harness="acp",
+                    error=f"worker_error: acp kind=spawn_failed {message}",
+                    status_code=None,
+                    retry_after_seconds=None,
+                    duration_seconds=0.0,
+                    stop_reason="",
+                )
+            return WorkerTerminal(
+                executor_kind="live",
+                ok=False,
+                model=route_id,
+                harness="acp",
+                error=f"worker_error: acp kind={kind.value} {message}",
+                status_code=None,
+                retry_after_seconds=None,
+                duration_seconds=0.0,
+                stop_reason="",
+            )
+
+        stop_reason = turn.stop_reason or ""
+        usage = self._map_usage(turn.usage)
+        output = turn.text or ""
+        # Cap output at the ADR-054 maximum so a runaway agent cannot exhaust memory.
+        if len(output) > self.max_output_bytes:
+            output = output[: self.max_output_bytes] + "\n[output truncated by verdict]"
+
+        # A refused permission (ADR-054 Decision 6): Verdict's own refusal takes
+        # priority over whatever stop reason the agent then gave.
+        refused = [p for p in turn.permissions if not p.allowed]
+        if refused:
+            first = refused[0]
+            req = first.request
+            kind = req.get("kind", "unknown")
+            if kind == "unknown":
+                tool_call = req.get("toolCall")
+                if isinstance(tool_call, dict):
+                    kind = tool_call.get("kind", "unknown")
+            paths: list[str] = []
+            for loc in req.get("locations", ()) or ():
+                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                    paths.append(loc["path"])
+                elif isinstance(loc, str):
+                    paths.append(loc)
+            if not paths:
+                tool_call = req.get("toolCall")
+                if isinstance(tool_call, dict):
+                    for loc in tool_call.get("locations", ()) or ():
+                        if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                            paths.append(loc["path"])
+                        elif isinstance(loc, str):
+                            paths.append(loc)
+            raw = req.get("rawInput")
+            if isinstance(raw, dict):
+                for p in raw.get("paths", ()) or ():
+                    if isinstance(p, str):
+                        paths.append(p)
+            path_parts: list[str] = []
+            for loc in paths:
+                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
+                    path_parts.append(loc["path"])
+                elif isinstance(loc, str):
+                    path_parts.append(loc)
+            path_str = ", ".join(path_parts)
+            return WorkerTerminal(
+                executor_kind="live",
+                ok=False,
+                model=route_id,
+                harness="acp",
+                error=f"worker_blocked: {kind} {path_str}".strip(),
+                status_code=None,
+                retry_after_seconds=None,
+                duration_seconds=0.0,
+                stop_reason=stop_reason,
+                output=output,
+                usage=usage,
+            )
+
+        # Verdict cancelled the turn: never success, even without output.
+        # An idle (no output) cancel is reported as stalled.
+        if turn.cancel_sent:
+            stop_reason = "stalled" if turn.cancel_reason == "idle" else "cancelled"
+            error = (
+                "stalled: no worker output within the idle bound"
+                if turn.cancel_reason == "idle"
+                else "cancelled: no final answer"
+            )
+            return WorkerTerminal(
+                executor_kind="live",
+                ok=False,
+                model=route_id,
+                harness="acp",
+                error=error,
+                status_code=None,
+                retry_after_seconds=None,
+                duration_seconds=0.0,
+                stop_reason=stop_reason,
+                output=output,
+                usage=usage,
+            )
+
+        # An empty end_turn (no work at all) is not a failure at executor level;
+        # recovery classifies it as empty_output and reroutes.
+        if turn.empty:
+            return WorkerTerminal(
+                executor_kind="live",
+                ok=True,
+                model=route_id,
+                harness="acp",
+                error="",
+                status_code=None,
+                retry_after_seconds=None,
+                duration_seconds=0.0,
+                stop_reason="end_turn",
+                output="",
+                usage=usage,
+            )
+
+        # end_turn with work is success; any other stop reason (max_tokens,
+        # refusal, unknown) without a local cancel is not.
+        if stop_reason == "end_turn" and (output.strip() or turn.tool_calls):
+            return WorkerTerminal(
+                executor_kind="live",
+                ok=True,
+                model=route_id,
+                harness="acp",
+                error="",
+                status_code=None,
+                retry_after_seconds=None,
+                duration_seconds=0.0,
+                stop_reason=stop_reason,
+                output=output,
+                usage=usage,
+            )
+
+        return WorkerTerminal(
+            executor_kind="live",
+            ok=False,
+            model=route_id,
+            harness="acp",
+            error="no_final_answer",
+            status_code=None,
+            retry_after_seconds=None,
+            duration_seconds=0.0,
+            stop_reason=stop_reason or "end_turn",
+            output=output,
+            usage=usage,
+        )
+
+    def _map_usage(self, usage: Any) -> AttemptUsage | None:
+        if usage is None:
+            return None
+        return AttemptUsage(
+            input_tokens=usage.input_tokens if hasattr(usage, "input_tokens") else None,
+            output_tokens=usage.output_tokens if hasattr(usage, "output_tokens") else None,
+            cost_usd=None,
+            tokens_source="acp_usage_update",
+            turns=None,
+            cost_note=None,
+        )
+
+    def _sign(
+        self, route_id: str, run_id: str | None, node_id: str | None, timeout_seconds: float
+    ) -> str:
+        if not isinstance(run_id, str) or not run_id:
+            raise _UnsignableError(
+                "no run id was given for this attempt, so no worker assignment can be signed"
+            )
+        if not isinstance(node_id, str) or not node_id:
+            raise _UnsignableError(
+                "no node id was given for this attempt, so no worker assignment can be signed "
+                "(a planner call has none)"
+            )
+        try:
+            lifetime = _assignment_lifetime(timeout_seconds)
+        except ValueError as exc:
+            raise _UnsignableError(str(exc)) from exc
+        try:
+            key = (self._key_provider or load_assignment_key)()
+        except AssignmentError as exc:
+            raise _UnsignableError(
+                f"the worker assignment signing key is unavailable ({exc.reason})"
+            ) from exc
+        except Exception as exc:
+            raise _UnsignableError(
+                f"the worker assignment signing key cannot be loaded ({type(exc).__name__})"
+            ) from exc
+        now = self._clock() if self._clock else None
+        if now is None:
+            now = _dt.datetime.now(_dt.timezone.utc)
+        with self._issued_lock:
+            self._issued = {d: end for d, end in self._issued.items() if end > now}
+            for bump in range(MAX_IDENTITY_BUMP_SECONDS + 1):
+                issued_at = now + _dt.timedelta(seconds=bump)
+                token = mint_assignment(
+                    key,
+                    route_id=route_id,
+                    run_id=run_id,
+                    node_id=node_id,
+                    lifetime_seconds=lifetime,
+                    now=issued_at,
+                )
+                digest = assignment_digest(token)
+                if digest not in self._issued:
+                    self._issued[digest] = issued_at + _dt.timedelta(seconds=lifetime)
+                    return token
+        raise _UnsignableError(
+            "the worker assignment cannot be given a distinct identity: this executor already "
+            f"holds {MAX_IDENTITY_BUMP_SECONDS + 1} live assignments for the same route, run and "
+            "node signed within the same second"
+        )

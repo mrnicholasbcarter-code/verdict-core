@@ -243,6 +243,13 @@ CREDENTIALS: tuple[CredentialSpec, ...] = (
         optional=True,
         live_check=None,
     ),
+    CredentialSpec(
+        env_name="VERDICT_WORKER_API_KEY",
+        purpose="Worker admission token passed to ACP and OpenCode worker processes",
+        features=("worker-admission", "orchestration"),
+        optional=True,
+        live_check=None,
+    ),
     # Legacy names - being renamed to TYPESAFE_* by TYPESAFE credentials migration (parallel PR, not yet merged)
     CredentialSpec(
         env_name="OPENJEV_API_KEY",

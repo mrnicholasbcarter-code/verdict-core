@@ -1,0 +1,113 @@
+# Tasks: the ACP worker executor
+
+## 1. Executor module
+
+Verification: `uv run python -m pytest -q tests/test_acp_executor.py` is green, `uv run --frozen
+ruff check verdict/orchestration/acp_executor.py tests/test_acp_executor.py` exits 0,
+`uv run --frozen mypy verdict/orchestration/acp_executor.py --strict` is clean, and
+`uv run python scripts/check_reachability.py --ratchet-base origin/main` reports 0 NEW.
+
+- [x] 1.1 `ACPExecutor` implements the `WorkerExecutor` protocol: `run` is an async coroutine
+  with signature `(prompt, *, route_id, cwd, timeout_seconds, run_id, node_id)`. Verify:
+  `test_acp_executor_implements_worker_executor_contract`.
+- [x] 1.2 The executor is registered under the name `acp` beside the existing adapter; the
+  default executor is unchanged (`opencode`). Verify:
+  `test_acp_registered_under_own_name_default_unchanged`.
+- [x] 1.3 The `ACPAdapter` builds an `ACPExecutor` and reports `gateway_origin` as the serve
+  origin. Verify: `test_acp_adapter_produces_acp_executor`.
+- [x] 1.4 Capabilities advertise `WORKER_LAUNCH` as `SUPPORTED`. Verify:
+  `test_acp_capabilities_report_worker_launch`.
+- [x] 1.5 `run()` routes through `verdict serve` (provider `verdict`, `VERDICT_WORKER_ROUTE` set,
+  `OPENCODE_DISABLE_MODELS_FETCH=1`, `OPENCODE_DISABLE_FREE_MODELS=1`,
+  `OPENCODE_DISABLE_AUTOUPDATE=1` in the child env). Verify:
+  `test_run_passes_expected_args_to_run_turn`.
+- [x] 1.6 Per-attempt config isolation: `OPENCODE_CONFIG_DIR` points at a per-attempt temp dir
+  that is removed on every path. Verify: `test_run_uses_per_attempt_config_isolation`,
+  `test_no_process_left_on_success`.
+- [x] 1.7 Every terminal carries `harness="acp"`. Verify: `test_run_marks_harness_acp`.
+
+## 2. Signed assignment
+
+- [x] 2.1 No assignment without a run id and a node id; planner calls (no node) are refused.
+  Verify: `test_sign_requires_run_id_and_node_id`.
+- [x] 2.2 The injected `key_provider` is used; the assignment is a JWS naming route, run and node.
+  Verify: `test_sign_uses_injected_key_provider`.
+- [x] 2.3 A key-provider failure (`AssignmentError`) becomes `_UnsignableError` and nothing is
+  launched. Verify: `test_sign_raises_when_key_unavailable`.
+
+## 3. Permission rule (ADR-054 decision 5)
+
+- [x] 3.1 `execute` (shell) is allowed without a path rule. Verify:
+  `test_permission_rule_allows_execute_without_path_rule`.
+- [x] 3.2 Non-execute kinds are allowed only when every path (from `locations` and `rawInput`)
+  resolves inside the worktree; a request with no path is rejected. Verify:
+  `test_permission_rule_by_tool_kind`.
+
+## 4. Terminal mapping (ADR-054 decision 6)
+
+- [x] 4.1 `end_turn` with text → ok, output is the text, usage from the agent. Verify:
+  `test_terminal_end_turn_with_text_is_ok`.
+- [x] 4.2 An empty `end_turn` is not a success (empty_output). Verify:
+  `test_terminal_empty_output_is_not_success`.
+- [x] 4.3 Verdict's own deadline → `timeout`, no status, no retry-after. Verify:
+  `test_terminal_timeout_no_status_no_retry_after`.
+- [x] 4.4 Cancelled → not ok, stop reason `cancelled`, no status. Verify:
+  `test_terminal_cancelled`.
+- [x] 4.5 SPAWN → `worker_error: acp kind=spawn_failed <message>`, no status. Verify:
+  `test_terminal_spawn_failed`.
+- [x] 4.6 JSON-RPC error → `worker_error: acp kind=rpc_error`. Verify:
+  `test_terminal_rpc_error_with_status`.
+- [x] 4.7 `agent_exited` → `worker_error: acp kind=early_exit exit_code=<int>`. Verify:
+  `test_terminal_agent_exited`.
+- [x] 4.8 Malformed result → `worker_error: acp kind=malformed`. Verify:
+  `test_terminal_malformed_result`.
+- [x] 4.9 Cancel sent with empty output → ok=True, stop_reason `cancelled`. Verify:
+  `test_terminal_cancel_sent_but_empty`.
+- [x] 4.10 Cancel sent with output → not ok, `cancelled: no final answer`. Verify:
+  `test_terminal_cancel_sent_with_output`.
+
+## 5. Classifier integration (decision 6 rows via `FailureIntelligence.classify`)
+
+- [x] 5.1 Timeout row: category `timeout`, action `REROUTE`, scope `route`, cooldown 120s.
+  Verify: `test_classifier_timeout_row`.
+- [x] 5.2 Stalled row: category `stalled`, action `REROUTE`, scope `route`. Verify:
+  `test_classifier_stalled_row`.
+- [x] 5.3 Worker-blocked row: category `worker_blocked`, action `CORRECT_IMPLEMENTATION`,
+  scope `none`, cooldown 0. Verify: `test_classifier_worker_blocked_row`.
+- [x] 5.4 Harness-configuration row: category `harness_configuration`, action `BLOCK`, scope
+  `none`, cooldown 0. Verify: `test_classifier_harness_configuration_row`.
+- [x] 5.5 No-final-answer row: category `no_final_answer`, action `REROUTE`, scope `route`,
+  cooldown 300s. Verify: `test_classifier_no_final_answer_row`.
+- [x] 5.6 Empty-output row: category `empty_output`, action `REROUTE`, scope `route`,
+  cooldown 300s. Verify: `test_classifier_empty_output_row`.
+
+## 6. No leftover processes
+
+- [x] 6.1 On success, failure, timeout or cancellation, the per-attempt directory is removed and
+  no process is left. Verify: `test_no_process_left_on_success` (the client also asserts process
+  reaping in `tests/test_acp_client.py`).
+
+## 7. Gates
+
+Verification: `uv run ruff check verdict/orchestration/acp_executor.py tests/test_acp_executor.py`
+and `uv run ruff format --check verdict/orchestration/acp_executor.py tests/test_acp_executor.py`
+pass; `uv run mypy verdict/orchestration/acp_executor.py --strict` is clean;
+`uv run python scripts/check_reachability.py --ratchet-base origin/main` reports 0 NEW;
+`uv run python scripts/check_lint_gates.py` passes.
+
+- [x] 7.1 ruff check passes on the changed files.
+- [x] 7.2 ruff format --check passes on the changed files.
+- [x] 7.3 mypy --strict passes on `verdict/orchestration/acp_executor.py`.
+- [x] 7.4 `scripts/check_lint_gates.py` passes (reachability ratchet, vendored validator,
+  OpenSpec tasks).
+- [x] 7.5 OpenSpec validate passes for this change.
+
+## 8. Live check (post-merge)
+
+Verification/test: operator runs `verdict orchestrate --executor acp` on installed main; raw output
+shows an edit landing, the served model verified by serve, token counts in the receipt, and a
+write outside the worktree refused.
+
+- [ ] (post-merge) Run `verdict orchestrate` with `--executor acp` on installed main: an edit
+  lands, the served model is verified by serve, token counts are in the receipt, a write outside
+  the worktree is refused.

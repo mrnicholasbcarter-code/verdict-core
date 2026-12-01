@@ -331,7 +331,66 @@ class OpenCodeAdapter:
         raise OrchestrationError(f"opencode does not implement {feature}")
 
 
+class ACPAdapter:
+    """Harness adapter for ACP agentic coding workers (ADR-054).
+
+    Each agent binary speaks the Agent Client Protocol (JSON-RPC over stdio).
+    One executor drives every agent; agents differ only by profile (the command
+    and config shape).  OpenCode is the first profile.
+    """
+
+    name = "acp"
+    executor_label = "acp"
+
+    def capabilities(self) -> HarnessCapabilities:
+        return HarnessCapabilities(
+            harness="acp",
+            facets={
+                HarnessCapability.WORKER_LAUNCH: CapabilityLevel.SUPPORTED,
+                HarnessCapability.INTERACTIVE_ATTACH: CapabilityLevel.UNSUPPORTED,
+                HarnessCapability.MODEL_SWITCHING: CapabilityLevel.SUPPORTED,
+                HarnessCapability.CONTEXT_INJECTION: CapabilityLevel.SUPPORTED,
+                HarnessCapability.RESUME_CHECKPOINT: CapabilityLevel.UNSUPPORTED,
+                HarnessCapability.MCP: CapabilityLevel.UNSUPPORTED,
+                HarnessCapability.HOOKS: CapabilityLevel.UNSUPPORTED,
+                HarnessCapability.TOOL_INTERCEPTION: CapabilityLevel.UNSUPPORTED,
+                HarnessCapability.EVENT_STREAM: CapabilityLevel.UNSUPPORTED,
+            },
+            notes=(
+                "Full edit-test-fix loop through the Agent Client Protocol",
+                "Per-attempt config directory isolation; API key referenced by env var only",
+                "MODEL_SWITCHING: per-attempt config pins the exact admitted route",
+            ),
+        )
+
+    def worker_executor(
+        self, *, gateway: str, api_key: str, serve_url: str | None = None
+    ) -> WorkerExecutor:
+        return ACPExecutor(serve_base_url=serve_url)
+
+    def harness_visibility(self, *, catalog_rows: Any, sync_visibility: bool) -> HarnessVisibility:
+        from verdict.orchestration.eligibility import HarnessVisibility
+        from verdict.prime_inventory import concrete_rows
+
+        live_concrete, _ = concrete_rows(catalog_rows)
+        return HarnessVisibility(
+            frozenset(str(r["id"]) for r in live_concrete), source="live-gateway"
+        )
+
+    def label(self) -> str:
+        return self.executor_label
+
+    def not_implemented(self, feature: str) -> None:
+        raise OrchestrationError(f"acp does not implement {feature}")
+
+
 # Wire up executor classes after import so the module has no import cycle.
+from verdict.orchestration.acp_client import (  # noqa: E402,F401  # keeps the client reachable
+    run_turn,
+)
+from verdict.orchestration.acp_executor import (  # noqa: E402
+    ACPExecutor,
+)
 from verdict.orchestration.executor_opencode import (  # noqa: E402
     OPENCODE_BIN_ENV,
     PINNED_VERSION,
@@ -414,7 +473,10 @@ DEFAULT_REGISTRY.register(
     executor_class=OpenCodeWorkerExecutor,
     executor_label="opencode",
 )
-# The executor class on its own (tests and other callers build it directly) keeps its label.
+# ACP worker executor (ADR-054): drives workers through the Agent Client Protocol
+# instead of one adapter per tool. Registered but not the default until its live check passes.
+DEFAULT_REGISTRY.register(ACPAdapter(), executor_class=ACPExecutor, executor_label="acp")
+# OpenCodeExecutor (not OpenCodeWorkerExecutor) is built directly by tests and callers.
 DEFAULT_REGISTRY._executor_labels[OpenCodeExecutor] = "opencode"
 # Wrapper labels so run.py's receipt table can be fully delegated to the registry.
 DEFAULT_REGISTRY._executor_labels[FaultInjectingExecutor] = "fault-injecting"
