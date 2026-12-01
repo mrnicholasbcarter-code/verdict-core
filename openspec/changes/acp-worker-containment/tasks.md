@@ -34,9 +34,13 @@ Files: `verdict/orchestration/acp_executor.py`, `verdict/orchestration/contracts
 
 ## 4. Slice C: live check on merged main
 
+Verification: the live run's recorded output is the proof; fixture tests do not count for this group.
+
 - [ ] (post-merge) 4.1 On installed main, run one opt-in ACP attempt whose agent starts a `setsid` helper that outlives it; record the command, the head SHA, the turn's `contained=true`, and a process listing taken after the attempt that shows no descendant left.
 - [ ] (post-merge) 4.2 Write the DoD evidence file for #1452 and run `scripts/check_dod.py` on it before archiving this change.
 
 ## 5. Follow-up, not in this change
 
 The default OpenCode executor (`executor_opencode.py` `_kill_process_group`, `_reap_attempt`) and `executors.py` (`PrimeHeadlessExecutor._kill_group`, `_signal_group`) move onto the supervisor in their own story, with its own issue (ADR-055 Decision 5).
+
+Verification: none in this change; that story carries its own tests and proof.
