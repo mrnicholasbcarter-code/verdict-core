@@ -195,6 +195,29 @@ async def test_cancelling_the_awaiting_task_is_the_hard_stop_and_leaves_nothing(
         await task
 
 
+async def test_repeated_cancellation_cannot_cut_the_hard_stop_short(
+    drive: Drive, tmp_path: Path
+) -> None:
+    """#1443: the hard stop runs in a shielded task the client owns. Cancelling the
+    caller again and again cannot interrupt it: when the task ends, every process
+    the agent recorded in the pid file is gone and no task of the run is left."""
+    prompted = asyncio.Event()
+    task = asyncio.create_task(
+        drive("deaf", turn_timeout=60, on_record=_when(prompted, "client->agent", "session/prompt"))
+    )
+    await asyncio.wait_for(prompted.wait(), timeout=10)
+    while not task.done():
+        task.cancel()
+        await asyncio.sleep(0)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    pids = [int(p) for p in (tmp_path / "pids").read_text(encoding="utf-8").split()]
+    assert len(pids) == 2  # the agent and its helper, one process group
+    assert [p for p in pids if _alive(p)] == []  # gone now, not eventually
+    current = asyncio.current_task()
+    assert [t for t in asyncio.all_tasks() if t is not current and not t.done()] == []
+
+
 async def test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound(
     drive: Drive,
 ) -> None:

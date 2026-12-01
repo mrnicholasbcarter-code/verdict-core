@@ -735,6 +735,29 @@ class _Run:
         )
 
 
+async def _shut_down_owned(run: _Run, *, polite: bool) -> None:
+    """Run ``run.shutdown`` in a task this call owns, shielded from cancellation.
+
+    The spawn cleanup's pattern: a caller cancelled again while the group is
+    being reaped must not cut the shutdown short, or the group and its readers
+    outlive the turn. A cancellation during a polite shutdown makes it the hard
+    stop: the group is killed at once, the bounded reaping still completes, and
+    only then does the cancellation propagate.
+    """
+    shutdown = asyncio.create_task(run.shutdown(polite=polite))
+    cancelled = False
+    while not shutdown.done():
+        try:
+            await asyncio.shield(shutdown)
+        except asyncio.CancelledError:
+            cancelled = True
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(run.proc.pid, signal.SIGKILL)
+    shutdown.result()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 async def run_turn(
     argv: Sequence[str],
     *,
@@ -826,13 +849,14 @@ async def run_turn(
         message = str(_scrub(f"could not start the agent: {exc}", secrets))
         return AcpTurn(failure=Failure(FailureKind.SPAWN, "spawn", message))
     except asyncio.CancelledError:
-        # Cancelled while the process is starting up or mid-turn: kill the whole group
-        # and reap it before propagating so nothing leaks.
+        # Cancelled mid-turn: the hard stop. Kill the whole group at once by the
+        # PID it was started with: start_new_session made that PID the group id,
+        # and it still names the group after the agent itself has exited and been
+        # reaped, when getpgid() would fail and leave its helpers running. The
+        # finally below reaps the group in a shielded task this call owns.
         if proc is not None:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), 5)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(proc.pid, signal.SIGKILL)
         raise
     except _TurnError as error:
         assert run is not None
@@ -845,7 +869,7 @@ async def run_turn(
             failure = replace(failure, kind=FailureKind.TIMEOUT, message=message)
     finally:
         if run is not None:
-            await run.shutdown(polite=finished)
+            await _shut_down_owned(run, polite=finished)
     if (
         failure is None and run is not None and run.sink_failure
     ):  # failed while the stderr reader was draining
