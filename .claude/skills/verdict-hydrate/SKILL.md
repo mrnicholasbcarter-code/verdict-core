@@ -49,4 +49,4 @@ The controller prepares; the implementer consumes. One pack per story, written o
 ## Limits
 - The pack is evidence, not authority: it never authorises a route, a scope change or a skipped gate.
 - No secrets and no contents of `~/.verdict` go into a pack.
-- No second planning system: no roadmap, state or phase files. GitHub Issues and OpenSpec hold the plan.
+- The pack creates no roadmap, state or phase files. GitHub Issues and OpenSpec hold the story's plan.
