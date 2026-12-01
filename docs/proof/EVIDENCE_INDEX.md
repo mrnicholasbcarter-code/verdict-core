@@ -105,6 +105,11 @@ publication.
   with their digests recorded. graph.json and review output committed (no host
   paths); outcome-records.jsonl gitignored (`*.jsonl`). Goal and constraints tuned over 15 prior
   attempts. One run, no speed or savings claim.
+- [DoD evidence bod-1413](dod/bod-1413.json) (LIVE, 2026-12-01, main
+  `24a0c157`): a fresh clone of main with an empty `VERDICT_HOME` and no
+  reachable gateway runs `verdict quickstart --non-interactive --dry-run`, which
+  exits 0 with three refusals. First run, fresh run one hour later, and a
+  separate confirmation run. Raw transcripts are in `dod/bod-1413/`.
 
 ## Explicitly not approved
 

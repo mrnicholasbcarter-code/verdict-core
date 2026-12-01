@@ -1,0 +1,18 @@
+# recorded_at_utc: 2026-12-01T02:22:35Z
+# cwd: /tmp
+$ D=$(mktemp -d) && mkdir -p "$D/vhome/.verdict" && cd "$D" && git clone -q https://github.com/mrnicholasbcarter-code/verdict-core && cd verdict-core && echo "clone HEAD: $(git rev-parse HEAD)" && python3 -m venv .venv && . .venv/bin/activate && pip install -q -e . && echo "VERDICT_HOME entries before: $(ls -A "$D/vhome/.verdict" | wc -l)" && env -i PATH="$PATH" HOME="$D/vhome" VERDICT_HOME="$D/vhome/.verdict" VERDICT_GATEWAY=http://127.0.0.1:9 OMNIROUTE_BASE_URL=http://127.0.0.1:9 verdict quickstart --non-interactive --dry-run
+clone HEAD: 24a0c157961dd219c64a40c786ed83628ff8b098
+VERDICT_HOME entries before: 0
+Verdict credential-free quickstart
+===================================
+Task: Add structured output to the invoice parser
+Required capabilities: structured_output, tools
+Selected route: demo/frontier-tools
+Excluded candidates: 3
+Receipt: fixture:issue-35 (deterministic_fixture)
+Status: PASS
+- demo/no-tools: missing capability: tools
+- demo/quota-empty: quota exhausted
+- demo/unverified: health unknown
+# exit_code: 0
+# finished_at_utc: 2026-12-01T02:22:57Z

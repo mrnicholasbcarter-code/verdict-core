@@ -1,0 +1,8 @@
+# recorded_at_utc: 2026-12-01T02:24:54Z
+# cwd: /tmp
+$ set -o pipefail; gh pr checks 1418 -R mrnicholasbcarter-code/verdict-core --required | sed 's/[[:space:]]*$//' && gh run list -R mrnicholasbcarter-code/verdict-core --commit b377f511f1cb4796feb747895ef0a5a030a5687a --workflow ci.yml --json event,conclusion,headSha,url -q '.[] | "\(.event) \(.conclusion) \(.headSha) \(.url)"'
+ci-ok	pass	2s	https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46097744927/job/140834349412
+osv-security / osv-scan	pass	25s	https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46097745087/job/140832900757
+push success b377f511f1cb4796feb747895ef0a5a030a5687a https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46098363376
+# exit_code: 0
+# finished_at_utc: 2026-12-01T02:24:56Z
