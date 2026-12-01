@@ -24,8 +24,8 @@ a worker of `verdict orchestrate`. Orchestration workers run on OpenCode by defa
 coding node is a full edit–test–fix loop via `opencode run --standalone --auto` (ADR-053; its
 model calls go through `verdict serve` on a signed per-attempt assignment, see
 [OpenCode as a worker harness](#opencode-as-a-worker-harness)). Three other executors are selected
-by name: `--executor acp`, which is opt-in and drives the worker over the Agent Client Protocol
-(not yet recommended for unattended runs); `--executor direct-gateway`, the previous default (a
+by name: `--executor acp`, which is opt-in and drives the worker over the Agent Client Protocol by
+launching `opencode acp` (not yet recommended for unattended runs); `--executor direct-gateway`, the previous default (a
 one-shot API call per worker, no agent harness); and `--executor prime-headless` (alias `prime`),
 the Prime Agent harness, which is supported but not the default; see
 [Prime Agent as a worker harness](#prime-agent-as-a-worker-harness). There is no
