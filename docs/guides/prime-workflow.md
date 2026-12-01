@@ -1,5 +1,10 @@
 # Prime autonomous Verdict workflow
 
+> **Note:** This page describes the repository's own development workflow under Prime, not how
+> `verdict orchestrate` runs workers. Prime Agent is a supported worker harness that is not the
+> default: `verdict orchestrate` uses OpenCode by default, and ACP is opt-in. See
+> [harnesses.md](harnesses.md).
+
 This repository owns five workflows, discovered by Prime 0.9.4 at
 `.prime/agent/skills`. The `/verdict-resume` prompt loads the same full skill as
 `/skill:verdict-resume`. Existing model chooser, Linear, GitHub, git, context,
@@ -7,7 +12,7 @@ Spec Kit and documentation-and-adrs capabilities remain dependencies, not new sk
 
 This page is about the repository's own development workflow under Prime. It is
 not how Verdict runs workers for you: `verdict orchestrate` uses OpenCode
-by default, and Prime is an optional worker harness
+by default, and Prime is a supported, non-default worker harness
 (`--executor prime-headless`). See
 [Prime Agent as a worker harness](harnesses.md#prime-agent-as-a-worker-harness)
 and [select and restore](harnesses.md#choosing-primes-models-select-and-restore).

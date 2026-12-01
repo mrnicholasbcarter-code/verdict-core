@@ -67,7 +67,9 @@ next slice.
    stops earlier if the same failure repeats.
 5. **One independent review.** A model from a different family reviews against the
    issue's acceptance checks. Each finding is marked blocking or follow-up.
-6. **CI and merge.** Merge on green.
+6. **CI and merge.** Merge on green. Each reviewed story branch reaches `main` as its own pull
+   request, unless stories must land together: those merge into one `integration/<epic>`
+   branch, and one pull request from it goes to `main`.
 7. **Measure.** The next day, record the result on the issue.
 
 ## 5. Parallel work

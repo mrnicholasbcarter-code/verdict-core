@@ -114,7 +114,7 @@ verdict orchestrate "Implement the feature" --repo . --json
 | `--state-file STATE_FILE` | Health/cooldown state file (default `$VERDICT_HOME/orchestration-health.json`). When set, the run also uses `health-cache.json` in the same directory |
 | `--plain` | ASCII narrative instead of live view, also on a terminal (same as `VERDICT_PLAIN=1`) |
 | `--json` | Print final receipt JSON |
-| `--executor BACKEND` | Worker executor backend: `opencode` (default: an OpenCode edit–test–fix loop per node through `verdict serve`; it needs the pinned `opencode` binary, a running serve and the worker signing key, and a host without them ends the node in a `harness_configuration:` block that names `--executor direct-gateway`), `direct-gateway` (the previous default: sends each worker to the gateway, no agent harness needed) or `prime-headless` (alias `prime`; the optional Prime Agent harness). Eligibility visibility follows this choice: `direct-gateway` and `opencode` use the live gateway catalog, `prime-headless` uses Prime's model registry |
+| `--executor BACKEND` | Worker executor backend: `opencode` (default: an OpenCode edit–test–fix loop per node through `verdict serve`; it needs the pinned `opencode` binary, a running serve and the worker signing key, and a host without them ends the node in a `harness_configuration:` block that names `--executor direct-gateway`), `acp` (opt-in: launches `opencode acp`, so it still needs the `opencode` binary, and drives the worker over the Agent Client Protocol; not yet recommended for unattended runs), `direct-gateway` (the previous default: sends each worker to the gateway, no agent harness needed) or `prime-headless` (alias `prime`; the supported Prime Agent harness, not the default). Eligibility visibility follows this choice: `acp`, `direct-gateway` and `opencode` use the live gateway catalog, `prime-headless` uses Prime's model registry |
 | `--executor-map NODE=BACKEND[,...]` | Route specific nodes to a named backend; unmapped nodes use `--executor`. See [Mixed-harness runs](#mixed-harness-runs) |
 
 ### Mixed-harness runs
@@ -128,7 +128,7 @@ verdict orchestrate "goal" --executor direct-gateway --executor-map "node-1=prim
 ```
 
 `--executor-map` takes comma-separated `node_id=backend` pairs. Valid backend
-names are `opencode`, `direct-gateway`, `prime-headless` and its alias `prime`. Unmapped
+names are `opencode`, `acp`, `direct-gateway`, `prime-headless` and its alias `prime`. Unmapped
 nodes use the `--executor` default. An unknown backend name exits with a clear
 error before the run starts. When any node (or the default) runs on Prime, the
 whole run uses Prime's visibility, so every selected route is one Prime can
@@ -140,8 +140,8 @@ carries two provenance fields:
 - **`executor_kind`**: execution-environment provenance (`live`, `scripted`,
   or `fault-injected`). Set by the adapter; never overwritten by
   `MixedExecutor`.
-- **`harness`**: the named backend that ran this attempt (`prime-headless` or
-  `direct-gateway`). Set by `PrimeHeadlessExecutor` and `DirectGatewayExecutor`
+- **`harness`**: the named backend that ran this attempt (`opencode`, `acp`,
+  `prime-headless` or `direct-gateway`). Set by the executor of that backend
   on every real attempt. Empty on fault-injected terminals and on scripted
   terminals unless the scripted adapter explicitly supplies a distinct label
   (e.g. `scripted:prime-headless` in offline tests).

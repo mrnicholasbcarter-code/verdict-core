@@ -23,9 +23,11 @@ session and sends its model calls through Verdict. None of them makes the tool
 a worker of `verdict orchestrate`. Orchestration workers run on OpenCode by default: each
 coding node is a full edit–test–fix loop via `opencode run --standalone --auto` (ADR-053; its
 model calls go through `verdict serve` on a signed per-attempt assignment, see
-[OpenCode as a worker harness](#opencode-as-a-worker-harness)). Two other executors are selected
-by name: `--executor direct-gateway`, the previous default (a one-shot API call per worker, no
-agent harness), and `--executor prime-headless` (alias `prime`), the Prime Agent harness; see
+[OpenCode as a worker harness](#opencode-as-a-worker-harness)). Three other executors are selected
+by name: `--executor acp`, which is opt-in and drives the worker over the Agent Client Protocol by
+launching `opencode acp` (not yet recommended for unattended runs); `--executor direct-gateway`, the previous default (a
+one-shot API call per worker, no agent harness); and `--executor prime-headless` (alias `prime`),
+the Prime Agent harness, which is supported but not the default; see
 [Prime Agent as a worker harness](#prime-agent-as-a-worker-harness). There is no
 worker executor for Claude Code, Codex, Cursor or Cline.
 
@@ -367,8 +369,9 @@ verification commands after each attempt.
 
 ```bash
 verdict orchestrate "goal"                            # OpenCode (the default)
+verdict orchestrate "goal" --executor acp             # ACP (opt-in)
 verdict orchestrate "goal" --executor direct-gateway  # the previous default
-verdict orchestrate "goal" --executor prime-headless  # Prime Agent instead
+verdict orchestrate "goal" --executor prime-headless  # Prime Agent (supported, not the default)
 ```
 
 `verdict doctor` reports the installed OpenCode version and warns when it
@@ -628,16 +631,17 @@ Restores the pre-enable backup byte-for-byte.
 
 ### Prime Agent as a worker harness
 
-Prime Agent is an optional worker harness for `verdict orchestrate`, selectable
-with `--executor prime-headless`.
+Prime Agent is a supported worker harness for `verdict orchestrate`, selectable
+with `--executor prime-headless`. It is not the default: OpenCode is, and `--executor acp` is
+opt-in.
 
 ```bash
 verdict orchestrate "goal" --executor prime-headless          # every worker on Prime
 verdict orchestrate "goal" --executor-map "node-1=prime-headless"   # one node on Prime
 ```
 
-`--executor` accepts `opencode` (default), `direct-gateway`, `prime-headless`
-and its alias `prime`. With `prime-headless`, each worker is a
+`--executor` accepts `opencode` (default), `acp` (opt-in), `direct-gateway`,
+`prime-headless` and its alias `prime`. With `prime-headless`, each worker is a
 `prime-agent -p --model <exact route>` process. Prime never selects models:
 Verdict passes the exact admitted route. The planner always runs on
 `direct-gateway` (`--planner-executor` has no other choice). A route that is
