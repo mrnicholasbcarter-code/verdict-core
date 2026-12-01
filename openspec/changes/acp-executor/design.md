@@ -47,7 +47,10 @@ from ADR-053. The existing OpenCode executor remains `default=True`.
   every path, resolved with `realpath`, is inside the node's worktree. A request with no path is
   rejected. The client never picks `allow_always`.
 - **Stop reason and JSON-RPC error map to Verdict's failure classes** (ADR-054 Decision 6). Verdict's
-  own deadline or idle bound comes first, then a refusal Verdict made, then what the agent said.
+  own deadline, idle bound or cancel comes first, then a refusal Verdict made, then what the agent
+  said. A permission request still pending when Verdict cancels is answered `cancelled` and is not
+  a refusal. The stop reason is kept only when it is one ACP defines (`end_turn`, `max_tokens`,
+  `max_turn_requests`, `refusal`, `cancelled`); any other value is recorded as `unknown`.
   The executor records `timeout: the attempt deadline passed` (no status, no retry-after) for its own
   deadline; `stalled` for the idle bound; `worker_blocked:` for a refused permission; `no_final_answer`
   for other stop reasons; `worker_error: acp kind=<kind>` for client failures. `harness_configuration:`

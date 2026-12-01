@@ -162,3 +162,14 @@ tests/test_acp_client.py tests/test_opencode_executor.py -n 2` is green.
 - [x] 10.4 The model is selected with the value `verdict/<route>` (ADR-054 decision 3); the fake
   agent advertises and accepts only that form. Verify: `test_run_real_agent_success`,
   `test_run_passes_expected_args_to_run_turn`.
+- [x] 10.5 A stop reason outside ACP's list becomes `unknown` in the terminal, so agent text cannot
+  carry a secret or claim a Verdict label there. Verify:
+  `test_run_scrubs_the_assignment_from_output_and_permission_diagnostics`,
+  `test_run_never_copies_an_agent_stop_reason_it_does_not_know`,
+  `test_map_result_replaces_a_stop_reason_acp_does_not_define`,
+  `test_map_result_keeps_the_acp_stop_reasons`.
+- [x] 10.6 The permission rule checks `toolCall`, `kind`, `locations` and `rawInput` for presence,
+  then type: an explicit `null` is rejected. Verify: `test_permission_rule_rejects_explicit_nulls`.
+- [x] 10.7 Verdict's own cancel decides the result before a refusal: a permission request still
+  pending when Verdict cancelled is not `worker_blocked`. Verify:
+  `test_verdicts_own_cancel_comes_before_a_permission_it_cancelled`.

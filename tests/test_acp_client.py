@@ -310,22 +310,59 @@ async def test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound(
 ) -> None:
     """#1443: the cancel grace starts once. An agent that ignores ``session/cancel``
     after the idle bound cannot restart it, so the turn ends near idle + grace, far
-    inside the turn timeout, with one cancel sent."""
-    started = time.monotonic()
+    inside the turn timeout, with one cancel sent. Each step is timed from the
+    record: prompt to cancel is the idle bound, cancel to result is the grace plus
+    the bounded shutdown."""
+    idle, grace = 0.3, 0.3
+    sent_at: dict[str, float] = {}
+
+    def mark(record: dict[str, Any]) -> None:
+        if record["direction"] == "client->agent":
+            sent_at.setdefault(record["message"].get("method", ""), time.monotonic())
+
     turn, records = await asyncio.wait_for(
-        drive("deaf", turn_timeout=60, idle_output_seconds=0.3, cancel_grace=0.3), timeout=15
+        drive(
+            "deaf", turn_timeout=60, idle_output_seconds=idle, cancel_grace=grace, on_record=mark
+        ),
+        timeout=15,
     )
-    assert time.monotonic() - started < 10  # idle 0.3 + grace 0.3 + kill; never the turn timeout
+    returned_at = time.monotonic()
+    # One second of slack on each step for a loaded machine; a restarted grace or
+    # a turn timeout (60 s) cannot fit in it.
+    assert sent_at["session/cancel"] - sent_at["session/prompt"] < idle + 1.0
+    assert returned_at - sent_at["session/cancel"] < grace + 1.0 + 2.0  # + shutdown bound
     assert turn.cancel_sent and turn.cancel_reason == "idle"
     assert _sent(records).count("session/cancel") == 1
     assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
     assert "session/cancel" in turn.failure.message
 
 
-async def test_the_idle_bound_does_not_run_during_setup(drive: Drive) -> None:
+async def test_the_idle_bound_does_not_run_during_setup(drive: Drive, tmp_path: Path) -> None:
     """#1443: a ``session/new`` slower than the idle bound is bounded by the setup
-    timeout only; no ``session/cancel`` is sent before the turn starts."""
-    turn, records = await drive("slow-new", idle_output_seconds=0.2)
+    timeout only; no ``session/cancel`` is sent before the turn starts. The agent
+    holds its ``session/new`` answer behind a gate, opened only once three idle
+    bounds have passed with no message from the agent."""
+    idle = 0.2
+    gate = tmp_path / "gate"
+    last_from_agent: list[float] = []
+    new_sent = asyncio.Event()
+
+    def mark(record: dict[str, Any]) -> None:
+        if record["direction"] == "agent->client":
+            last_from_agent.append(time.monotonic())
+        elif record["message"].get("method") == "session/new":
+            new_sent.set()
+
+    async def open_gate() -> None:
+        await new_sent.wait()
+        await asyncio.sleep(max(0.0, last_from_agent[-1] + 3 * idle - time.monotonic()))
+        gate.touch()
+
+    opener = asyncio.create_task(open_gate())
+    turn, records = await drive(
+        "slow-new", idle_output_seconds=idle, env={"FAKE_ACP_GATE": str(gate)}, on_record=mark
+    )
+    await asyncio.wait_for(opener, timeout=5)
     assert "session/cancel" not in _sent(records)
     assert turn.failure is None
     assert turn.stop_reason == "end_turn"

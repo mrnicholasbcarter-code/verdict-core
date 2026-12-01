@@ -76,8 +76,18 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 
 #### Scenario: the awaiting task is cancelled again and again
 
-- **WHEN** the task awaiting the turn is cancelled repeatedly while the client is ending the agent's process group
-- **THEN** the shutdown runs in a shielded task the client owns and completes: the group is killed by the PID it was started with (which still names the group after the agent itself has been reaped), every process the agent recorded is gone and no task of the turn is left before `CancelledError` propagates
+- **WHEN** the task awaiting the turn is cancelled, and cancelled again repeatedly once the client has started ending the agent's process group
+- **THEN** the shutdown runs in a shielded task the client owns and runs to its end before `CancelledError` propagates: every process the agent recorded is gone, and every task of the turn has ended except a permission rule that ignores being stopped for longer than the bound below
+
+#### Scenario: the agent was reaped before the cancellation
+
+- **WHEN** the agent process has exited and been reaped, so its process group id can no longer be read from it, while a helper in its group still runs, and the task awaiting the turn is then cancelled
+- **THEN** the client kills the group by the PID the agent was started with, which still names the group, and the helper is gone before `CancelledError` propagates
+
+#### Scenario: a stopped permission rule is joined within a bound
+
+- **WHEN** a permission rule is still running when the client cancels the turn or shuts down, and it stops within half a second of being told to
+- **THEN** the rule has ended before the turn returns; a rule that ignores being stopped is not waited for beyond that half second, so it cannot hold the turn open
 
 #### Scenario: cancellation while the process handle is still being acquired
 
@@ -102,7 +112,7 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 #### Scenario: the agent ignores an idle-triggered cancel
 
 - **WHEN** an idle bound is set, the agent is silent for longer than it during the turn, the client sends `session/cancel`, and the agent ignores it
-- **THEN** the client sends `session/cancel` once, the grace starts once and is never restarted, and the turn ends in a timeout failure within the idle bound plus the grace, far inside the turn timeout
+- **THEN** the client sends `session/cancel` once, the idle bound after the prompt's last message; the grace starts once and is never restarted, so the response loop ends within the idle bound plus the grace, far inside the turn timeout. The caller gets the result, a timeout failure, after the bounded shutdown that follows (kill, then reaping bounded by the exit grace and the join bounds)
 
 #### Scenario: setup slower than the idle bound
 

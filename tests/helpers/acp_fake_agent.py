@@ -48,6 +48,14 @@ def chunk(text: str) -> None:
 model = "verdict/m-a"
 
 
+def offered_values() -> set[str]:
+    """Every model value the agent advertises; the setter accepts only these."""
+    values: set[str] = set()
+    for entry in config_options()[0]["options"]:
+        values.update(o["value"] for o in entry.get("options", [entry]))
+    return values
+
+
 def config_options() -> list[dict]:
     values = [
         {"value": "verdict/m-a", "name": "A"},
@@ -319,15 +327,17 @@ def main() -> None:
             )
         elif method == "session/new":
             cwd = msg["params"]["cwd"]
-            if MODE == "slow-new":  # longer than the idle bound, well inside setup
-                time.sleep(1.0)
+            if MODE == "slow-new":  # held until the test opens the gate, past the idle bound
+                gate, deadline = os.environ["FAKE_ACP_GATE"], time.monotonic() + 30
+                while not os.path.exists(gate) and time.monotonic() < deadline:
+                    time.sleep(0.01)
             reply(i, {"sessionId": "ses_fake", "configOptions": config_options()})
             if MODE == "deaf-reader":
                 time.sleep(300)
         elif method == "session/set_config_option":
             how = os.environ.get("FAKE_ACP_CONFIG", "apply")
             value = msg.get("params", {}).get("value")
-            if how == "error" or not (isinstance(value, str) and value.startswith("verdict/")):
+            if how == "error" or value not in offered_values():
                 out(
                     {
                         "jsonrpc": "2.0",

@@ -192,7 +192,8 @@ def _permission_request_facts(request: Any) -> tuple[str | None, list[str]] | No
     ``kind``, every ``locations`` entry, and every path field of ``rawInput``
     at any depth. ``None`` means the shape is not recognised (a non-object
     ``toolCall``, a non-string kind, kinds that disagree, a malformed location
-    or path field), and the caller must reject the request.
+    or path field, any of them an explicit null), and the caller must reject
+    the request.
     """
     if not isinstance(request, Mapping):
         return None
