@@ -12,10 +12,11 @@ the code on `main` wins: fix this file in the same change.
 Verdict is a control plane for coding-agent work. It decides which model route
 may run a task, admits routes only on evidence, records every decision, and
 writes a digest-verified receipt. It does not run models itself: OmniRoute is
-the transport and inventory, harness workers (OpenCode by default; ACP opt-in) do the
-work, and `ocr` (OpenCodeReview) does independent review. The goal-to-receipt
-design is [ADR-036](docs/adr/ADR-036-goal-to-receipt-orchestration.md); the
-standing invariants are [ADR 0001](docs/adr/0001-verdict-control-plane-invariants.md).
+the transport and inventory, harness workers (OpenCode by default; ACP opt-in;
+Prime Agent still supported) do the work, and `ocr` (OpenCodeReview) does
+independent review. The goal-to-receipt design is
+[ADR-036](docs/adr/ADR-036-goal-to-receipt-orchestration.md); the standing
+invariants are [ADR 0001](docs/adr/0001-verdict-control-plane-invariants.md).
 
 ## Non-negotiable invariants
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -234,3 +235,83 @@ def test_readiness_accepts_new_default_not_old_default(review_tools):
             check=False,
         )
         assert result.returncode == expected, result.stdout + result.stderr
+
+
+BUILDER_AGENTS = ("verdict-builder.md", "verdict-builder-small.md")
+PIPELINE = REPO / ".claude" / "workflows" / "story-pipeline.js"
+
+
+def review_family(route: str) -> str:
+    """The family review_pr.sh assigns a route, from its own table (sourcing runs no review)."""
+    result = subprocess.run(
+        [
+            "bash",
+            "-c",
+            'source "$1" && review_family "$2"',
+            "_",
+            str(REPO / ".claude" / "tools" / "review_pr.sh"),
+            route,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def builder_text(name: str) -> str:
+    return (REPO / ".claude" / "agents" / name).read_text()
+
+
+def builder_model(text: str) -> str:
+    frontmatter = text.split("---")[1]
+    pins = re.findall(r"^model:\s*(\S+)\s*$", frontmatter, re.MULTILINE)
+    assert len(pins) == 1, pins
+    return pins[0]
+
+
+def pipeline_constant(source: str, name: str) -> str:
+    values = re.findall(rf"^const {name} = '([^']+)'", source, re.MULTILINE)
+    assert len(values) == 1, f"{name}: {values}"
+    return values[0]
+
+
+def test_pipeline_author_family_matches_builder_pins_and_reviewer_differs():
+    families = {review_family(builder_model(builder_text(name))) for name in BUILDER_AGENTS}
+    assert len(families) == 1, f"builder agents are pinned to different families: {families}"
+    (builder_family,) = families
+    assert not builder_family.startswith("unknown:"), builder_family
+    source = PIPELINE.read_text()
+    author = pipeline_constant(source, "AUTHOR_FAMILY")
+    assert author == builder_family, (
+        f"pipeline AUTHOR_FAMILY={author!r}, builders are {builder_family!r}"
+    )
+    reviewer = pipeline_constant(source, "REVIEWER_ROUTE")
+    assert review_family(reviewer) != author, (
+        f"pipeline reviewer {reviewer!r} is the author's family"
+    )
+    reviews = re.findall(r"\$\{REVIEW\} ([^;]*);", source)
+    assert reviews, "the pipeline never calls review_pr.sh"
+    for args in reviews:
+        assert args.split()[2:3] == ["${REVIEWER_ROUTE}"], (
+            f"review_pr.sh call without the reviewer: {args}"
+        )
+    for line in source.splitlines():
+        if "${REVIEW} " in line or "${VERIFY} " in line:
+            assert "REVIEW_AUTHOR_FAMILY=${AUTHOR_FAMILY} " in line, line
+
+
+@pytest.mark.parametrize("name", BUILDER_AGENTS)
+def test_builder_review_recipe_names_an_other_family_reviewer(name):
+    text = builder_text(name)
+    family = review_family(builder_model(text))
+    reviewers = re.findall(r'review_pr\.sh <your worktree path> "[^"]*" ([^\s`]+)`', text)
+    assert reviewers, (
+        f"{name}: the review recipe names no reviewer, so review_pr.sh uses its default"
+    )
+    for reviewer in reviewers:
+        assert review_family(reviewer) != family, (
+            f"{name}: reviewer {reviewer} is the builder's family {family}"
+        )
+    assert "Replace `<your family>`" in text
+    assert "If no reviewer from another family is available, stop and report." in text

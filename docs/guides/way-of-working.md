@@ -47,9 +47,12 @@ a design first, and the operator approves the design before the build starts.
 
 ## 3. Slices
 
-One story is one pull request of about 400 changed lines and 5 files. When
-stories are grouped into an `integration/<epic>` branch, steps 4 to 6 of the
-release train in [AGENTS.md](../../AGENTS.md) still apply to that branch.
+One story is one pull request of about 400 changed lines and 5 files, opened
+from its reviewed branch to `main` (step 4 of the release train in
+[AGENTS.md](../../AGENTS.md)). Only stories that must land together are grouped
+into an `integration/<epic>` branch (step 5); its one pull request to `main`
+then follows steps 6 and 7 like any other: every required check green on the
+exact head SHA, then a squash-merge pinned to that SHA.
 
 Cut the smallest slice that moves a number. Measure it for a day. Then decide the
 next slice.
