@@ -110,6 +110,13 @@ publication.
   reachable gateway runs `verdict quickstart --non-interactive --dry-run`, which
   exits 0 with three refusals. First run, fresh run one hour later, and a
   separate confirmation run. Raw transcripts are in `dod/bod-1413/`.
+- [DoD evidence bod-1341](dod/bod-1341.json) (LIVE, 2026-12-01, read-only
+  GitHub Actions data): CI stage 2. The median time to the last job fell from
+  7.27 min (27 heads, stage 1) to 5.73 min (49 heads), with run URLs. On the
+  merged head every shard-union job passed (15660 tests). The not-weakened
+  checker reports one finding, a whole-file review, which was accepted and
+  reviewed before merge and is recorded as it is. Raw transcripts are in
+  `dod/bod-1341/`.
 
 ## Explicitly not approved
 
