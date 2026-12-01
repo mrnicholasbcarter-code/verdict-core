@@ -33,12 +33,22 @@ The ACP client SHALL run one turn as one awaitable call. It SHALL start the agen
 
 ### Requirement: Permission requests are answered by the caller's rule
 
-The client SHALL answer each `session/request_permission` request by running the caller's rule (a function or a coroutine function) in its own task, so that the rule SHALL NOT delay the turn deadline or a cancel, and selecting the offered option of kind `allow_once` (rule allows) or `reject_once` (rule refuses). The default rule SHALL refuse. A request for which no suitable option is offered SHALL be answered `cancelled`. When the client sends `session/cancel`, it SHALL answer every pending permission request `cancelled`, stop its rule task without awaiting it, and answer every later permission request `cancelled` without calling the rule and without selecting an option. The answer SHALL be recorded and returned in the result. Any other request from the agent SHALL be answered with JSON-RPC method-not-found.
+The client SHALL answer each `session/request_permission` request by running the caller's rule (a function or a coroutine function) in its own task, so that the rule SHALL NOT delay the turn deadline or a cancel, and selecting the offered option of kind `allow_once` (rule allows) or `reject_once` (rule refuses). The default rule SHALL refuse. A request for which no suitable option is offered SHALL be answered `cancelled`. When the client sends `session/cancel`, it SHALL answer every pending permission request `cancelled`, stop its rule task without awaiting it, and answer every later permission request `cancelled` without calling the rule and without selecting an option. When the prompt result arrives while a permission request is still pending, the client SHALL answer that request `cancelled` and stop its rule task before returning. The answer SHALL be recorded and returned in the result, with the rule's own decision kept apart from the wire outcome: allowed or refused when the rule decided, and none when the client answered `cancelled` without asking the rule or before the rule finished. Any other request from the agent SHALL be answered with JSON-RPC method-not-found.
 
 #### Scenario: the rule allows
 
 - **WHEN** the rule allows a request that offers once, always and reject options
 - **THEN** the client selects the once option and the result records the request, the decision and the option
+
+#### Scenario: the prompt result arrives while a permission is pending
+
+- **WHEN** the agent answers `session/prompt` while the rule for a permission request has not decided
+- **THEN** the client answers that request `cancelled` without sending `session/cancel`, and the result records it with no rule decision, so it cannot be read as the rule refusing
+
+#### Scenario: a rule returns as the turn is cancelled
+
+- **WHEN** a permission rule has returned, but the client stops pending rules (for a cancel or a prompt result) before it handled that return
+- **THEN** the request is still answered `cancelled`, and the record keeps the decision the rule returned
 
 #### Scenario: no rule given
 
@@ -93,6 +103,16 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 
 - **WHEN** the turn timeout passes, the client sends `session/cancel`, and the agent does not answer within the grace
 - **THEN** the result is a timeout failure for `session/prompt` that keeps the text received so far, and the agent process and its helper are gone
+
+#### Scenario: the agent ignores an idle-triggered cancel
+
+- **WHEN** an idle bound is set, the agent is silent for longer than it during the turn, the client sends `session/cancel`, and the agent ignores it
+- **THEN** the client sends `session/cancel` once, the idle bound after the prompt's last message; the grace starts once and is never restarted, so the response loop ends within the idle bound plus the grace, far inside the turn timeout, and the caller gets a timeout failure after shutdown
+
+#### Scenario: setup slower than the idle bound
+
+- **WHEN** an idle bound is set and `session/new` answers later than the idle bound but within the setup timeout
+- **THEN** no `session/cancel` is sent before `session/prompt`, and the turn runs normally: the idle bound covers the turn only
 
 #### Scenario: the agent stops reading
 

@@ -117,16 +117,85 @@ write outside the worktree refused.
 Verification: `uv run --frozen python -m pytest -q tests/test_acp_executor.py
 tests/test_acp_client.py tests/test_opencode_executor.py` is green; the fake agent's
 `config-check` mode exits before `initialize` unless `OPENCODE_CONFIG_DIR` holds `opencode.json`
-naming the assigned route and the task file it lists.
+naming the assigned route and the task file it lists, and unless `VERDICT_WORKER_API_KEY` is set
+and non-empty, so its check that no file holds the key value cannot be skipped.
 
 - [x] 9.1 Before launch, `run()` writes `opencode.json` and the task file into the per-attempt
   config directory with the OpenCode executor's `_write_attempt_config` and `_write_task_file`
   (no second copy); the key is referenced as `{env:VERDICT_WORKER_API_KEY}` only, and
   `session/prompt` carries `TASK_PROMPT` so the task text reaches the model once. Verify:
-  `test_run_writes_the_attempt_config_a_real_agent_needs`.
+  `test_run_writes_the_attempt_config_a_real_agent_needs`, and
+  `test_fake_agent_config_check_fails_without_the_assignment` (the check fails with the key
+  missing or empty).
 - [x] 9.2 A directory, config or task file that cannot be written ends the attempt
-  `config_write_failed: ...` before anything is launched, as in `OpenCodeExecutor._run`. Verify:
-  `test_run_fails_closed_when_the_attempt_config_cannot_be_written`.
+  `config_write_failed: ...` before anything is launched, as in `OpenCodeExecutor._run`, and the
+  per-attempt directory, partial files and all, is removed. Verify:
+  `test_run_fails_closed_when_the_attempt_config_cannot_be_written`, one case per step: the
+  directory cannot be created, `opencode.json` fails after a partial write, the task file cannot
+  be encoded after `opencode.json` was written; each case checks the real directory the executor
+  made is gone.
 - [ ] (post-merge) Run `verdict orchestrate --executor acp` on installed main with `verdict serve`
   up: the agent reaches serve through the `verdict` provider, and serve's receipt for the
   attempt's assignment digest shows the assigned route.
+
+## 10. Review findings (#1443)
+
+Verification: `uv run --frozen python -m pytest -q tests/test_acp_executor.py
+tests/test_acp_client.py tests/test_opencode_executor.py -n 2` is green.
+
+- [x] 10.1 The permission rule reads the tool kind, every `locations` entry and every `rawInput`
+  path field (`path`, `paths`, `filePath`, `file_path`, ... at any depth) both at the top level
+  and under `toolCall`, approves only when every path is inside the worktree, and rejects a shape
+  it does not recognise or kinds that disagree. Verify:
+  `test_permission_rule_checks_nested_raw_input_paths`,
+  `test_permission_rule_checks_top_level_and_nested_paths_together`,
+  `test_permission_rule_checks_every_path_field_in_raw_input`,
+  `test_permission_rule_fails_closed_on_unrecognised_shapes`,
+  `test_permission_rule_rejects_conflicting_kinds`.
+- [x] 10.2 The agent's output and the refused-permission diagnostic pass through the attempt's
+  secret scrubber before they reach the terminal result. Verify:
+  `test_run_scrubs_the_assignment_from_output_and_permission_diagnostics`.
+- [x] 10.3 A turn whose cancel came from the idle bound is `stalled`, checked before the generic
+  client failures, so an agent that ignores the idle cancel is not reported as an attempt
+  deadline. Verify: `test_classifier_idle_cancel_the_agent_ignored_is_stalled_not_a_deadline`,
+  `test_run_real_agent_silent_past_the_idle_bound_is_stalled`.
+- [x] 10.4 The model is selected with the value `verdict/<route>` (ADR-054 decision 3); the fake
+  agent advertises and accepts only that form. Verify: `test_run_real_agent_success`,
+  `test_run_passes_expected_args_to_run_turn`.
+- [x] 10.5 A stop reason outside ACP's list becomes `unknown` in the terminal, so agent text cannot
+  carry a secret or claim a Verdict label there. Verify:
+  `test_run_scrubs_the_assignment_from_output_and_permission_diagnostics`,
+  `test_run_never_copies_an_agent_stop_reason_it_does_not_know`,
+  `test_map_result_replaces_a_stop_reason_acp_does_not_define`,
+  `test_map_result_keeps_the_acp_stop_reasons`.
+- [x] 10.6 The permission rule checks `toolCall`, `kind`, `locations` and `rawInput` for presence,
+  then type: an explicit `null` is rejected. Verify: `test_permission_rule_rejects_explicit_nulls`.
+- [x] 10.7 Verdict's own cancel decides the result before a refusal: a permission request still
+  pending when Verdict cancelled is not `worker_blocked`. Verify:
+  `test_verdicts_own_cancel_comes_before_a_permission_it_cancelled`.
+
+## 11. Review findings, second round (#1443)
+
+- [x] 11.1 A caller cancel decides before the client's failure, as the idle cancel does: an agent
+  that ignores `session/cancel`, exits or writes a malformed line after it gives `cancelled`, not an
+  attempt deadline or a worker error. Verify:
+  `test_caller_cancel_the_agent_ignored_is_cancelled_not_a_client_failure`.
+- [x] 11.2 Only the rule's own decision is a refusal: a request answered `cancelled` because the
+  prompt result arrived first has no decision and is not `worker_blocked`. Verify:
+  `test_a_permission_cancelled_when_the_prompt_ended_is_not_a_refusal`,
+  `test_a_rule_refusal_is_still_worker_blocked_without_a_cancel`.
+- [x] 11.3 A path with an embedded NUL is rejected during collection instead of raising in
+  `realpath`. Verify: `test_permission_rule_denies_a_path_with_an_embedded_nul`.
+- [x] 11.4 Only an absent stop reason is not `unknown`; the empty string and any other value outside
+  ACP's list become `unknown`. Verify:
+  `test_a_stop_reason_outside_the_allowlist_is_unknown_even_when_empty`.
+
+## 12. Review findings, third round (#1443)
+
+- [x] 12.1 A refusal the rule recorded outranks a later agent exit, malformed line or protocol
+  error; Verdict's own deadline still comes first. Verify:
+  `test_a_recorded_refusal_outranks_a_later_agent_failure`,
+  `test_the_attempt_deadline_outranks_a_recorded_refusal`.
+- [x] 12.2 A path the file system encoding cannot encode (a lone surrogate) is rejected during
+  collection instead of raising in `realpath`. Verify:
+  `test_permission_rule_denies_a_path_that_cannot_be_encoded`.

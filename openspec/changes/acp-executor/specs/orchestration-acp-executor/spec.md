@@ -8,9 +8,19 @@ The ACP executor SHALL run one task on one exact route through one ACP agent, as
 `run(prompt, *, route_id, cwd, timeout_seconds, run_id, node_id)` call returning a `WorkerTerminal`.
 It SHALL sign a per-attempt worker assignment bound to route, run and node; launch the agent in the
 node's worktree with a per-attempt config directory whose `OPENCODE_CONFIG_DIR` points at it; drive
-one `run_turn` through the ACP client with `config={"model": route_id}`; map the result to a
+one `run_turn` through the ACP client with `config={"model": "verdict/<route_id>"}` (ADR-054
+decision 3: the per-attempt config offers each model as `verdict/<route>`); map the result to a
 `WorkerTerminal` per the decision-6 table; read serve's receipts under the assignment digest; and
-reap the whole process group on every path. The child environment SHALL include
+reap the whole process group on every path. In that mapping the order SHALL be: Verdict's own deadline,
+idle bound or caller cancel first; then a refusal the permission rule recorded; then what the agent
+did (its exit, a malformed line, a JSON-RPC or protocol error, its stop reason). When
+Verdict cancelled the turn for its idle bound or its caller, that local origin SHALL decide before
+any failure the client reports afterwards (a cancel timeout, an exit, a malformed line). Only the
+rule's own decision SHALL count as a refusal: a permission request the client answered `cancelled`
+without a decision (Verdict cancelled, or the prompt result arrived first) SHALL NOT. The terminal's
+stop reason SHALL be one ACP defines (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`,
+`cancelled`), a Verdict label, or `unknown` for any other value the agent sent, the empty string
+included; only an absent stop reason is not `unknown`. The child environment SHALL include
 `OPENCODE_DISABLE_MODELS_FETCH=1`, `OPENCODE_DISABLE_FREE_MODELS=1` and
 `OPENCODE_DISABLE_AUTOUPDATE=1`, and SHALL NOT contain the serve token or any provider credential.
 
@@ -36,6 +46,56 @@ reap the whole process group on every path. The child environment SHALL include
 - **WHEN** the permission rule rejects a tool-call request
 - **THEN** the terminal's error begins with `worker_blocked:` and the classifier maps it to
   `worker_blocked` / `CORRECT_IMPLEMENTATION` with cooldown 0
+
+#### Scenario: the model is selected as verdict/<route>
+
+- **WHEN** an attempt drives a turn for a route
+- **THEN** the client sets the `model` config option to `verdict/<route>`, never the bare route id
+
+#### Scenario: the agent echoes its assignment
+
+- **WHEN** the agent's answer, or the path of a permission request the rule refused, contains the
+  attempt's assignment or another value the attempt holds as a secret
+- **THEN** the terminal's `output` and `error` contain `[REDACTED]` in its place and never the value
+
+#### Scenario: an agent that ignores the idle cancel
+
+- **WHEN** the idle bound passes, the client sends `session/cancel`, and the agent ignores it until
+  the cancel grace ends
+- **THEN** the terminal is `stalled` (error starts `stalled:`, classifier `stalled`), not an attempt
+  deadline: the local idle reason is checked before the client's failure
+
+#### Scenario: a refusal the rule recorded outranks a later agent failure
+
+- **WHEN** the rule refused a permission request, and the agent then exits or writes a malformed
+  line
+- **THEN** the terminal is `worker_blocked:`, not a worker error; Verdict's own deadline still comes
+  before the refusal
+
+#### Scenario: the caller cancels and the agent ignores the cancel
+
+- **WHEN** the caller cancels the turn, the client sends `session/cancel`, and the agent ignores it
+  until the cancel grace ends (or exits, or writes a malformed line)
+- **THEN** the terminal is `cancelled` (error starts `cancelled:`), not an attempt deadline or a
+  worker error: the local cancel reason is checked before the client's failure
+
+#### Scenario: the prompt result arrives while a permission request is pending
+
+- **WHEN** the agent answers the prompt while the rule has not decided a permission request, so the
+  client answers it `cancelled` without sending `session/cancel`
+- **THEN** the record carries no rule decision and the terminal is not `worker_blocked:`
+
+#### Scenario: Verdict cancels while a permission request is pending
+
+- **WHEN** Verdict cancels the turn (idle bound or caller) while a permission request is still
+  pending, so the client answers it `cancelled` and records it as not allowed
+- **THEN** the terminal is `stalled` (idle) or `cancelled` (caller), not `worker_blocked:`
+
+#### Scenario: a stop reason ACP does not define
+
+- **WHEN** the agent ends the turn with a stop reason outside ACP's list, for example one that
+  names a Verdict label, holds the assignment, or is the empty string
+- **THEN** the terminal's stop reason is `unknown`, and the agent's value appears nowhere in it
 
 #### Scenario: a refused assignment
 
@@ -63,9 +123,10 @@ launched.
 
 #### Scenario: the config cannot be written
 
-- **WHEN** the config or the task file cannot be written
-- **THEN** the terminal is not ok, its error starts `config_write_failed:`, and no agent is
-  started
+- **WHEN** the per-attempt directory cannot be created, or `opencode.json` or the task file cannot
+  be written (also after a partial write)
+- **THEN** the terminal is not ok, its error starts `config_write_failed:`, no agent is started,
+  and the per-attempt directory the executor made is removed
 
 ### Requirement: The executor is registered but not the default
 
@@ -81,7 +142,41 @@ returns an `ACPExecutor`. `OpenCodeExecutor` SHALL remain `default=True`.
 
 The executor's permission rule SHALL allow `execute` (shell) without a path rule, and SHALL allow
 every other kind only when at least one path is named and every path, resolved with `realpath`, is
-inside the node's worktree. A request with no path SHALL be rejected.
+inside the node's worktree. A request with no path SHALL be rejected. The rule SHALL read the tool
+details both at the top level of the request and under `toolCall`, where ACP sends them: the kind,
+every `locations` entry and every `rawInput` path field (`path`, `paths`, `filePath`, `file_path`
+and the like, at any depth). Each of `toolCall`, `kind`, `locations` and `rawInput` SHALL be checked
+for presence, then type: an explicit `null` is a value of the wrong type, not an omitted field. A
+request whose shape the rule does not recognise (a `toolCall` that is not an object, a kind that is
+not a string, kinds that disagree, a malformed location or path field, any of them `null`) SHALL be
+rejected. A path SHALL be a non-empty string that `os.fsencode` can encode (no lone surrogate)
+and that holds no NUL byte; any other path value SHALL make the
+rule reject the request rather than raise, so the client answers a refusal instead of failing the
+turn with a callback error.
+
+#### Scenario: a nested path outside the worktree is rejected
+
+- **WHEN** a request names a location inside the worktree and, under `toolCall.rawInput`, a path
+  outside it
+- **THEN** the rule rejects it
+
+#### Scenario: a path that cannot be encoded is rejected
+
+- **WHEN** a request names a path with a lone surrogate, which the file system encoding cannot
+  encode, in `locations` or under `rawInput`
+- **THEN** the rule rejects it without raising
+
+#### Scenario: a path with an embedded NUL is rejected
+
+- **WHEN** a request names a path that contains a NUL byte, in `locations` or under `rawInput`
+- **THEN** the rule rejects it without raising
+
+#### Scenario: an unrecognised shape is rejected
+
+- **WHEN** a request's `toolCall`, `kind`, `locations` or a `rawInput` path field has a shape the
+  rule does not recognise (including an explicit `null`), or the top-level and nested kinds disagree,
+  even when the rest of the request would be approved
+- **THEN** the rule rejects it
 
 #### Scenario: shell is allowed
 

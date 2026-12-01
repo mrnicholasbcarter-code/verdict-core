@@ -43,13 +43,23 @@ def chunk(text: str) -> None:
     update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
 
 
-model = "m-a"
+# Like the OpenCode config Verdict writes, every model is offered as
+# ``verdict/<route>`` (ADR-054 decision 3): a bare route id is not a value.
+model = "verdict/m-a"
+
+
+def offered_values() -> set[str]:
+    """Every model value the agent advertises; the setter accepts only these."""
+    values: set[str] = set()
+    for entry in config_options()[0]["options"]:
+        values.update(o["value"] for o in entry.get("options", [entry]))
+    return values
 
 
 def config_options() -> list[dict]:
     values = [
-        {"value": "m-a", "name": "A"},
-        {"group": "more", "name": "More", "options": [{"value": "m-b", "name": "B"}]},
+        {"value": "verdict/m-a", "name": "A"},
+        {"group": "more", "name": "More", "options": [{"value": "verdict/m-b", "name": "B"}]},
     ]
     return [
         {
@@ -113,10 +123,12 @@ def attempt_config() -> dict:
     task_path = instructions[0]
     if os.path.dirname(task_path) != config_dir or not os.path.isfile(task_path):
         fail_config("the task file opencode.json lists is not in OPENCODE_CONFIG_DIR")
+    if not key:  # without the key value there is nothing to check the files against
+        fail_config("no VERDICT_WORKER_API_KEY in the environment")
     for root, _dirs, files in os.walk(config_dir):
         for name in files:
             with open(os.path.join(root, name), encoding="utf-8", errors="replace") as handle:
-                if key and key in handle.read():
+                if key in handle.read():
                     fail_config("a file in OPENCODE_CONFIG_DIR holds the key value")
     with open(task_path, encoding="utf-8") as handle:
         task = handle.read()
@@ -143,6 +155,8 @@ def prompt(i: int, cwd: str) -> None:
         reply(i, {"stopReason": "end_turn"})
     elif MODE == "env-echo":
         chunk("env=" + json.dumps(sorted(os.environ)))
+        reply(i, {"stopReason": "end_turn"})
+    elif MODE == "slow-new":  # session/new was slow; the turn itself is quick
         reply(i, {"stopReason": "end_turn"})
     elif MODE == "snake-usage":
         reply(i, {"stopReason": "end_turn", "usage": {"input_tokens": 4, "output_tokens": 2}})
@@ -197,6 +211,21 @@ def prompt(i: int, cwd: str) -> None:
         )
         chunk("outcome=" + json.dumps(answer["result"]["outcome"], sort_keys=True))
         reply(i, {"stopReason": "end_turn"})
+    elif MODE == "leak":
+        # Echo the assignment from the environment: in a refused permission
+        # request's path and in the final answer. Verdict must scrub both.
+        key = os.environ.get("VERDICT_WORKER_API_KEY", "")
+        tool = {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": f"/outside/{key}"}]}
+        ask_client(
+            PERM_ID,
+            "session/request_permission",
+            {"sessionId": "ses_fake", "toolCall": tool, "options": OPTIONS},
+        )
+        chunk(f"my key is {key}")
+        reply(i, {"stopReason": f"end_turn {key}"})  # and in a stop reason ACP does not define
+    elif MODE == "leak-stop":  # the key only in the stop reason, no permission request
+        chunk("partial answer")
+        reply(i, {"stopReason": "stalled " + os.environ.get("VERDICT_WORKER_API_KEY", "")})
     elif MODE == "unknown-request":
         answer = ask_client(77, "fs/read_text_file", {"path": "/x"})
         chunk(f"err={answer['error']['code']}")
@@ -224,6 +253,16 @@ def prompt(i: int, cwd: str) -> None:
             pass
         reply(i, {"stopReason": "cancelled"})
     elif MODE == "deaf":
+        time.sleep(300)
+    elif MODE == "deaf-permission":  # asks a permission, then ignores everything
+        out(
+            {
+                "jsonrpc": "2.0",
+                "id": PERM_ID,
+                "method": "session/request_permission",
+                "params": {"toolCall": {"kind": "edit"}, "options": OPTIONS},
+            }
+        )
         time.sleep(300)
     elif MODE == "rpc-error":
         out(
@@ -298,12 +337,17 @@ def main() -> None:
             )
         elif method == "session/new":
             cwd = msg["params"]["cwd"]
+            if MODE == "slow-new":  # held until the test opens the gate, past the idle bound
+                gate, deadline = os.environ["FAKE_ACP_GATE"], time.monotonic() + 30
+                while not os.path.exists(gate) and time.monotonic() < deadline:
+                    time.sleep(0.01)
             reply(i, {"sessionId": "ses_fake", "configOptions": config_options()})
             if MODE == "deaf-reader":
                 time.sleep(300)
         elif method == "session/set_config_option":
             how = os.environ.get("FAKE_ACP_CONFIG", "apply")
-            if how == "error":
+            value = msg.get("params", {}).get("value")
+            if how == "error" or value not in offered_values():
                 out(
                     {
                         "jsonrpc": "2.0",

@@ -140,8 +140,8 @@ async def test_permission_is_answered_by_the_rule_and_recorded(
     assert turn.ok and turn.usage is None  # no usage in the response: None, not zero
     if rule:
         assert seen[0]["toolCall"]["locations"] == [{"path": "/work/a.txt"}]
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [
-        (option_id == "once", option_id)
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [
+        (option_id == "once", option_id, option_id == "once")
     ]
     assert turn.text.endswith(f'outcome={{"optionId": "{option_id}", "outcome": "selected"}}')
     answers = [
@@ -182,7 +182,7 @@ async def test_permission_asked_after_cancel_is_answered_cancelled_without_the_r
         permission_rule=lambda req: asked.append(req) or True,
     )
     assert asked == [] and turn.ok and turn.stop_reason == "cancelled"
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [(False, None, None)]
 
 
 async def test_cancelling_the_awaiting_task_is_the_hard_stop_and_leaves_nothing(
@@ -193,6 +193,116 @@ async def test_cancelling_the_awaiting_task_is_the_hard_stop_and_leaves_nothing(
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+async def test_a_rule_that_returned_with_the_caller_cancel_keeps_its_decision(drive: Drive) -> None:
+    """#1443: the rule returns and the caller cancels in the same step, so the cancel
+    waiter and the finished rule are ready together. The caller cancel still wins on
+    the wire (the request is answered ``cancelled``), but the record keeps what the
+    rule decided instead of reporting that it never decided."""
+    cancel = asyncio.Event()
+
+    async def decides_as_the_caller_cancels(request: Mapping[str, Any]) -> bool:
+        cancel.set()
+        return False
+
+    turn, _ = await drive(
+        "deaf-permission",
+        cancel=cancel,
+        permission_rule=decides_as_the_caller_cancels,
+        cancel_grace=0.2,
+    )
+    assert turn.cancel_sent is True and turn.cancel_reason == "caller"
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [
+        (False, None, False)
+    ]
+
+
+async def test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound(
+    drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1443: the cancel grace starts once. An agent that ignores ``session/cancel``
+    after the idle bound cannot restart it, so the turn ends near idle + grace, far
+    inside the turn timeout, with one cancel sent. Each step is timed from the
+    record: prompt to cancel is the idle bound, cancel to result is the grace plus
+    the bounded shutdown."""
+    from verdict.orchestration import acp_client
+
+    idle, grace = 0.3, 0.3
+    gap = 2 * idle  # setup reply to prompt: longer than the idle bound itself
+    sent_at: dict[str, float] = {}
+    gap_ended: list[float] = []
+    request = acp_client._Run._request
+
+    async def prompt_after_a_gap(
+        run: acp_client._Run, method: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        result = await request(run, method, *args, **kwargs)
+        if method == "session/new":
+            # A controlled gap after the agent's last setup reply. Nothing is awaited
+            # between its end and the prompt being sent.
+            await asyncio.sleep(gap)
+            gap_ended.append(time.monotonic())
+        return result
+
+    def mark(record: dict[str, Any]) -> None:
+        if record["direction"] == "client->agent":
+            sent_at.setdefault(record["message"].get("method", ""), time.monotonic())
+
+    monkeypatch.setattr(acp_client._Run, "_request", prompt_after_a_gap)
+    turn, records = await asyncio.wait_for(
+        drive(
+            "deaf", turn_timeout=60, idle_output_seconds=idle, cancel_grace=grace, on_record=mark
+        ),
+        timeout=15,
+    )
+    returned_at = time.monotonic()
+    (prompt_at,) = gap_ended
+    assert prompt_at <= sent_at["session/prompt"]
+    # Lower bound, exact (#1443 review): the idle clock starts when the prompt is
+    # sent, at or after ``prompt_at``, not at the last setup reply ``gap`` earlier.
+    # Measured from that reply, the cancel would come ``gap - idle`` before it.
+    assert sent_at["session/cancel"] - prompt_at >= idle
+    # One second of slack on each step for a loaded machine; a restarted grace or
+    # a turn timeout (60 s) cannot fit in it.
+    assert sent_at["session/cancel"] - sent_at["session/prompt"] < idle + 1.0
+    assert returned_at - sent_at["session/cancel"] < grace + 1.0 + 2.0  # + shutdown bound
+    assert turn.cancel_sent and turn.cancel_reason == "idle"
+    assert _sent(records).count("session/cancel") == 1
+    assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
+    assert "session/cancel" in turn.failure.message
+
+
+async def test_the_idle_bound_does_not_run_during_setup(drive: Drive, tmp_path: Path) -> None:
+    """#1443: a ``session/new`` slower than the idle bound is bounded by the setup
+    timeout only; no ``session/cancel`` is sent before the turn starts. The agent
+    holds its ``session/new`` answer behind a gate, opened only once three idle
+    bounds have passed with no message from the agent."""
+    idle = 0.2
+    gate = tmp_path / "gate"
+    last_from_agent: list[float] = []
+    new_sent = asyncio.Event()
+
+    def mark(record: dict[str, Any]) -> None:
+        if record["direction"] == "agent->client":
+            last_from_agent.append(time.monotonic())
+        elif record["message"].get("method") == "session/new":
+            new_sent.set()
+
+    async def open_gate() -> None:
+        await new_sent.wait()
+        await asyncio.sleep(max(0.0, last_from_agent[-1] + 3 * idle - time.monotonic()))
+        gate.touch()
+
+    opener = asyncio.create_task(open_gate())
+    turn, records = await drive(
+        "slow-new", idle_output_seconds=idle, env={"FAKE_ACP_GATE": str(gate)}, on_record=mark
+    )
+    await asyncio.wait_for(opener, timeout=5)
+    assert "session/cancel" not in _sent(records)
+    assert turn.failure is None
+    assert turn.stop_reason == "end_turn"
+    assert not turn.cancel_sent
 
 
 async def test_turn_timeout_cancels_then_kills_and_keeps_partial_state(drive: Drive) -> None:
@@ -236,7 +346,7 @@ async def test_a_permission_rule_that_never_answers_ends_in_cancel_then_timeout(
     assert time.monotonic() - started < 5
     assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
     assert turn.cancel_sent and "session/cancel" in _sent(records)
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [(False, None, None)]
     assert turn.text.endswith('outcome={"outcome": "cancelled"}')  # the pending request, answered
 
 
@@ -274,7 +384,7 @@ async def test_a_slow_rule_does_not_delay_the_callers_cancel(drive: Drive) -> No
         turn_timeout=60,
     )
     assert time.monotonic() - started < 5 and turn.ok and turn.cancel_sent
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [(False, None, None)]
 
 
 async def test_json_rpc_error_is_typed_scrubbed_and_keeps_partial_text(drive: Drive) -> None:
@@ -340,7 +450,7 @@ async def test_the_agent_gets_only_the_environment_we_give_it(
 
 
 async def test_a_session_option_is_set_only_to_an_advertised_value(drive: Drive) -> None:
-    turn, records = await drive("normal", config={"model": "m-b"})  # m-b is in a group
+    turn, records = await drive("normal", config={"model": "verdict/m-b"})  # in a group
     assert turn.ok
     assert _sent(records) == [
         "initialize",
@@ -349,7 +459,11 @@ async def test_a_session_option_is_set_only_to_an_advertised_value(drive: Drive)
         "session/prompt",
     ]
     switch = next(r["message"] for r in records if "set_config" in r["message"].get("method", ""))
-    assert switch["params"] == {"sessionId": "ses_fake", "configId": "model", "value": "m-b"}
+    assert switch["params"] == {
+        "sessionId": "ses_fake",
+        "configId": "model",
+        "value": "verdict/m-b",
+    }
 
 
 @pytest.mark.parametrize(
@@ -357,8 +471,8 @@ async def test_a_session_option_is_set_only_to_an_advertised_value(drive: Drive)
     [
         ({"model": "m-zzz"}, "apply", FailureKind.PROTOCOL, "session/new"),  # never advertised
         ({"effort": "high"}, "apply", FailureKind.PROTOCOL, "session/new"),  # no such option
-        ({"model": "m-b"}, "error", FailureKind.RPC_ERROR, "session/set_config_option"),
-        ({"model": "m-b"}, "ignore", FailureKind.PROTOCOL, "session/set_config_option"),
+        ({"model": "verdict/m-b"}, "error", FailureKind.RPC_ERROR, "session/set_config_option"),
+        ({"model": "verdict/m-b"}, "ignore", FailureKind.PROTOCOL, "session/set_config_option"),
     ],
     ids=["unadvertised-value", "unadvertised-option", "agent-refuses", "agent-does-not-apply"],
 )
@@ -523,7 +637,10 @@ async def test_prompt_result_cancels_outstanding_permission_before_returning(dri
         return True
 
     turn, records = await drive("pending-permission", permission_rule=hangs)
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    # The wire outcome is "cancelled", but the rule never decided (#1443): the
+    # executor must not read this record as the rule's refusal.
+    assert turn.cancel_sent is False
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [(False, None, None)]
     assert any(
         r["direction"] == "client->agent"
         and r["message"].get("result") == {"outcome": {"outcome": "cancelled"}}
