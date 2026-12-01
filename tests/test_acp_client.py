@@ -270,9 +270,14 @@ async def test_cancellation_after_the_agent_was_reaped_still_kills_its_helper(
     (proc,) = procs
     assert proc.pid == leader
     os.kill(leader, signal.SIGKILL)
-    async with asyncio.timeout(5):  # bounded: asyncio's watcher reaps the agent
+
+    async def reaped() -> None:
         while proc.returncode is None:
             await asyncio.sleep(0.001)
+
+    # Bounded: asyncio's own child watcher reaps the agent. (wait_for, not
+    # asyncio.timeout: the project still supports Python 3.10.)
+    await asyncio.wait_for(reaped(), timeout=5)
     assert proc.returncode == -signal.SIGKILL  # asyncio read the real exit status
     assert not os.path.exists(f"/proc/{leader}")  # reaped
     with pytest.raises(ProcessLookupError):
