@@ -46,6 +46,7 @@ _MAX_DEPTH = 64  # nesting kept in the recording
 _EXIT_POLL = 0.05  # seconds between looks at whether the agent process has exited
 _RAW_DIRECTIONS = ("agent-stderr", "agent-stdout-malformed")
 _STREAM_LIMIT = 8 * 1024 * 1024  # bytes per line; asyncio's default of 64 KiB is too small
+_STOP_JOIN = 0.5  # seconds a cancelled rule or reader gets to end before the turn returns
 
 Sink = Callable[[dict[str, Any]], None]
 PermissionRule = Callable[[Mapping[str, Any]], bool | Awaitable[bool]]
@@ -286,6 +287,8 @@ class _Run:
         # The idle bound covers the turn only: setup has its own timeout, and a
         # session/cancel before session/prompt has no session to cancel.
         self.turn_started = False
+        # Tasks told to stop (permission rules, readers): shutdown joins them, bounded.
+        self.stopped: set[asyncio.Future[Any]] = set()
 
     async def _watch_exit(self) -> int:
         # Not Process.wait(): on Python 3.11 and 3.12 that does not return while a helper
@@ -349,9 +352,10 @@ class _Run:
         params = {"sessionId": self.session_id}
         self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": params})
         # The protocol requires every pending permission request to be answered cancelled.
-        # The rule is told to stop but never awaited: a rule that ignores that cannot hold us.
+        # The rule is told to stop here and joined only, bounded, at shutdown.
         for task, (request_id, request, offered) in list(self.pending.items()):
             task.cancel()
+            self.stopped.add(task)
             self._answer(request_id, request, offered, None)
         self.pending.clear()
 
@@ -362,6 +366,7 @@ class _Run:
         stopped caring."""
         for task, (request_id, request, offered) in list(self.pending.items()):
             task.cancel()
+            self.stopped.add(task)
             self._answer(request_id, request, offered, None)
         self.pending.clear()
 
@@ -707,10 +712,11 @@ class _Run:
                 os.killpg(self.proc.pid, signal.SIGKILL)  # helpers the agent started included
             with contextlib.suppress(OSError, RuntimeError, AttributeError):
                 self.stdin.transport.abort()
-            # Rules are told to stop and never awaited: one that ignores it cannot hold us.
+            # Rules and readers are told to stop, and joined below within a bound.
             for task in (*self.pending, self.read_task, self.cancel_task):
                 if task is not None:
                     task.cancel()
+                    self.stopped.add(task)
         # Bounded: reap the agent, and let the stderr reader take what the pipe still holds.
         ending = {t for t in (self.exit_task, self.stderr_task) if t is not None}
         if ending:
@@ -718,6 +724,12 @@ class _Run:
             for task in ending:
                 task.cancel()
             await asyncio.wait(ending, timeout=1)
+        # A rule or reader that stops within the bound has ended when the turn
+        # returns; one that ignores cancellation for longer is left behind, never
+        # waited for beyond the bound, so it cannot hold the turn open.
+        stopping = {task for task in self.stopped if not task.done()}
+        if stopping:
+            await asyncio.wait(stopping, timeout=_STOP_JOIN)
 
     def snapshot(self, failure: Failure | None) -> AcpTurn:
         return AcpTurn(

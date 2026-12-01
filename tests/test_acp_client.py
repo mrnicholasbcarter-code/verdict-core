@@ -7,6 +7,7 @@ helper it started in its process group are gone when the call returns.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import json
 import os
@@ -196,24 +197,110 @@ async def test_cancelling_the_awaiting_task_is_the_hard_stop_and_leaves_nothing(
 
 
 async def test_repeated_cancellation_cannot_cut_the_hard_stop_short(
-    drive: Drive, tmp_path: Path
+    drive: Drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#1443: the hard stop runs in a shielded task the client owns. Cancelling the
-    caller again and again cannot interrupt it: when the task ends, every process
-    the agent recorded in the pid file is gone and no task of the run is left."""
+    """#1443: the hard stop runs in a shielded task the client owns. Once the
+    shutdown has started, cancelling the caller again and again cannot interrupt
+    it: the shutdown runs to its end, every process the agent recorded in the pid
+    file is gone, and no task of the turn is left when the cancellation propagates."""
+    from verdict.orchestration import acp_client
+
+    entered, finished = asyncio.Event(), asyncio.Event()
+    real_shutdown = acp_client._Run.shutdown
+
+    async def watched_shutdown(self: Any, *, polite: bool) -> None:
+        entered.set()
+        await real_shutdown(self, polite=polite)
+        finished.set()
+
+    monkeypatch.setattr(acp_client._Run, "shutdown", watched_shutdown)
     prompted = asyncio.Event()
     task = asyncio.create_task(
         drive("deaf", turn_timeout=60, on_record=_when(prompted, "client->agent", "session/prompt"))
     )
     await asyncio.wait_for(prompted.wait(), timeout=10)
+    task.cancel()
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    cancels_during_shutdown = 0
+    deadline = time.monotonic() + 10
     while not task.done():
+        assert time.monotonic() < deadline, "the hard stop did not end within its bound"
+        cancels_during_shutdown += not finished.is_set()
         task.cancel()
         await asyncio.sleep(0)
+    assert cancels_during_shutdown > 0  # the cancels did land while it was shutting down
+    assert finished.is_set()  # ... and the shutdown still ran to its end
     with pytest.raises(asyncio.CancelledError):
         await task
     pids = [int(p) for p in (tmp_path / "pids").read_text(encoding="utf-8").split()]
     assert len(pids) == 2  # the agent and its helper, one process group
     assert [p for p in pids if _alive(p)] == []  # gone now, not eventually
+    current = asyncio.current_task()
+    assert [t for t in asyncio.all_tasks() if t is not current and not t.done()] == []
+
+
+async def test_cancellation_after_the_agent_was_reaped_still_kills_its_helper(
+    drive: Drive, tmp_path: Path
+) -> None:
+    """#1443: the group is killed by the PID it was started with. Here the agent has
+    exited and been reaped, so ``getpgid()`` of it fails, while its helper in the same
+    group still runs when the cancellation starts. The helper is gone before the
+    cancellation propagates."""
+    prompted = asyncio.Event()
+    task = asyncio.create_task(
+        drive("deaf", turn_timeout=60, on_record=_when(prompted, "client->agent", "session/prompt"))
+    )
+    await asyncio.wait_for(prompted.wait(), timeout=10)
+    leader, helper = (int(p) for p in (tmp_path / "pids").read_text(encoding="utf-8").split())
+    # Kill and reap the agent without yielding to the event loop, so the client
+    # cannot see the exit before the cancellation reaches it.
+    os.kill(leader, signal.SIGKILL)
+    with contextlib.suppress(ChildProcessError):  # a watcher thread may reap it first
+        os.waitpid(leader, 0)
+    deadline = time.monotonic() + 5
+    while os.path.exists(f"/proc/{leader}"):  # reaped, whoever reaped it
+        assert time.monotonic() < deadline, "the agent was not reaped"
+        time.sleep(0.001)
+    with pytest.raises(ProcessLookupError):
+        os.getpgid(leader)
+    assert _alive(helper)  # the case under test: leader gone, helper running
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not _alive(helper)
+
+
+async def test_the_hard_stop_joins_a_rule_that_stops_within_the_bound(drive: Drive) -> None:
+    """#1443: a permission rule told to stop is joined within a bound, so a rule that
+    takes a moment to stop has ended before the cancellation propagates and no task
+    of the turn is left."""
+    asked = asyncio.Event()
+    stopped: list[bool] = []
+
+    async def slow_to_stop(request: Mapping[str, Any]) -> bool:
+        try:
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.2)  # cleans up for a moment, then stops
+            stopped.append(True)
+            raise
+        return True
+
+    task = asyncio.create_task(
+        drive(
+            "permission",
+            permission_rule=slow_to_stop,
+            turn_timeout=60,
+            on_record=_when(asked, "agent->client", "session/request_permission"),
+        )
+    )
+    await asyncio.wait_for(asked.wait(), timeout=10)
+    task.cancel()
+    done, _ = await asyncio.wait({task}, timeout=15)
+    assert task in done
+    with pytest.raises(asyncio.CancelledError):
+        task.result()
+    assert stopped == [True]
     current = asyncio.current_task()
     assert [t for t in asyncio.all_tasks() if t is not current and not t.done()] == []
 
