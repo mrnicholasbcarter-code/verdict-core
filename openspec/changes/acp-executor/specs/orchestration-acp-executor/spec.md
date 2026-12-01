@@ -43,6 +43,30 @@ reap the whole process group on every path. The child environment SHALL include
 - **THEN** the terminal's error begins with `harness_configuration:` and the classifier maps it to
   `harness_configuration` / `BLOCK` with cooldown 0
 
+### Requirement: The agent's config is written before it starts
+
+Before it launches the agent, the ACP executor SHALL write the per-attempt config directory with
+the OpenCode executor's own writers (`_write_attempt_config`, `_write_task_file`), not a copy of
+them: `opencode.json` names the `verdict` provider at the serve origin, pins the assigned route
+and refers to the key by its environment variable name only, and it lists the task file, which
+holds the task text. `session/prompt` SHALL carry the OpenCode executor's `TASK_PROMPT`, so the
+task text reaches the model once. A write that fails SHALL end the attempt as
+`OpenCodeExecutor._run` ends it, with an error that starts `config_write_failed:`, and nothing
+launched.
+
+#### Scenario: the agent finds its config
+
+- **WHEN** an attempt launches the agent for a route
+- **THEN** `OPENCODE_CONFIG_DIR` holds `opencode.json` naming that route under the `verdict`
+  provider with `apiKey` `{env:VERDICT_WORKER_API_KEY}`, and the task file it lists holds the
+  task; no file in the directory holds the assignment value
+
+#### Scenario: the config cannot be written
+
+- **WHEN** the config or the task file cannot be written
+- **THEN** the terminal is not ok, its error starts `config_write_failed:`, and no agent is
+  started
+
 ### Requirement: The executor is registered but not the default
 
 The harness registry SHALL hold an `ACPAdapter` under the name `acp` whose `worker_executor`

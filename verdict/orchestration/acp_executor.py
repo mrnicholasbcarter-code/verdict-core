@@ -43,7 +43,15 @@ from typing import Any
 
 from verdict.orchestration.acp_client import AcpTurn, FailureKind, run_turn
 from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, WorkerTerminal
-from verdict.orchestration.executor_opencode import _build_child_env, _UnsignableError
+from verdict.orchestration.executor_opencode import (
+    TASK_PROMPT,
+    _build_child_env,
+    _sanitize,
+    _task_file_problem,
+    _UnsignableError,
+    _write_attempt_config,
+    _write_task_file,
+)
 from verdict.orchestration.executors import idle_output_seconds_from_env
 from verdict.orchestration.serve_evidence import EvidenceMark, SeenDatabases, take_mark
 from verdict.worker_assignment import (
@@ -74,6 +82,42 @@ _SERVE_REFUSAL_MESSAGE = "authentication failed"
 #: Setup-stage ACP failures (initialize, session/new, set_config_option) are
 #: non-retryable harness_configuration per ADR-054 Decision 6.
 _SETUP_STAGES = frozenset({"initialize", "session/new", "session/set_config_option"})
+
+#: The environment variable that carries the worker assignment.  The attempt config names it
+#: (``{env:VERDICT_WORKER_API_KEY}``); its value is only ever in the child's environment.
+_API_KEY_ENV = "VERDICT_WORKER_API_KEY"
+
+
+def _write_attempt_files(
+    config_dir: Path,
+    *,
+    task: str,
+    route_id: str,
+    serve_base_url: str,
+    cwd: Path,
+    secrets: Sequence[str],
+) -> str | None:
+    """Write the agent's config and task file into ``config_dir``; the error if that fails.
+
+    The OpenCode executor's own writers, unchanged (ADR-053, kept by ADR-054): ``opencode.json``
+    names the ``verdict`` provider at the serve origin, pins ``route_id`` and refers to the key
+    by its environment variable name only, and lists the task file, which holds the task text.
+    A failure is mapped as ``OpenCodeExecutor._run`` maps it, ``config_write_failed: ...``, and
+    the caller then launches nothing.
+    """
+    try:
+        _write_attempt_config(
+            config_dir,
+            route_id=route_id,
+            serve_base_url=serve_base_url,
+            api_key_env=_API_KEY_ENV,
+            cwd=cwd,
+        )
+        _write_task_file(config_dir, task)
+    except (OSError, UnicodeError) as exc:
+        return f"config_write_failed: {_sanitize(str(exc), secrets=secrets)}"
+    problem = _task_file_problem(config_dir)
+    return None if problem is None else f"config_write_failed: {problem}"
 
 
 def _looks_like_serve_refusal(status: int | None, message: str) -> bool:
@@ -262,13 +306,31 @@ class ACPExecutor:
             tag_text,
             payload_text,
             serve_token or "",
-            self._base_env().get("VERDICT_WORKER_API_KEY", ""),
+            self._base_env().get(_API_KEY_ENV, ""),
         ]
-        config_dir = Path(tempfile.mkdtemp(prefix="verdict-acp-attempt-"))
-        attempt.launched = True
         try:
+            config_dir = Path(tempfile.mkdtemp(prefix="verdict-acp-attempt-"))
+        except OSError as exc:
+            return self._failure(
+                route_id,
+                time.monotonic(),
+                "config_write_failed: cannot create the per-attempt directory: "
+                + _sanitize(str(exc), secrets=secrets),
+            )
+        try:
+            write_error = _write_attempt_files(
+                config_dir,
+                task=prompt,
+                route_id=route_id,
+                serve_base_url=self._serve_base_url,
+                cwd=cwd,
+                secrets=secrets,
+            )
+            if write_error is not None:
+                return self._failure(route_id, time.monotonic(), write_error)
+            attempt.launched = True
             terminal = await self._execute_turn(
-                prompt=prompt,
+                prompt=TASK_PROMPT,
                 route_id=route_id,
                 cwd=cwd,
                 timeout_seconds=timeout_seconds,
@@ -345,7 +407,7 @@ class ACPExecutor:
             config_dir=config_dir,
             data_dir=config_dir,
             state_dir=config_dir,
-            api_key_env="VERDICT_WORKER_API_KEY",
+            api_key_env=_API_KEY_ENV,
             api_key_value=assignment,
             base_env=self._base_env(),
         )

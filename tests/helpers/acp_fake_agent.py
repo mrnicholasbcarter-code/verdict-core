@@ -83,12 +83,65 @@ def ask_client(request_id: int, method: str, params: dict) -> dict:
     raise SystemExit(0)
 
 
+def fail_config(why: str) -> None:
+    sys.stderr.write(f"fake agent: {why}\n")
+    sys.stderr.flush()
+    os._exit(3)
+
+
+def attempt_config() -> dict:
+    """Read what a real agent needs from ``OPENCODE_CONFIG_DIR``; exit 3 when it is not there.
+
+    A real agent reads its provider, serve endpoint and route pin from ``opencode.json`` in its
+    config directory at start-up, and the task text from the file that config lists in
+    ``instructions``. This mode stands in for it: without the config naming the assigned route
+    (``VERDICT_WORKER_ROUTE``), or without the listed task file, it exits before ``initialize``.
+    It also exits when any file in the directory holds the key value the executor gave it.
+    """
+    config_dir = os.environ.get("OPENCODE_CONFIG_DIR", "")
+    route = os.environ.get("VERDICT_WORKER_ROUTE", "")
+    key = os.environ.get("VERDICT_WORKER_API_KEY", "")
+    path = os.path.join(config_dir, "opencode.json")
+    if not config_dir or not os.path.isfile(path):
+        fail_config("no opencode.json in OPENCODE_CONFIG_DIR")
+    with open(path, encoding="utf-8") as handle:
+        config = json.load(handle)
+    provider = config.get("providers", {}).get("verdict", {})
+    if not route or route not in provider.get("models", {}):
+        fail_config("opencode.json does not name the assigned route")
+    instructions = config.get("instructions") or [""]
+    task_path = instructions[0]
+    if os.path.dirname(task_path) != config_dir or not os.path.isfile(task_path):
+        fail_config("the task file opencode.json lists is not in OPENCODE_CONFIG_DIR")
+    for root, _dirs, files in os.walk(config_dir):
+        for name in files:
+            with open(os.path.join(root, name), encoding="utf-8", errors="replace") as handle:
+                if key and key in handle.read():
+                    fail_config("a file in OPENCODE_CONFIG_DIR holds the key value")
+    with open(task_path, encoding="utf-8") as handle:
+        task = handle.read()
+    return {
+        "models": sorted(provider["models"]),
+        "base_url": provider["settings"]["baseURL"],
+        "api_key": provider["settings"]["apiKey"],
+        "title_model": config["agents"]["title"]["model"],
+        "task": task,
+    }
+
+
+config_facts: dict = {}
+prompt_text = ""
+
+
 def prompt(i: int, cwd: str) -> None:
     if MODE == "empty":  # a turn that ends with no text and no tool call
         reply(i, {"stopReason": "end_turn"})
         return
     chunk(f"cwd={cwd};")
-    if MODE == "env-echo":
+    if MODE == "config-check":
+        chunk("config=" + json.dumps({**config_facts, "prompt": prompt_text}, sort_keys=True))
+        reply(i, {"stopReason": "end_turn"})
+    elif MODE == "env-echo":
         chunk("env=" + json.dumps(sorted(os.environ)))
         reply(i, {"stopReason": "end_turn"})
     elif MODE == "snake-usage":
@@ -217,7 +270,9 @@ def prompt(i: int, cwd: str) -> None:
 
 
 def main() -> None:
-    global model
+    global model, config_facts, prompt_text
+    if MODE == "config-check":
+        config_facts = attempt_config()
     stdio = (
         {}
         if os.environ.get("FAKE_ACP_CHILD_PIPES", "1") == "1"
@@ -261,6 +316,8 @@ def main() -> None:
                 model = msg["params"]["value"]
             reply(i, {"configOptions": config_options()})
         elif method == "session/prompt":
+            blocks = msg.get("params", {}).get("prompt") or []
+            prompt_text = "".join(b.get("text", "") for b in blocks if isinstance(b, dict))
             prompt(i, cwd)
 
 
