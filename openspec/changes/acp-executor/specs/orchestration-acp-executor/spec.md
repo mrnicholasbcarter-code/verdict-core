@@ -8,7 +8,8 @@ The ACP executor SHALL run one task on one exact route through one ACP agent, as
 `run(prompt, *, route_id, cwd, timeout_seconds, run_id, node_id)` call returning a `WorkerTerminal`.
 It SHALL sign a per-attempt worker assignment bound to route, run and node; launch the agent in the
 node's worktree with a per-attempt config directory whose `OPENCODE_CONFIG_DIR` points at it; drive
-one `run_turn` through the ACP client with `config={"model": route_id}`; map the result to a
+one `run_turn` through the ACP client with `config={"model": "verdict/<route_id>"}` (ADR-054
+decision 3: the per-attempt config offers each model as `verdict/<route>`); map the result to a
 `WorkerTerminal` per the decision-6 table; read serve's receipts under the assignment digest; and
 reap the whole process group on every path. The child environment SHALL include
 `OPENCODE_DISABLE_MODELS_FETCH=1`, `OPENCODE_DISABLE_FREE_MODELS=1` and
@@ -37,6 +38,24 @@ reap the whole process group on every path. The child environment SHALL include
 - **THEN** the terminal's error begins with `worker_blocked:` and the classifier maps it to
   `worker_blocked` / `CORRECT_IMPLEMENTATION` with cooldown 0
 
+#### Scenario: the model is selected as verdict/<route>
+
+- **WHEN** an attempt drives a turn for a route
+- **THEN** the client sets the `model` config option to `verdict/<route>`, never the bare route id
+
+#### Scenario: the agent echoes its assignment
+
+- **WHEN** the agent's answer, or the path of a permission request the rule refused, contains the
+  attempt's assignment or another value the attempt holds as a secret
+- **THEN** the terminal's `output` and `error` contain `[REDACTED]` in its place and never the value
+
+#### Scenario: an agent that ignores the idle cancel
+
+- **WHEN** the idle bound passes, the client sends `session/cancel`, and the agent ignores it until
+  the cancel grace ends
+- **THEN** the terminal is `stalled` (error starts `stalled:`, classifier `stalled`), not an attempt
+  deadline: the local idle reason is checked before the client's failure
+
 #### Scenario: a refused assignment
 
 - **WHEN** serve's receipts show no request under the assignment after a refusal-status failure
@@ -63,9 +82,10 @@ launched.
 
 #### Scenario: the config cannot be written
 
-- **WHEN** the config or the task file cannot be written
-- **THEN** the terminal is not ok, its error starts `config_write_failed:`, and no agent is
-  started
+- **WHEN** the per-attempt directory cannot be created, or `opencode.json` or the task file cannot
+  be written (also after a partial write)
+- **THEN** the terminal is not ok, its error starts `config_write_failed:`, no agent is started,
+  and the per-attempt directory the executor made is removed
 
 ### Requirement: The executor is registered but not the default
 
@@ -81,7 +101,24 @@ returns an `ACPExecutor`. `OpenCodeExecutor` SHALL remain `default=True`.
 
 The executor's permission rule SHALL allow `execute` (shell) without a path rule, and SHALL allow
 every other kind only when at least one path is named and every path, resolved with `realpath`, is
-inside the node's worktree. A request with no path SHALL be rejected.
+inside the node's worktree. A request with no path SHALL be rejected. The rule SHALL read the tool
+details both at the top level of the request and under `toolCall`, where ACP sends them: the kind,
+every `locations` entry and every `rawInput` path field (`path`, `paths`, `filePath`, `file_path`
+and the like, at any depth). A request whose shape the rule does not recognise (a `toolCall` that
+is not an object, a kind that is not a string, kinds that disagree, a malformed location or path
+field) SHALL be rejected.
+
+#### Scenario: a nested path outside the worktree is rejected
+
+- **WHEN** a request names a location inside the worktree and, under `toolCall.rawInput`, a path
+  outside it
+- **THEN** the rule rejects it
+
+#### Scenario: an unrecognised shape is rejected
+
+- **WHEN** a request's `toolCall`, `locations` or a `rawInput` path field has a shape the rule does
+  not recognise, or the top-level and nested kinds disagree
+- **THEN** the rule rejects it
 
 #### Scenario: shell is allowed
 

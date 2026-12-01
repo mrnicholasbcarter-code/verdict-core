@@ -226,8 +226,7 @@ async def test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound(
     inside the turn timeout, with one cancel sent."""
     started = time.monotonic()
     turn, records = await asyncio.wait_for(
-        drive("deaf", turn_timeout=60, idle_output_seconds=0.3, cancel_grace=0.3),
-        timeout=15,
+        drive("deaf", turn_timeout=60, idle_output_seconds=0.3, cancel_grace=0.3), timeout=15
     )
     assert time.monotonic() - started < 10  # idle 0.3 + grace 0.3 + kill; never the turn timeout
     assert turn.cancel_sent and turn.cancel_reason == "idle"
@@ -400,7 +399,11 @@ async def test_a_session_option_is_set_only_to_an_advertised_value(drive: Drive)
         "session/prompt",
     ]
     switch = next(r["message"] for r in records if "set_config" in r["message"].get("method", ""))
-    assert switch["params"] == {"sessionId": "ses_fake", "configId": "model", "value": "verdict/m-b"}
+    assert switch["params"] == {
+        "sessionId": "ses_fake",
+        "configId": "model",
+        "value": "verdict/m-b",
+    }
 
 
 @pytest.mark.parametrize(

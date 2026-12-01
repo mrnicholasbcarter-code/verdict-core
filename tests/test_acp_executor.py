@@ -9,8 +9,11 @@ process reaping.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import signal
+import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -185,7 +188,7 @@ def test_permission_rule_checks_top_level_and_nested_paths_together(tmp_path: Pa
         {"file_path": "/etc/hosts"},
         {"path": "/etc/hosts"},
         {"edits": [{"filePath": "/etc/hosts"}]},
-        {"paths": [str("/etc/hosts")], "notebook_path": "/etc/hosts"},
+        {"paths": ["/etc/hosts"], "notebook_path": "/etc/hosts"},
     ],
 )
 def test_permission_rule_checks_every_path_field_in_raw_input(
@@ -214,8 +217,18 @@ def test_permission_rule_checks_every_path_field_in_raw_input(
         {"toolCallId": "c", "kind": "edit", "locations": [{"path": 5}]},
         {"toolCallId": "c", "kind": "edit", "locations": [["INSIDE"]]},
         {"toolCallId": "c", "kind": "edit", "locations": [{"path": "INSIDE"}], "rawInput": "x"},
-        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "INSIDE"}], "rawInput": {"paths": "INSIDE"}},
-        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "INSIDE"}], "rawInput": {"filePath": 3}},
+        {
+            "toolCallId": "c",
+            "kind": "edit",
+            "locations": [{"path": "INSIDE"}],
+            "rawInput": {"paths": "INSIDE"},
+        },
+        {
+            "toolCallId": "c",
+            "kind": "edit",
+            "locations": [{"path": "INSIDE"}],
+            "rawInput": {"filePath": 3},
+        },
         {"toolCallId": "c", "kind": "edit", "locations": [{"path": ""}]},
     ],
 )
@@ -234,8 +247,7 @@ def test_permission_rule_rejects_conflicting_kinds(tmp_path: Path) -> None:
     """A top-level kind that disagrees with the nested kind is rejected: execute cannot be smuggled in."""
     executor = _make_executor()
     request = _acp_perm(
-        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/etc/hosts"}]},
-        kind="execute",
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/etc/hosts"}]}, kind="execute"
     )
     assert executor.permission_rule(request, cwd=tmp_path) is False
     # Nested execute alone is still the shell rule (decision 5).
@@ -438,7 +450,9 @@ def test_classifier_stalled_row() -> None:
 def test_classifier_idle_cancel_the_agent_ignored_is_stalled_not_a_deadline() -> None:
     """#1443: only the idle bound expired. The agent then ignored ``session/cancel``,
     so the client reports a cancel timeout; the local idle reason still decides."""
-    failure = Failure(FailureKind.TIMEOUT, "session/prompt", "no answer to session/cancel within 2s")
+    failure = Failure(
+        FailureKind.TIMEOUT, "session/prompt", "no answer to session/cancel within 2s"
+    )
     turn = replace(_turn(failure=failure, text=""), cancel_sent=True, cancel_reason="idle")
     terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
     assert terminal.stop_reason == "stalled"
@@ -750,8 +764,7 @@ async def test_run_real_agent_silent_past_the_idle_bound_is_stalled(tmp_path: Pa
     executor._key_provider = lambda: b"k" * 32
     executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
     terminal = await asyncio.wait_for(
-        _run_real_executor(executor, tmp_path, mode="deaf", idle_output_seconds=0.3),
-        timeout=30,
+        _run_real_executor(executor, tmp_path, mode="deaf", idle_output_seconds=0.3), timeout=30
     )
     assert terminal.stop_reason == "stalled"
     assert terminal.error is not None and terminal.error.startswith("stalled:")
@@ -791,6 +804,55 @@ async def test_run_scrubs_the_assignment_from_output_and_permission_diagnostics(
     assert REDACTED in terminal.output and REDACTED in terminal.error
 
 
+@pytest.mark.parametrize("key_env", [None, ""])
+def test_fake_agent_config_check_fails_without_the_assignment(
+    tmp_path: Path, key_env: str | None
+) -> None:
+    """The fake agent's ``config-check`` cannot pass when it has no key to check the
+    per-attempt files against (#1443): a missing or empty assignment fails it."""
+    from verdict.orchestration.acp_executor import _write_attempt_files
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    problem = _write_attempt_files(
+        config_dir,
+        task="task",
+        route_id=FAKE_ROUTE,
+        serve_base_url="http://127.0.0.1:8000",
+        cwd=tmp_path,
+        secrets=[],
+    )
+    assert problem is None
+    env = {k: v for k, v in os.environ.items() if k != "VERDICT_WORKER_API_KEY"}
+    env.update(
+        FAKE_ACP_MODE="config-check",
+        FAKE_ACP_PIDS=str(tmp_path / "pids"),
+        OPENCODE_CONFIG_DIR=str(config_dir),
+        VERDICT_WORKER_ROUTE=FAKE_ROUTE,
+    )
+    if key_env is not None:
+        env["VERDICT_WORKER_API_KEY"] = key_env
+    agent = subprocess.Popen(
+        [sys.executable, str(FAKE_AGENT)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        # Past the check the agent starts its helper, which holds the pipes: the
+        # bounded wait then fails the test instead of passing it.
+        _out, err = agent.communicate(timeout=10)
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(agent.pid, signal.SIGKILL)
+        agent.wait()
+    assert agent.returncode == 3, (agent.returncode, err)
+    assert "VERDICT_WORKER_API_KEY" in err
+
+
 async def test_run_writes_the_attempt_config_a_real_agent_needs(tmp_path: Path) -> None:
     """The agent finds its provider config and task file in OPENCODE_CONFIG_DIR (#1443).
 
@@ -814,23 +876,54 @@ async def test_run_writes_the_attempt_config_a_real_agent_needs(tmp_path: Path) 
     assert facts["prompt"] == TASK_PROMPT
 
 
-async def test_run_fails_closed_when_the_attempt_config_cannot_be_written(tmp_path: Path) -> None:
-    """A config or task file that cannot be written ends the attempt before launch (#1443).
+@pytest.mark.parametrize("failing_step", ["directory", "opencode.json", "task file"])
+async def test_run_fails_closed_when_the_attempt_config_cannot_be_written(
+    tmp_path: Path, failing_step: str
+) -> None:
+    """A per-attempt write that fails ends the attempt before launch (#1443).
 
-    Mapped as the OpenCode executor maps it: ``config_write_failed:``, and nothing is started.
-    A task with a lone surrogate cannot be encoded, as on the OpenCode path.
+    Mapped as the OpenCode executor maps it: ``config_write_failed:``, and nothing is
+    started. Each step can fail: creating the directory, writing ``opencode.json``
+    (here after a partial write), or writing the task file (a task with a lone
+    surrogate cannot be encoded, as on the OpenCode path, after ``opencode.json``
+    was written). The real directory the executor made is gone afterwards.
     """
+    from verdict.orchestration import acp_executor as acp_executor_module
+
     call_capture = _RunTurnCall()
     executor = _make_executor()
     key = b"k" * 32
     executor._key_provider = lambda: key
     executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    attempts_root = tmp_path / "attempts"
+    attempts_root.mkdir()
+    made: list[Path] = []
+    real_mkdtemp = acp_executor_module.tempfile.mkdtemp
+    real_write_config = acp_executor_module._write_attempt_config
 
-    with patch("verdict.orchestration.acp_executor.run_turn", call_capture):
+    def mkdtemp(*args: Any, **kwargs: Any) -> str:
+        if failing_step == "directory":
+            raise OSError(28, "No space left on device")
+        path = real_mkdtemp(*args, **{**kwargs, "dir": str(attempts_root)})
+        made.append(Path(path))
+        return path
+
+    def write_config(config_dir: Path, **kwargs: Any) -> None:
+        if failing_step == "opencode.json":
+            (config_dir / "opencode.json").write_text('{"partial', encoding="utf-8")
+            raise OSError(5, "Input/output error")
+        real_write_config(config_dir, **kwargs)
+
+    task = "task \udc80" if failing_step == "task file" else "task"
+    with (
+        patch("verdict.orchestration.acp_executor.run_turn", call_capture),
+        patch("verdict.orchestration.acp_executor.tempfile.mkdtemp", mkdtemp),
+        patch("verdict.orchestration.acp_executor._write_attempt_config", write_config),
+    ):
         terminal = await executor.run(
-            "task \udc80",
+            task,
             route_id=ROUTE,
-            cwd=tmp_path,
+            cwd=tmp_path / "worktree",
             timeout_seconds=900.0,
             run_id=RUN_ID,
             node_id=NODE_ID,
@@ -840,6 +933,13 @@ async def test_run_fails_closed_when_the_attempt_config_cannot_be_written(tmp_pa
     assert terminal.error.startswith("config_write_failed: "), terminal.error
     assert terminal.harness == "acp"
     assert call_capture.calls == []
+    if failing_step == "directory":
+        assert made == []
+        assert "per-attempt directory" in terminal.error
+    else:
+        assert len(made) == 1  # the executor did make its directory ...
+        assert not made[0].exists()  # ... and removed it, partial files and all
+    assert list(attempts_root.iterdir()) == []
 
 
 async def test_run_real_agent_timeout(tmp_path: Path) -> None:

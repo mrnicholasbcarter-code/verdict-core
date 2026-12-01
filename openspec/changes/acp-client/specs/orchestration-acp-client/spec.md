@@ -74,6 +74,11 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 - **WHEN** the task awaiting the turn is cancelled
 - **THEN** `CancelledError` propagates and the agent process and its helper are gone before it does
 
+#### Scenario: the awaiting task is cancelled again and again
+
+- **WHEN** the task awaiting the turn is cancelled repeatedly while the client is ending the agent's process group
+- **THEN** the shutdown runs in a shielded task the client owns and completes: the group is killed by the PID it was started with (which still names the group after the agent itself has been reaped), every process the agent recorded is gone and no task of the turn is left before `CancelledError` propagates
+
 #### Scenario: cancellation while the process handle is still being acquired
 
 - **WHEN** the awaiting task is cancelled during spawn, including another cancellation while spawn cleanup is pending
@@ -93,6 +98,16 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 
 - **WHEN** the turn timeout passes, the client sends `session/cancel`, and the agent does not answer within the grace
 - **THEN** the result is a timeout failure for `session/prompt` that keeps the text received so far, and the agent process and its helper are gone
+
+#### Scenario: the agent ignores an idle-triggered cancel
+
+- **WHEN** an idle bound is set, the agent is silent for longer than it during the turn, the client sends `session/cancel`, and the agent ignores it
+- **THEN** the client sends `session/cancel` once, the grace starts once and is never restarted, and the turn ends in a timeout failure within the idle bound plus the grace, far inside the turn timeout
+
+#### Scenario: setup slower than the idle bound
+
+- **WHEN** an idle bound is set and `session/new` answers later than the idle bound but within the setup timeout
+- **THEN** no `session/cancel` is sent before `session/prompt`, and the turn runs normally: the idle bound covers the turn only
 
 #### Scenario: the agent stops reading
 

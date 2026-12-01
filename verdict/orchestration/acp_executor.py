@@ -152,7 +152,9 @@ def _raw_input_paths(value: Any, paths: list[str], depth: int = 0) -> bool:
             field = _path_field(key)
             if field is not None:
                 values = item if field == "many" else [item]
-                if not isinstance(values, list) or not all(isinstance(p, str) and p for p in values):
+                if not isinstance(values, list) or not all(
+                    isinstance(p, str) and p for p in values
+                ):
                     return False
                 paths.extend(values)
             elif not _raw_input_paths(item, paths, depth + 1):
@@ -531,12 +533,7 @@ class ACPExecutor:
         return self._map_result(turn, route_id, timeout_seconds, secrets=secrets)
 
     def _map_result(
-        self,
-        turn: AcpTurn,
-        route_id: str,
-        timeout_seconds: float,
-        *,
-        secrets: Sequence[str] = (),
+        self, turn: AcpTurn, route_id: str, timeout_seconds: float, *, secrets: Sequence[str] = ()
     ) -> WorkerTerminal:
         # When only the local idle bound expired, the idle reason decides (#1443):
         # an agent that then ignores session/cancel makes the client report a
@@ -628,9 +625,9 @@ class ACPExecutor:
         refused = [p for p in turn.permissions if not p.allowed]
         if refused:
             facts = _permission_request_facts(refused[0].request)
-            kind, paths = facts if facts is not None else (None, [])
+            tool_kind, paths = facts if facts is not None else (None, [])
             path_str = _sanitize(", ".join(paths), secrets=secrets)
-            kind_str = _sanitize(kind or "unknown", secrets=secrets)
+            kind_str = _sanitize(tool_kind or "unknown", secrets=secrets)
             return WorkerTerminal(
                 executor_kind="live",
                 ok=False,

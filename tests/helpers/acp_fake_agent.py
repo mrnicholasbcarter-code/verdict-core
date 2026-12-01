@@ -115,10 +115,12 @@ def attempt_config() -> dict:
     task_path = instructions[0]
     if os.path.dirname(task_path) != config_dir or not os.path.isfile(task_path):
         fail_config("the task file opencode.json lists is not in OPENCODE_CONFIG_DIR")
+    if not key:  # without the key value there is nothing to check the files against
+        fail_config("no VERDICT_WORKER_API_KEY in the environment")
     for root, _dirs, files in os.walk(config_dir):
         for name in files:
             with open(os.path.join(root, name), encoding="utf-8", errors="replace") as handle:
-                if key and key in handle.read():
+                if key in handle.read():
                     fail_config("a file in OPENCODE_CONFIG_DIR holds the key value")
     with open(task_path, encoding="utf-8") as handle:
         task = handle.read()
