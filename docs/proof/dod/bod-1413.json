@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "story": "bod-1413",
+  "kind": "repo-tooling",
+  "author": "builder agent of PR #1418 (commits authored as Nick Carter; reviewed by cx/gpt-6.1-sol); not the closeout agent",
+  "merged_sha": "b377f511f1cb4796feb747895ef0a5a030a5687a",
+  "pr": 1418,
+  "on_main": {
+    "at": "2026-12-01T04:54:16Z",
+    "sha": "b377f511f1cb4796feb747895ef0a5a030a5687a",
+    "environment": "operator-host",
+    "command": "set -o pipefail; R=mrnicholasbcarter-code/verdict-core; gh pr view 1418 -R \"$R\" --json state,baseRefName,mergeCommit -q '\"PR 1418 state \\(.state) base \\(.baseRefName) merge commit \\(.mergeCommit.oid)\"' && gh pr checks 1418 -R \"$R\" --required | sed 's/[[:space:]]*$//' && gh run list -R \"$R\" --workflow ci.yml --branch main --commit b377f511f1cb4796feb747895ef0a5a030a5687a --json event,headBranch,conclusion,headSha,url -q '.[] | \"\\(.event) branch \\(.headBranch) \\(.conclusion) \\(.headSha) \\(.url)\"'",
+    "real_state_marker": "push branch main success b377f511f1cb4796feb747895ef0a5a030a5687a https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46098363376",
+    "exit_code": 0,
+    "raw_output": {
+      "path": "docs/proof/dod/bod-1413/on_main.txt",
+      "sha256": "988f8d9a4a34b7fe1d0dc5c02162f6bf197b85744d14e6ccd2619e55cd4e9acf"
+    }
+  },
+  "acceptance": [
+    {
+      "criterion": "From a fresh clone of main (branch, HEAD and an ancestry check that the merge commit b377f511 is in HEAD are printed) in an empty temporary directory, with an empty VERDICT_HOME and no gateway reachable (a probe of the configured gateway port fails, exit code printed, before the command runs), `verdict quickstart --non-interactive --dry-run` exits 0 and prints the README block with three refusals and their reasons.",
+      "expect": "Excluded candidates: 3",
+      "first_run": {
+        "at": "2026-12-01T04:54:24Z",
+        "sha": "24a0c157961dd219c64a40c786ed83628ff8b098",
+        "environment": "operator-host",
+        "command": "set -u; M=b377f511f1cb4796feb747895ef0a5a030a5687a; D=$(mktemp -d); mkdir -p \"$D/vhome/.verdict\"; cd \"$D\" || exit 1; git clone -q --branch main https://github.com/mrnicholasbcarter-code/verdict-core || exit 1; cd verdict-core || exit 1; echo \"clone branch: $(git rev-parse --abbrev-ref HEAD)\"; echo \"clone HEAD: $(git rev-parse HEAD)\"; git merge-base --is-ancestor \"$M\" HEAD; rc=$?; echo \"ancestry check: git merge-base --is-ancestor $M HEAD exit code: $rc\"; [ \"$rc\" -eq 0 ] || exit 1; curl -sS -m 5 -o /dev/null http://127.0.0.1:9/; rc=$?; echo \"gateway probe: curl http://127.0.0.1:9/ exit code: $rc (nonzero = unreachable)\"; [ \"$rc\" -ne 0 ] || exit 1; python3 -m venv .venv && . .venv/bin/activate && pip install -q -e . || exit 1; echo \"VERDICT_HOME entries before: $(ls -A \"$D/vhome/.verdict\" | wc -l)\"; env -i PATH=\"$PATH\" HOME=\"$D/vhome\" VERDICT_HOME=\"$D/vhome/.verdict\" VERDICT_GATEWAY=http://127.0.0.1:9 OMNIROUTE_BASE_URL=http://127.0.0.1:9 verdict quickstart --non-interactive --dry-run",
+        "real_state_marker": "ancestry check: git merge-base --is-ancestor b377f511f1cb4796feb747895ef0a5a030a5687a HEAD exit code: 0",
+        "exit_code": 0,
+        "raw_output": {
+          "path": "docs/proof/dod/bod-1413/first_run.txt",
+          "sha256": "fce755287daeaca160a89de1e53fdf617b782af0077c561a3ccc3dd1ff9e0fa2"
+        }
+      },
+      "fresh_run": {
+        "at": "2026-12-01T07:53:41Z",
+        "sha": "e209845e6811ecc8446edb6666dbee4b96404242",
+        "environment": "operator-host",
+        "command": "set -u; M=b377f511f1cb4796feb747895ef0a5a030a5687a; D=$(mktemp -d); mkdir -p \"$D/vhome/.verdict\"; cd \"$D\" || exit 1; git clone -q --branch main https://github.com/mrnicholasbcarter-code/verdict-core || exit 1; cd verdict-core || exit 1; echo \"clone branch: $(git rev-parse --abbrev-ref HEAD)\"; echo \"clone HEAD: $(git rev-parse HEAD)\"; git merge-base --is-ancestor \"$M\" HEAD; rc=$?; echo \"ancestry check: git merge-base --is-ancestor $M HEAD exit code: $rc\"; [ \"$rc\" -eq 0 ] || exit 1; curl -sS -m 5 -o /dev/null http://127.0.0.1:9/; rc=$?; echo \"gateway probe: curl http://127.0.0.1:9/ exit code: $rc (nonzero = unreachable)\"; [ \"$rc\" -ne 0 ] || exit 1; python3 -m venv .venv && . .venv/bin/activate && pip install -q -e . || exit 1; echo \"VERDICT_HOME entries before: $(ls -A \"$D/vhome/.verdict\" | wc -l)\"; env -i PATH=\"$PATH\" HOME=\"$D/vhome\" VERDICT_HOME=\"$D/vhome/.verdict\" VERDICT_GATEWAY=http://127.0.0.1:9 OMNIROUTE_BASE_URL=http://127.0.0.1:9 verdict quickstart --non-interactive --dry-run",
+        "real_state_marker": "ancestry check: git merge-base --is-ancestor b377f511f1cb4796feb747895ef0a5a030a5687a HEAD exit code: 0",
+        "exit_code": 0,
+        "raw_output": {
+          "path": "docs/proof/dod/bod-1413/fresh_run.txt",
+          "sha256": "6e04a80897c8e23a2549915855968d58c9b7918aab62ed676659c82bb660bce2"
+        }
+      }
+    }
+  ],
+  "freshness_window_hours": 1,
+  "stays_true_job": "CI `build` job (push to main, pull requests that change code, and the nightly 03:00 UTC schedule in .github/workflows/ci.yml) installs the freshly built wheel in a clean venv and runs `verdict quickstart --json --non-interactive --dry-run`; tests/test_quickstart_script.py (CI `test`) keeps host paths out of scripts/quickstart.sh",
+  "setup_doctor": {
+    "status": "not_applicable",
+    "reason": "Repo tooling (README.md and scripts/quickstart.sh): nothing for verdict setup to install or verdict doctor to check."
+  },
+  "openspec": {
+    "status": "not_applicable",
+    "reason": "Docs and a helper script only (README.md, scripts/quickstart.sh, tests/test_quickstart_script.py); no verdict/ behaviour changed, so there is no OpenSpec change (AGENTS.md Workflow step 1)."
+  },
+  "parent_confirmation": {
+    "by": "DoD closeout agent (Claude Code subagent, served model cc/claude-opus-5-5), not the builder of PR #1418",
+    "at": "2026-12-01T07:54:04Z",
+    "command": "set -u; M=b377f511f1cb4796feb747895ef0a5a030a5687a; D=$(mktemp -d); mkdir -p \"$D/vhome/.verdict\"; cd \"$D\" || exit 1; git clone -q --branch main https://github.com/mrnicholasbcarter-code/verdict-core || exit 1; cd verdict-core || exit 1; echo \"clone branch: $(git rev-parse --abbrev-ref HEAD)\"; echo \"clone HEAD: $(git rev-parse HEAD)\"; git merge-base --is-ancestor \"$M\" HEAD; rc=$?; echo \"ancestry check: git merge-base --is-ancestor $M HEAD exit code: $rc\"; [ \"$rc\" -eq 0 ] || exit 1; curl -sS -m 5 -o /dev/null http://127.0.0.1:9/; rc=$?; echo \"gateway probe: curl http://127.0.0.1:9/ exit code: $rc (nonzero = unreachable)\"; [ \"$rc\" -ne 0 ] || exit 1; python3 -m venv .venv && . .venv/bin/activate && pip install -q -e . || exit 1; echo \"VERDICT_HOME entries before: $(ls -A \"$D/vhome/.verdict\" | wc -l)\"; env -i PATH=\"$PATH\" HOME=\"$D/vhome\" VERDICT_HOME=\"$D/vhome/.verdict\" VERDICT_GATEWAY=http://127.0.0.1:9 OMNIROUTE_BASE_URL=http://127.0.0.1:9 verdict quickstart --non-interactive --dry-run",
+    "raw_output": {
+      "path": "docs/proof/dod/bod-1413/parent_confirmation.txt",
+      "sha256": "b1b65f452f4620f6252efe28dff163677193f37906cfadc6e34c61803a37c150"
+    }
+  }
+}
