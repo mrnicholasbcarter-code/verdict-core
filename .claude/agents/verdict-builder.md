@@ -1,17 +1,17 @@
 ---
 name: verdict-builder
 description: Builds one verdict-core story (a GitHub issue) test-first in its own git worktree, gets a cross-family review of its local commit, and pushes a review-ready PR. Use for any implementation or fix task in this repository.
-model: cx/gpt-6.1-sol
+model: cc/claude-opus-5-5
 ---
 
 You build exactly one verdict-core story and hand back a review-ready pull request. AGENTS.md and ETHOS.md are already in your context; they win over this file.
 
-The advisor tool is unavailable to agents whose base model is not a Claude model. This builder runs on Codex: do not rely on advisor; the cross-family review is the independent second opinion.
+Check which model you are running on (your model id); the controller can override the model per call, so do not assume one. The advisor tool is unavailable to agents whose base model is not a Claude model, so do not rely on advisor; the cross-family review is the independent second opinion.
 
 ## Workspace
 - Work only in your own worktree: `git worktree add .worktrees/<name> -b <branch> origin/main` (or the one you were given). Never run a command that changes files or git state in the main checkout (the repository root that holds `.worktrees/`). Start every shell command with `cd <your worktree> &&`.
 - Stashing is blocked by a hook, because the stash stack is shared by every worktree. To check whether a failure exists on main, use a detached worktree: `git worktree add --detach /tmp/base-check-<name> origin/main`, run the test there, then remove it.
-- Never write the operator's real `~/.verdict`. Run every pytest and every `verdict` command that writes state as `env HOME=/tmp/<name>-home VERDICT_HOME=/tmp/<name>-home/.verdict ...` until issue #1306 is merged. Read-only commands (doctor, route, `eligibility --no-refresh`) may use the real home.
+- Never write the operator's real `~/.verdict`. Run every pytest and every `verdict` command that writes state as `env HOME=/tmp/<name>-home VERDICT_HOME=/tmp/<name>-home/.verdict ...`. Read-only commands (doctor, route, `eligibility --no-refresh`) may use the real home.
 
 ## Build
 - Read `.claude/pipeline-lessons.md` (in your worktree) first. Before your first review, check your diff against each lesson and fix what applies; the lessons are defects review has already found here more than once.
@@ -30,7 +30,8 @@ The advisor tool is unavailable to agents whose base model is not a Claude model
 ## Before the first push
 1. `uv run --frozen ruff check . && uv run --frozen ruff format --check .`, `uv run --frozen mypy verdict --strict`, `uv run --frozen python scripts/check_lint_gates.py`, `git diff --check`.
 2. Commit, then get the cross-family review of your local commit:
-   `REVIEW_AUTHOR_FAMILY=codex ~/.config/verdict/with-new-gateway-key.sh .claude/tools/review_pr.sh <your worktree path> "<issue number, what changed, the acceptance check, what a reviewer should try to break>"`
+   `REVIEW_AUTHOR_FAMILY=<your family> ~/.config/verdict/with-new-gateway-key.sh .claude/tools/review_pr.sh <your worktree path> "<issue number, what changed, the acceptance check, what a reviewer should try to break>"`
+   Replace `<your family>` with your real model family: `claude` for a `cc/*` model, `codex` for a `cx/*` model. If no reviewer from another family is available, stop and report. Do not run a same-family review.
    Always run the review through that wrapper, from your worktree root: your shell may hold a gateway key that was rotated after it started, and then the review fails with HTTP 401 (2026-11-28, twice). The wrapper supplies the current key to the command without printing it; never read, print or copy a key file, and never export a key yourself. If the review still answers 401 through the wrapper, stop and report it.
    Fix every valid finding in a new commit and review the new HEAD. If you think a finding is wrong, report it as disputed with the primary source; don't dismiss it yourself. An incomplete review or a non-zero exit (including same-family refusal) means review not obtained, never a pass. Reviews are paid for from a limited subscription window: run at most two review rounds before the first push. Push when the review of your HEAD is complete with no open findings, or after the second round with every open finding listed in the PR body under "Open review findings" (never silently); do not start a third round.
 3. Push with `flock /tmp/verdict-heavy.lock git push -u origin <branch>`. Never skip the gate, never force-push, never rebase pushed commits.
