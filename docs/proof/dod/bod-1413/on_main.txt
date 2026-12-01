@@ -1,8 +1,9 @@
-# recorded_at_utc: 2026-12-01T02:24:54Z
+# recorded_at_utc: 2026-12-01T04:54:16Z
 # cwd: /tmp
-$ set -o pipefail; gh pr checks 1418 -R mrnicholasbcarter-code/verdict-core --required | sed 's/[[:space:]]*$//' && gh run list -R mrnicholasbcarter-code/verdict-core --commit b377f511f1cb4796feb747895ef0a5a030a5687a --workflow ci.yml --json event,conclusion,headSha,url -q '.[] | "\(.event) \(.conclusion) \(.headSha) \(.url)"'
+$ set -o pipefail; R=mrnicholasbcarter-code/verdict-core; gh pr view 1418 -R "$R" --json state,baseRefName,mergeCommit -q '"PR 1418 state \(.state) base \(.baseRefName) merge commit \(.mergeCommit.oid)"' && gh pr checks 1418 -R "$R" --required | sed 's/[[:space:]]*$//' && gh run list -R "$R" --workflow ci.yml --branch main --commit b377f511f1cb4796feb747895ef0a5a030a5687a --json event,headBranch,conclusion,headSha,url -q '.[] | "\(.event) branch \(.headBranch) \(.conclusion) \(.headSha) \(.url)"'
+PR 1418 state MERGED base main merge commit b377f511f1cb4796feb747895ef0a5a030a5687a
 ci-ok	pass	2s	https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46097744927/job/140834349412
 osv-security / osv-scan	pass	25s	https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46097745087/job/140832900757
-push success b377f511f1cb4796feb747895ef0a5a030a5687a https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46098363376
+push branch main success b377f511f1cb4796feb747895ef0a5a030a5687a https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46098363376
 # exit_code: 0
-# finished_at_utc: 2026-12-01T02:24:56Z
+# finished_at_utc: 2026-12-01T04:54:18Z
