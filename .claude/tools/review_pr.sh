@@ -10,13 +10,23 @@
 # - Reviews the PR head in a throwaway detached worktree (never an agent's worktree).
 # - Scope = files changed against origin/main.
 # - Records the result under reviews/<sha><suffix>.json; a head that was already
-#   reviewed to completion under the same suffix is not reviewed again (prints the stored result).
-# - REVIEW_RECORD_SUFFIX (default empty) keeps a second, separate record for the same head.
+#   reviewed to completion under the same suffix, by the same reviewer route, is not reviewed again
+#   (prints the stored result). A stored record whose recorded model is not the requested reviewer
+#   is never reused and never overwritten: the script exits 5, NOT a pass (#1445).
+# - REVIEW_RECORD_SUFFIX defaults to the reviewer route ("." + route with "/" and ":" as "-",
+#   for example <sha>.cx-gpt-6.2-sol.json), so every record names its reviewer. Records written
+#   before #1445 under the plain <sha>.json name stay as evidence and are not reused.
 #   The story-pipeline workflow sets it to ".independent" so its review is its own, with its own
 #   brief, and never the record the author made before pushing.
+# - The model recorded in the result (llm.model) must equal the reviewer route that was run;
+#   a different one exits 3, NOT a pass.
 # - REVIEW_MODEL selects the default reviewer (cc/claude-sonnet-5-5); argument 3 overrides it.
-# - REVIEW_AUTHOR_FAMILY (codex, claude, gemini) refuses that family, including cached reviews
-#   and fallback attempts. Unknown route prefixes are named and treated as different families.
+# - REVIEW_AUTHOR_FAMILY (codex, claude, gemini) is required and refuses that family, for the
+#   requested route and for the model recorded in the result, including cached reviews and fallback
+#   attempts. Without it the script exits 3 (#1445). Unknown route prefixes are named and treated
+#   as different families.
+# - Naming a reviewer explicitly (argument 3) disables the fallback chain: if that reviewer is
+#   unavailable the review fails closed rather than switching to another model (#1445 item 9).
 # - A missing, empty or incomplete review exits non-zero. It is never a pass.
 # - A review in which any reviewer tool call failed (for example code search) exits non-zero too:
 #   the reviewer could not look at what it asked for. (Added 2026-11-24: under git 2.34 every
@@ -39,7 +49,8 @@ PR="$1"; CONTEXT="$2"; MODEL="${3:-${REVIEW_MODEL:-cc/claude-sonnet-5-5}}"
 AUTHOR_FAMILY="${REVIEW_AUTHOR_FAMILY:-}"
 AUTHOR_FAMILY="${AUTHOR_FAMILY,,}"
 case "$AUTHOR_FAMILY" in
-  ''|codex|claude|gemini) ;;
+  codex|claude|gemini) ;;
+  '') echo "REVIEW_AUTHOR_FAMILY is required (codex, claude or gemini): without it no family refusal applies; review not obtained. NOT a pass."; exit 3;;
   *) echo "invalid REVIEW_AUTHOR_FAMILY '$AUTHOR_FAMILY' (codex, claude or gemini); review not obtained. NOT a pass."; exit 3;;
 esac
 reviewer_allowed() {
@@ -49,7 +60,7 @@ reviewer_allowed() {
     return 1
   fi
   family=$(review_family "$1")
-  if [ -n "$AUTHOR_FAMILY" ] && [ "$family" = "$AUTHOR_FAMILY" ]; then
+  if [ "$family" = "$AUTHOR_FAMILY" ]; then
     echo "reviewer $1 is the same family as author ($AUTHOR_FAMILY); review not obtained. NOT a pass."
     return 1
   fi
@@ -61,6 +72,11 @@ if ! reviewer_allowed "$MODEL"; then exit 3; fi
 EXPLICIT_MODEL="${3:-}"
 FALLBACK_MODEL="${REVIEW_FALLBACK_MODEL:-agy/gemini-3.8-flash-high}"
 SUFFIX="${REVIEW_RECORD_SUFFIX:-}"
+# The record for one reviewer route: the caller's suffix, or the route itself when none is set.
+record_for() {
+  local slug="${1//\//-}"
+  printf '%s/%s%s.json\n' "$OUT" "$SHA" "${SUFFIX:-.${slug//:/-}}"
+}
 # REPO is the checkout this script is versioned in (a worktree or the main checkout); the throwaway review
 # worktree is created from it. TOOLS holds run_review.py next to this script.
 TOOLS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -84,12 +100,22 @@ if [ -d "$PR" ]; then
 else
   SHA=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
 fi
-REC="$OUT/$SHA$SUFFIX.json"
+REC=$(record_for "$MODEL")
+# The reviewer route the record at $REC must come from: the requested one, or the fallback that ran.
+EXPECTED="$MODEL"
+recorded_model() {
+  python3 -I -c 'import json,sys; print((json.load(open(sys.argv[1])).get("llm") or {}).get("model") or "")' "$REC"
+}
 
 summarise() {
   local reviewer family
-  reviewer=$(python3 -I -c 'import json,sys; print((json.load(open(sys.argv[1])).get("llm") or {}).get("model") or "")' "$REC") || return 3
+  reviewer=$(recorded_model) || return 3
+  # The family of the model that answered decides, whatever route was requested (#1445 item 3).
   reviewer_allowed "$reviewer" || return 3
+  if [ "$reviewer" != "$EXPECTED" ]; then
+    echo "PR #$PR head ${SHA:0:8}: the result was served by '${reviewer:-<none>}', not the requested reviewer $EXPECTED. NOT a pass."
+    return 3
+  fi
   family=$(review_family "$reviewer")
   python3 -I - "$REC" "$PR" "$SHA" "$family" <<'EOF'
 import json, sys
@@ -112,6 +138,15 @@ sys.exit(0 if d.get("status") == "complete" and sel > 0 and done == sel and not 
 EOF
 }
 
+# A stored record counts only when its recorded model is the requested reviewer (#1445 item 1).
+# One from another model is evidence of that model's review: it is neither reused nor overwritten.
+if [ -s "$REC" ]; then
+  stored=$(recorded_model 2>/dev/null) || stored=""
+  if [ -n "$stored" ] && [ "$stored" != "$MODEL" ]; then
+    echo "PR #$PR head ${SHA:0:8}: the stored record $REC was made by $stored, not the requested reviewer $MODEL; review not obtained. NOT a pass. Use another REVIEW_RECORD_SUFFIX or move that record."
+    exit 5
+  fi
+fi
 if [ -s "$REC" ] && summarise >/dev/null 2>&1; then
   echo "(stored result for unchanged head)"
   summarise
@@ -119,8 +154,8 @@ if [ -s "$REC" ] && summarise >/dev/null 2>&1; then
 fi
 
 WT="$BASE/review-wt-${SHA:0:8}${SUFFIX//./-}"
-RULE="$OUT/$SHA$SUFFIX.rule.json"
-LOG="$OUT/$SHA$SUFFIX.log"
+RULE="${REC%.json}.rule.json"
+LOG="${REC%.json}.log"
 git worktree add -q --detach "$WT" "$SHA"
 trap 'git -C "$REPO" worktree remove --force "$WT" >/dev/null 2>&1 || true' EXIT
 # REVIEW_INCLUDE_FILE (added 2026-11-25): a file listing a SUBSET of the changed paths, one per line,
@@ -138,6 +173,8 @@ if inc:
     changed=want
 print(json.dumps({'include':changed}))" > "$RULE"
 run_once() {
+  REC=$(record_for "$1")
+  EXPECTED="$1"
   rm -f "$REC"
   ( cd "$WT" && OCR_BUDGET="${OCR_BUDGET:-3000000}" OCR_RULE="$RULE" timeout "${OCR_TIMEOUT:-2400}" \
       "$PY" "$TOOLS/run_review.py" "$WT" origin/main "$SHA" "$1" "$REC" "$CONTEXT" >"$LOG" 2>&1 ) || true

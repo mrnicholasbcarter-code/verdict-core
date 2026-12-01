@@ -173,7 +173,7 @@ def test_unknown_family_is_named_and_treated_as_different(review_tools):
 
 
 def test_cached_same_family_review_is_not_reused(review_tools):
-    result = run_review(review_tools, "cx/gpt-6.1-sol")
+    result = run_review(review_tools, "cx/gpt-6.1-sol", REVIEW_AUTHOR_FAMILY="claude")
     assert result.returncode == 0
     review_tools[2].unlink()
     result = run_review(review_tools, REVIEW_AUTHOR_FAMILY="codex")
@@ -209,9 +209,9 @@ def test_malformed_record_is_not_ready(review_tools):
 
 def test_missing_reviewer_identity_is_not_a_cached_pass(review_tools):
     tools, _, _ = review_tools
-    result = run_review(review_tools)
+    result = run_review(review_tools, REVIEW_AUTHOR_FAMILY="codex")
     assert result.returncode == 0
-    record = tools.parents[1] / "state" / "reviews" / ("a" * 40 + ".json")
+    record = tools.parents[1] / "state" / "reviews" / ("a" * 40 + ".cc-claude-sonnet-5-5.json")
     data = json.loads(record.read_text())
     data["llm"] = {}
     record.write_text(json.dumps(data))
@@ -249,6 +249,9 @@ PIPELINE = REPO / ".claude" / "workflows" / "story-pipeline.js"
 def check_cross_family(reviewer: str, author: str) -> None:
     """The drift check for a named reviewer route: another family than the author's."""
     family = review_family(reviewer)
+    assert not family.startswith("unknown:"), (
+        f"reviewer route {reviewer!r} is in no recognised family ({family}): a mistyped route"
+    )
     assert family != author, f"reviewer {reviewer} is the author's family {author}"
 
 

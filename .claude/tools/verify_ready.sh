@@ -6,7 +6,8 @@
 #      selected file, has 0 findings, 0 failed reviewer tool calls and differs from the author's family;
 #   2. at least one check run exists and every check run is completed with success, skipped or neutral.
 # REVIEW_RECORD_SUFFIX picks the record (default ".independent", the story-pipeline workflow's own review;
-# set it to "" for a PR that was not built by the workflow).
+# for a PR that was not built by the workflow, set it to the reviewer's record name, for example
+# ".cx-gpt-6.2-sol": review_pr.sh names each record after its reviewer route since #1445).
 # Prints one line "READY ..." and exits 0, or "NOT READY ..." with every reason and exits 1.
 # Read-only: it never reviews, pushes or merges.
 set -euo pipefail
