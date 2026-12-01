@@ -782,10 +782,13 @@ async def run_turn(
                     spawned = await spawn_task
                 except OSError:
                     return  # spawn failed: there is no process to reap
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(spawned.pid, signal.SIGKILL)
-                # Drain the pipes too: wait() alone can hang on a full output buffer.
-                await spawned.communicate()
+                cleanup = _Run(
+                    spawned, sink, permission_rule, cancel, secrets, cancel_grace, exit_grace
+                )
+                cleanup.start()
+                # Reuse bounded pipe draining and group reaping, not communicate():
+                # an inherited pipe can stay open after the group has been killed.
+                await cleanup.shutdown(polite=False)
 
             cleanup_task = asyncio.create_task(reap_spawn())
             while not cleanup_task.done():

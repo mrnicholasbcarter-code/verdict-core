@@ -532,13 +532,24 @@ async def test_prompt_result_cancels_outstanding_permission_before_returning(dri
 
 
 @pytest.mark.parametrize("repeat_cancel", [False, True])
+@pytest.mark.parametrize("open_pipes", [False, True])
 async def test_cancellation_during_spawn_reaps_the_new_process_group(
-    drive: Drive, monkeypatch: pytest.MonkeyPatch, repeat_cancel: bool
+    drive: Drive, monkeypatch: pytest.MonkeyPatch, repeat_cancel: bool, open_pipes: bool
 ) -> None:
     original = asyncio.create_subprocess_exec
+    original_communicate = asyncio.subprocess.Process.communicate
     spawned = asyncio.Event()
     release = asyncio.Event()
+    pipe_eof = asyncio.Event()
     processes: list[asyncio.subprocess.Process] = []
+
+    async def held_pipe(proc: asyncio.subprocess.Process) -> tuple[bytes, bytes]:
+        # Model a pipe inherited by a process outside the group: EOF never arrives.
+        await pipe_eof.wait()
+        return await original_communicate(proc)
+
+    if open_pipes:
+        monkeypatch.setattr(asyncio.subprocess.Process, "communicate", held_pipe)
 
     async def delayed(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
         proc = await original(*args, **kwargs)
@@ -565,14 +576,17 @@ async def test_cancellation_during_spawn_reaps_the_new_process_group(
             await checkpoint()
             assert not task.done(), "a second cancellation abandoned spawn cleanup"
         release.set()
+        done, _ = await asyncio.wait({task}, timeout=5)
+        assert task in done, "spawn cleanup waited indefinitely for pipe EOF"
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, 5)
+            await task
         assert processes[0].returncode is not None
         assert not _alive(processes[0].pid)
         with pytest.raises(ProcessLookupError):
             os.killpg(processes[0].pid, 0)
     finally:
         release.set()
+        pipe_eof.set()
         await asyncio.gather(task, return_exceptions=True)
         for proc in processes:
             if _alive(proc.pid):

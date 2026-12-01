@@ -79,6 +79,11 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 - **WHEN** the awaiting task is cancelled during spawn, including another cancellation while spawn cleanup is pending
 - **THEN** the client waits for the spawn outcome, kills the new process group and reaps the process before `CancelledError` propagates; a failed spawn leaves no process and cancellation still propagates
 
+#### Scenario: pipe EOF is unavailable during spawn cancellation
+
+- **WHEN** the awaiting task is cancelled during spawn and a pipe remains open after the process group is killed
+- **THEN** cleanup uses the existing bounded shutdown path rather than waiting indefinitely for pipe EOF
+
 #### Scenario: a stream of notifications
 
 - **WHEN** the agent sends notifications without pause and the caller sets the cancel event
