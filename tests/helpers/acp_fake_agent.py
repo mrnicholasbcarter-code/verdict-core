@@ -254,6 +254,16 @@ def prompt(i: int, cwd: str) -> None:
         reply(i, {"stopReason": "cancelled"})
     elif MODE == "deaf":
         time.sleep(300)
+    elif MODE == "deaf-permission":  # asks a permission, then ignores everything
+        out(
+            {
+                "jsonrpc": "2.0",
+                "id": PERM_ID,
+                "method": "session/request_permission",
+                "params": {"toolCall": {"kind": "edit"}, "options": OPTIONS},
+            }
+        )
+        time.sleep(300)
     elif MODE == "rpc-error":
         out(
             {

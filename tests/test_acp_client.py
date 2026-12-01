@@ -7,7 +7,6 @@ helper it started in its process group are gone when the call returns.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import gc
 import json
 import os
@@ -141,8 +140,8 @@ async def test_permission_is_answered_by_the_rule_and_recorded(
     assert turn.ok and turn.usage is None  # no usage in the response: None, not zero
     if rule:
         assert seen[0]["toolCall"]["locations"] == [{"path": "/work/a.txt"}]
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [
-        (option_id == "once", option_id)
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [
+        (option_id == "once", option_id, option_id == "once")
     ]
     assert turn.text.endswith(f'outcome={{"optionId": "{option_id}", "outcome": "selected"}}')
     answers = [
@@ -183,7 +182,7 @@ async def test_permission_asked_after_cancel_is_answered_cancelled_without_the_r
         permission_rule=lambda req: asked.append(req) or True,
     )
     assert asked == [] and turn.ok and turn.stop_reason == "cancelled"
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [(False, None, None)]
 
 
 async def test_cancelling_the_awaiting_task_is_the_hard_stop_and_leaves_nothing(
@@ -240,33 +239,125 @@ async def test_repeated_cancellation_cannot_cut_the_hard_stop_short(
 
 
 async def test_cancellation_after_the_agent_was_reaped_still_kills_its_helper(
-    drive: Drive, tmp_path: Path
+    drive: Drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#1443: the group is killed by the PID it was started with. Here the agent has
     exited and been reaped, so ``getpgid()`` of it fails, while its helper in the same
     group still runs when the cancellation starts. The helper is gone before the
     cancellation propagates."""
+    # Hold the client at an explicit gate: its exit watcher waits here, so the
+    # client cannot handle the agent's exit before the cancellation reaches it.
+    # asyncio's own child watcher still reaps the agent and keeps its real status;
+    # the test never calls waitpid itself (#1443 review: that raced the watcher).
+    from verdict.orchestration import acp_client
+
+    gate = asyncio.Event()
+    procs: list[asyncio.subprocess.Process] = []
+    watch_exit = acp_client._Run._watch_exit
+
+    async def gated_watch_exit(run: acp_client._Run) -> int:
+        procs.append(run.proc)
+        await gate.wait()
+        return await watch_exit(run)
+
+    monkeypatch.setattr(acp_client._Run, "_watch_exit", gated_watch_exit)
     prompted = asyncio.Event()
     task = asyncio.create_task(
         drive("deaf", turn_timeout=60, on_record=_when(prompted, "client->agent", "session/prompt"))
     )
     await asyncio.wait_for(prompted.wait(), timeout=10)
     leader, helper = (int(p) for p in (tmp_path / "pids").read_text(encoding="utf-8").split())
-    # Kill and reap the agent without yielding to the event loop, so the client
-    # cannot see the exit before the cancellation reaches it.
+    (proc,) = procs
+    assert proc.pid == leader
     os.kill(leader, signal.SIGKILL)
-    with contextlib.suppress(ChildProcessError):  # a watcher thread may reap it first
-        os.waitpid(leader, 0)
-    deadline = time.monotonic() + 5
-    while os.path.exists(f"/proc/{leader}"):  # reaped, whoever reaped it
-        assert time.monotonic() < deadline, "the agent was not reaped"
-        time.sleep(0.001)
+    async with asyncio.timeout(5):  # bounded: asyncio's watcher reaps the agent
+        while proc.returncode is None:
+            await asyncio.sleep(0.001)
+    assert proc.returncode == -signal.SIGKILL  # asyncio read the real exit status
+    assert not os.path.exists(f"/proc/{leader}")  # reaped
     with pytest.raises(ProcessLookupError):
         os.getpgid(leader)
     assert _alive(helper)  # the case under test: leader gone, helper running
+    assert not task.done()  # the client is still held at the gate
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    assert not gate.is_set()
+    assert not _alive(helper)
+
+
+async def test_a_rule_stopped_long_before_shutdown_is_joined_only_for_its_remaining_budget(
+    drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1443: the half-second join of a stopped rule is measured from the moment it
+    was told to stop. Here the caller cancels while the rule runs, the rule ignores
+    the stop, and the agent ignores ``session/cancel`` for the whole 1 s grace. By
+    shutdown the rule's budget is spent, so the client must not start a fresh wait
+    for it after the exit and stderr waits."""
+    from verdict.orchestration import acp_client
+
+    cancel, release = asyncio.Event(), asyncio.Event()
+    rule_tasks: list[asyncio.Task[Any]] = []
+    told_to_stop: list[float] = []
+
+    async def stubborn(request: Mapping[str, Any]) -> bool:
+        rule_tasks.append(asyncio.current_task())  # type: ignore[arg-type]
+        cancel.set()  # the caller cancels while this rule is running
+        try:
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            told_to_stop.append(time.monotonic())
+            await release.wait()  # ignores the stop until the test releases it
+            raise
+        return True
+
+    real_wait = asyncio.wait
+    joins: list[float | None] = []
+
+    async def recording_wait(aws: Any, *args: Any, **kwargs: Any) -> Any:
+        aws = set(aws)
+        if told_to_stop and rule_tasks and rule_tasks[0] in aws:
+            joins.append(kwargs.get("timeout"))
+        return await real_wait(aws, *args, **kwargs)
+
+    monkeypatch.setattr(acp_client.asyncio, "wait", recording_wait)
+    turn, _records = await drive(
+        "deaf-permission", cancel=cancel, permission_rule=stubborn, cancel_grace=1.0
+    )
+    monkeypatch.undo()
+    assert turn.cancel_sent is True and turn.cancel_reason == "caller"
+    assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
+    assert told_to_stop, "the rule was never told to stop"
+    assert joins == [], f"a spent join budget was waited for again: {joins}"
+    (rule_task,) = rule_tasks
+    assert not rule_task.done()  # left behind, not joined past its budget
+    release.set()
+    await asyncio.wait({rule_task}, timeout=5)
+    assert rule_task.cancelled()
+
+
+async def test_a_group_member_that_escaped_the_first_kill_is_gone_on_return(
+    drive: Drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1443: shutdown repeats the group kill until no member remains, within a bound.
+    Here the first ``SIGKILL`` reaches only the agent; its helper (which holds no
+    pipes, so no stream wait covers it) must still be gone when the turn returns."""
+    real_killpg = os.killpg
+    spared: list[int] = []
+
+    def first_kill_spares_the_helper(pgid: int, sig: int) -> None:
+        if sig == signal.SIGKILL and not spared:
+            spared.append(pgid)
+            os.kill(pgid, signal.SIGKILL)  # the agent only; its helper escapes
+            return
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", first_kill_spares_the_helper)
+    turn, _records = await drive("normal", env={"FAKE_ACP_CHILD_PIPES": "0"})
+    monkeypatch.undo()
+    assert turn.failure is None
+    leader, helper = (int(p) for p in (tmp_path / "pids").read_text(encoding="utf-8").split())
+    assert spared == [leader]
     assert not _alive(helper)
 
 
@@ -315,10 +406,14 @@ async def test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound(
     the bounded shutdown."""
     idle, grace = 0.3, 0.3
     sent_at: dict[str, float] = {}
+    heard_before_prompt: list[float] = []
 
     def mark(record: dict[str, Any]) -> None:
+        now = time.monotonic()
         if record["direction"] == "client->agent":
-            sent_at.setdefault(record["message"].get("method", ""), time.monotonic())
+            sent_at.setdefault(record["message"].get("method", ""), now)
+        elif "session/prompt" not in sent_at:
+            heard_before_prompt.append(now)
 
     turn, records = await asyncio.wait_for(
         drive(
@@ -327,6 +422,11 @@ async def test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound(
         timeout=15,
     )
     returned_at = time.monotonic()
+    # Lower bound, exact (#1443 review): the client seeds its idle clock when it
+    # sends the prompt, after the agent's last message before it was recorded, and
+    # cancels only once the clock shows ``idle`` without output. So the cancel comes
+    # at least ``idle`` after that last message; a cancel sent at once would not.
+    assert sent_at["session/cancel"] - heard_before_prompt[-1] >= idle
     # One second of slack on each step for a loaded machine; a restarted grace or
     # a turn timeout (60 s) cannot fit in it.
     assert sent_at["session/cancel"] - sent_at["session/prompt"] < idle + 1.0
@@ -410,7 +510,7 @@ async def test_a_permission_rule_that_never_answers_ends_in_cancel_then_timeout(
     assert time.monotonic() - started < 5
     assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
     assert turn.cancel_sent and "session/cancel" in _sent(records)
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [(False, None, None)]
     assert turn.text.endswith('outcome={"outcome": "cancelled"}')  # the pending request, answered
 
 
@@ -448,7 +548,7 @@ async def test_a_slow_rule_does_not_delay_the_callers_cancel(drive: Drive) -> No
         turn_timeout=60,
     )
     assert time.monotonic() - started < 5 and turn.ok and turn.cancel_sent
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [(False, None, None)]
 
 
 async def test_json_rpc_error_is_typed_scrubbed_and_keeps_partial_text(drive: Drive) -> None:
@@ -701,7 +801,10 @@ async def test_prompt_result_cancels_outstanding_permission_before_returning(dri
         return True
 
     turn, records = await drive("pending-permission", permission_rule=hangs)
-    assert [(p.allowed, p.option_id) for p in turn.permissions] == [(False, None)]
+    # The wire outcome is "cancelled", but the rule never decided (#1443): the
+    # executor must not read this record as the rule's refusal.
+    assert turn.cancel_sent is False
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [(False, None, None)]
     assert any(
         r["direction"] == "client->agent"
         and r["message"].get("result") == {"outcome": {"outcome": "cancelled"}}

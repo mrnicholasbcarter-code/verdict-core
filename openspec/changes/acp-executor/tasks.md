@@ -173,3 +173,19 @@ tests/test_acp_client.py tests/test_opencode_executor.py -n 2` is green.
 - [x] 10.7 Verdict's own cancel decides the result before a refusal: a permission request still
   pending when Verdict cancelled is not `worker_blocked`. Verify:
   `test_verdicts_own_cancel_comes_before_a_permission_it_cancelled`.
+
+## 11. Review findings, second round (#1443)
+
+- [x] 11.1 A caller cancel decides before the client's failure, as the idle cancel does: an agent
+  that ignores `session/cancel`, exits or writes a malformed line after it gives `cancelled`, not an
+  attempt deadline or a worker error. Verify:
+  `test_caller_cancel_the_agent_ignored_is_cancelled_not_a_client_failure`.
+- [x] 11.2 Only the rule's own decision is a refusal: a request answered `cancelled` because the
+  prompt result arrived first has no decision and is not `worker_blocked`. Verify:
+  `test_a_permission_cancelled_when_the_prompt_ended_is_not_a_refusal`,
+  `test_a_rule_refusal_is_still_worker_blocked_without_a_cancel`.
+- [x] 11.3 A path with an embedded NUL is rejected during collection instead of raising in
+  `realpath`. Verify: `test_permission_rule_denies_a_path_with_an_embedded_nul`.
+- [x] 11.4 Only an absent stop reason is not `unknown`; the empty string and any other value outside
+  ACP's list become `unknown`. Verify:
+  `test_a_stop_reason_outside_the_allowlist_is_unknown_even_when_empty`.

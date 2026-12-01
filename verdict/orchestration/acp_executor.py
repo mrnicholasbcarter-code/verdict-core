@@ -39,7 +39,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from verdict.orchestration.acp_client import AcpTurn, FailureKind, run_turn
 from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, WorkerTerminal
@@ -143,11 +143,22 @@ def _path_field(key: str) -> str | None:
     return "one" if name.endswith("path") else None
 
 
+def _checkable_path(value: Any) -> TypeGuard[str]:
+    """True when ``value`` is a path string the rule can resolve.
+
+    A path must be a non-empty string with no NUL byte: ``os.path.realpath``
+    raises ``ValueError`` on an embedded NUL, and the rule must answer a denial,
+    never raise (the client would turn the exception into a callback error and
+    abort the turn).
+    """
+    return isinstance(value, str) and bool(value) and "\x00" not in value
+
+
 def _raw_input_paths(value: Any, paths: list[str], depth: int = 0) -> bool:
     """Collect every path field in a rawInput value, at any depth.
 
     Returns ``False`` when the value has a shape the permission rule cannot
-    check: a single-path field that is not a non-empty string, a list field
+    check: a single-path field that is not a non-empty string without a NUL byte, a list field
     that is not a list of them, or nesting deeper than ``_MAX_RAW_INPUT_DEPTH``.
     """
     if depth > _MAX_RAW_INPUT_DEPTH:
@@ -159,9 +170,7 @@ def _raw_input_paths(value: Any, paths: list[str], depth: int = 0) -> bool:
             field = _path_field(key)
             if field is not None:
                 values = item if field == "many" else [item]
-                if not isinstance(values, list) or not all(
-                    isinstance(p, str) and p for p in values
-                ):
+                if not isinstance(values, list) or not all(_checkable_path(p) for p in values):
                     return False
                 paths.extend(values)
             elif not _raw_input_paths(item, paths, depth + 1):
@@ -178,7 +187,7 @@ def _location_paths(locations: Any, paths: list[str]) -> bool:
         return False
     for loc in locations:
         path = loc.get("path") if isinstance(loc, Mapping) else loc
-        if not isinstance(path, str) or not path:
+        if not _checkable_path(path):
             return False
         paths.append(path)
     return True
@@ -544,12 +553,13 @@ class ACPExecutor:
     def _map_result(
         self, turn: AcpTurn, route_id: str, timeout_seconds: float, *, secrets: Sequence[str] = ()
     ) -> WorkerTerminal:
-        # When only the local idle bound expired, the idle reason decides (#1443):
-        # an agent that then ignores session/cancel makes the client report a
-        # cancel timeout or an exit, but the attempt deadline never passed. Such a
-        # turn falls through to the stalled result below.
-        idle_stall = turn.cancel_sent and turn.cancel_reason == "idle"
-        if turn.failure is not None and not idle_stall:
+        # The local cancellation origin decides before any client failure (#1443):
+        # when Verdict cancelled the turn for the idle bound or for its caller, an
+        # agent that then ignores session/cancel makes the client report a cancel
+        # timeout, an exit or a malformed line, but the attempt deadline never
+        # passed. Such a turn falls through to the stalled or cancelled result below.
+        own_cancel = turn.cancel_sent and turn.cancel_reason in {"idle", "caller"}
+        if turn.failure is not None and not own_cancel:
             failure = turn.failure
             kind = failure.kind
             message = failure.message or ""
@@ -620,8 +630,13 @@ class ACPExecutor:
                 stop_reason="",
             )
 
-        stop_reason = turn.stop_reason or ""
-        if stop_reason and stop_reason not in ACP_STOP_REASONS:
+        # Only ``None`` means the agent gave no stop reason. Any string outside the
+        # ACP allowlist, the empty string included, is reported as ``unknown`` (#1443).
+        if turn.stop_reason is None:
+            stop_reason = ""
+        elif turn.stop_reason in ACP_STOP_REASONS:
+            stop_reason = turn.stop_reason
+        else:
             stop_reason = "unknown"
         usage = self._map_usage(turn.usage)
         # The agent holds the assignment in its environment, so anything it says
@@ -659,7 +674,9 @@ class ACPExecutor:
 
         # A refused permission (ADR-054 Decision 6): Verdict's own refusal takes
         # priority over whatever stop reason the agent then gave.
-        refused = [p for p in turn.permissions if not p.allowed]
+        # Only the rule's own decision is a refusal: a request the client answered
+        # ``cancelled`` because the prompt ended first (decision ``None``) is not.
+        refused = [p for p in turn.permissions if p.decision is False]
         if refused:
             facts = _permission_request_facts(refused[0].request)
             tool_kind, paths = facts if facts is not None else (None, [])

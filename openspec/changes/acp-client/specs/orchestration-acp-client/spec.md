@@ -33,12 +33,17 @@ The ACP client SHALL run one turn as one awaitable call. It SHALL start the agen
 
 ### Requirement: Permission requests are answered by the caller's rule
 
-The client SHALL answer each `session/request_permission` request by running the caller's rule (a function or a coroutine function) in its own task, so that the rule SHALL NOT delay the turn deadline or a cancel, and selecting the offered option of kind `allow_once` (rule allows) or `reject_once` (rule refuses). The default rule SHALL refuse. A request for which no suitable option is offered SHALL be answered `cancelled`. When the client sends `session/cancel`, it SHALL answer every pending permission request `cancelled`, stop its rule task without awaiting it, and answer every later permission request `cancelled` without calling the rule and without selecting an option. The answer SHALL be recorded and returned in the result. Any other request from the agent SHALL be answered with JSON-RPC method-not-found.
+The client SHALL answer each `session/request_permission` request by running the caller's rule (a function or a coroutine function) in its own task, so that the rule SHALL NOT delay the turn deadline or a cancel, and selecting the offered option of kind `allow_once` (rule allows) or `reject_once` (rule refuses). The default rule SHALL refuse. A request for which no suitable option is offered SHALL be answered `cancelled`. When the client sends `session/cancel`, it SHALL answer every pending permission request `cancelled`, stop its rule task without awaiting it, and answer every later permission request `cancelled` without calling the rule and without selecting an option. When the prompt result arrives while a permission request is still pending, the client SHALL answer that request `cancelled` and stop its rule task before returning. The answer SHALL be recorded and returned in the result, with the rule's own decision kept apart from the wire outcome: allowed or refused when the rule decided, and none when the client answered `cancelled` without asking the rule or before the rule finished. Any other request from the agent SHALL be answered with JSON-RPC method-not-found.
 
 #### Scenario: the rule allows
 
 - **WHEN** the rule allows a request that offers once, always and reject options
 - **THEN** the client selects the once option and the result records the request, the decision and the option
+
+#### Scenario: the prompt result arrives while a permission is pending
+
+- **WHEN** the agent answers `session/prompt` while the rule for a permission request has not decided
+- **THEN** the client answers that request `cancelled` without sending `session/cancel`, and the result records it with no rule decision, so it cannot be read as the rule refusing
 
 #### Scenario: no rule given
 
@@ -62,7 +67,7 @@ The client SHALL answer each `session/request_permission` request by running the
 
 ### Requirement: A turn is bounded and leaves no process behind
 
-The client SHALL end every turn in a result or a typed failure: `initialize` and `session/new` each within the caller's setup timeout, and `session/prompt` within the caller's turn timeout plus the cancel grace. On timeout, or when the caller's cancel event is set during the turn, it SHALL send `session/cancel` and wait the grace period for the stop reason. On every exit path (normal end, cancel, timeout, error, or an exception in a caller callback) it SHALL end the agent's whole process group, including helpers the agent started, before returning.
+The client SHALL end every turn in a result or a typed failure: `initialize` and `session/new` each within the caller's setup timeout, and `session/prompt` within the caller's turn timeout plus the cancel grace. On timeout, or when the caller's cancel event is set during the turn, it SHALL send `session/cancel` and wait the grace period for the stop reason. On every exit path (normal end, cancel, timeout, error, or an exception in a caller callback) it SHALL end the agent's whole process group, including helpers the agent started, before returning. Ending the group SHALL be verified: after the first `SIGKILL` to the group the client SHALL send it again, at most every 50 ms and for at most one second, until the kill fails because no member, a zombie included, is left; if a member still remains after that second, the turn returns anyway and the client logs a warning naming the group.
 
 #### Scenario: caller cancel
 
@@ -88,6 +93,16 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 
 - **WHEN** a permission rule is still running when the client cancels the turn or shuts down, and it stops within half a second of being told to
 - **THEN** the rule has ended before the turn returns; a rule that ignores being stopped is not waited for beyond that half second, so it cannot hold the turn open
+
+#### Scenario: the join bound runs from when the rule was told to stop
+
+- **WHEN** the client cancels the turn while a permission rule runs, the rule ignores being stopped, and the agent ignores `session/cancel` for a grace longer than half a second
+- **THEN** at shutdown the rule's half second has already passed, so the client starts no new wait for it after the exit and stderr waits; the rule is left behind and the turn returns
+
+#### Scenario: a group member that escaped the first kill
+
+- **WHEN** the first `SIGKILL` to the agent's process group misses a member, for example a helper started while it was sent
+- **THEN** the client repeats the group kill within its one-second bound and the helper is gone when the turn returns
 
 #### Scenario: cancellation while the process handle is still being acquired
 

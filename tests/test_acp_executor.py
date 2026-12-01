@@ -145,6 +145,24 @@ def _acp_perm(tool_call: Any, **top: Any) -> dict[str, Any]:
     return {"sessionId": "ses_1", "toolCall": tool_call, "options": [], **top}
 
 
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "a\x00b"}]},
+        {"toolCallId": "c", "kind": "edit", "rawInput": {"path": "/w/a\x00b"}},
+        {"toolCallId": "c", "kind": "edit", "rawInput": {"paths": ["ok.txt", "x\x00"]}},
+    ],
+)
+def test_permission_rule_denies_a_path_with_an_embedded_nul(
+    tmp_path: Path, tool_call: dict[str, Any]
+) -> None:
+    """#1443: a path string with a NUL byte cannot be resolved (``os.path.realpath``
+    raises ``ValueError``). The rule denies it during collection instead of raising,
+    so the client answers a refusal rather than aborting the turn."""
+    executor = _make_executor()
+    assert executor.permission_rule(_acp_perm(tool_call), cwd=tmp_path) is False
+
+
 def test_permission_rule_checks_nested_raw_input_paths(tmp_path: Path) -> None:
     """An in-worktree location cannot hide an out-of-worktree path in nested rawInput."""
     executor = _make_executor()
@@ -427,6 +445,7 @@ def test_terminal_permission_refused() -> None:
                 },
                 allowed=False,
                 option_id=None,
+                decision=False,
             ),
         ),
     )
@@ -521,6 +540,68 @@ def test_verdicts_own_cancel_comes_before_a_permission_it_cancelled(
     assert terminal.error is not None and not terminal.error.startswith("worker_blocked")
     if category is not None:
         assert _classify(terminal).category == category
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Failure(FailureKind.TIMEOUT, "session/prompt", "no answer to session/cancel within 2s"),
+        Failure(FailureKind.EARLY_EXIT, "session/prompt", "the agent exited (code -9)"),
+        Failure(FailureKind.MALFORMED, "session/prompt", "agent wrote a non-JSON line"),
+    ],
+)
+def test_caller_cancel_the_agent_ignored_is_cancelled_not_a_client_failure(
+    failure: Failure,
+) -> None:
+    """#1443: the caller cancelled the turn, then the agent ignored ``session/cancel``
+    through the grace (or exited, or wrote garbage). The local cancellation origin
+    decides, before any generic client failure: the result is ``cancelled``, never an
+    attempt deadline or a worker error."""
+    turn = replace(_turn(failure=failure, text=""), cancel_sent=True, cancel_reason="caller")
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.stop_reason == "cancelled"
+    assert terminal.error is not None and terminal.error.startswith("cancelled:")
+    assert "timeout" not in terminal.error and "worker_error" not in terminal.error
+
+
+def test_a_permission_cancelled_when_the_prompt_ended_is_not_a_refusal() -> None:
+    """#1443: the prompt result arrived while a permission request was still pending.
+    The client answered it ``cancelled`` (the rule never decided) without sending
+    ``session/cancel``. That wire outcome is not the rule's refusal: no
+    ``worker_blocked``."""
+    pending = PermissionRecord(
+        request={"toolCall": {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/w/a"}]}},
+        allowed=False,
+        option_id=None,
+        decision=None,
+    )
+    turn = replace(_turn(stop_reason="end_turn", text="done"), permissions=(pending,))
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.error is None or not terminal.error.startswith("worker_blocked")
+    assert terminal.stop_reason == "end_turn"
+
+
+def test_a_rule_refusal_is_still_worker_blocked_without_a_cancel() -> None:
+    """The rule's own refusal, recorded as its decision, stays ``worker_blocked``."""
+    refused = PermissionRecord(
+        request={"toolCall": {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/x"}]}},
+        allowed=False,
+        option_id="reject",
+        decision=False,
+    )
+    turn = replace(_turn(stop_reason="end_turn", text="done"), permissions=(refused,))
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.error is not None and terminal.error.startswith("worker_blocked: edit")
+
+
+@pytest.mark.parametrize("stop_reason", ["", "bogus", "END_TURN"])
+def test_a_stop_reason_outside_the_allowlist_is_unknown_even_when_empty(stop_reason: str) -> None:
+    """#1443: only ``None`` means the agent sent no stop reason. Any string outside the
+    ACP allowlist, the empty string included, is reported as ``unknown``."""
+    terminal = _make_executor()._map_result(_turn(stop_reason=stop_reason), ROUTE, 900.0)
+    assert terminal.stop_reason == "unknown"
+    assert terminal.ok is False
 
 
 def test_classifier_worker_blocked_row() -> None:

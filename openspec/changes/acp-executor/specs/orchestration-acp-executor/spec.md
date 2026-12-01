@@ -12,10 +12,14 @@ one `run_turn` through the ACP client with `config={"model": "verdict/<route_id>
 decision 3: the per-attempt config offers each model as `verdict/<route>`); map the result to a
 `WorkerTerminal` per the decision-6 table; read serve's receipts under the assignment digest; and
 reap the whole process group on every path. In that mapping Verdict's own deadline, idle bound or
-cancel SHALL come first, then a refusal the permission rule made, then what the agent said; a
-permission request still pending when Verdict cancelled SHALL NOT count as a refusal. The terminal's
+cancel SHALL come first, then a refusal the permission rule made, then what the agent said. When
+Verdict cancelled the turn for its idle bound or its caller, that local origin SHALL decide before
+any failure the client reports afterwards (a cancel timeout, an exit, a malformed line). Only the
+rule's own decision SHALL count as a refusal: a permission request the client answered `cancelled`
+without a decision (Verdict cancelled, or the prompt result arrived first) SHALL NOT. The terminal's
 stop reason SHALL be one ACP defines (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`,
-`cancelled`), a Verdict label, or `unknown` for any other value the agent sent. The child environment SHALL include
+`cancelled`), a Verdict label, or `unknown` for any other value the agent sent, the empty string
+included; only an absent stop reason is not `unknown`. The child environment SHALL include
 `OPENCODE_DISABLE_MODELS_FETCH=1`, `OPENCODE_DISABLE_FREE_MODELS=1` and
 `OPENCODE_DISABLE_AUTOUPDATE=1`, and SHALL NOT contain the serve token or any provider credential.
 
@@ -60,6 +64,19 @@ stop reason SHALL be one ACP defines (`end_turn`, `max_tokens`, `max_turn_reques
 - **THEN** the terminal is `stalled` (error starts `stalled:`, classifier `stalled`), not an attempt
   deadline: the local idle reason is checked before the client's failure
 
+#### Scenario: the caller cancels and the agent ignores the cancel
+
+- **WHEN** the caller cancels the turn, the client sends `session/cancel`, and the agent ignores it
+  until the cancel grace ends (or exits, or writes a malformed line)
+- **THEN** the terminal is `cancelled` (error starts `cancelled:`), not an attempt deadline or a
+  worker error: the local cancel reason is checked before the client's failure
+
+#### Scenario: the prompt result arrives while a permission request is pending
+
+- **WHEN** the agent answers the prompt while the rule has not decided a permission request, so the
+  client answers it `cancelled` without sending `session/cancel`
+- **THEN** the record carries no rule decision and the terminal is not `worker_blocked:`
+
 #### Scenario: Verdict cancels while a permission request is pending
 
 - **WHEN** Verdict cancels the turn (idle bound or caller) while a permission request is still
@@ -69,7 +86,7 @@ stop reason SHALL be one ACP defines (`end_turn`, `max_tokens`, `max_turn_reques
 #### Scenario: a stop reason ACP does not define
 
 - **WHEN** the agent ends the turn with a stop reason outside ACP's list, for example one that
-  names a Verdict label or holds the assignment
+  names a Verdict label, holds the assignment, or is the empty string
 - **THEN** the terminal's stop reason is `unknown`, and the agent's value appears nowhere in it
 
 #### Scenario: a refused assignment
@@ -124,13 +141,20 @@ and the like, at any depth). Each of `toolCall`, `kind`, `locations` and `rawInp
 for presence, then type: an explicit `null` is a value of the wrong type, not an omitted field. A
 request whose shape the rule does not recognise (a `toolCall` that is not an object, a kind that is
 not a string, kinds that disagree, a malformed location or path field, any of them `null`) SHALL be
-rejected.
+rejected. A path SHALL be a non-empty string without a NUL byte; any other path value SHALL make the
+rule reject the request rather than raise, so the client answers a refusal instead of failing the
+turn with a callback error.
 
 #### Scenario: a nested path outside the worktree is rejected
 
 - **WHEN** a request names a location inside the worktree and, under `toolCall.rawInput`, a path
   outside it
 - **THEN** the rule rejects it
+
+#### Scenario: a path with an embedded NUL is rejected
+
+- **WHEN** a request names a path that contains a NUL byte, in `locations` or under `rawInput`
+- **THEN** the rule rejects it without raising
 
 #### Scenario: an unrecognised shape is rejected
 

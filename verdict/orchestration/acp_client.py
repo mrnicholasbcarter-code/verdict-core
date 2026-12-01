@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+import logging
 import os
 import signal
 import subprocess  # only for the PIPE constants: asyncio starts the process
@@ -40,13 +41,16 @@ from typing import Any
 from verdict import __version__
 from verdict.orchestration.receipt import REDACTED, scrub_secrets
 
+_log = logging.getLogger(__name__)
+
 PROTOCOL_VERSION = 1
 _RAW_LIMIT = 2000  # characters of a malformed line or stderr line kept in the recording
 _MAX_DEPTH = 64  # nesting kept in the recording
 _EXIT_POLL = 0.05  # seconds between looks at whether the agent process has exited
 _RAW_DIRECTIONS = ("agent-stderr", "agent-stdout-malformed")
 _STREAM_LIMIT = 8 * 1024 * 1024  # bytes per line; asyncio's default of 64 KiB is too small
-_STOP_JOIN = 0.5  # seconds a cancelled rule or reader gets to end before the turn returns
+_STOP_JOIN = 0.5  # seconds a cancelled rule or reader gets to end, from when it was told to
+_GROUP_GONE = 1.0  # seconds shutdown repeats the group kill until no member remains
 
 Sink = Callable[[dict[str, Any]], None]
 PermissionRule = Callable[[Mapping[str, Any]], bool | Awaitable[bool]]
@@ -104,9 +108,19 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class PermissionRecord:
+    """One answered permission request.
+
+    ``allowed`` and ``option_id`` are the wire outcome. ``decision`` is the rule's own
+    answer, kept apart from it (#1443): ``True`` or ``False`` when the rule decided,
+    ``None`` when the client answered ``cancelled`` without asking it or before it
+    finished (after ``session/cancel``, or because the prompt result arrived first).
+    Only ``decision is False`` is a refusal by the rule.
+    """
+
     request: Mapping[str, Any]
     allowed: bool
     option_id: str | None  # None: answered "cancelled" (nothing suitable offered, or after cancel)
+    decision: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -287,8 +301,9 @@ class _Run:
         # The idle bound covers the turn only: setup has its own timeout, and a
         # session/cancel before session/prompt has no session to cancel.
         self.turn_started = False
-        # Tasks told to stop (permission rules, readers): shutdown joins them, bounded.
-        self.stopped: set[asyncio.Future[Any]] = set()
+        # Tasks told to stop (permission rules, readers), with the time each was first
+        # told: shutdown joins each only for what remains of its own bound (#1443).
+        self.stopped: dict[asyncio.Future[Any], float] = {}
 
     async def _watch_exit(self) -> int:
         # Not Process.wait(): on Python 3.11 and 3.12 that does not return while a helper
@@ -355,7 +370,7 @@ class _Run:
         # The rule is told to stop here and joined only, bounded, at shutdown.
         for task, (request_id, request, offered) in list(self.pending.items()):
             task.cancel()
-            self.stopped.add(task)
+            self.stopped.setdefault(task, time.monotonic())
             self._answer(request_id, request, offered, None)
         self.pending.clear()
 
@@ -366,7 +381,7 @@ class _Run:
         stopped caring."""
         for task, (request_id, request, offered) in list(self.pending.items()):
             task.cancel()
-            self.stopped.add(task)
+            self.stopped.setdefault(task, time.monotonic())
             self._answer(request_id, request, offered, None)
         self.pending.clear()
 
@@ -628,7 +643,8 @@ class _Run:
         outcome = (
             {"outcome": "selected", "optionId": chosen} if chosen else {"outcome": "cancelled"}
         )
-        self.permissions.append(PermissionRecord(request, bool(allowed and chosen), chosen))
+        record = PermissionRecord(request, bool(allowed and chosen), chosen, decision=allowed)
+        self.permissions.append(record)
         self._reply(request_id, {"outcome": outcome})
 
     # --- the turn ----------------------------------------------------------------------
@@ -716,7 +732,7 @@ class _Run:
             for task in (*self.pending, self.read_task, self.cancel_task):
                 if task is not None:
                     task.cancel()
-                    self.stopped.add(task)
+                    self.stopped.setdefault(task, time.monotonic())
         # Bounded: reap the agent, and let the stderr reader take what the pipe still holds.
         ending = {t for t in (self.exit_task, self.stderr_task) if t is not None}
         if ending:
@@ -724,12 +740,40 @@ class _Run:
             for task in ending:
                 task.cancel()
             await asyncio.wait(ending, timeout=1)
+        await self._kill_group_until_gone()
         # A rule or reader that stops within the bound has ended when the turn
         # returns; one that ignores cancellation for longer is left behind, never
-        # waited for beyond the bound, so it cannot hold the turn open.
-        stopping = {task for task in self.stopped if not task.done()}
-        if stopping:
-            await asyncio.wait(stopping, timeout=_STOP_JOIN)
+        # waited for beyond the bound, so it cannot hold the turn open. The bound
+        # runs from when each task was told to stop, not from here (#1443): one
+        # told long ago (at session/cancel) has spent it and gets no fresh wait.
+        for task, told_at in sorted(self.stopped.items(), key=lambda item: item[1]):
+            remaining = told_at + _STOP_JOIN - time.monotonic()
+            if remaining > 0 and not task.done():
+                await asyncio.wait({task}, timeout=remaining)
+
+    async def _kill_group_until_gone(self) -> None:
+        """Repeat the group kill until no member remains, within ``_GROUP_GONE``.
+
+        The kill in ``shutdown`` is one ``SIGKILL`` to the group; a member that
+        escaped it (started while it was sent) would outlive the turn. Each look is
+        another ``SIGKILL`` to the group, which fails with ``ProcessLookupError``
+        only once no member, a zombie included, is left. Past the bound the turn
+        returns anyway and the survivor is logged (#1443).
+        """
+        deadline = time.monotonic() + _GROUP_GONE
+        while True:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                return  # no member left, or the id is no longer this agent's group
+            if time.monotonic() >= deadline:
+                _log.warning(
+                    "acp agent process group %d still has a member after %.1fs",
+                    self.proc.pid,
+                    _GROUP_GONE,
+                )
+                return
+            await asyncio.sleep(_EXIT_POLL)
 
     def snapshot(self, failure: Failure | None) -> AcpTurn:
         return AcpTurn(
