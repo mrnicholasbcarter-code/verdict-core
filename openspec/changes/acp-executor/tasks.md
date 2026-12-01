@@ -111,3 +111,22 @@ write outside the worktree refused.
 - [ ] (post-merge) Run `verdict orchestrate` with `--executor acp` on installed main: an edit
   lands, the served model is verified by serve, token counts are in the receipt, a write outside
   the worktree is refused.
+
+## 9. Per-attempt agent config (#1443)
+
+Verification: `uv run --frozen python -m pytest -q tests/test_acp_executor.py
+tests/test_acp_client.py tests/test_opencode_executor.py` is green; the fake agent's
+`config-check` mode exits before `initialize` unless `OPENCODE_CONFIG_DIR` holds `opencode.json`
+naming the assigned route and the task file it lists.
+
+- [x] 9.1 Before launch, `run()` writes `opencode.json` and the task file into the per-attempt
+  config directory with the OpenCode executor's `_write_attempt_config` and `_write_task_file`
+  (no second copy); the key is referenced as `{env:VERDICT_WORKER_API_KEY}` only, and
+  `session/prompt` carries `TASK_PROMPT` so the task text reaches the model once. Verify:
+  `test_run_writes_the_attempt_config_a_real_agent_needs`.
+- [x] 9.2 A directory, config or task file that cannot be written ends the attempt
+  `config_write_failed: ...` before anything is launched, as in `OpenCodeExecutor._run`. Verify:
+  `test_run_fails_closed_when_the_attempt_config_cannot_be_written`.
+- [ ] (post-merge) Run `verdict orchestrate --executor acp` on installed main with `verdict serve`
+  up: the agent reaches serve through the `verdict` provider, and serve's receipt for the
+  attempt's assignment digest shows the assigned route.

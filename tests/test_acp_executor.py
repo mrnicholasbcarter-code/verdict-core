@@ -9,6 +9,7 @@ process reaping.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from collections.abc import Callable, Mapping
@@ -36,6 +37,7 @@ from verdict.orchestration.acp_executor import (
     ACPExecutor,
 )
 from verdict.orchestration.contracts import WorkerTerminal
+from verdict.orchestration.executor_opencode import TASK_PROMPT
 from verdict.orchestration.harness import DEFAULT_REGISTRY, ACPAdapter
 from verdict.orchestration.recovery import FailureIntelligence
 from verdict.worker_assignment import AssignmentError
@@ -620,6 +622,57 @@ async def test_run_real_agent_success(tmp_path: Path) -> None:
     assert terminal.ok
     assert terminal.stop_reason == "end_turn"
     assert terminal.output != ""
+
+
+async def test_run_writes_the_attempt_config_a_real_agent_needs(tmp_path: Path) -> None:
+    """The agent finds its provider config and task file in OPENCODE_CONFIG_DIR (#1443).
+
+    The fake agent in ``config-check`` mode exits before ``initialize`` unless the per-attempt
+    directory holds ``opencode.json`` naming the assigned route, and the task file it lists, and
+    no file there holds the assignment value. The task text reaches the model once: in the task
+    file, while ``session/prompt`` carries the OpenCode executor's one short ask.
+    """
+    executor = _make_executor()
+    key = b"k" * 32
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    terminal = await _run_real_executor(executor, tmp_path, mode="config-check")
+    assert terminal.ok, terminal.error
+    facts = json.loads(terminal.output.split("config=", 1)[1])
+    assert facts["models"] == [FAKE_ROUTE]
+    assert facts["title_model"] == f"verdict/{FAKE_ROUTE}"
+    assert facts["base_url"] == "http://127.0.0.1:8000/v1"
+    assert facts["api_key"] == "{env:VERDICT_WORKER_API_KEY}"
+    assert facts["task"] == "# Task\n\ndo the task\n"
+    assert facts["prompt"] == TASK_PROMPT
+
+
+async def test_run_fails_closed_when_the_attempt_config_cannot_be_written(tmp_path: Path) -> None:
+    """A config or task file that cannot be written ends the attempt before launch (#1443).
+
+    Mapped as the OpenCode executor maps it: ``config_write_failed:``, and nothing is started.
+    A task with a lone surrogate cannot be encoded, as on the OpenCode path.
+    """
+    call_capture = _RunTurnCall()
+    executor = _make_executor()
+    key = b"k" * 32
+    executor._key_provider = lambda: key
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+
+    with patch("verdict.orchestration.acp_executor.run_turn", call_capture):
+        terminal = await executor.run(
+            "task \udc80",
+            route_id=ROUTE,
+            cwd=tmp_path,
+            timeout_seconds=900.0,
+            run_id=RUN_ID,
+            node_id=NODE_ID,
+        )
+
+    assert terminal.ok is False
+    assert terminal.error.startswith("config_write_failed: "), terminal.error
+    assert terminal.harness == "acp"
+    assert call_capture.calls == []
 
 
 async def test_run_real_agent_timeout(tmp_path: Path) -> None:

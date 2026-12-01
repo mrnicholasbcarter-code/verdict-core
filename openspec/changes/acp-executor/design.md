@@ -33,7 +33,10 @@ from ADR-053. The existing OpenCode executor remains `default=True`.
   The provider `verdict` is pointed at `verdict serve`; other providers are denied; the title agent
   is pinned to the same route; the signed per-attempt assignment is the worker's only credential.
   The `external_directory` deny applies. The served model is verified by `verdict serve` from its
-  receipts, not from the protocol.
+  receipts, not from the protocol. As on the OpenCode path, the task text reaches the model once:
+  it is in the task file the config lists in `instructions`, and `session/prompt` carries only
+  the OpenCode executor's short `TASK_PROMPT`. The files are written before the agent starts; a
+  write that fails ends the attempt `config_write_failed: ...` with nothing launched (#1443).
 - **What the protocol carries, and what stays outside it.** The protocol carries initialize,
   session/new, session/set_config_option (model), session/prompt, session/update notifications,
   session/request_permission and session/cancel. Per-attempt config isolation, the serve provider,
