@@ -1,8 +1,0 @@
-# recorded_at_utc: 2026-12-01T02:22:33Z
-# cwd: /tmp
-$ cd /tmp/dod-1341-nw && echo "HEAD $(git rev-parse HEAD)" && uv run --frozen --quiet python scripts/proof/check_not_weakened.py --base 44ad2d954763f1ce8c5d4c3c9c84f92aa0f0e027^
-HEAD 44ad2d954763f1ce8c5d4c3c9c84f92aa0f0e027
-check_not_weakened: 1 finding(s) against e2798941e72b:
-  - tests/test_ci_workflow.py: a file with skip-like constructs changed (5 before, 5 after): review the whole file
-# exit_code: 1
-# finished_at_utc: 2026-12-01T02:22:35Z
