@@ -43,13 +43,15 @@ def chunk(text: str) -> None:
     update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
 
 
-model = "m-a"
+# Like the OpenCode config Verdict writes, every model is offered as
+# ``verdict/<route>`` (ADR-054 decision 3): a bare route id is not a value.
+model = "verdict/m-a"
 
 
 def config_options() -> list[dict]:
     values = [
-        {"value": "m-a", "name": "A"},
-        {"group": "more", "name": "More", "options": [{"value": "m-b", "name": "B"}]},
+        {"value": "verdict/m-a", "name": "A"},
+        {"group": "more", "name": "More", "options": [{"value": "verdict/m-b", "name": "B"}]},
     ]
     return [
         {
@@ -197,6 +199,18 @@ def prompt(i: int, cwd: str) -> None:
         )
         chunk("outcome=" + json.dumps(answer["result"]["outcome"], sort_keys=True))
         reply(i, {"stopReason": "end_turn"})
+    elif MODE == "leak":
+        # Echo the assignment from the environment: in a refused permission
+        # request's path and in the final answer. Verdict must scrub both.
+        key = os.environ.get("VERDICT_WORKER_API_KEY", "")
+        tool = {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": f"/outside/{key}"}]}
+        ask_client(
+            PERM_ID,
+            "session/request_permission",
+            {"sessionId": "ses_fake", "toolCall": tool, "options": OPTIONS},
+        )
+        chunk(f"my key is {key}")
+        reply(i, {"stopReason": "end_turn"})
     elif MODE == "unknown-request":
         answer = ask_client(77, "fs/read_text_file", {"path": "/x"})
         chunk(f"err={answer['error']['code']}")
@@ -303,7 +317,8 @@ def main() -> None:
                 time.sleep(300)
         elif method == "session/set_config_option":
             how = os.environ.get("FAKE_ACP_CONFIG", "apply")
-            if how == "error":
+            value = msg.get("params", {}).get("value")
+            if how == "error" or not (isinstance(value, str) and value.startswith("verdict/")):
                 out(
                     {
                         "jsonrpc": "2.0",

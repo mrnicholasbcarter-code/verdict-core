@@ -137,6 +137,111 @@ def test_permission_rule_by_tool_kind(tmp_path: Path) -> None:
     assert executor.permission_rule(_perm("edit", [str(sub)]), cwd=tmp_path) is True
 
 
+def _acp_perm(tool_call: Any, **top: Any) -> dict[str, Any]:
+    """A request in the shape ACP sends: the tool details sit under ``toolCall``."""
+    return {"sessionId": "ses_1", "toolCall": tool_call, "options": [], **top}
+
+
+def test_permission_rule_checks_nested_raw_input_paths(tmp_path: Path) -> None:
+    """An in-worktree location cannot hide an out-of-worktree path in nested rawInput."""
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    request = _acp_perm(
+        {
+            "toolCallId": "call_1",
+            "kind": "edit",
+            "locations": [{"path": inside}],
+            "rawInput": {"paths": ["/etc/passwd"]},
+        }
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+    # The same request with every path inside the worktree is approved.
+    request["toolCall"]["rawInput"] = {"paths": [str(tmp_path / "b.txt")]}
+    assert executor.permission_rule(request, cwd=tmp_path) is True
+
+
+def test_permission_rule_checks_top_level_and_nested_paths_together(tmp_path: Path) -> None:
+    """Nested locations count even when the top level names a kind and an inside path."""
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    request = _acp_perm(
+        {"toolCallId": "call_1", "locations": [{"path": "/etc/hosts"}]},
+        kind="edit",
+        locations=[{"path": inside}],
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+    # Top-level rawInput and nested locations: both are checked.
+    request = _acp_perm(
+        {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": inside}]},
+        rawInput={"paths": ["/etc/hosts"]},
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "raw_input",
+    [
+        {"filePath": "/etc/hosts"},
+        {"file_path": "/etc/hosts"},
+        {"path": "/etc/hosts"},
+        {"edits": [{"filePath": "/etc/hosts"}]},
+        {"paths": [str("/etc/hosts")], "notebook_path": "/etc/hosts"},
+    ],
+)
+def test_permission_rule_checks_every_path_field_in_raw_input(
+    tmp_path: Path, raw_input: dict[str, Any]
+) -> None:
+    """Each supported rawInput path field, at any depth, must be inside the worktree."""
+    executor = _make_executor()
+    request = _acp_perm(
+        {
+            "toolCallId": "call_1",
+            "kind": "edit",
+            "locations": [{"path": str(tmp_path / "a.txt")}],
+            "rawInput": raw_input,
+        }
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        "not an object",
+        {"toolCallId": "c", "kind": 7, "locations": [{"path": "INSIDE"}]},
+        {"toolCallId": "c", "kind": "edit", "locations": "INSIDE"},
+        {"toolCallId": "c", "kind": "edit", "locations": [{"line": 3}]},
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": 5}]},
+        {"toolCallId": "c", "kind": "edit", "locations": [["INSIDE"]]},
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "INSIDE"}], "rawInput": "x"},
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "INSIDE"}], "rawInput": {"paths": "INSIDE"}},
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "INSIDE"}], "rawInput": {"filePath": 3}},
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": ""}]},
+    ],
+)
+def test_permission_rule_fails_closed_on_unrecognised_shapes(
+    tmp_path: Path, tool_call: Any
+) -> None:
+    """A request shape the rule does not recognise is rejected, never approved."""
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    if isinstance(tool_call, dict):
+        tool_call = json.loads(json.dumps(tool_call).replace("INSIDE", inside))
+    assert executor.permission_rule(_acp_perm(tool_call), cwd=tmp_path) is False
+
+
+def test_permission_rule_rejects_conflicting_kinds(tmp_path: Path) -> None:
+    """A top-level kind that disagrees with the nested kind is rejected: execute cannot be smuggled in."""
+    executor = _make_executor()
+    request = _acp_perm(
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/etc/hosts"}]},
+        kind="execute",
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+    # Nested execute alone is still the shell rule (decision 5).
+    assert executor.permission_rule(_acp_perm({"toolCallId": "c", "kind": "execute"}), cwd=tmp_path)
+
+
 # --------------------------------------------------------------------------- terminal mapping (ADR-054 decision 6)
 
 
@@ -485,7 +590,7 @@ async def test_run_passes_expected_args_to_run_turn(tmp_path: Path) -> None:
     assert call["argv"] == ["opencode", "acp"]
     assert call["cwd"] == str(tmp_path)
     assert call["turn_timeout"] == 900.0
-    assert call["config"] == {"model": ROUTE}
+    assert call["config"] == {"model": f"verdict/{ROUTE}"}  # ADR-054 decision 3
     assert call["cancel_grace"] == 2.0
     assert call["exit_grace"] == 2.0
     # Environment disables model-list fetching and auto-update (ADR-054 decision 8)
@@ -622,6 +727,39 @@ async def test_run_real_agent_success(tmp_path: Path) -> None:
     assert terminal.ok
     assert terminal.stop_reason == "end_turn"
     assert terminal.output != ""
+
+
+async def test_run_scrubs_the_assignment_from_output_and_permission_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """An agent that echoes its assignment cannot put it in the terminal result (#1443).
+
+    The fake agent reads the (test-only) assignment from its environment, asks to
+    edit a path that names it, and repeats it in its answer. The refused-permission
+    diagnostic and the output both pass through the attempt's secret scrubber.
+    """
+    from verdict.orchestration import acp_executor as acp_executor_module
+
+    executor = _make_executor()
+    executor._key_provider = lambda: b"k" * 32
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    seen: dict[str, str] = {}
+    real_run_turn = acp_executor_module.run_turn
+
+    async def spy(*args: Any, **kwargs: Any) -> AcpTurn:
+        seen["key"] = kwargs["env"]["VERDICT_WORKER_API_KEY"]
+        return await real_run_turn(*args, **kwargs)
+
+    with patch("verdict.orchestration.acp_executor.run_turn", spy):
+        terminal = await _run_real_executor(executor, tmp_path, mode="leak")
+    secret = seen["key"]
+    assert len(secret) > 16
+    assert terminal.error is not None and terminal.error.startswith("worker_blocked: edit")
+    assert "my key is" in terminal.output
+    assert secret not in terminal.output
+    assert secret not in terminal.error
+    assert secret not in repr(terminal)
+    assert REDACTED in terminal.output and REDACTED in terminal.error
 
 
 async def test_run_writes_the_attempt_config_a_real_agent_needs(tmp_path: Path) -> None:

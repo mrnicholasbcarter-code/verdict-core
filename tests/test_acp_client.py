@@ -340,7 +340,7 @@ async def test_the_agent_gets_only_the_environment_we_give_it(
 
 
 async def test_a_session_option_is_set_only_to_an_advertised_value(drive: Drive) -> None:
-    turn, records = await drive("normal", config={"model": "m-b"})  # m-b is in a group
+    turn, records = await drive("normal", config={"model": "verdict/m-b"})  # in a group
     assert turn.ok
     assert _sent(records) == [
         "initialize",
@@ -349,7 +349,7 @@ async def test_a_session_option_is_set_only_to_an_advertised_value(drive: Drive)
         "session/prompt",
     ]
     switch = next(r["message"] for r in records if "set_config" in r["message"].get("method", ""))
-    assert switch["params"] == {"sessionId": "ses_fake", "configId": "model", "value": "m-b"}
+    assert switch["params"] == {"sessionId": "ses_fake", "configId": "model", "value": "verdict/m-b"}
 
 
 @pytest.mark.parametrize(
@@ -357,8 +357,8 @@ async def test_a_session_option_is_set_only_to_an_advertised_value(drive: Drive)
     [
         ({"model": "m-zzz"}, "apply", FailureKind.PROTOCOL, "session/new"),  # never advertised
         ({"effort": "high"}, "apply", FailureKind.PROTOCOL, "session/new"),  # no such option
-        ({"model": "m-b"}, "error", FailureKind.RPC_ERROR, "session/set_config_option"),
-        ({"model": "m-b"}, "ignore", FailureKind.PROTOCOL, "session/set_config_option"),
+        ({"model": "verdict/m-b"}, "error", FailureKind.RPC_ERROR, "session/set_config_option"),
+        ({"model": "verdict/m-b"}, "ignore", FailureKind.PROTOCOL, "session/set_config_option"),
     ],
     ids=["unadvertised-value", "unadvertised-option", "agent-refuses", "agent-does-not-apply"],
 )

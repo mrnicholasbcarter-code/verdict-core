@@ -46,6 +46,7 @@ from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, Wor
 from verdict.orchestration.executor_opencode import (
     TASK_PROMPT,
     _build_child_env,
+    _redact,
     _sanitize,
     _task_file_problem,
     _UnsignableError,
@@ -118,6 +119,98 @@ def _write_attempt_files(
         return f"config_write_failed: {_sanitize(str(exc), secrets=secrets)}"
     problem = _task_file_problem(config_dir)
     return None if problem is None else f"config_write_failed: {problem}"
+
+
+_MAX_RAW_INPUT_DEPTH = 8
+
+
+def _path_field(key: str) -> str | None:
+    """``"one"`` or ``"many"`` when a rawInput key names a path, else ``None``.
+
+    ``path``, ``filePath``, ``file_path``, ``notebook_path`` name one path;
+    ``paths``, ``filePaths`` name a list of them.
+    """
+    name = key.replace("_", "").replace("-", "").lower()
+    if name.endswith("paths"):
+        return "many"
+    return "one" if name.endswith("path") else None
+
+
+def _raw_input_paths(value: Any, paths: list[str], depth: int = 0) -> bool:
+    """Collect every path field in a rawInput value, at any depth.
+
+    Returns ``False`` when the value has a shape the permission rule cannot
+    check: a single-path field that is not a non-empty string, a list field
+    that is not a list of them, or nesting deeper than ``_MAX_RAW_INPUT_DEPTH``.
+    """
+    if depth > _MAX_RAW_INPUT_DEPTH:
+        return False
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                return False
+            field = _path_field(key)
+            if field is not None:
+                values = item if field == "many" else [item]
+                if not isinstance(values, list) or not all(isinstance(p, str) and p for p in values):
+                    return False
+                paths.extend(values)
+            elif not _raw_input_paths(item, paths, depth + 1):
+                return False
+        return True
+    if isinstance(value, list):
+        return all(_raw_input_paths(item, paths, depth + 1) for item in value)
+    return True
+
+
+def _location_paths(locations: Any, paths: list[str]) -> bool:
+    """Collect ACP ``locations`` paths; ``False`` on a shape that cannot be checked."""
+    if locations is None:
+        return True
+    if not isinstance(locations, list):
+        return False
+    for loc in locations:
+        path = loc.get("path") if isinstance(loc, Mapping) else loc
+        if not isinstance(path, str) or not path:
+            return False
+        paths.append(path)
+    return True
+
+
+def _permission_request_facts(request: Any) -> tuple[str | None, list[str]] | None:
+    """The tool kind and every path a permission request names, or ``None``.
+
+    The tool details can sit at the top level of the request, under
+    ``toolCall`` (the ACP shape), or both. Both places are read in full:
+    ``kind``, every ``locations`` entry, and every path field of ``rawInput``
+    at any depth. ``None`` means the shape is not recognised (a non-object
+    ``toolCall``, a non-string kind, kinds that disagree, a malformed location
+    or path field), and the caller must reject the request.
+    """
+    if not isinstance(request, Mapping):
+        return None
+    views: list[Mapping[str, Any]] = [request]
+    tool_call = request.get("toolCall")
+    if tool_call is not None:
+        if not isinstance(tool_call, Mapping):
+            return None
+        views.append(tool_call)
+    kinds: set[str] = set()
+    paths: list[str] = []
+    for view in views:
+        kind = view.get("kind")
+        if kind is not None:
+            if not isinstance(kind, str):
+                return None
+            kinds.add(kind)
+        if not _location_paths(view.get("locations"), paths):
+            return None
+        raw = view.get("rawInput")
+        if raw is not None and not (isinstance(raw, Mapping) and _raw_input_paths(raw, paths)):
+            return None
+    if len(kinds) > 1:
+        return None
+    return (next(iter(kinds)) if kinds else None), paths
 
 
 def _looks_like_serve_refusal(status: int | None, message: str) -> bool:
@@ -355,32 +448,18 @@ class ACPExecutor:
         is allowed only when at least one path is named and every path, resolved
         with realpath, is inside the node's worktree. A request with no path is
         rejected.
+
+        The client passes the request as the agent sent it, so the tool details
+        can sit at the top level, under ``toolCall``, or both. Every path field
+        in both places is checked, and a shape the rule does not recognise is
+        rejected (see ``_permission_request_facts``).
         """
-        kind = request.get("kind")
-        tool_call: Any = None
-        if kind is None:
-            tool_call = request.get("toolCall")
-            if isinstance(tool_call, dict):
-                kind = tool_call.get("kind")
+        facts = _permission_request_facts(request)
+        if facts is None:
+            return False
+        kind, paths = facts
         if kind == "execute":
             return True
-        paths: list[str] = []
-        for loc in request.get("locations", ()) or ():
-            if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                paths.append(loc["path"])
-            elif isinstance(loc, str):
-                paths.append(loc)
-        if not paths and isinstance(tool_call, dict):
-            for loc in tool_call.get("locations", ()) or ():
-                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                    paths.append(loc["path"])
-                elif isinstance(loc, str):
-                    paths.append(loc)
-        raw = request.get("rawInput")
-        if isinstance(raw, dict):
-            for p in raw.get("paths", ()) or ():
-                if isinstance(p, str):
-                    paths.append(p)
         worktree_resolved = os.path.realpath(str(cwd))
         if not paths:
             return False
@@ -439,7 +518,9 @@ class ACPExecutor:
             turn_timeout=timeout_seconds,
             sink=sink,
             permission_rule=permission_rule,
-            config={"model": route_id},
+            # ADR-054 decision 3: the per-attempt config offers each model as
+            # ``verdict/<route>``, the same value the OpenCode executor passes.
+            config={"model": f"verdict/{route_id}"},
             cancel=cancel,
             secrets=secrets,
             cancel_grace=2.0,
@@ -447,9 +528,16 @@ class ACPExecutor:
             idle_output_seconds=self.idle_output_seconds,
         )
 
-        return self._map_result(turn, route_id, timeout_seconds)
+        return self._map_result(turn, route_id, timeout_seconds, secrets=secrets)
 
-    def _map_result(self, turn: AcpTurn, route_id: str, timeout_seconds: float) -> WorkerTerminal:
+    def _map_result(
+        self,
+        turn: AcpTurn,
+        route_id: str,
+        timeout_seconds: float,
+        *,
+        secrets: Sequence[str] = (),
+    ) -> WorkerTerminal:
         if turn.failure is not None:
             failure = turn.failure
             kind = failure.kind
@@ -523,7 +611,9 @@ class ACPExecutor:
 
         stop_reason = turn.stop_reason or ""
         usage = self._map_usage(turn.usage)
-        output = turn.text or ""
+        # The agent holds the assignment in its environment, so anything it says
+        # may echo it: scrub before the cap, so a cut cannot split a secret.
+        output = _redact(turn.text or "", secrets)
         # Cap output at the ADR-054 maximum so a runaway agent cannot exhaust memory.
         if len(output) > self.max_output_bytes:
             output = output[: self.max_output_bytes] + "\n[output truncated by verdict]"
@@ -532,45 +622,16 @@ class ACPExecutor:
         # priority over whatever stop reason the agent then gave.
         refused = [p for p in turn.permissions if not p.allowed]
         if refused:
-            first = refused[0]
-            req = first.request
-            kind = req.get("kind", "unknown")
-            if kind == "unknown":
-                tool_call = req.get("toolCall")
-                if isinstance(tool_call, dict):
-                    kind = tool_call.get("kind", "unknown")
-            paths: list[str] = []
-            for loc in req.get("locations", ()) or ():
-                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                    paths.append(loc["path"])
-                elif isinstance(loc, str):
-                    paths.append(loc)
-            if not paths:
-                tool_call = req.get("toolCall")
-                if isinstance(tool_call, dict):
-                    for loc in tool_call.get("locations", ()) or ():
-                        if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                            paths.append(loc["path"])
-                        elif isinstance(loc, str):
-                            paths.append(loc)
-            raw = req.get("rawInput")
-            if isinstance(raw, dict):
-                for p in raw.get("paths", ()) or ():
-                    if isinstance(p, str):
-                        paths.append(p)
-            path_parts: list[str] = []
-            for loc in paths:
-                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                    path_parts.append(loc["path"])
-                elif isinstance(loc, str):
-                    path_parts.append(loc)
-            path_str = ", ".join(path_parts)
+            facts = _permission_request_facts(refused[0].request)
+            kind, paths = facts if facts is not None else (None, [])
+            path_str = _sanitize(", ".join(paths), secrets=secrets)
+            kind_str = _sanitize(kind or "unknown", secrets=secrets)
             return WorkerTerminal(
                 executor_kind="live",
                 ok=False,
                 model=route_id,
                 harness="acp",
-                error=f"worker_blocked: {kind} {path_str}".strip(),
+                error=f"worker_blocked: {kind_str} {path_str}".strip(),
                 status_code=None,
                 retry_after_seconds=None,
                 duration_seconds=0.0,
