@@ -202,6 +202,20 @@ def prompt(i: int, cwd: str) -> None:
             os._exit(0)
         sys.stdout.write("not json after cancel\n")
         sys.stdout.flush()
+    elif MODE in ("cancel-bad-result", "refuse-then-bad-result"):
+        # Verdict's deadline cancels the turn, and the agent answers the prompt
+        # with a result ACP does not allow (no stopReason). The refuse- variant
+        # first asks for an edit outside the worktree, which the rule refuses.
+        if MODE == "refuse-then-bad-result":
+            tool = {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": "/outside/x"}]}
+            ask_client(
+                PERM_ID,
+                "session/request_permission",
+                {"sessionId": "ses_fake", "toolCall": tool, "options": OPTIONS},
+            )
+        while (msg := read()) is not None and msg.get("method") != "session/cancel":
+            pass
+        reply(i, {})
     elif MODE == "permission":
         tool = {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": "/work/a.txt"}]}
         answer = ask_client(

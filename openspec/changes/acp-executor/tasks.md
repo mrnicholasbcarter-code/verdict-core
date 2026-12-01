@@ -199,3 +199,25 @@ tests/test_acp_client.py tests/test_opencode_executor.py -n 2` is green.
 - [x] 12.2 A path the file system encoding cannot encode (a lone surrogate) is rejected during
   collection instead of raising in `realpath`. Verify:
   `test_permission_rule_denies_a_path_that_cannot_be_encoded`.
+
+## 13. Review findings on the re-cut without process shutdown (#1443)
+
+Process shutdown and group signalling are #1452; these tasks do not change them.
+
+- [x] 13.1 Verdict's own deadline outranks whatever the agent answers after its `session/cancel`
+  (an invalid prompt result, a JSON-RPC error, an exit or a malformed line), with or without a
+  refusal recorded before it: the client reports the deadline before it validates the prompt
+  result, and the executor maps the turn to a timeout. Verify:
+  `tests/test_acp_executor.py::test_the_attempt_deadline_outranks_whatever_the_agent_answered_after_it`,
+  `tests/test_acp_client.py::test_timeout_cause_survives_cancel_teardown`.
+- [x] 13.2 End to end through a real fake agent: a refused edit, then the deadline, then an
+  invalid prompt result is a timeout, not `worker_blocked` or a protocol error. Verify:
+  `tests/test_acp_executor.py::test_a_real_agent_refused_then_cut_at_the_deadline_is_a_deadline_result`.
+- [x] 13.3 The `rawInput` depth limit is documented as fail-closed and tested at the boundary:
+  eight levels are read, nine are refused, with or without a path there. Verify:
+  `tests/test_acp_executor.py::test_permission_rule_raw_input_depth_limit_is_fail_closed_at_the_boundary`.
+- [x] 13.4 The fake agent's config-check test signals the agent's group only while the agent is
+  unreaped (when its bounded wait timed out), never after `communicate()` reaped it. Verify:
+  `tests/test_acp_executor.py::test_fake_agent_config_check_fails_without_the_assignment`.
+- [x] 13.5 The design says what "caller cancel" means: the `cancel` event passed to `run_turn`, not
+  cancelling the task, which propagates `asyncio.CancelledError` with no `WorkerTerminal`.

@@ -145,7 +145,10 @@ every other kind only when at least one path is named and every path, resolved w
 inside the node's worktree. A request with no path SHALL be rejected. The rule SHALL read the tool
 details both at the top level of the request and under `toolCall`, where ACP sends them: the kind,
 every `locations` entry and every `rawInput` path field (`path`, `paths`, `filePath`, `file_path`
-and the like, at any depth). Each of `toolCall`, `kind`, `locations` and `rawInput` SHALL be checked
+and the like, down to a depth limit). The walk through `rawInput` SHALL be bounded and fail closed:
+a value nested more than eight objects or lists below `rawInput` SHALL make the rule reject the
+request, even when that branch holds no path; a path field's own value does not count as a level.
+Each of `toolCall`, `kind`, `locations` and `rawInput` SHALL be checked
 for presence, then type: an explicit `null` is a value of the wrong type, not an omitted field. A
 request whose shape the rule does not recognise (a `toolCall` that is not an object, a kind that is
 not a string, kinds that disagree, a malformed location or path field, any of them `null`) SHALL be
@@ -159,6 +162,13 @@ turn with a callback error.
 - **WHEN** a request names a location inside the worktree and, under `toolCall.rawInput`, a path
   outside it
 - **THEN** the rule rejects it
+
+#### Scenario: rawInput nested past the depth limit is rejected
+
+- **WHEN** a request's `rawInput` holds a value nested eight levels below it, and another request's
+  holds one nested nine levels below it, with or without a path field there
+- **THEN** the rule reads the first (allowing it when every path is inside the worktree) and
+  rejects the second
 
 #### Scenario: a path that cannot be encoded is rejected
 

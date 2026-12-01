@@ -199,6 +199,41 @@ def test_permission_rule_checks_nested_raw_input_paths(tmp_path: Path) -> None:
     assert executor.permission_rule(request, cwd=tmp_path) is True
 
 
+def _nested(levels: int, leaf: Any) -> Any:
+    """``leaf`` wrapped in ``levels`` objects: ``{"next": {"next": leaf}}`` for 2."""
+    value = leaf
+    for _ in range(levels):
+        value = {"next": value}
+    return value
+
+
+@pytest.mark.parametrize(
+    "leaf", [{"filePath": "a.txt"}, "plain text"], ids=["path-field", "no-path"]
+)
+def test_permission_rule_raw_input_depth_limit_is_fail_closed_at_the_boundary(
+    tmp_path: Path, leaf: Any
+) -> None:
+    """#1443 review: the rawInput walk is bounded and fails closed. A value nested eight
+    levels below rawInput is still read; one nested nine levels is refused, even when that
+    branch holds no path at all. A path field's own value does not count as a level."""
+    executor = _make_executor()
+    if isinstance(leaf, dict):
+        leaf = {"filePath": str(tmp_path / leaf["filePath"])}
+
+    def request(levels: int) -> dict[str, Any]:
+        return _acp_perm(
+            {
+                "toolCallId": "call_1",
+                "kind": "edit",
+                "locations": [{"path": str(tmp_path / "a.txt")}],
+                "rawInput": {"next": _nested(levels - 1, leaf)},
+            }
+        )
+
+    assert executor.permission_rule(request(8), cwd=tmp_path) is True
+    assert executor.permission_rule(request(9), cwd=tmp_path) is False
+
+
 def test_permission_rule_checks_top_level_and_nested_paths_together(tmp_path: Path) -> None:
     """Nested locations count even when the top level names a kind and an inside path."""
     executor = _make_executor()
@@ -650,6 +685,28 @@ def test_the_attempt_deadline_outranks_a_recorded_refusal() -> None:
     assert terminal.error is not None and terminal.error.startswith("timeout:")
 
 
+@pytest.mark.parametrize("refused", [True, False], ids=["with-refusal", "without-refusal"])
+@pytest.mark.parametrize(
+    "kind",
+    [FailureKind.PROTOCOL, FailureKind.RPC_ERROR, FailureKind.EARLY_EXIT, FailureKind.MALFORMED],
+)
+def test_the_attempt_deadline_outranks_whatever_the_agent_answered_after_it(
+    kind: FailureKind, refused: bool
+) -> None:
+    """#1443 review: once Verdict's own deadline sent session/cancel, the attempt is a
+    deadline result whatever the agent answered afterwards (an invalid prompt result, an
+    RPC error, an exit), with or without a refusal recorded before it."""
+    turn = replace(
+        _turn(failure=Failure(kind, "session/prompt", "agent answered after the cancel"), text=""),
+        cancel_sent=True,
+        cancel_reason="timeout",
+        permissions=(_REFUSED,) if refused else (),
+    )
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.error is not None and terminal.error.startswith("timeout:")
+
+
 @pytest.mark.parametrize("stop_reason", ["", "bogus", "END_TURN"])
 def test_a_stop_reason_outside_the_allowlist_is_unknown_even_when_empty(stop_reason: str) -> None:
     """#1443: only ``None`` means the agent sent no stop reason. Any string outside the
@@ -970,6 +1027,26 @@ async def test_run_real_agent_silent_past_the_idle_bound_is_stalled(tmp_path: Pa
     assert _classify(terminal).category == "stalled"
 
 
+async def test_a_real_agent_refused_then_cut_at_the_deadline_is_a_deadline_result(
+    tmp_path: Path,
+) -> None:
+    """#1443 review, end to end: the rule refuses an edit outside the worktree, the
+    attempt deadline then sends session/cancel, and the agent answers the cancelled
+    prompt with an invalid result (no stopReason). The local deadline came first, so the
+    attempt is a timeout, not ``worker_blocked`` and not a protocol error."""
+    executor = _make_executor()
+    executor._key_provider = lambda: b"k" * 32
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    terminal = await asyncio.wait_for(
+        _run_real_executor(executor, tmp_path, mode="refuse-then-bad-result", timeout=0.5),
+        timeout=30,
+    )
+    assert terminal.ok is False
+    assert terminal.stop_reason == "timeout"
+    assert terminal.error is not None and terminal.error.startswith("timeout:")
+    assert _classify(terminal).category == "timeout"
+
+
 async def test_run_scrubs_the_assignment_from_output_and_permission_diagnostics(
     tmp_path: Path,
 ) -> None:
@@ -1083,13 +1160,16 @@ def test_fake_agent_config_check_fails_without_the_assignment(
         start_new_session=True,
     )
     try:
-        # Past the check the agent starts its helper, which holds the pipes: the
-        # bounded wait then fails the test instead of passing it.
         _out, err = agent.communicate(timeout=10)
-    finally:
-        with contextlib.suppress(ProcessLookupError, PermissionError):
+    except subprocess.TimeoutExpired:
+        # Past the check the agent starts its helper, which holds the pipes: the
+        # bounded wait then fails the test instead of passing it. The leader is not
+        # reaped yet, so its group id is still this test's to signal. After a normal
+        # completion communicate() has reaped it, and no signal is sent (#1443 review).
+        with contextlib.suppress(ProcessLookupError):
             os.killpg(agent.pid, signal.SIGKILL)
-        agent.wait()
+        agent.communicate(timeout=10)
+        raise
     assert agent.returncode == 3, (agent.returncode, err)
     assert "VERDICT_WORKER_API_KEY" in err
 

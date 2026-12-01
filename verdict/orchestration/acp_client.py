@@ -714,17 +714,20 @@ class _Run:
         for task in [t for t in self.pending if t.done()]:  # a rule that failed before the response
             self._finish_rule(task)
         stop = _text(result.get("stopReason"))
+        if stop is not None:
+            self.stop_reason = stop
+            self.usage = _usage(result.get("usage"))
+        # Verdict's own deadline comes first (#1443 review): after a deadline cancel, the
+        # cause is the deadline whatever the agent answered, even without a stopReason.
+        if self.cancel_reason == "timeout":
+            message = f"no stop reason within {turn_timeout:g}s; cancelled, and the agent answered {stop!r}"
+            raise _fail(FailureKind.TIMEOUT, "session/prompt", message)
         if stop is None:
             raise _fail(
                 FailureKind.PROTOCOL,
                 "session/prompt",
                 "session/prompt answered without a stopReason",
             )
-        self.stop_reason = stop
-        self.usage = _usage(result.get("usage"))
-        if self.cancel_reason == "timeout":
-            message = f"no stop reason within {turn_timeout:g}s; cancelled, and the agent answered {stop!r}"
-            raise _fail(FailureKind.TIMEOUT, "session/prompt", message)
 
     async def shutdown(self, *, polite: bool) -> None:
         """End the process and its whole group on every path, cancellation included."""

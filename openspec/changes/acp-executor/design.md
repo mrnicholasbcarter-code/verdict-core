@@ -49,10 +49,21 @@ from ADR-053. The existing OpenCode executor remains `default=True`.
 - **Stop reason and JSON-RPC error map to Verdict's failure classes** (ADR-054 Decision 6). Verdict's
   own deadline, idle bound or caller cancel comes first; then a refusal the permission rule
   recorded; then what the agent did: its exit, a malformed line, a JSON-RPC or protocol error, and
-  its stop reason (#1443). So a refusal followed by the agent exiting or writing a malformed line is
-  `worker_blocked:`. Only the rule's own decision is a refusal: a permission request answered
-  `cancelled` without one (Verdict cancelled, or the prompt result arrived first) is not. The stop reason is kept only when it is one ACP defines (`end_turn`, `max_tokens`,
-  `max_turn_requests`, `refusal`, `cancelled`); any other value is recorded as `unknown`.
+  its stop reason (#1443). Once Verdict's own deadline has sent `session/cancel`, whatever the
+  agent answers after it (an invalid prompt result, a JSON-RPC error, an exit or a malformed line)
+  is still a deadline result. So a refusal followed by the agent exiting or writing a malformed
+  line, with no cancel of Verdict's before it, is `worker_blocked:`. Only the rule's own decision
+  is a refusal: a permission request answered `cancelled` without one (Verdict cancelled, or the
+  prompt result arrived first) is not. The stop reason is kept only when it is one ACP defines
+  (`end_turn`, `max_tokens`, `max_turn_requests`, `refusal`, `cancelled`); any other value is
+  recorded as `unknown`.
+- **"Caller cancel" means the explicit cancel signal passed to `run_turn`, not task
+  cancellation.** `run_turn` takes a `cancel` event; when it is set, the client sends
+  `session/cancel` with the reason `caller`, and the executor maps that turn to `cancelled`. The
+  executor creates this event for each attempt and passes it to `run_turn`; `ACPExecutor.run`
+  takes no cancel argument. Cancelling the asyncio task that awaits `ACPExecutor.run` or
+  `run_turn` is a different thing: it is the hard stop, `asyncio.CancelledError` propagates to
+  the caller, and no `WorkerTerminal` is produced.
   The executor records `timeout: the attempt deadline passed` (no status, no retry-after) for its own
   deadline; `stalled` for the idle bound; `worker_blocked:` for a refused permission; `no_final_answer`
   for other stop reasons; `worker_error: acp kind=<kind>` for client failures. `harness_configuration:`

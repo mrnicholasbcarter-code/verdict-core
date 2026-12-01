@@ -616,7 +616,7 @@ async def test_spawn_failure_and_bad_arguments_never_start_a_process(tmp_path: P
         await run_turn([], cwd=str(tmp_path), **common)
 
 
-@pytest.mark.parametrize("mode", ["cancel-eof", "cancel-malformed"])
+@pytest.mark.parametrize("mode", ["cancel-eof", "cancel-malformed", "cancel-bad-result"])
 async def test_timeout_cause_survives_cancel_teardown(drive: Drive, mode: str) -> None:
     turn, _ = await drive(mode, turn_timeout=0.2)
     assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT

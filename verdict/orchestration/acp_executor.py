@@ -167,7 +167,11 @@ def _checkable_path(value: Any) -> TypeGuard[str]:
 
 
 def _raw_input_paths(value: Any, paths: list[str], depth: int = 0) -> bool:
-    """Collect every path field in a rawInput value, at any depth.
+    """Collect every path field in a rawInput value, down to ``_MAX_RAW_INPUT_DEPTH``.
+
+    The walk is bounded and fails closed: a value nested more than
+    ``_MAX_RAW_INPUT_DEPTH`` (8) objects or lists below rawInput is refused, even
+    when that branch holds no path. A path field's own value is not a level.
 
     Returns ``False`` when the value has a shape the permission rule cannot
     check: a single-path field that is not a non-empty string without a NUL byte, a list field
@@ -211,7 +215,7 @@ def _permission_request_facts(request: Any) -> tuple[str | None, list[str]] | No
     The tool details can sit at the top level of the request, under
     ``toolCall`` (the ACP shape), or both. Both places are read in full:
     ``kind``, every ``locations`` entry, and every path field of ``rawInput``
-    at any depth. ``None`` means the shape is not recognised (a non-object
+    down to the fail-closed depth limit. ``None`` means the shape is not recognised (a non-object
     ``toolCall``, a non-string kind, kinds that disagree, a malformed location
     or path field, any of them an explicit null), and the caller must reject
     the request.
@@ -571,19 +575,31 @@ class ACPExecutor:
         # timeout, an exit or a malformed line, but the attempt deadline never
         # passed. Such a turn falls through to the stalled or cancelled result below.
         own_cancel = turn.cancel_sent and turn.cancel_reason in {"idle", "caller"}
+        # Verdict's own deadline ranks with them (#1443 review): once the deadline sent
+        # session/cancel, whatever the agent answered after it (an invalid prompt
+        # result, an RPC error, an exit or a malformed line) is a deadline result, with
+        # or without a refusal recorded before it.
+        own_deadline = (
+            turn.cancel_sent
+            and turn.cancel_reason == "timeout"
+            and turn.failure is not None
+            and turn.failure.kind in _AGENT_FAILURES
+            and turn.failure.stage not in _SETUP_STAGES
+        )
         # Then a refusal the rule recorded, then what the agent did (#1443): an exit,
         # a malformed line or a protocol error after the rule refused does not hide
         # the refusal. Verdict's own deadline and setup failures still come first.
         rule_refused = any(p.decision is False for p in turn.permissions)
         agent_failure_after_refusal = (
             rule_refused
+            and not own_deadline
             and turn.failure is not None
             and turn.failure.kind in _AGENT_FAILURES
             and turn.failure.stage not in _SETUP_STAGES
         )
         if turn.failure is not None and not own_cancel and not agent_failure_after_refusal:
             failure = turn.failure
-            kind = failure.kind
+            kind = FailureKind.TIMEOUT if own_deadline else failure.kind
             message = failure.message or ""
 
             # Setup-stage RPC/protocol failures are non-retryable harness_configuration
