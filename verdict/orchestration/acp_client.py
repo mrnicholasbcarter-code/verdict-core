@@ -31,14 +31,15 @@ import os
 import signal
 import subprocess  # only for the PIPE constants: asyncio starts the process
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
 from verdict import __version__
-from verdict.orchestration.receipt import REDACTED, scrub_secrets
+from verdict.orchestration.executor_opencode import _redact
+from verdict.orchestration.receipt import scrub_secrets
 
 PROTOCOL_VERSION = 1
 _RAW_LIMIT = 2000  # characters of a malformed line or stderr line kept in the recording
@@ -149,15 +150,24 @@ class AcpTurn:
         )
 
 
+def scrub_text(text: str, secrets: Iterable[str]) -> str:
+    """The one scrubber for ACP text (#1443 review).
+
+    The recording, failure messages, and the executor's terminal output and diagnostics
+    all go through it. First the attempt's literal secrets, longest first so a secret that
+    contains another goes whole, and an ``Authorization: Bearer`` value of any length
+    (``_redact``); then every credential pattern ``scrub_secrets`` knows: provider keys,
+    bearer tokens, ``api_key=`` and ``access_token=`` values.
+    """
+    return scrub_secrets(_redact(text, secrets))
+
+
 def _scrub(value: Any, secrets: Sequence[str], depth: int = 0) -> Any:
     """``value`` with the caller's literals and credential patterns removed from every string.
 
     Nesting past ``_MAX_DEPTH`` is replaced by a marker, so hostile depth cannot raise."""
     if isinstance(value, str):
-        for secret in secrets:
-            if secret:
-                value = value.replace(secret, REDACTED)
-        return scrub_secrets(value)
+        return scrub_text(value, secrets)
     if isinstance(value, list | dict) and depth >= _MAX_DEPTH:
         return "[nested too deeply to record]"
     if isinstance(value, list):
@@ -423,7 +433,8 @@ class _Run:
             self.cancel_task = None
             return "cancel", b""
         if done & set(self.pending):
-            self.last_message_at = time.monotonic()
+            # A rule of ours finishing is not a message from the agent: the idle bound
+            # measures the agent's silence and keeps running (#1443 review).
             return "rule", b""
         if self.read_task in done:
             task, self.read_task = self.read_task, None
@@ -562,6 +573,11 @@ class _Run:
         if message.get("error") is not None:
             raise _TurnError(self._rpc_failure(message["error"]))
         result = message.get("result")
+        if not isinstance(result, dict) and self.cancel_reason == "timeout":
+            # Verdict's deadline came first (#1443 review): after its cancel, a reply of any
+            # shape (null, a scalar, an array) ends the turn, and drive() reports the
+            # deadline, not a protocol failure. The raw reply stays in the recording.
+            return {}
         if not isinstance(result, dict):
             raise _fail(
                 FailureKind.PROTOCOL, self.stage, f"{self.stage} answered without a result object"

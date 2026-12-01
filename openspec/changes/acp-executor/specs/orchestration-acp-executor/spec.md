@@ -58,6 +58,15 @@ included; only an absent stop reason is not `unknown`. The child environment SHA
   attempt's assignment or another value the attempt holds as a secret
 - **THEN** the terminal's `output` and `error` contain `[REDACTED]` in its place and never the value
 
+#### Scenario: the terminal uses the recording's scrubber
+
+- **WHEN** the agent's answer, or the path of a permission request the rule refused, contains a
+  credential the attempt never held as a literal (a provider key such as `sk-...`, a bearer
+  token, an `api_key=` or `access_token=` value), and the agent reports a stop reason that looks
+  like one
+- **THEN** the terminal's `output` and `error` go through the same scrubber as the client's
+  recording, so none of them appears, and the stop reason is recorded as `unknown`
+
 #### Scenario: an agent that ignores the idle cancel
 
 - **WHEN** the idle bound passes, the client sends `session/cancel`, and the agent ignores it until

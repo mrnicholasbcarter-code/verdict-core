@@ -109,6 +109,16 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 - **WHEN** an idle bound is set, the agent is silent for longer than it during the turn, the client sends `session/cancel`, and the agent ignores it
 - **THEN** the client sends `session/cancel` once, the idle bound after the prompt's last message; the grace starts once and is never restarted, so the response loop ends within the idle bound plus the grace, far inside the turn timeout, and the caller gets a timeout failure after shutdown
 
+#### Scenario: a permission rule finishing does not restart the idle bound
+
+- **WHEN** an idle bound is set, the agent asks for a permission and then says nothing, and the rule answers before the bound runs out
+- **THEN** the idle cancel comes one idle bound after the agent's request: only messages from the agent restart the bound, not a rule of the client's finishing
+
+#### Scenario: any reply shape after a deadline cancel is still the deadline
+
+- **WHEN** the turn timeout sends `session/cancel` and the agent then answers `session/prompt` with a result that is not a valid prompt result (an object without `stopReason`, `null`, a scalar or an array)
+- **THEN** the turn fails with the timeout kind, not a protocol failure, and the reply is in the recording
+
 #### Scenario: setup slower than the idle bound
 
 - **WHEN** an idle bound is set and `session/new` answers later than the idle bound but within the setup timeout
@@ -140,7 +150,7 @@ The client SHALL report each of these as a `Failure` with its kind, the request 
 
 ### Requirement: Every message is recorded with secrets removed
 
-The client SHALL pass every message in both directions, and each line the agent writes to stderr until its pipe closes (for at most one second after the process is killed), to the caller's sink in order, each with a sequence number, a UTC timestamp with offset and its direction, after applying `scrub_secrets` and the caller's named literals to every string. A malformed line SHALL be recorded in its own direction, scrubbed whole and then cut at 2,000 characters; stderr lines likewise. Nesting deeper than 64 levels SHALL be replaced by a marker. Messages the agent sends after its prompt response are not read. A failing sink SHALL end the turn with a typed failure, including a sink that fails only while the agent's stderr is being read.
+The client SHALL pass every message in both directions, and each line the agent writes to stderr until its pipe closes (for at most one second after the process is killed), to the caller's sink in order, each with a sequence number, a UTC timestamp with offset and its direction, after applying the one ACP scrubber (`scrub_text`: the caller's named literals, longest first, then an `Authorization: Bearer` value, then every `scrub_secrets` pattern) to every string. The executor SHALL use the same function for its terminal output and diagnostics. A malformed line SHALL be recorded in its own direction, scrubbed whole and then cut at 2,000 characters; stderr lines likewise. Nesting deeper than 64 levels SHALL be replaced by a marker. Messages the agent sends after its prompt response are not read. A failing sink SHALL end the turn with a typed failure, including a sink that fails only while the agent's stderr is being read.
 
 #### Scenario: secrets in both directions
 

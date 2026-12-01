@@ -36,18 +36,18 @@ import shutil
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeGuard
 
-from verdict.orchestration.acp_client import AcpTurn, FailureKind, run_turn
+from verdict.orchestration.acp_client import AcpTurn, FailureKind, run_turn, scrub_text
 from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, WorkerTerminal
 from verdict.orchestration.executor_opencode import (
+    _CONTROL_RE,
+    _STDERR_TAIL_CHARS,
     TASK_PROMPT,
     _build_child_env,
-    _redact,
-    _sanitize,
     _task_file_problem,
     _UnsignableError,
     _write_attempt_config,
@@ -121,9 +121,19 @@ def _write_attempt_files(
         )
         _write_task_file(config_dir, task)
     except (OSError, UnicodeError) as exc:
-        return f"config_write_failed: {_sanitize(str(exc), secrets=secrets)}"
+        return f"config_write_failed: {_clean(str(exc), secrets)}"
     problem = _task_file_problem(config_dir)
     return None if problem is None else f"config_write_failed: {problem}"
+
+
+def _clean(text: str, secrets: Iterable[str]) -> str:
+    """Text for a diagnostic: control characters out, then the one ACP scrubber
+    (``scrub_text``, the same as the recording's), then the last ``_STDERR_TAIL_CHARS``.
+
+    Control characters go first so one cannot hide a secret from the scrubber, and the
+    cut goes last so it cannot split one (#1443 review).
+    """
+    return scrub_text(_CONTROL_RE.sub("", text), secrets).strip()[-_STDERR_TAIL_CHARS:]
 
 
 _MAX_RAW_INPUT_DEPTH = 8
@@ -444,7 +454,7 @@ class ACPExecutor:
                 route_id,
                 time.monotonic(),
                 "config_write_failed: cannot create the per-attempt directory: "
-                + _sanitize(str(exc), secrets=secrets),
+                + _clean(str(exc), secrets),
             )
         try:
             write_error = _write_attempt_files(
@@ -679,7 +689,7 @@ class ACPExecutor:
         usage = self._map_usage(turn.usage)
         # The agent holds the assignment in its environment, so anything it says
         # may echo it: scrub before the cap, so a cut cannot split a secret.
-        output = _redact(turn.text or "", secrets)
+        output = scrub_text(turn.text or "", secrets)
         # Cap output at the ADR-054 maximum so a runaway agent cannot exhaust memory.
         if len(output) > self.max_output_bytes:
             output = output[: self.max_output_bytes] + "\n[output truncated by verdict]"
@@ -718,8 +728,8 @@ class ACPExecutor:
         if refused:
             facts = _permission_request_facts(refused[0].request)
             tool_kind, paths = facts if facts is not None else (None, [])
-            path_str = _sanitize(", ".join(paths), secrets=secrets)
-            kind_str = _sanitize(tool_kind or "unknown", secrets=secrets)
+            path_str = _clean(", ".join(paths), secrets)
+            kind_str = _clean(tool_kind or "unknown", secrets)
             return WorkerTerminal(
                 executor_kind="live",
                 ok=False,

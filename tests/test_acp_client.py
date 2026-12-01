@@ -7,6 +7,7 @@ helper it started in its process group are gone when the call returns.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import json
 import os
@@ -295,10 +296,16 @@ async def test_the_idle_bound_does_not_run_during_setup(drive: Drive, tmp_path: 
         gate.touch()
 
     opener = asyncio.create_task(open_gate())
-    turn, records = await drive(
-        "slow-new", idle_output_seconds=idle, env={"FAKE_ACP_GATE": str(gate)}, on_record=mark
-    )
-    await asyncio.wait_for(opener, timeout=5)
+    try:
+        turn, records = await drive(
+            "slow-new", idle_output_seconds=idle, env={"FAKE_ACP_GATE": str(gate)}, on_record=mark
+        )
+        await asyncio.wait_for(opener, timeout=5)
+    finally:
+        # Never leave the opener pending, even when drive() raises (#1443 review).
+        opener.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await opener
     assert "session/cancel" not in _sent(records)
     assert turn.failure is None
     assert turn.stop_reason == "end_turn"
@@ -621,6 +628,60 @@ async def test_timeout_cause_survives_cancel_teardown(drive: Drive, mode: str) -
     turn, _ = await drive(mode, turn_timeout=0.2)
     assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
     assert turn.cancel_sent
+
+
+async def test_a_rule_finishing_does_not_restart_the_idle_bound(drive: Drive) -> None:
+    """#1443 review: the idle bound measures the agent's silence. A permission rule of ours
+    that finishes is not a message from the agent, so it must not restart the bound: the
+    agent asks once and then says nothing, and the idle cancel comes one idle bound after
+    that request, not one idle bound after the rule answered."""
+    idle, rule_takes = 1.0, 0.8
+    marks: dict[str, float] = {}
+
+    async def slow_allow(request: Mapping[str, Any]) -> bool:
+        marks["rule"] = time.monotonic()  # the request has just arrived
+        await asyncio.sleep(rule_takes)
+        return True
+
+    def stamp(record: dict[str, Any]) -> None:
+        if record["direction"] == "client->agent" and record["message"].get("method") == (
+            "session/cancel"
+        ):
+            marks.setdefault("cancel", time.monotonic())
+
+    turn, _ = await drive(
+        "deaf-permission", permission_rule=slow_allow, idle_output_seconds=idle, on_record=stamp
+    )
+    assert turn.cancel_sent and turn.cancel_reason == "idle"
+    assert [p.decision for p in turn.permissions] == [True]
+    # One idle bound after the request (about 1.0s); restarting it at the rule's answer
+    # would put the cancel at about 1.8s. The margin is 0.4s either side.
+    assert marks["cancel"] - marks["rule"] < idle + rule_takes / 2
+
+
+@pytest.mark.parametrize("result", ["{}", "null", "3", '"text"', "[]"])
+async def test_the_deadline_survives_any_result_shape_after_its_cancel(
+    drive: Drive, result: str
+) -> None:
+    """#1443 review: once Verdict's deadline sent session/cancel, the agent's prompt reply
+    is the deadline's, whatever its result is: an object without a stopReason, null, a
+    scalar or an array. None of them turns the timeout into a protocol failure."""
+    turn, records = await drive(
+        "cancel-bad-result", turn_timeout=0.2, env={"FAKE_ACP_RESULT": result}
+    )
+    assert turn.cancel_sent and turn.cancel_reason == "timeout"
+    assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
+    # The agent's reply after the cancel was read, so the deadline did not win by grace.
+    cancel_seq = next(
+        r["seq"]
+        for r in records
+        if r["direction"] == "client->agent" and r["message"].get("method") == "session/cancel"
+    )
+    assert [
+        r["message"]["result"]
+        for r in records
+        if r["direction"] == "agent->client" and r["seq"] > cancel_seq and "result" in r["message"]
+    ] == [json.loads(result)]
 
 
 @pytest.mark.parametrize("mode", ["bad-jsonrpc", "bad-method"])

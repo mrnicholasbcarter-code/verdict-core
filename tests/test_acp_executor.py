@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 import pytest
 
+from verdict.orchestration import acp_executor as acp_executor_module
 from verdict.orchestration.acp_client import (
     AcpTurn,
     AgentInfo,
@@ -661,12 +662,13 @@ _REFUSED = PermissionRecord(
     [
         Failure(FailureKind.EARLY_EXIT, "session/prompt", "the agent exited (code 1)"),
         Failure(FailureKind.MALFORMED, "session/prompt", "agent wrote a non-JSON line"),
+        Failure(FailureKind.PROTOCOL, "session/prompt", "answered without a stopReason"),
     ],
 )
 def test_a_recorded_refusal_outranks_a_later_agent_failure(failure: Failure) -> None:
     """#1443: the order is Verdict's own deadline or cancel, then a refusal the rule
-    recorded, then what the agent did. The rule refused, then the agent exited or
-    wrote a malformed line: the result is the refusal, not a worker error."""
+    recorded, then what the agent did. The rule refused, then the agent exited, wrote a
+    malformed line or broke the protocol: the result is the refusal, not a worker error."""
     turn = replace(_turn(failure=failure, text=""), permissions=(_REFUSED,))
     terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
     assert terminal.ok is False
@@ -683,6 +685,39 @@ def test_the_attempt_deadline_outranks_a_recorded_refusal() -> None:
     )
     terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
     assert terminal.error is not None and terminal.error.startswith("timeout:")
+
+
+# Seeded fake values, one per credential pattern; none is a real key.
+_FAKE_CREDENTIALS = {
+    "provider-key": "sk-FAKEfake0000fake",
+    "bearer": "Bearer FAKEbearer0000fake",
+    "api-key": "api_key=FAKEapikey0000",
+    "access-token": "access_token=FAKEaccess0000",
+}
+_FAKE_VALUES = ("FAKEfake0000fake", "FAKEbearer0000fake", "FAKEapikey0000", "FAKEaccess0000")
+
+
+@pytest.mark.parametrize("pattern", list(_FAKE_CREDENTIALS), ids=list(_FAKE_CREDENTIALS))
+def test_terminal_output_and_diagnostics_use_the_transcript_scrubber(pattern: str) -> None:
+    """#1443 review: the terminal output and the refused-permission diagnostic go through
+    the same scrubber as the ACP transcript, so a credential the attempt never knew as a
+    literal secret (a provider key, a bearer token, an api_key= or access_token= value) is
+    still removed. The stop reason is allowlisted, so it cannot carry one."""
+    leaked = _FAKE_CREDENTIALS[pattern]
+    request = {
+        "toolCall": {"toolCallId": "c", "kind": "edit", "locations": [{"path": f"/x/{leaked}"}]}
+    }
+    refused = PermissionRecord(request=request, allowed=False, option_id="reject", decision=False)
+    executor = _make_executor()
+    for turn in (
+        replace(_turn(text=f"done; {leaked}"), stop_reason=leaked),
+        replace(_turn(text=f"done; {leaked}"), permissions=(refused,), stop_reason=leaked),
+    ):
+        terminal = executor._map_result(turn, ROUTE, 900.0, secrets=("literal-secret",))
+        shown = f"{terminal.output}\n{terminal.error}\n{terminal.stop_reason}"
+        assert not any(value in shown for value in _FAKE_VALUES), shown
+        assert "[REDACTED]" in (terminal.output or "")
+        assert terminal.stop_reason == "unknown"
 
 
 @pytest.mark.parametrize("refused", [True, False], ids=["with-refusal", "without-refusal"])
@@ -1007,8 +1042,12 @@ async def test_run_real_agent_success(tmp_path: Path) -> None:
     key = b"k" * 32
     executor._key_provider = lambda: key
     executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
-    terminal = await _run_real_executor(executor, tmp_path, mode="normal")
+    # The session starts on the other advertised model, so the turn runs on the route's
+    # model only if the executor really sent session/set_config_option (#1443 review):
+    # finding it already current would prove nothing about the setter.
+    terminal = await _run_real_executor(executor, tmp_path, mode="switch-model")
     assert terminal.ok
+    assert f"model=verdict/{FAKE_ROUTE};" in (terminal.output or "")
     assert terminal.stop_reason == "end_turn"
     assert terminal.output != ""
 
@@ -1028,7 +1067,7 @@ async def test_run_real_agent_silent_past_the_idle_bound_is_stalled(tmp_path: Pa
 
 
 async def test_a_real_agent_refused_then_cut_at_the_deadline_is_a_deadline_result(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#1443 review, end to end: the rule refuses an edit outside the worktree, the
     attempt deadline then sends session/cancel, and the agent answers the cancelled
@@ -1037,6 +1076,15 @@ async def test_a_real_agent_refused_then_cut_at_the_deadline_is_a_deadline_resul
     executor = _make_executor()
     executor._key_provider = lambda: b"k" * 32
     executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    turns: list[AcpTurn] = []
+    real_run_turn = acp_executor_module.run_turn
+
+    async def keep_turn(*args: Any, **kwargs: Any) -> AcpTurn:
+        turn = await real_run_turn(*args, **kwargs)
+        turns.append(turn)
+        return turn
+
+    monkeypatch.setattr(acp_executor_module, "run_turn", keep_turn)
     terminal = await asyncio.wait_for(
         _run_real_executor(executor, tmp_path, mode="refuse-then-bad-result", timeout=0.5),
         timeout=30,
@@ -1045,6 +1093,14 @@ async def test_a_real_agent_refused_then_cut_at_the_deadline_is_a_deadline_resul
     assert terminal.stop_reason == "timeout"
     assert terminal.error is not None and terminal.error.startswith("timeout:")
     assert _classify(terminal).category == "timeout"
+    # The milestones happened, so the result did not come from the cancel grace running
+    # out (#1443 review): the rule refused the edit, and the agent's reply after the
+    # deadline's cancel was read and is what ended the turn.
+    (turn,) = turns
+    assert [p.decision for p in turn.permissions] == [False]
+    assert turn.cancel_reason == "timeout"
+    assert turn.failure is not None and turn.failure.stage == "session/prompt"
+    assert "the agent answered None" in turn.failure.message
 
 
 async def test_run_scrubs_the_assignment_from_output_and_permission_diagnostics(

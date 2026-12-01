@@ -45,7 +45,9 @@ def chunk(text: str) -> None:
 
 # Like the OpenCode config Verdict writes, every model is offered as
 # ``verdict/<route>`` (ADR-054 decision 3): a bare route id is not a value.
-model = "verdict/m-a"
+# switch-model starts on the other advertised model, so its turn runs on the route's
+# model only if the client really sent session/set_config_option (#1443 review).
+model = "verdict/m-b" if MODE == "switch-model" else "verdict/m-a"
 
 
 def offered_values() -> set[str]:
@@ -160,7 +162,9 @@ def prompt(i: int, cwd: str) -> None:
         reply(i, {"stopReason": "end_turn"})
     elif MODE == "snake-usage":
         reply(i, {"stopReason": "end_turn", "usage": {"input_tokens": 4, "output_tokens": 2}})
-    elif MODE == "normal":
+    elif MODE in ("normal", "switch-model"):
+        if MODE == "switch-model":
+            chunk(f"model={model};")
         update({"sessionUpdate": "available_commands_update", "availableCommands": []})
         update({"sessionUpdate": "session_info_update", "_meta": {"x-fake/retry": {"attempt": 2}}})
         call = {"toolCallId": "call_1", "title": "write", "kind": "edit", "locations": []}
@@ -204,8 +208,10 @@ def prompt(i: int, cwd: str) -> None:
         sys.stdout.flush()
     elif MODE in ("cancel-bad-result", "refuse-then-bad-result"):
         # Verdict's deadline cancels the turn, and the agent answers the prompt
-        # with a result ACP does not allow (no stopReason). The refuse- variant
-        # first asks for an edit outside the worktree, which the rule refuses.
+        # with a result ACP does not allow: by default an object without a
+        # stopReason, or the JSON value in FAKE_ACP_RESULT (null, a scalar, an
+        # array). The refuse- variant first asks for an edit outside the worktree,
+        # which the rule refuses.
         if MODE == "refuse-then-bad-result":
             tool = {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": "/outside/x"}]}
             ask_client(
@@ -215,7 +221,13 @@ def prompt(i: int, cwd: str) -> None:
             )
         while (msg := read()) is not None and msg.get("method") != "session/cancel":
             pass
-        reply(i, {})
+        out(
+            {
+                "jsonrpc": "2.0",
+                "id": i,
+                "result": json.loads(os.environ.get("FAKE_ACP_RESULT", "{}")),
+            }
+        )
     elif MODE == "permission":
         tool = {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": "/work/a.txt"}]}
         answer = ask_client(

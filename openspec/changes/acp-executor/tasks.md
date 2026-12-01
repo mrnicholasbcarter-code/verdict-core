@@ -221,3 +221,26 @@ Process shutdown and group signalling are #1452; these tasks do not change them.
   `tests/test_acp_executor.py::test_fake_agent_config_check_fails_without_the_assignment`.
 - [x] 13.5 The design says what "caller cancel" means: the `cancel` event passed to `run_turn`, not
   cancelling the task, which propagates `asyncio.CancelledError` with no `WorkerTerminal`.
+
+## 14. Review findings on the re-cut, round 1 (#1443)
+
+Process shutdown and group signalling are #1452; these tasks do not change them.
+
+- [x] 14.1 The terminal output and every diagnostic go through the client's `scrub_text`, the
+  recording's scrubber: one function, not two. Verify:
+  `tests/test_acp_executor.py::test_terminal_output_and_diagnostics_use_the_transcript_scrubber`.
+- [x] 14.2 After a deadline cancel, a prompt reply of any shape (`null`, a scalar, an array, an
+  object without `stopReason`) is the deadline, not a protocol failure. Verify:
+  `tests/test_acp_client.py::test_the_deadline_survives_any_result_shape_after_its_cancel`.
+- [x] 14.3 Only messages from the agent restart the idle bound; a permission rule finishing does
+  not. Verify: `tests/test_acp_client.py::test_a_rule_finishing_does_not_restart_the_idle_bound`.
+- [x] 14.4 The end-to-end deadline test asserts its milestones (the rule's refusal and the agent's
+  reply after the cancel), so it cannot pass by the cancel grace running out. Verify:
+  `tests/test_acp_executor.py::test_a_real_agent_refused_then_cut_at_the_deadline_is_a_deadline_result`.
+- [x] 14.5 The success test starts the fake agent on the other advertised model, so it passes
+  only if `session/set_config_option` is sent. Verify:
+  `tests/test_acp_executor.py::test_run_real_agent_success`.
+- [x] 14.6 The setup idle test cancels and awaits its gate task in a `finally`. Verify:
+  `tests/test_acp_client.py::test_the_idle_bound_does_not_run_during_setup`.
+- [x] 14.7 The refusal-precedence test covers a protocol error after the refusal. Verify:
+  `tests/test_acp_executor.py::test_a_recorded_refusal_outranks_a_later_agent_failure`.
