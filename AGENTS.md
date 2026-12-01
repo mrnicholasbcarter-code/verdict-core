@@ -31,7 +31,7 @@ invariants are [ADR 0001](docs/adr/0001-verdict-control-plane-invariants.md).
 | A receipt is bound to the SHA-256 of `events.jsonl`. Tampering is detected. | [`tests/test_orch_receipt.py`](tests/test_orch_receipt.py) |
 | Advisory signals may reorder admitted candidates. They never change membership or authorize a route. | [`tests/test_decision_signals_advisory.py`](tests/test_decision_signals_advisory.py) (`TestAdvisoryRanker`) |
 | A name never decides a route's cost class: a route is FREE only from declared or observed facts, and a name never makes it paid. ([ADR-049](docs/adr/ADR-049-cost-policy-and-unknown-handling.md), accepted 2026-11-21, makes this "PAID only from facts" when CP1 lands.) | [`tests/test_serve_capacity_order.py`](tests/test_serve_capacity_order.py) `::test_route_name_never_makes_a_route_free`, `::test_route_name_never_makes_a_route_paid` |
-| Free-first is not free-only: prefer qualified, available free models; if no sufficient free candidate exists, immediately select the most economical qualified subscription model. Do not repeatedly attempt unsuitable free models merely to satisfy free-first, do not wait indefinitely for free capacity to recover, and do not blindly probe unknown models. | No test enforces this yet. |
+| Free-first is not free-only: prefer qualified, available free models; if no sufficient free candidate exists, immediately select the most economical qualified subscription model. Do not repeatedly attempt unsuitable free models merely to satisfy free-first, do not wait indefinitely for free capacity to recover, and do not blindly probe unknown models. | [`tests/test_serve_capacity_order.py`](tests/test_serve_capacity_order.py) `::test_qualified_free_below_score_topk_is_selected` (free first), `::test_no_free_qualified_selects_subscription` (subscription fallback). No test enforces the retry, waiting and probing limits yet. |
 | Fixture data never satisfies live proof. | [`tests/test_routing_demo.py`](tests/test_routing_demo.py) `::test_fixture_catalog_cannot_pass` |
 | Live smoke runs only with `VERDICT_LIVE_SMOKE=1`. | [`tests/test_live_smoke_opt_in.py`](tests/test_live_smoke_opt_in.py) |
 | Removed architecture (Ruflo / swarm / hivemind) stays removed. | [`tests/test_obsolete_architecture_absent.py`](tests/test_obsolete_architecture_absent.py), [`scripts/check_no_obsolete_architecture.py`](scripts/check_no_obsolete_architecture.py) |
@@ -137,8 +137,10 @@ How stories are sliced, reviewed and measured is in the
 2. Commit small. Run the focused tests, ruff and mypy before each push.
 3. Independent review from a different model family than the author. The
    reviewer reads the diff, not the author's summary.
-4. Open one PR per reviewed story branch to `main`.
-5. Use an `integration/<epic>` branch only when stories must land together.
+4. Open one PR per reviewed story branch to `main`, unless step 5 applies.
+5. When stories must land together, merge the reviewed story branches into one
+   `integration/<epic>` branch instead, run the full suite, vgate and the proof
+   matrix on it, and open one PR from that branch to `main`.
 6. Wait for every required check to pass on the exact head SHA.
 7. Squash-merge pinned to that SHA:
    `gh pr merge <n> --squash --match-head-commit <sha>`.
