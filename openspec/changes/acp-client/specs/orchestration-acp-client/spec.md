@@ -74,6 +74,11 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 - **WHEN** the task awaiting the turn is cancelled
 - **THEN** `CancelledError` propagates and the agent process and its helper are gone before it does
 
+#### Scenario: cancellation while the process handle is still being acquired
+
+- **WHEN** the awaiting task is cancelled during spawn, including another cancellation while spawn cleanup is pending
+- **THEN** the client waits for the spawn outcome, kills the new process group and reaps the process before `CancelledError` propagates; a failed spawn leaves no process and cancellation still propagates
+
 #### Scenario: a stream of notifications
 
 - **WHEN** the agent sends notifications without pause and the caller sets the cancel event

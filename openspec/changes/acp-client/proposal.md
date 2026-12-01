@@ -39,6 +39,6 @@ Invariants this touches (AGENTS.md): attempts are bounded (a turn ends in a resu
 
 - Against a scripted fake agent: initialize returns the protocol version and agent info; a session is opened in the given working directory; a prompt yields message and tool-call updates in order and a stop reason with usage when present.
 - A permission request is answered by the caller's rule and the answer is recorded; the default refuses.
-- Cancel ends the turn with the cancelled stop reason; a turn timeout cancels and then kills the process group; no process is left on any path.
+- Cancel ends the turn with the cancelled stop reason; a turn timeout cancels and then kills the process group; no process is left on any path. Cancellation during spawn waits for the process handle, kills its group and reaps the process before propagating, even if the caller cancels again.
 - A JSON-RPC error, a malformed line, an early exit and an agent that never answers each give a typed failure, never a hang.
 - The recording holds every message in both directions with secrets removed.

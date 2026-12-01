@@ -497,14 +497,14 @@ class _Run:
                         FailureKind.TIMEOUT, method, f"no answer within {timeout:g}s (cancelled)"
                     )
                 raise await self._early_exit("closed its output" if kind == "eof" else "exited")
-            elif kind == "idle":
-                if (
-                    self.idle_output_seconds is not None
-                    and self.last_message_at is not None
-                    and time.monotonic() - self.last_message_at >= self.idle_output_seconds
-                ):
-                    self._begin_cancel("idle")
-                    continue
+            elif (
+                kind == "idle"
+                and self.idle_output_seconds is not None
+                and self.last_message_at is not None
+                and time.monotonic() - self.last_message_at >= self.idle_output_seconds
+            ):
+                self._begin_cancel("idle")
+                continue
 
     def _dispatch(self, message: dict[str, Any], request_id: int) -> Mapping[str, Any] | None:
         if message.get("jsonrpc") != "2.0":
@@ -760,52 +760,40 @@ async def run_turn(
     failure: Failure | None = None
     finished = False
     try:
-        # Run the spawn in a separately owned task so that cancellation of this turn
-        # cannot cancel the child before we can kill its whole group.
-        spawn_done = asyncio.Event()
-        spawn_result: dict[str, Any] = {}
-        # True once this turn has been cancelled while spawn is in flight; the spawn
-        # completion callback below owns cleanup in that case.
-        spawn_cancelled = False
-
-        async def _spawn() -> None:
-            try:
-                spawn_result["proc"] = await asyncio.create_subprocess_exec(
-                    *argv,
-                    cwd=cwd,
-                    env=dict(env),
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    start_new_session=True,  # its own group: one killpg takes the agent and its helpers
-                    limit=_STREAM_LIMIT,
-                )
-            except BaseException as exc:  # capture OSError etc. so the main path can re-raise
-                spawn_result["exc"] = exc
-            finally:
-                # If this turn was cancelled while spawn was in flight, the completion
-                # callback owns cleanup: nobody else will hold the process handle.
-                if spawn_cancelled:
-                    proc = spawn_result.get("proc")
-                    if proc is not None:
-                        with contextlib.suppress(ProcessLookupError):
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        with contextlib.suppress(Exception):
-                            asyncio.ensure_future(proc.wait())  # noqa: RUF006 -- reference prevents GC
-                spawn_done.set()
-
-        spawn_task = asyncio.ensure_future(_spawn())  # noqa: F841, RUF006 -- reference prevents GC
+        # Keep ownership of spawn even if the caller cancels before its handle arrives.
+        spawn_task = asyncio.create_task(
+            asyncio.create_subprocess_exec(
+                *argv,
+                cwd=cwd,
+                env=dict(env),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,  # one killpg takes the agent and its helpers
+                limit=_STREAM_LIMIT,
+            )
+        )
         try:
-            await spawn_done.wait()
-            exc = spawn_result.get("exc")
-            if exc is not None:
-                raise exc
-            proc = spawn_result["proc"]
+            proc = await asyncio.shield(spawn_task)
         except asyncio.CancelledError:
-            # The caller cancelled while spawn was in flight: _spawn keeps running
-            # (it owns itself). Mark cancellation so its completion callback kills the
-            # group, then re-raise so the cancellation still propagates.
-            spawn_cancelled = True
+
+            async def reap_spawn() -> None:
+                try:
+                    spawned = await spawn_task
+                except OSError:
+                    return  # spawn failed: there is no process to reap
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(spawned.pid, signal.SIGKILL)
+                # Drain the pipes too: wait() alone can hang on a full output buffer.
+                await spawned.communicate()
+
+            cleanup_task = asyncio.create_task(reap_spawn())
+            while not cleanup_task.done():
+                try:
+                    await asyncio.shield(cleanup_task)
+                except asyncio.CancelledError:
+                    continue  # another cancel must not abandon the owned process
+            cleanup_task.result()
             raise
         run = _Run(
             proc,
