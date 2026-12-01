@@ -45,6 +45,11 @@ The client SHALL answer each `session/request_permission` request by running the
 - **WHEN** the agent answers `session/prompt` while the rule for a permission request has not decided
 - **THEN** the client answers that request `cancelled` without sending `session/cancel`, and the result records it with no rule decision, so it cannot be read as the rule refusing
 
+#### Scenario: a rule returns as the turn is cancelled
+
+- **WHEN** a permission rule has returned, but the client stops pending rules (for a cancel or a prompt result) before it handled that return
+- **THEN** the request is still answered `cancelled`, and the record keeps the decision the rule returned
+
 #### Scenario: no rule given
 
 - **WHEN** the caller gives no rule
@@ -65,9 +70,9 @@ The client SHALL answer each `session/request_permission` request by running the
 - **WHEN** the rule is still running when the turn timeout passes or the caller cancels
 - **THEN** the client sends `session/cancel`, answers the pending request `cancelled`, and returns within the grace period even if the rule ignores being stopped
 
-### Requirement: A turn is bounded and leaves no process behind
+### Requirement: A turn is bounded and makes one safe attempt to end the agent's process group
 
-The client SHALL end every turn in a result or a typed failure: `initialize` and `session/new` each within the caller's setup timeout, and `session/prompt` within the caller's turn timeout plus the cancel grace. On timeout, or when the caller's cancel event is set during the turn, it SHALL send `session/cancel` and wait the grace period for the stop reason. On every exit path (normal end, cancel, timeout, error, or an exception in a caller callback) it SHALL end the agent's whole process group, including helpers the agent started, before returning. Ending the group SHALL be verified: after the first `SIGKILL` to the group the client SHALL send it again, at most every 50 ms and for at most one second, until the kill fails because no member, a zombie included, is left; if a member still remains after that second, the turn returns anyway and the client logs a warning naming the group.
+The client SHALL end every turn in a result or a typed failure: `initialize` and `session/new` each within the caller's setup timeout, and `session/prompt` within the caller's turn timeout plus the cancel grace. On timeout, or when the caller's cancel event is set during the turn, it SHALL send `session/cancel` and wait the grace period for the stop reason. On every exit path (normal end, cancel, timeout, error, or an exception in a caller callback) it SHALL make one bounded attempt to end the agent's whole process group, including helpers the agent started, before returning: at most one `SIGKILL` to the group per turn, sent only by the client's shutdown task, and only while the agent itself is unreaped. The group id is the agent's PID, and it is provably this agent's group only while the agent is unreaped; once the agent has been reaped the id can name an unrelated group as soon as this one empties, so the client SHALL NOT signal it after that. Further cancellations of the awaiting task SHALL NOT send signals; they only ask the shutdown task to end its polite wait at once. When the agent left by itself (it exited or was reaped before shutdown), helpers that outlive it are not killed and their survival is not guaranteed; the client SHALL look for processes still in the group without signalling them (best effort, from `/proc`) and log a warning when it finds any. Only `ProcessLookupError` from the group kill means the group is gone; a `PermissionError` SHALL be logged as unverified cleanup.
 
 #### Scenario: caller cancel
 
@@ -82,12 +87,12 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 #### Scenario: the awaiting task is cancelled again and again
 
 - **WHEN** the task awaiting the turn is cancelled, and cancelled again repeatedly once the client has started ending the agent's process group
-- **THEN** the shutdown runs in a shielded task the client owns and runs to its end before `CancelledError` propagates: every process the agent recorded is gone, and every task of the turn has ended except a permission rule that ignores being stopped for longer than the bound below
+- **THEN** the shutdown runs in a shielded task the client owns and runs to its end before `CancelledError` propagates; exactly one `SIGKILL` reaches the group, sent by that task while the agent was alive, however many cancellations arrive; every process the agent recorded is gone, and every task of the turn has ended except a permission rule that ignores being stopped for longer than the bound below
 
 #### Scenario: the agent was reaped before the cancellation
 
-- **WHEN** the agent process has exited and been reaped, so its process group id can no longer be read from it, while a helper in its group still runs, and the task awaiting the turn is then cancelled
-- **THEN** the client kills the group by the PID the agent was started with, which still names the group, and the helper is gone before `CancelledError` propagates
+- **WHEN** the agent process has exited and been reaped while a helper in its group still runs, and the task awaiting the turn is then cancelled
+- **THEN** the client sends no signal to the group id, because it is no longer provably the agent's; the helper is not killed, and the client logs a warning that a process may still be in the group
 
 #### Scenario: a stopped permission rule is joined within a bound
 
@@ -99,10 +104,10 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 - **WHEN** the client cancels the turn while a permission rule runs, the rule ignores being stopped, and the agent ignores `session/cancel` for a grace longer than half a second
 - **THEN** at shutdown the rule's half second has already passed, so the client starts no new wait for it after the exit and stderr waits; the rule is left behind and the turn returns
 
-#### Scenario: a group member that escaped the first kill
+#### Scenario: the group kill is refused
 
-- **WHEN** the first `SIGKILL` to the agent's process group misses a member, for example a helper started while it was sent
-- **THEN** the client repeats the group kill within its one-second bound and the helper is gone when the turn returns
+- **WHEN** the group `SIGKILL` fails with `PermissionError`
+- **THEN** the client logs the cleanup as unverified and does not treat the group as gone
 
 #### Scenario: cancellation while the process handle is still being acquired
 

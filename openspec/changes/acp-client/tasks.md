@@ -20,6 +20,14 @@
 ## 3. Review findings, second round (#1443)
 
 - [x] 3.1 Join each stopped rule or reader only for what remains of its half second, measured from when it was told to stop; one told at `session/cancel` whose budget is spent by shutdown gets no fresh wait (`tests/test_acp_client.py::test_a_rule_stopped_long_before_shutdown_is_joined_only_for_its_remaining_budget`)
-- [x] 3.2 Verify the process group is gone: repeat the group `SIGKILL` every 50 ms for at most one second until it fails because no member is left, and log a survivor past the bound (`::test_a_group_member_that_escaped_the_first_kill_is_gone_on_return`)
+- [x] 3.2 Superseded by 4.1 (the repeated group kill could signal a reused group id).
 - [x] 3.3 Keep the rule's decision apart from the wire outcome in each permission record: a request answered `cancelled` because the prompt result arrived first has no decision (`::test_prompt_result_cancels_outstanding_permission_before_returning`, `::test_permission_is_answered_by_the_rule_and_recorded`)
 - [x] 3.4 Make the reaped-agent test leave reaping to asyncio (no `waitpid` in the test, a bounded async wait for the real exit status) and hold the client at an explicit gate (`::test_cancellation_after_the_agent_was_reaped_still_kills_its_helper`); give the idle-cancel test an exact lower bound (`::test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound`)
+
+## 4. Review findings, third round (#1443)
+
+- [x] 4.1 Send at most one group `SIGKILL` per turn, from the shutdown task only, and only while the agent is unreaped (checked with `waitid` and `WNOWAIT`); never signal the group id after the agent was reaped (`tests/test_acp_client.py::test_no_group_signal_after_the_agent_was_reaped`)
+- [x] 4.2 Further cancellations only ask the shutdown task to end its polite wait; exactly one signal however many arrive (`::test_one_group_signal_per_shutdown_however_many_cancellations_arrive`)
+- [x] 4.3 Report processes left in the group of an agent that left by itself, found from `/proc` without a signal (`::test_agent_that_exits_early_is_typed_and_the_prompt_is_never_resent`); log a refused group kill as unverified cleanup (`::test_a_refused_group_kill_is_reported_as_unverified_cleanup`)
+- [x] 4.4 Keep the decision of a rule that returned before the client stopped pending rules (`::test_a_rule_that_returned_with_the_caller_cancel_keeps_its_decision`)
+- [x] 4.5 Time the idle-cancel test from the prompt after a controlled gap following the last setup reply (`::test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound`)

@@ -8,6 +8,7 @@ so the tests can prove the whole group is gone. No model, no network.
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import select
@@ -254,6 +255,9 @@ def prompt(i: int, cwd: str) -> None:
         reply(i, {"stopReason": "cancelled"})
     elif MODE == "deaf":
         time.sleep(300)
+    elif MODE == "linger":  # ends the turn, then ignores EOF on stdin and stays
+        reply(i, {"stopReason": "end_turn"})
+        time.sleep(300)
     elif MODE == "deaf-permission":  # asks a permission, then ignores everything
         out(
             {
@@ -318,6 +322,10 @@ def main() -> None:
         else {"stdin": -3, "stdout": -3, "stderr": -3}
     )
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], **stdio)
+    # A well-behaved agent ends its own helper when it leaves by itself: the client
+    # signals the group only while the agent is unreaped (#1443). atexit does not
+    # run on os._exit or SIGKILL, so the abrupt exits below leave the helper behind.
+    atexit.register(lambda: (child.kill(), child.wait()))
     with open(os.environ["FAKE_ACP_PIDS"], "a", encoding="utf-8") as pids:
         pids.write(f"{os.getpid()}\n{child.pid}\n")
     cwd = ""

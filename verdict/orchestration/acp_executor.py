@@ -83,6 +83,11 @@ _SERVE_REFUSAL_MESSAGE = "authentication failed"
 #: Setup-stage ACP failures (initialize, session/new, set_config_option) are
 #: non-retryable harness_configuration per ADR-054 Decision 6.
 _SETUP_STAGES = frozenset({"initialize", "session/new", "session/set_config_option"})
+# What the agent did, as opposed to Verdict's own deadline, cancel, spawn or rule:
+# a refusal the rule recorded outranks these (#1443).
+_AGENT_FAILURES = frozenset(
+    {FailureKind.EARLY_EXIT, FailureKind.MALFORMED, FailureKind.RPC_ERROR, FailureKind.PROTOCOL}
+)
 
 #: The environment variable that carries the worker assignment.  The attempt config names it
 #: (``{env:VERDICT_WORKER_API_KEY}``); its value is only ever in the child's environment.
@@ -146,12 +151,19 @@ def _path_field(key: str) -> str | None:
 def _checkable_path(value: Any) -> TypeGuard[str]:
     """True when ``value`` is a path string the rule can resolve.
 
-    A path must be a non-empty string with no NUL byte: ``os.path.realpath``
-    raises ``ValueError`` on an embedded NUL, and the rule must answer a denial,
-    never raise (the client would turn the exception into a callback error and
-    abort the turn).
+    A path must be a non-empty string that the file system encoding can encode
+    (``os.fsencode``) and that holds no NUL byte: ``os.path.realpath`` raises
+    ``UnicodeEncodeError`` on a lone surrogate and ``ValueError`` on an embedded
+    NUL, and the rule must answer a denial, never raise (the client would turn the
+    exception into a callback error and abort the turn) (#1443).
     """
-    return isinstance(value, str) and bool(value) and "\x00" not in value
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        encoded = os.fsencode(value)
+    except UnicodeError:
+        return False
+    return b"\x00" not in encoded
 
 
 def _raw_input_paths(value: Any, paths: list[str], depth: int = 0) -> bool:
@@ -559,7 +571,17 @@ class ACPExecutor:
         # timeout, an exit or a malformed line, but the attempt deadline never
         # passed. Such a turn falls through to the stalled or cancelled result below.
         own_cancel = turn.cancel_sent and turn.cancel_reason in {"idle", "caller"}
-        if turn.failure is not None and not own_cancel:
+        # Then a refusal the rule recorded, then what the agent did (#1443): an exit,
+        # a malformed line or a protocol error after the rule refused does not hide
+        # the refusal. Verdict's own deadline and setup failures still come first.
+        rule_refused = any(p.decision is False for p in turn.permissions)
+        agent_failure_after_refusal = (
+            rule_refused
+            and turn.failure is not None
+            and turn.failure.kind in _AGENT_FAILURES
+            and turn.failure.stage not in _SETUP_STAGES
+        )
+        if turn.failure is not None and not own_cancel and not agent_failure_after_refusal:
             failure = turn.failure
             kind = failure.kind
             message = failure.message or ""

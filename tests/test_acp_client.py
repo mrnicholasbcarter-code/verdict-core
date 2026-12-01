@@ -7,6 +7,7 @@ helper it started in its process group are gone when the call returns.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import json
 import os
@@ -66,6 +67,24 @@ def drive(tmp_path: Path) -> Iterator[Drive]:
     for pid in left:
         os.kill(pid, signal.SIGKILL)
     assert not left, f"processes left behind: {left}"
+
+
+_GROUP_LEFT = "may still be in its group and were not signalled"
+
+
+async def _end_orphaned_helper(tmp_path: Path) -> None:
+    """The agent left abruptly before shutdown, so the client did not signal its group
+    (#1443: never after the agent is reaped). Its helper survives; end it here."""
+    leader, helper = (int(p) for p in (tmp_path / "pids").read_text(encoding="utf-8").split())
+    assert not _alive(leader)
+    assert _alive(helper), "the helper was signalled after the agent was reaped"
+    os.kill(helper, signal.SIGKILL)
+
+    async def gone() -> None:
+        while _alive(helper):
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(gone(), timeout=5)
 
 
 def _when(cancel: asyncio.Event, direction: str, method: str) -> Callable[[dict[str, Any]], None]:
@@ -238,19 +257,19 @@ async def test_repeated_cancellation_cannot_cut_the_hard_stop_short(
     assert [t for t in asyncio.all_tasks() if t is not current and not t.done()] == []
 
 
-async def test_cancellation_after_the_agent_was_reaped_still_kills_its_helper(
-    drive: Drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_no_group_signal_after_the_agent_was_reaped(
+    drive: Drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """#1443: the group is killed by the PID it was started with. Here the agent has
-    exited and been reaped, so ``getpgid()`` of it fails, while its helper in the same
-    group still runs when the cancellation starts. The helper is gone before the
-    cancellation propagates."""
-    # Hold the client at an explicit gate: its exit watcher waits here, so the
-    # client cannot handle the agent's exit before the cancellation reaches it.
-    # asyncio's own child watcher still reaps the agent and keeps its real status;
-    # the test never calls waitpid itself (#1443 review: that raced the watcher).
+    """#1443: the group id is the agent's PID. Once the agent has exited and been
+    reaped, that id can name an unrelated group as soon as this one empties, so a
+    cancellation that arrives afterwards sends no group signal at all. The helper
+    that outlived its agent is not killed; it is reported, found without a signal.
+    (This replaces the earlier promise that such a helper is gone on return.)"""
     from verdict.orchestration import acp_client
 
+    # Hold the client at an explicit gate: its exit watcher waits here, so the
+    # client cannot handle the agent's exit before the cancellation reaches it.
+    # asyncio's own child watcher still reaps the agent and keeps its real status.
     gate = asyncio.Event()
     procs: list[asyncio.subprocess.Process] = []
     watch_exit = acp_client._Run._watch_exit
@@ -260,7 +279,15 @@ async def test_cancellation_after_the_agent_was_reaped_still_kills_its_helper(
         await gate.wait()
         return await watch_exit(run)
 
+    real_killpg = os.killpg
+    signalled: list[tuple[int, int]] = []
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        signalled.append((pgid, sig))
+        real_killpg(pgid, sig)
+
     monkeypatch.setattr(acp_client._Run, "_watch_exit", gated_watch_exit)
+    monkeypatch.setattr(os, "killpg", recording_killpg)
     prompted = asyncio.Event()
     task = asyncio.create_task(
         drive("deaf", turn_timeout=60, on_record=_when(prompted, "client->agent", "session/prompt"))
@@ -279,16 +306,16 @@ async def test_cancellation_after_the_agent_was_reaped_still_kills_its_helper(
     # asyncio.timeout: the project still supports Python 3.10.)
     await asyncio.wait_for(reaped(), timeout=5)
     assert proc.returncode == -signal.SIGKILL  # asyncio read the real exit status
-    assert not os.path.exists(f"/proc/{leader}")  # reaped
-    with pytest.raises(ProcessLookupError):
-        os.getpgid(leader)
-    assert _alive(helper)  # the case under test: leader gone, helper running
+    assert _alive(helper)  # the case under test: agent reaped, helper running
     assert not task.done()  # the client is still held at the gate
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+    monkeypatch.undo()
     assert not gate.is_set()
-    assert not _alive(helper)
+    assert signalled == []  # never a signal to an id that may no longer be the agent's
+    assert _GROUP_LEFT in caplog.text
+    await _end_orphaned_helper(tmp_path)
 
 
 async def test_a_rule_stopped_long_before_shutdown_is_joined_only_for_its_remaining_budget(
@@ -341,29 +368,90 @@ async def test_a_rule_stopped_long_before_shutdown_is_joined_only_for_its_remain
     assert rule_task.cancelled()
 
 
-async def test_a_group_member_that_escaped_the_first_kill_is_gone_on_return(
+async def test_one_group_signal_per_shutdown_however_many_cancellations_arrive(
     drive: Drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#1443: shutdown repeats the group kill until no member remains, within a bound.
-    Here the first ``SIGKILL`` reaches only the agent; its helper (which holds no
-    pipes, so no stream wait covers it) must still be gone when the turn returns."""
-    real_killpg = os.killpg
-    spared: list[int] = []
+    """#1443: the shutdown task alone signals the group, once, while the agent is
+    unreaped. Here the turn ended, the agent ignores EOF during the polite wait, and
+    the caller cancels three times: each cancellation only asks the shutdown task to
+    escalate, and exactly one group ``SIGKILL`` is sent, while the agent is alive."""
+    from verdict.orchestration import acp_client
 
-    def first_kill_spares_the_helper(pgid: int, sig: int) -> None:
-        if sig == signal.SIGKILL and not spared:
-            spared.append(pgid)
-            os.kill(pgid, signal.SIGKILL)  # the agent only; its helper escapes
-            return
+    leader_pid: list[int] = []
+    real_killpg = os.killpg
+    signalled: list[tuple[int, int, bool]] = []
+
+    def recording_killpg(pgid: int, sig: int) -> None:
+        signalled.append((pgid, sig, _alive(leader_pid[0])))
         real_killpg(pgid, sig)
 
-    monkeypatch.setattr(os, "killpg", first_kill_spares_the_helper)
-    turn, _records = await drive("normal", env={"FAKE_ACP_CHILD_PIPES": "0"})
+    shutting_down = asyncio.Event()
+    shutdown = acp_client._Run.shutdown
+
+    async def noted_shutdown(run: acp_client._Run, *, polite: bool) -> None:
+        leader_pid.append(run.proc.pid)
+        assert polite  # the turn ended: the polite path, which a cancel escalates
+        shutting_down.set()
+        await shutdown(run, polite=polite)
+
+    monkeypatch.setattr(acp_client._Run, "shutdown", noted_shutdown)
+    monkeypatch.setattr(os, "killpg", recording_killpg)
+    # exit_grace=30: without the escalation the polite wait would outlast wait_for.
+    task = asyncio.create_task(drive("linger", exit_grace=30.0))
+    await asyncio.wait_for(shutting_down.wait(), timeout=10)
+    await asyncio.sleep(0)  # the shutdown reaches its polite wait
+    for _ in range(3):
+        task.cancel()
+        await asyncio.sleep(0)  # deliver this cancellation before the next
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=10)
     monkeypatch.undo()
-    assert turn.failure is None
-    leader, helper = (int(p) for p in (tmp_path / "pids").read_text(encoding="utf-8").split())
-    assert spared == [leader]
-    assert not _alive(helper)
+    (leader,) = leader_pid
+    assert signalled == [(leader, signal.SIGKILL, True)]
+    helper = int((tmp_path / "pids").read_text(encoding="utf-8").split()[1])
+    assert not _alive(leader) and not _alive(helper)
+
+
+async def test_a_refused_group_kill_is_reported_as_unverified_cleanup(
+    drive: Drive, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#1443: only ``ProcessLookupError`` means the group is gone. A ``PermissionError``
+    from the group kill is reported as unverified cleanup, never read as "gone"."""
+
+    def refusing_killpg(pgid: int, sig: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(os, "killpg", refusing_killpg)
+    turn, _ = await drive("deaf", turn_timeout=0.3, cancel_grace=0.2)
+    monkeypatch.undo()
+    assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
+    assert "cleanup unverified" in caplog.text
+    for pid in (int(p) for p in (tmp_path / "pids").read_text(encoding="utf-8").split()):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)  # the refused kill left both running
+
+
+async def test_a_rule_that_returned_with_the_caller_cancel_keeps_its_decision(drive: Drive) -> None:
+    """#1443: the rule returns and the caller cancels in the same step, so the cancel
+    waiter and the finished rule are ready together. The caller cancel still wins on
+    the wire (the request is answered ``cancelled``), but the record keeps what the
+    rule decided instead of reporting that it never decided."""
+    cancel = asyncio.Event()
+
+    async def decides_as_the_caller_cancels(request: Mapping[str, Any]) -> bool:
+        cancel.set()
+        return False
+
+    turn, _ = await drive(
+        "deaf-permission",
+        cancel=cancel,
+        permission_rule=decides_as_the_caller_cancels,
+        cancel_grace=0.2,
+    )
+    assert turn.cancel_sent is True and turn.cancel_reason == "caller"
+    assert [(p.allowed, p.option_id, p.decision) for p in turn.permissions] == [
+        (False, None, False)
+    ]
 
 
 async def test_the_hard_stop_joins_a_rule_that_stops_within_the_bound(drive: Drive) -> None:
@@ -402,24 +490,37 @@ async def test_the_hard_stop_joins_a_rule_that_stops_within_the_bound(drive: Dri
 
 
 async def test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound(
-    drive: Drive,
+    drive: Drive, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#1443: the cancel grace starts once. An agent that ignores ``session/cancel``
     after the idle bound cannot restart it, so the turn ends near idle + grace, far
     inside the turn timeout, with one cancel sent. Each step is timed from the
     record: prompt to cancel is the idle bound, cancel to result is the grace plus
     the bounded shutdown."""
+    from verdict.orchestration import acp_client
+
     idle, grace = 0.3, 0.3
+    gap = 2 * idle  # setup reply to prompt: longer than the idle bound itself
     sent_at: dict[str, float] = {}
-    heard_before_prompt: list[float] = []
+    gap_ended: list[float] = []
+    request = acp_client._Run._request
+
+    async def prompt_after_a_gap(
+        run: acp_client._Run, method: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        result = await request(run, method, *args, **kwargs)
+        if method == "session/new":
+            # A controlled gap after the agent's last setup reply. Nothing is awaited
+            # between its end and the prompt being sent.
+            await asyncio.sleep(gap)
+            gap_ended.append(time.monotonic())
+        return result
 
     def mark(record: dict[str, Any]) -> None:
-        now = time.monotonic()
         if record["direction"] == "client->agent":
-            sent_at.setdefault(record["message"].get("method", ""), now)
-        elif "session/prompt" not in sent_at:
-            heard_before_prompt.append(now)
+            sent_at.setdefault(record["message"].get("method", ""), time.monotonic())
 
+    monkeypatch.setattr(acp_client._Run, "_request", prompt_after_a_gap)
     turn, records = await asyncio.wait_for(
         drive(
             "deaf", turn_timeout=60, idle_output_seconds=idle, cancel_grace=grace, on_record=mark
@@ -427,11 +528,12 @@ async def test_an_agent_that_ignores_the_idle_cancel_ends_within_a_fixed_bound(
         timeout=15,
     )
     returned_at = time.monotonic()
-    # Lower bound, exact (#1443 review): the client seeds its idle clock when it
-    # sends the prompt, after the agent's last message before it was recorded, and
-    # cancels only once the clock shows ``idle`` without output. So the cancel comes
-    # at least ``idle`` after that last message; a cancel sent at once would not.
-    assert sent_at["session/cancel"] - heard_before_prompt[-1] >= idle
+    (prompt_at,) = gap_ended
+    assert prompt_at <= sent_at["session/prompt"]
+    # Lower bound, exact (#1443 review): the idle clock starts when the prompt is
+    # sent, at or after ``prompt_at``, not at the last setup reply ``gap`` earlier.
+    # Measured from that reply, the cancel would come ``gap - idle`` before it.
+    assert sent_at["session/cancel"] - prompt_at >= idle
     # One second of slack on each step for a loaded machine; a restarted grace or
     # a turn timeout (60 s) cannot fit in it.
     assert sent_at["session/cancel"] - sent_at["session/prompt"] < idle + 1.0
@@ -579,9 +681,11 @@ async def test_a_line_over_the_64k_default_but_under_our_limit_is_read(drive: Dr
 
 @pytest.mark.parametrize("child_pipes", ["1", "0"], ids=["helper-holds-pipes", "pipes-close"])
 async def test_agent_that_exits_early_is_typed_and_the_prompt_is_never_resent(
-    drive: Drive, child_pipes: str
+    drive: Drive, child_pipes: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     turn, records = await drive("exit-early", env={"FAKE_ACP_CHILD_PIPES": child_pipes})
+    assert _GROUP_LEFT in caplog.text  # the survivor is reported, found without a signal
+    await _end_orphaned_helper(tmp_path)
     assert turn.failure is not None and turn.failure.kind is FailureKind.EARLY_EXIT
     assert "status 3" in turn.failure.message and turn.failure.stage == "session/prompt"
     assert _sent(records).count("session/prompt") == 1
@@ -786,10 +890,14 @@ async def test_spawn_failure_and_bad_arguments_never_start_a_process(tmp_path: P
 
 
 @pytest.mark.parametrize("mode", ["cancel-eof", "cancel-malformed"])
-async def test_timeout_cause_survives_cancel_teardown(drive: Drive, mode: str) -> None:
+async def test_timeout_cause_survives_cancel_teardown(
+    drive: Drive, mode: str, tmp_path: Path
+) -> None:
     turn, _ = await drive(mode, turn_timeout=0.2)
     assert turn.failure is not None and turn.failure.kind is FailureKind.TIMEOUT
     assert turn.cancel_sent
+    if mode == "cancel-eof":  # the agent left abruptly (os._exit) before shutdown
+        await _end_orphaned_helper(tmp_path)
 
 
 @pytest.mark.parametrize("mode", ["bad-jsonrpc", "bad-method"])

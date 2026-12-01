@@ -11,8 +11,10 @@ node's worktree with a per-attempt config directory whose `OPENCODE_CONFIG_DIR` 
 one `run_turn` through the ACP client with `config={"model": "verdict/<route_id>"}` (ADR-054
 decision 3: the per-attempt config offers each model as `verdict/<route>`); map the result to a
 `WorkerTerminal` per the decision-6 table; read serve's receipts under the assignment digest; and
-reap the whole process group on every path. In that mapping Verdict's own deadline, idle bound or
-cancel SHALL come first, then a refusal the permission rule made, then what the agent said. When
+end the agent's process group through the client's single bounded attempt on every path (no
+signal once the agent has been reaped). In that mapping the order SHALL be: Verdict's own deadline,
+idle bound or caller cancel first; then a refusal the permission rule recorded; then what the agent
+did (its exit, a malformed line, a JSON-RPC or protocol error, its stop reason). When
 Verdict cancelled the turn for its idle bound or its caller, that local origin SHALL decide before
 any failure the client reports afterwards (a cancel timeout, an exit, a malformed line). Only the
 rule's own decision SHALL count as a refusal: a permission request the client answered `cancelled`
@@ -63,6 +65,13 @@ included; only an absent stop reason is not `unknown`. The child environment SHA
   the cancel grace ends
 - **THEN** the terminal is `stalled` (error starts `stalled:`, classifier `stalled`), not an attempt
   deadline: the local idle reason is checked before the client's failure
+
+#### Scenario: a refusal the rule recorded outranks a later agent failure
+
+- **WHEN** the rule refused a permission request, and the agent then exits or writes a malformed
+  line
+- **THEN** the terminal is `worker_blocked:`, not a worker error; Verdict's own deadline still comes
+  before the refusal
 
 #### Scenario: the caller cancels and the agent ignores the cancel
 
@@ -141,7 +150,8 @@ and the like, at any depth). Each of `toolCall`, `kind`, `locations` and `rawInp
 for presence, then type: an explicit `null` is a value of the wrong type, not an omitted field. A
 request whose shape the rule does not recognise (a `toolCall` that is not an object, a kind that is
 not a string, kinds that disagree, a malformed location or path field, any of them `null`) SHALL be
-rejected. A path SHALL be a non-empty string without a NUL byte; any other path value SHALL make the
+rejected. A path SHALL be a non-empty string that `os.fsencode` can encode (no lone surrogate)
+and that holds no NUL byte; any other path value SHALL make the
 rule reject the request rather than raise, so the client answers a refusal instead of failing the
 turn with a callback error.
 
@@ -150,6 +160,12 @@ turn with a callback error.
 - **WHEN** a request names a location inside the worktree and, under `toolCall.rawInput`, a path
   outside it
 - **THEN** the rule rejects it
+
+#### Scenario: a path that cannot be encoded is rejected
+
+- **WHEN** a request names a path with a lone surrogate, which the file system encoding cannot
+  encode, in `locations` or under `rawInput`
+- **THEN** the rule rejects it without raising
 
 #### Scenario: a path with an embedded NUL is rejected
 

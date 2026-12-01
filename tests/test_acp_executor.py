@@ -148,6 +148,24 @@ def _acp_perm(tool_call: Any, **top: Any) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "tool_call",
     [
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/w/a\ud800b"}]},
+        {"toolCallId": "c", "kind": "edit", "rawInput": {"path": "\ud800"}},
+        {"toolCallId": "c", "kind": "edit", "rawInput": {"paths": ["ok.txt", "x\udfff"]}},
+    ],
+)
+def test_permission_rule_denies_a_path_that_cannot_be_encoded(
+    tmp_path: Path, tool_call: dict[str, Any]
+) -> None:
+    """#1443: a lone surrogate (which ``surrogateescape`` cannot encode) makes
+    ``os.path.realpath`` raise ``UnicodeEncodeError``. The rule denies the request
+    during collection instead of raising, so the turn is not aborted."""
+    executor = _make_executor()
+    assert executor.permission_rule(_acp_perm(tool_call), cwd=tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
         {"toolCallId": "c", "kind": "edit", "locations": [{"path": "a\x00b"}]},
         {"toolCallId": "c", "kind": "edit", "rawInput": {"path": "/w/a\x00b"}},
         {"toolCallId": "c", "kind": "edit", "rawInput": {"paths": ["ok.txt", "x\x00"]}},
@@ -593,6 +611,43 @@ def test_a_rule_refusal_is_still_worker_blocked_without_a_cancel() -> None:
     turn = replace(_turn(stop_reason="end_turn", text="done"), permissions=(refused,))
     terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
     assert terminal.error is not None and terminal.error.startswith("worker_blocked: edit")
+
+
+_REFUSED = PermissionRecord(
+    request={"toolCall": {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/x"}]}},
+    allowed=False,
+    option_id="reject",
+    decision=False,
+)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Failure(FailureKind.EARLY_EXIT, "session/prompt", "the agent exited (code 1)"),
+        Failure(FailureKind.MALFORMED, "session/prompt", "agent wrote a non-JSON line"),
+    ],
+)
+def test_a_recorded_refusal_outranks_a_later_agent_failure(failure: Failure) -> None:
+    """#1443: the order is Verdict's own deadline or cancel, then a refusal the rule
+    recorded, then what the agent did. The rule refused, then the agent exited or
+    wrote a malformed line: the result is the refusal, not a worker error."""
+    turn = replace(_turn(failure=failure, text=""), permissions=(_REFUSED,))
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.error is not None and terminal.error.startswith("worker_blocked: edit")
+
+
+def test_the_attempt_deadline_outranks_a_recorded_refusal() -> None:
+    """#1443: Verdict's own deadline comes before a refusal the rule recorded."""
+    turn = replace(
+        _turn(failure=Failure(FailureKind.TIMEOUT, "session/prompt", "turn timeout"), text=""),
+        cancel_sent=True,
+        cancel_reason="timeout",
+        permissions=(_REFUSED,),
+    )
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.error is not None and terminal.error.startswith("timeout:")
 
 
 @pytest.mark.parametrize("stop_reason", ["", "bogus", "END_TURN"])

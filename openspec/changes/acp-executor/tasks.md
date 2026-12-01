@@ -189,3 +189,13 @@ tests/test_acp_client.py tests/test_opencode_executor.py -n 2` is green.
 - [x] 11.4 Only an absent stop reason is not `unknown`; the empty string and any other value outside
   ACP's list become `unknown`. Verify:
   `test_a_stop_reason_outside_the_allowlist_is_unknown_even_when_empty`.
+
+## 12. Review findings, third round (#1443)
+
+- [x] 12.1 A refusal the rule recorded outranks a later agent exit, malformed line or protocol
+  error; Verdict's own deadline still comes first. Verify:
+  `test_a_recorded_refusal_outranks_a_later_agent_failure`,
+  `test_the_attempt_deadline_outranks_a_recorded_refusal`.
+- [x] 12.2 A path the file system encoding cannot encode (a lone surrogate) is rejected during
+  collection instead of raising in `realpath`. Verify:
+  `test_permission_rule_denies_a_path_that_cannot_be_encoded`.
