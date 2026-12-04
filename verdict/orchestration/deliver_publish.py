@@ -439,6 +439,7 @@ def _recover_create(
         return unresolved
     if not re.fullmatch(r"[0-9a-f]{32}", token):
         return unresolved
+    lookup_limit = 100
     result = runner(
         [
             "gh",
@@ -451,7 +452,7 @@ def _recover_create(
             "--base",
             plan.base_branch.strip(),
             "--limit",
-            "2",
+            str(lookup_limit),
             "--json",
             "url,state,isDraft,headRefOid,body",
         ],
@@ -463,16 +464,23 @@ def _recover_create(
         rows = json.loads(result.stdout)
     except ValueError:
         return unresolved
-    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+    if not isinstance(rows, list) or len(rows) >= lookup_limit:
+        return unresolved  # Truncation could hide another matching PR.
+    marker = f"<!-- verdict-create:{token} -->"
+    matches = []
+    for candidate in rows:
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("body"), str):
+            return unresolved
+        if marker in candidate["body"].splitlines():
+            matches.append(candidate)
+    if len(matches) != 1:
         return unresolved
-    row = rows[0]
+    row = matches[0]
     url = row.get("url")
     if (
         row.get("state") != "OPEN"
         or row.get("isDraft") is not True
         or row.get("headRefOid") != plan.integration_commit
-        or not isinstance(row.get("body"), str)
-        or f"<!-- verdict-create:{token} -->" not in row["body"].splitlines()
         or not isinstance(url, str)
         or not _PR_URL_RE.fullmatch(url)
     ):

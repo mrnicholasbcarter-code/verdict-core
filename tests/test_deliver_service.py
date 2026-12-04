@@ -200,6 +200,25 @@ def test_lost_create_response_does_not_create_again(tmp_path: Path) -> None:
     assert not second.ok and not (request.run_dir / DELIVERY_FILE).exists()
 
 
+def test_crash_after_reservation_before_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration import deliver_publish
+
+    request = _request(_make_run(tmp_path))
+
+    def crash(*args: Any, **kwargs: Any) -> None:
+        raise SystemExit("stopped before send")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(deliver_publish, "create_draft_pr", crash)
+        with pytest.raises(SystemExit, match="before send"):
+            deliver_run(request, runner=FakeRunner())
+    retry = FakeRunner()
+    assert deliver_run(request, runner=retry).reason == "creation_unconfirmed"
+    assert not retry.mutating
+
+
 def test_resume_recovers_only_linked_draft(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path)
     request = _request(run_dir)
@@ -216,9 +235,14 @@ def test_resume_recovers_only_linked_draft(tmp_path: Path) -> None:
 
     assert deliver_run(request, runner=LostResponse()).reason == "creation_unconfirmed"
     row = dict(url=PR_URL, state="OPEN", isDraft=True, headRefOid=INTEGRATION, body="unrelated")
-    for body, expected in [("unrelated", False), (captured[0], True)]:
-        row["body"] = body
-        runner = FakeRunner({("gh", "pr", "list"): CommandResult(0, json.dumps([row]))})
+    linked = dict(row, body=captured[0])
+    for rows, expected in [
+        ([row], False),
+        ([linked, dict(linked, state="CLOSED")], False),
+        ([row] * 99 + [linked], False),  # lookup cap reached: uniqueness is unknown
+        ([row, linked], True),
+    ]:
+        runner = FakeRunner({("gh", "pr", "list"): CommandResult(0, json.dumps(rows))})
         outcome = deliver_run(request, runner=runner)
         assert outcome.ok is expected
         assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)
