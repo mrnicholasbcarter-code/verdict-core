@@ -180,6 +180,54 @@ def test_successful_deliver_returns_url_and_writes_record(tmp_path: Path) -> Non
     assert digest == "sha256:" + _sha(run_dir / DELIVERY_FILE)
 
 
+def test_lost_create_response_does_not_create_again(tmp_path: Path) -> None:
+    request = _request(_make_run(tmp_path))
+    remote_prs: list[str] = []
+
+    class LostResponse(FakeRunner):
+        def __call__(
+            self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None
+        ) -> CommandResult:
+            if list(argv[:3]) == ["gh", "pr", "create"]:
+                remote_prs.append(PR_URL)  # GitHub applied the effect before the response was lost.
+                return CommandResult(124, "", "response timed out")
+            return super().__call__(argv, cwd)
+
+    first = deliver_run(request, runner=LostResponse(), clock=_clock)
+    second = deliver_run(request, runner=LostResponse(), clock=_clock)
+    assert remote_prs == [PR_URL]
+    assert first.reason == second.reason == "creation_unconfirmed"
+    assert not second.ok and not (request.run_dir / DELIVERY_FILE).exists()
+
+
+def test_resume_recovers_only_linked_draft(tmp_path: Path) -> None:
+    run_dir = _make_run(tmp_path)
+    request = _request(run_dir)
+    captured: list[str] = []
+
+    class LostResponse(FakeRunner):
+        def __call__(
+            self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None
+        ) -> CommandResult:
+            if list(argv[:3]) == ["gh", "pr", "create"]:
+                captured.append(Path(argv[argv.index("--body-file") + 1]).read_text())
+                return CommandResult(1, "", "lost response")
+            return super().__call__(argv, cwd, timeout=timeout)
+
+    assert deliver_run(request, runner=LostResponse()).reason == "creation_unconfirmed"
+    row = dict(url=PR_URL, state="OPEN", isDraft=True, headRefOid=INTEGRATION, body="unrelated")
+    for body, expected in [("unrelated", False), (captured[0], True)]:
+        row["body"] = body
+        runner = FakeRunner({("gh", "pr", "list"): CommandResult(0, json.dumps([row]))})
+        outcome = deliver_run(request, runner=runner)
+        assert outcome.ok is expected
+        assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)
+        if expected:
+            assert outcome.pr_url == PR_URL and not outcome.created
+        else:
+            assert outcome.reason == "creation_unconfirmed"
+
+
 def test_second_deliver_is_idempotent(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path)
     first = deliver_run(_request(run_dir), runner=FakeRunner(), clock=_clock)
@@ -262,9 +310,9 @@ def test_unauthenticated_gh_fails_with_publisher_reason(tmp_path: Path) -> None:
     assert not (run_dir / DELIVERY_FILE).exists()
 
 
-def test_failed_deliver_can_be_retried(tmp_path: Path) -> None:
+def test_failure_before_create_can_be_retried(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path)
-    bad = FakeRunner(handlers={("gh", "pr", "create"): CommandResult(1, "", "boom")})
+    bad = FakeRunner(handlers={("gh", "pr", "list"): CommandResult(1, "", "boom")})
     assert deliver_run(_request(run_dir), runner=bad, clock=_clock).status is DeliverStatus.FAILED
     good = deliver_run(_request(run_dir), runner=FakeRunner(), clock=_clock)
     assert good.status is DeliverStatus.DELIVERED
