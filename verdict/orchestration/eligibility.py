@@ -1174,13 +1174,18 @@ class EligibilityLadder:
             # Current liveness remains the separate HEALTHY stage. Unknown
             # or stale health may use the existing bounded cheap probe.
             # Real session outcomes can narrow, never replace, probe qualification.
+            # A route with a fresh agentic probe pass and a fresh admission
+            # passport has current proof; an old low session score must not veto
+            # it forever, or a route with one early failure can never be used
+            # again (the review bootstrap paradox, ADR-055). Only a recent
+            # failure (inside the 7-day window) still blocks.
             stats = self._session_summary(route_id, gate_now)
             if stats is not None and stats.passes + stats.fails:
                 recent = self._session_summary(route_id, gate_now, window_days=7)
                 if recent is not None:
                     if recent.false_claims:
                         return "recent_false_claim"
-                    if stats.score < 0.5:
+                    if recent.fails > 0 and stats.score < 0.5:
                         return "session_evidence_insufficient"
         return ""
 
