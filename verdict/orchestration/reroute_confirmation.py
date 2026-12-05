@@ -183,11 +183,11 @@ class RerouteConfirmations:
             self._providers[provider] = self._providers.get(provider, 0) + 1
         observation = probe(route_id, timeout, max_bytes, lambda: bool(self._stop_for_authority()))
         with self._lock:
-            if not 0 <= observation.response_bytes <= max_bytes:
-                self.response_bytes = _MAX_BYTES
+            # Charge what was read, even on a failed probe: a trickling body
+            # must not get free bytes. Clamp to the batch allowance.
+            self.response_bytes += min(max(0, observation.response_bytes), max_bytes)
+            if observation.response_bytes > max_bytes:
                 self.stop_reason = "response_byte_limit"
-                return None
-            self.response_bytes += observation.response_bytes
             self.stop_reason = self.stop_reason or observation.stop_reason
             if self.stop_reason or self._closed.is_set():
                 return None
@@ -195,7 +195,9 @@ class RerouteConfirmations:
 
     def finish(self, reason: str, *, deferred_remaining: int | None = None) -> None:
         with self._lock:
-            if self._closed.is_set():
+            # A batch that never reserved anything has spent nothing and must
+            # stay usable: closing it here would burn the run's unused batch.
+            if not self._reserved or self._closed.is_set():
                 return
             # Capture the real authority limit *before* closing: a closed batch
             # also reports "cancelled", which is not why an exhausted one ended.
@@ -204,20 +206,19 @@ class RerouteConfirmations:
             self.stop_reason = (
                 self.stop_reason or (authority if reason == "exhausted" else "") or reason
             )
-            if self._reserved:
-                # Accounting must never break the run; the claim already holds,
-                # so a lost FINISHED event cannot re-authorize a send.
-                with contextlib.suppress(OSError, OrchestrationError, ValueError):
-                    self._audit(
-                        "FINISHED",
-                        first_pass_probes=self._first_pass,
-                        deferred_count=self._deferred,
-                        deferred_remaining=deferred_remaining,
-                        extra_probes=self.requests,
-                        response_bytes=self.response_bytes,
-                        providers=dict(self._providers),
-                        stop_reason=self.stop_reason,
-                    )
+            # Accounting must never break the run; the claim already holds,
+            # so a lost FINISHED event cannot re-authorize a send.
+            with contextlib.suppress(OSError, OrchestrationError, ValueError):
+                self._audit(
+                    "FINISHED",
+                    first_pass_probes=self._first_pass,
+                    deferred_count=self._deferred,
+                    deferred_remaining=deferred_remaining,
+                    extra_probes=self.requests,
+                    response_bytes=self.response_bytes,
+                    providers=dict(self._providers),
+                    stop_reason=self.stop_reason,
+                )
 
 
 def openai_reroute_probe(
@@ -282,7 +283,8 @@ def openai_reroute_probe(
                 declared = response.headers.get("content-length", "").strip()
                 if declared.isdigit() and int(declared) > max_bytes:
                     return ProbeObservation(
-                        HealthResult(False, "response_byte_limit", response.status_code), max_bytes
+                        HealthResult(False, "response_byte_limit", response.status_code),
+                        max_bytes + 1,
                     )
                 chunks = bytearray()
                 for chunk in response.iter_raw():
@@ -290,9 +292,11 @@ def openai_reroute_probe(
                         return ProbeObservation(None, used, "cancelled")
                     used += len(chunk)
                     if used > max_bytes:
+                        # Over-report by one: the batch must record the byte
+                        # limit, never "exhausted", after a real overrun.
                         return ProbeObservation(
                             HealthResult(False, "response_byte_limit", response.status_code),
-                            max_bytes,
+                            max_bytes + 1,
                         )
                     chunks.extend(chunk)
                 if used > 65_536:

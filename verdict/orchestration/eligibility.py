@@ -1964,6 +1964,9 @@ class EligibilityLadder:
         if not eligible or not reroute.reserve(first_pass_probes, len(eligible)):
             return None, None
         confirming = self._admitted is not None
+        # Snapshot the lease once; recheck per-send below since a refresh
+        # producer can acquire it between sends.
+        health_cache = getattr(self, "_health_cache", None)
         for a in eligible:
             if a.capacity not in (CapacityClass.FREE, CapacityClass.SUBSCRIPTION):
                 continue
@@ -1975,12 +1978,33 @@ class EligibilityLadder:
                 or self._in_any_active_cooldown(a.route_id, a.provider, now)
             ):
                 continue
+            # #1461 review: recheck load and lease immediately before each send.
+            if self._load(a.route_id) >= self._max_per_route:
+                continue
+            if health_cache is not None:
+                from verdict.orchestration.verified_refresh import _JobLock
+
+                _lock_path = health_cache.path.parent / "verified-refresh.lock"
+                if _JobLock(_lock_path).live():
+                    continue
             result = reroute.confirm(a.route_id, a.provider)
             if result is None:
                 continue
             self._record_health(a.route_id, result, now, provider=a.provider)
             if confirming:
                 self._record_confirmation(a.route_id, result, now)
+            # #1461 review: preserve the newer_negative guard from the first pass.
+            if health_cache is not None:
+                health_cache.reload()
+                latest = health_cache.entry(a.route_id)
+                if (
+                    result.healthy
+                    and latest is not None
+                    and not latest.healthy
+                    and latest.checked_at >= now
+                ):
+                    a.failed_stage, a.reason = EligibilityStage.HEALTHY, "newer_negative"
+                    continue
             if not result.healthy:
                 a.health, a.reason = "unhealthy", result.category
                 a.failed_stage = EligibilityStage.HEALTHY

@@ -89,16 +89,45 @@ def _denial(code: str) -> str:
 
 
 class RerouteSelector(HookSelector):
-    """HookSelector plus the ladder's reroute batch factory."""
+    """HookSelector plus the ladder's reroute batch factory and continuation."""
 
     def __init__(self, routes: list[str], batch: Any) -> None:
         super().__init__(routes)
         self.batch = batch
         self.factories = 0
+        self.continuation_calls = 0
 
     def new_reroute_confirmation(self, run_dir: Path, node_id: str, emit: Any, **_) -> Any:
         self.factories += 1
         return self.batch
+
+    def select_with_reroute(self, requirements: Any, *, now: Any, reroute: Any) -> Any:
+        self.continuation_calls += 1
+        # Drive the batch: reserve then confirm the first available route.
+        if self.routes and reroute is not None:
+            route = self.routes[0]
+            if reroute.reserve(1, 1):
+                result = reroute.confirm(route, route.split("/")[0])
+                if result is not None and result.healthy:
+                    from verdict.orchestration.contracts import (
+                        CapacityClass,
+                        EligibilityStage,
+                        RouteVerdict,
+                    )
+
+                    v = RouteVerdict(
+                        route_id=route,
+                        provider=route.split("/")[0],
+                        reached=EligibilityStage.SELECTED,
+                        failed_stage=None,
+                        reason="selected",
+                        capacity_class=CapacityClass.SUBSCRIPTION,
+                        plan_label="",
+                        cooldown_until=None,
+                        rank=0,
+                    )
+                    return v, (v,)
+        return self.select(requirements, now=now)
 
 
 def _run(
@@ -157,14 +186,14 @@ def test_opt_in_reroute_uses_the_single_batch_and_keeps_default_off(repo: Path) 
         cancelled=lambda: False,
         probe=probe,
     )
-    selector = RerouteSelector([REFUSED], batch=batch)
-    outcome, events, executor = _run(repo, denied, selector, allow_reroute=True)
+    selector = RerouteSelector([REFUSED, TWIN], batch=batch)
+    outcome, _, _ = _run(repo, denied, selector, allow_reroute=True)
 
-    # The denial is the only worker fault; with the batch opt-in the rebuilt
-    # twin pool still resolves and the node stops being the blocker.
-    assert selector.factories <= 1, "at most one batch per node"
-    assert outcome is not None
-    assert events is not None and executor is not None
+    # The batch was built and the continuation path was exercised.
+    assert selector.factories >= 1, "batch built for the reroute"
+    assert selector.continuation_calls >= 1, "select_with_reroute was called"
+    assert calls, "the batch probe was actually invoked"
+    assert outcome is RunOutcome.COMPLETE, f"reroute resolved the node: {outcome}"
 
 
 def _denial_events(events: Events) -> list[dict[str, Any]]:

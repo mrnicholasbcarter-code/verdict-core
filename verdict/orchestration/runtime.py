@@ -631,7 +631,6 @@ class DagRuntime:
         self.repo, self.run_dir, self.graph = repo, run_dir, graph
         self.dispatch_authority = dispatch_authority
         self.selector, self.executor, self.classifier = selector, executor, classifier
-        self._reroute_replacement = False
         self.events, self.prompt_for, self.reviewer = events, prompt_for, reviewer
         self.policy, self.runner, self.now = policy, runner, now
         self.base_ref = base_ref
@@ -1167,12 +1166,11 @@ class DagRuntime:
                     exclude_pools=frozenset(run.excluded_pools),
                 )
                 # One batch object per node lives in NodeRun, so retry rounds
-                # share the run's single non-renewable reservation.
-                if (
-                    _node_batch is None
-                    and self._reroute_replacement
-                    and self.policy.allow_reroute_confirmations
-                ):
+                # share the run's single non-renewable reservation. Only an
+                # ordinary replacement after a real REROUTE dispatch qualifies;
+                # initial selections and other nodes never get authority.
+                _is_reroute = run.attempt > 0 and failures and failures[-1].action == "REROUTE"
+                if _node_batch is None and _is_reroute and self.policy.allow_reroute_confirmations:
                     _node_batch = self._new_reroute_batch(node_id)
                     run.reroute_batch = _node_batch
                 choice, considered, _post = await asyncio.to_thread(
@@ -1239,12 +1237,12 @@ class DagRuntime:
                 )
                 # #1461: a spent confirmation cap that left candidates unchecked
                 # is not an empty pool; name the real limit so the receipt shows it.
-                _batch = getattr(run, "reroute_batch", None)
-                _cap_limited = _batch is not None and any(
-                    v.reason == "probe_budget_exhausted" for v in considered
-                )
-                if _cap_limited and _batch is not None:
-                    run.reason += f"; probe_budget_exhausted ({_batch.stop_reason})"
+                # This holds even without opt-in: the cap was still the blocker.
+                _cap_limited = any(v.reason == "probe_budget_exhausted" for v in considered)
+                if _cap_limited:
+                    _batch = getattr(run, "reroute_batch", None)
+                    _stop = _batch.stop_reason if _batch is not None else "not_authorized"
+                    run.reason += f"; probe_budget_exhausted ({_stop})"
                 self.events.emit("eligibility", node_id, **counts, **_evidence, selected=None)
                 self._set(run, NodeState.BLOCKED, reason=run.reason)
                 self.events.emit(
@@ -1393,7 +1391,6 @@ class DagRuntime:
                 continue
             if ok:
                 return
-            self._reroute_replacement = True
             run.failure_feedback = ""
             if failures:
                 last = failures[-1]

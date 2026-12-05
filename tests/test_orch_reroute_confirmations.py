@@ -118,7 +118,7 @@ def test_transport_requires_exact_served_route_and_bounds_wire_bytes() -> None:
     right = probe("cc/wanted", 20.0, 4096, lambda: False)
     assert right.result is not None
     assert (right.result.healthy, right.result.category) == (False, "response_byte_limit")
-    assert right.response_bytes == 4096
+    assert right.response_bytes == 4097  # over-report by 1 so batch records byte limit
     assert seen[0]["model"] == "cc/other" and seen[0]["max_tokens"] == 1
 
 
