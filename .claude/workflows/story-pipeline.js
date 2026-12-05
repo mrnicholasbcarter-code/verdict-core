@@ -514,7 +514,7 @@ const retro = await agent(
     `Run summary (JSON):\n${JSON.stringify(summary)}\n\n` +
     `1. Ledger: for each story append one JSON line to pipeline-ledger.jsonl with: utc time (from \`date -u +%FT%TZ\`), issue, pr, stage, research, ` +
     `pack_bytes, ready, stopped, number of review rounds, findings and spec gaps per round, first_round_clean (true when round 1 had 0 findings and 0 spec gaps), ` +
-    `and finding_kinds: for every finding in that PR's stored reviews (/tmp/claude-takeover/reviews/<sha>.independent.json and, when present, the author's pre-push record <sha>.json, for each head_sha in review_rounds, field "comments") ` +
+    `and finding_kinds: for every finding in that PR's stored reviews (/tmp/claude-takeover/reviews/<sha>.independent.json and, when present, the author's pre-push record, named after its reviewer route since #1445, for example <sha>.cx-gpt-6.2-sol.json, for each head_sha in review_rounds, field "comments") ` +
     `and every "[spec:<kind>]" gap, one short kebab-case kind such as test-cannot-fail, docs-ahead-of-code, missing-null-reason, fail-open-input, ` +
     `cleanup-on-normal-exit. Reuse kinds already in the ledger before inventing a new one.\n` +
     `2. Trend: from the whole ledger compute the share of stories with first_round_clean, the mean review rounds per PR, and the five most frequent finding kinds, ` +
