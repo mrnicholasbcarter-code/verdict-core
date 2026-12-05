@@ -116,6 +116,52 @@ def passing(calls):
     return send
 
 
+def _seed_fresh_passports(tmp_path, monkeypatch, routes):
+    """Write a fresh healthy prove-at-rest passport for each route.
+
+    ``skipped_fresh`` requires the admission passport to still be valid (ADR-055):
+    the health cache keeps 24h proof but the passport dies at 6h, so the screen
+    only skips a route while its passport is live.
+    """
+    from verdict.model_passports import ModelPassport
+
+    state = tmp_path / "prove-at-rest-state.json"
+    monkeypatch.setenv("VERDICT_PROVE_AT_REST_STATE", str(state))
+    results = []
+    for route in routes:
+        provider = route.split("/", 1)[0]
+        passport = ModelPassport(
+            provider=provider,
+            model_id=route,
+            auth_state="authorized",
+            availability_state="eligible",
+            qualified_at=NOW - timedelta(minutes=2),
+            last_verified_timestamp=NOW - timedelta(minutes=2),
+        )
+        results.append(
+            {
+                "identity_id": route,
+                "status": "healthy",
+                "provider": route.split("/", 1)[0],
+                "proved_at": (NOW - timedelta(minutes=30)).isoformat(),
+                "passport": passport.to_dict(),
+            }
+        )
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "cycle_id": "test",
+                "started_at": (NOW - timedelta(hours=1)).isoformat(),
+                "finished_at": NOW.isoformat(),
+                "results": results,
+                "admitted": [r for r in routes],
+            }
+        )
+    )
+
+
 def screen(tmp_path, calls, **kwargs):
     options = dict(
         metadata=ratings(),
@@ -183,7 +229,8 @@ def test_capacity_is_only_an_explicit_filter(tmp_path):
     assert report["model_requests_sent"] == 3
 
 
-def test_fresh_agentic_is_skipped_but_chat_does_not_qualify(tmp_path):
+def test_fresh_agentic_is_skipped_but_chat_does_not_qualify(tmp_path, monkeypatch):
+    _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong"])
     cache = HealthCache(tmp_path / "health.json")
     cache.record(
         "alias/strong",
@@ -1076,11 +1123,14 @@ def test_account_refusal_payment_honours_failure_scope(failure_scope, expected):
     assert identify._account_refusal(row, entry) == expected
 
 
-def test_rescreen_requested_bypasses_skipped_fresh_and_probes(tmp_path: object) -> None:
+def test_rescreen_requested_bypasses_skipped_fresh_and_probes(
+    tmp_path: object, monkeypatch
+) -> None:
     """Bug 1b: a route with a pending rescreen request is probed despite fresh agentic proof.
 
     An unrequested fresh route in the same run is still skipped_fresh.
     """
+    _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong", "q/model"])
     cache = HealthCache(tmp_path / "health.json")  # type: ignore[operator]
     # Both subscription routes have fresh agentic proof (1 hour old — well within 24-h TTL).
     for route in ("alias/strong", "q/model"):

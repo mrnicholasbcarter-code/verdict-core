@@ -351,6 +351,22 @@ def _roster_report(
     }
 
 
+def _passport_stale_for_screen(route_id: str, now: datetime) -> bool:
+    """True when a route's admission passport is missing, expired or not eligible.
+
+    The screen must skip a route as ``skipped_fresh`` only while the passport
+    that ``choose`` and dispatch actually read is still valid. The health cache
+    keeps agentic proof for 24h, the passport dies at 6h (ADR-055): without this
+    check the screen never re-probes a route whose passport lapsed, so the route
+    is permanently ``passport_expired`` at selection.
+    """
+    from verdict.admit_prove_confirm import passport_is_fresh
+    from verdict.prove_at_rest_legacy import load_healthy_passports
+
+    passport = load_healthy_passports(None).get(route_id)
+    return passport is None or not passport_is_fresh(passport, now=now)
+
+
 def screen_models(
     evidence: OmniRouteEvidence,
     *,
@@ -618,9 +634,18 @@ def screen_models(
             row["result"] = "skipped_billing_refusal"
         elif lookup.state == STATE_NEGATIVE:
             row["result"] = "skipped_negative"
-        elif route_id not in requested and any(
-            agentic_capability(cache.entry(r), now)["qualified"] for r in [route_id, *siblings]
+        elif (
+            route_id not in requested
+            and any(
+                agentic_capability(cache.entry(r), now)["qualified"] for r in [route_id, *siblings]
+            )
+            and not _passport_stale_for_screen(route_id, now)
         ):
+            # Fresh means fresh for the store that actually admits: the health
+            # cache lives 24h but the passport that choose/dispatch reads dies at
+            # 6h. Without the passport check the screen says "fresh, skip" for 18
+            # hours while choose says passport_expired, and the route never gets
+            # re-probed (render half of the admission defect, ADR-055).
             row["result"] = "skipped_fresh"
         elif not record.probe_allowed(record_provider, now):
             # A provider with a week of counted results and no pass: one probe a day.
