@@ -170,6 +170,19 @@ class ScreenRecord:
             return True
         return now - summary.last_probe_at >= BACKOFF_PROBE_INTERVAL
 
+    def last_probed_at(self, now: datetime) -> dict[str, datetime]:
+        """The newest probe time per route inside the window, for least-recently-probed order.
+
+        A route with no entry is absent: the caller treats absent as "oldest", so
+        never-probed routes are tried before routes already probed this window.
+        """
+        newest: dict[str, datetime] = {}
+        for entry in self._in_window(now):
+            prior = newest.get(entry.route_id)
+            if prior is None or entry.at > prior:
+                newest[entry.route_id] = entry.at
+        return newest
+
     # -- writes -------------------------------------------------------------
 
     def add(self, provider: str, route_id: str, kind: str, at: datetime) -> None:
@@ -289,12 +302,15 @@ def split_by_record(
     """Order the candidates and split off the third group.
 
     Groups: routes the passive check admitted; other routes of a provider with a
-    pass in the window; the rest. Inside a group the provider's pass rate comes first
-    (no counted result sorts as zero) and the given order breaks ties. Returns the
-    first two groups, in order, and the third.
+    pass in the window; the rest. Inside a group a never-probed route comes
+    before a probed one, then least-recently-probed, so successive runs walk the
+    inventory instead of replaying the same well-rated head and rate-limiting it;
+    the provider's pass rate and the given order break ties. Returns the first
+    two groups, in order, and the third.
     """
     summaries = {s.provider: s for s in record.summaries(now)}
-    keyed: list[tuple[int, float, int, T]] = []
+    probed = record.last_probed_at(now)
+    keyed: list[tuple[int, int, datetime, float, int, T]] = []
     for index, item in enumerate(items):
         route_id = route_id_of(item)
         summary = summaries.get(provider_of(route_id))
@@ -304,6 +320,13 @@ def split_by_record(
             group = 2
         else:
             group = 3
-        keyed.append((group, -((summary.pass_rate if summary else None) or 0.0), index, item))
-    keyed.sort(key=lambda k: k[:3])
-    return [k[3] for k in keyed if k[0] != 3], [k[3] for k in keyed if k[0] == 3]
+        last = probed.get(route_id)
+        # Never probed sorts before any probe: an oldest-datetime key with a
+        # pre-probe flag so a real datetime (even an ancient one) still ranks
+        # after never-probed.
+        rank = (0 if last is None else 1, last or now)
+        keyed.append(
+            (group, *rank, -((summary.pass_rate if summary else None) or 0.0), index, item)
+        )
+    keyed.sort(key=lambda k: k[:5])
+    return [k[5] for k in keyed if k[0] != 3], [k[5] for k in keyed if k[0] == 3]

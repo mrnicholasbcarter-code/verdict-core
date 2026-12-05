@@ -388,6 +388,9 @@ def screen_models(
     max_per_pool: int | None = None,
     roster: Sequence[DiscoveryRow] | None = None,
     assume_unmetered_connections: bool = False,
+    provider_pause_seconds: float = 0.0,
+    sleep: Callable[[float], None] = time.sleep,
+    max_wall_seconds: float = DEFAULT_MAX_WALL_SECONDS,
 ) -> dict[str, Any]:
     """Screen strongest task rating first; capacity class is a filter, not an order.
 
@@ -537,12 +540,13 @@ def screen_models(
         clock=clock,
         monotonic=monotonic,
     )
-    deadline = monotonic() + DEFAULT_MAX_WALL_SECONDS
+    deadline = monotonic() + max_wall_seconds
     counts: Counter[str] = Counter()
     stopped_providers: set[str] = set()
     families: dict[tuple[str, str], str] = {}
     rows = []
     checked = passed = requests = 0
+    last_provider: str | None = None
 
     # BOD-297: identify screening is a coordinator consumer. Acquire the
     # shared lease before sending; another producer's in-flight job wins and
@@ -614,7 +618,7 @@ def screen_models(
         so every pool gets its Nth probe before any pool gets its N+1th.
         Without ``max_per_pool`` nothing is ever deferred.
         """
-        nonlocal checked, passed, requests
+        nonlocal checked, passed, requests, last_provider
         now = clock()
         cache.reload()
         lookup = cache.lookup(route_id, now)
@@ -678,6 +682,12 @@ def screen_models(
                     deadline=deadline,
                 )
             )
+            # Pause between provider chunks so a burst does not trip the
+            # provider's per-minute window (ADR-055; measured 429 storms).
+            if provider != last_provider:
+                last_provider = provider
+                if provider_pause_seconds > 0 and monotonic() + provider_pause_seconds < deadline:
+                    sleep(provider_pause_seconds)
             if row["turns_sent"]:
                 if route_id in requested:
                     cache.complete_rescreen(route_id)
@@ -918,6 +928,8 @@ def identify_report(
     max_per_pool: int | None = None,
     community_roster: bool = False,
     assume_unmetered_connections: bool = False,
+    provider_pause_seconds: float = 0.0,
+    max_wall_seconds: float = DEFAULT_MAX_WALL_SECONDS,
 ) -> dict[str, Any]:
     """Read the seven passive OmniRoute sources and local metadata into one report.
 
@@ -994,6 +1006,8 @@ def identify_report(
             max_per_pool=max_per_pool,
             roster=roster,
             assume_unmetered_connections=assume_unmetered_connections,
+            provider_pause_seconds=provider_pause_seconds,
+            max_wall_seconds=max_wall_seconds,
         )
     else:
         try:
@@ -1086,6 +1100,8 @@ def cmd_identify(
     max_per_pool: int | None = None,
     community_roster: bool = False,
     assume_unmetered_connections: bool = False,
+    provider_pause_seconds: float = 0.0,
+    max_wall_seconds: float = DEFAULT_MAX_WALL_SECONDS,
 ) -> None:
     try:
         if assume_unmetered_connections and not (screen and community_roster):
@@ -1107,6 +1123,8 @@ def cmd_identify(
                 max_per_pool=max_per_pool,
                 community_roster=community_roster,
                 assume_unmetered_connections=assume_unmetered_connections,
+                provider_pause_seconds=provider_pause_seconds,
+                max_wall_seconds=max_wall_seconds,
             )
             if screen
             else identify_report(
