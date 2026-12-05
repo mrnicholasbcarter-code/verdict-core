@@ -874,10 +874,10 @@ def _installed_opencode_version(line: str) -> str:
 
 
 def _doctor_opencode_version(diag: DoctorDiagnostics) -> None:
-    """ADR-053 Decision 5: warn when installed OpenCode version differs from pinned v2.3.2.
+    """ADR-053 Decision 5: warn when installed OpenCode version differs from the pinned version.
 
     OpenCode is optional as an executor; a missing binary is a note, not an
-    issue.  A version mismatch is a warning: the adapter is pinned to v2.3.2
+    issue.  A version mismatch is a warning: the adapter is pinned to PINNED_VERSION in verdict/orchestration/executor_opencode.py
     and an upgrade or downgrade needs a re-run of the adapter's live check.
     """
 

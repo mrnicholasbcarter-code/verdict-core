@@ -91,7 +91,7 @@ from verdict.worker_assignment import (
 __all__ = ["PINNED_VERSION", "OpenCodeExecutor"]
 
 #: Pinned OpenCode version for this adapter.  ``verdict doctor`` warns on mismatch.
-PINNED_VERSION = "2.3.2"
+PINNED_VERSION = "2.4.4"
 #: Env var to override the opencode binary path.
 OPENCODE_BIN_ENV = "VERDICT_OPENCODE_BIN"
 #: Env var the per-attempt config references for the worker API key.
