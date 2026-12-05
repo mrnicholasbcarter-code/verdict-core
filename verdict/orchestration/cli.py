@@ -60,6 +60,31 @@ def _capacity_filter(raw: str) -> tuple[str, ...]:
 _ESCALATION_TIER0_BASE = frozenset({CapacityClass.SUBSCRIPTION, CapacityClass.FREE})
 
 
+def _attempts_for_pool(selector: object, explicit: int | None) -> int:
+    """Per-node attempts scale with the discovered route pool when not set explicitly.
+
+    A small pool (an operator --scope) needs few attempts; a broad gateway with
+    thousands of routes and a long tail of unhealthy or unmapped picks needs more
+    to ride out a run of bad picks before a node is declared BLOCKED (ADR-055).
+    The explicit flag always wins. Bounds keep a pathological pool from turning a
+    single node into an unbounded retry loop.
+    """
+    if explicit is not None:
+        return int(explicit)
+    count = 0
+    routes_fn = getattr(selector, "routes", None)
+    if callable(routes_fn):
+        try:
+            count = len(routes_fn())
+        except Exception:
+            count = 0
+    if count >= 500:
+        return 12
+    if count >= 50:
+        return 8
+    return 4
+
+
 def _escalation_tier0_cap(capacity_filter: tuple[str, ...]) -> frozenset[CapacityClass]:
     """Derive the tier-0 escalation capacity class restriction from --capacity.
 
@@ -121,7 +146,12 @@ def add_parsers(subparsers: Any) -> None:
         ),
     )
     orch.add_argument("--max-parallel", type=int, default=3)
-    orch.add_argument("--max-attempts-per-node", type=_positive_int, default=4)
+    orch.add_argument(
+        "--max-attempts-per-node",
+        type=_positive_int,
+        default=None,
+        help="Per-node attempts before BLOCKED (default: scales with the discovered pool)",
+    )
     orch.add_argument(
         "--capacity",
         type=_capacity_filter,
@@ -986,7 +1016,9 @@ def _orchestrate(args: argparse.Namespace) -> int:
     )
     policy = RuntimePolicy(
         max_parallel=args.max_parallel,
-        max_attempts_per_node=getattr(args, "max_attempts_per_node", 4),
+        max_attempts_per_node=_attempts_for_pool(
+            selector, getattr(args, "max_attempts_per_node", None)
+        ),
         attempt_timeout_seconds=args.attempt_timeout,
         run_deadline_seconds=args.run_deadline,
         require_review=True,
