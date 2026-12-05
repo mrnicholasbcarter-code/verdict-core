@@ -33,12 +33,22 @@ The ACP client SHALL run one turn as one awaitable call. It SHALL start the agen
 
 ### Requirement: Permission requests are answered by the caller's rule
 
-The client SHALL answer each `session/request_permission` request by running the caller's rule (a function or a coroutine function) in its own task, so that the rule SHALL NOT delay the turn deadline or a cancel, and selecting the offered option of kind `allow_once` (rule allows) or `reject_once` (rule refuses). The default rule SHALL refuse. A request for which no suitable option is offered SHALL be answered `cancelled`. When the client sends `session/cancel`, it SHALL answer every pending permission request `cancelled`, stop its rule task without awaiting it, and answer every later permission request `cancelled` without calling the rule and without selecting an option. The answer SHALL be recorded and returned in the result. Any other request from the agent SHALL be answered with JSON-RPC method-not-found.
+The client SHALL answer each `session/request_permission` request by running the caller's rule (a function or a coroutine function) in its own task, so that the rule SHALL NOT delay the turn deadline or a cancel, and selecting the offered option of kind `allow_once` (rule allows) or `reject_once` (rule refuses). The default rule SHALL refuse. A request for which no suitable option is offered SHALL be answered `cancelled`. When the client sends `session/cancel`, it SHALL answer every pending permission request `cancelled`, stop its rule task without awaiting it, and answer every later permission request `cancelled` without calling the rule and without selecting an option. When the prompt result arrives while a permission request is still pending, the client SHALL answer that request `cancelled` and stop its rule task before returning. The answer SHALL be recorded and returned in the result, with the rule's own decision kept apart from the wire outcome: allowed or refused when the rule decided, and none when the client answered `cancelled` without asking the rule or before the rule finished. Any other request from the agent SHALL be answered with JSON-RPC method-not-found.
 
 #### Scenario: the rule allows
 
 - **WHEN** the rule allows a request that offers once, always and reject options
 - **THEN** the client selects the once option and the result records the request, the decision and the option
+
+#### Scenario: the prompt result arrives while a permission is pending
+
+- **WHEN** the agent answers `session/prompt` while the rule for a permission request has not decided
+- **THEN** the client answers that request `cancelled` without sending `session/cancel`, and the result records it with no rule decision, so it cannot be read as the rule refusing
+
+#### Scenario: a rule returns as the turn is cancelled
+
+- **WHEN** a permission rule has returned, but the client stops pending rules (for a cancel or a prompt result) before it handled that return
+- **THEN** the request is still answered `cancelled`, and the record keeps the decision the rule returned
 
 #### Scenario: no rule given
 
@@ -94,6 +104,26 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 - **WHEN** the turn timeout passes, the client sends `session/cancel`, and the agent does not answer within the grace
 - **THEN** the result is a timeout failure for `session/prompt` that keeps the text received so far, and the agent process and its helper are gone
 
+#### Scenario: the agent ignores an idle-triggered cancel
+
+- **WHEN** an idle bound is set, the agent is silent for longer than it during the turn, the client sends `session/cancel`, and the agent ignores it
+- **THEN** the client sends `session/cancel` once, the idle bound after the prompt's last message; the grace starts once and is never restarted, so the response loop ends within the idle bound plus the grace, far inside the turn timeout, and the caller gets a timeout failure after shutdown
+
+#### Scenario: a permission rule finishing does not restart the idle bound
+
+- **WHEN** an idle bound is set, the agent asks for a permission and then says nothing, and the rule answers before the bound runs out
+- **THEN** the idle cancel comes one idle bound after the agent's request: only messages from the agent restart the bound, not a rule of the client's finishing
+
+#### Scenario: any reply shape after a deadline cancel is still the deadline
+
+- **WHEN** the turn timeout sends `session/cancel` and the agent then answers `session/prompt` with a result that is not a valid prompt result (an object without `stopReason`, `null`, a scalar or an array)
+- **THEN** the turn fails with the timeout kind, not a protocol failure, and the reply is in the recording
+
+#### Scenario: setup slower than the idle bound
+
+- **WHEN** an idle bound is set and `session/new` answers later than the idle bound but within the setup timeout
+- **THEN** no `session/cancel` is sent before `session/prompt`, and the turn runs normally: the idle bound covers the turn only
+
 #### Scenario: the agent stops reading
 
 - **WHEN** the prompt is larger than the pipe and the agent never reads it
@@ -120,7 +150,7 @@ The client SHALL report each of these as a `Failure` with its kind, the request 
 
 ### Requirement: Every message is recorded with secrets removed
 
-The client SHALL pass every message in both directions, and each line the agent writes to stderr until its pipe closes (for at most one second after the process is killed), to the caller's sink in order, each with a sequence number, a UTC timestamp with offset and its direction, after applying `scrub_secrets` and the caller's named literals to every string. A malformed line SHALL be recorded in its own direction, scrubbed whole and then cut at 2,000 characters; stderr lines likewise. Nesting deeper than 64 levels SHALL be replaced by a marker. Messages the agent sends after its prompt response are not read. A failing sink SHALL end the turn with a typed failure, including a sink that fails only while the agent's stderr is being read.
+The client SHALL pass every message in both directions, and each line the agent writes to stderr until its pipe closes (for at most one second after the process is killed), to the caller's sink in order, each with a sequence number, a UTC timestamp with offset and its direction, after applying the one ACP scrubber (`scrub_text`: the caller's named literals, longest first, then an `Authorization: Bearer` value, then every `scrub_secrets` pattern) to every string. The executor SHALL use the same function for its terminal output and diagnostics. A malformed line SHALL be recorded in its own direction, scrubbed whole and then cut at 2,000 characters; stderr lines likewise. Nesting deeper than 64 levels SHALL be replaced by a marker. Messages the agent sends after its prompt response are not read. A failing sink SHALL end the turn with a typed failure, including a sink that fails only while the agent's stderr is being read.
 
 #### Scenario: secrets in both directions
 
