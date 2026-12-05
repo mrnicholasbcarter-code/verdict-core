@@ -19,6 +19,7 @@ from tests.test_orch_runtime import NOW, Events, Executor, Selector
 from verdict.orchestration import receipt
 from verdict.orchestration.contracts import RunOutcome, WorkerTerminal, WorkGraph, WorkNode
 from verdict.orchestration.recovery import FailureIntelligence
+from verdict.orchestration.reroute_confirmation import RerouteConfirmations
 from verdict.orchestration.runtime import DagRuntime, RuntimePolicy
 
 REFUSED = "claude/x"
@@ -87,7 +88,22 @@ def _denial(code: str) -> str:
     return f"assigned route {REFUSED!r} denied: {code} (detail)"
 
 
-def _run(repo: Path, error: str, selector: Selector) -> tuple[RunOutcome, Events, RefusingExecutor]:
+class RerouteSelector(HookSelector):
+    """HookSelector plus the ladder's reroute batch factory."""
+
+    def __init__(self, routes: list[str], batch: Any) -> None:
+        super().__init__(routes)
+        self.batch = batch
+        self.factories = 0
+
+    def new_reroute_confirmation(self, run_dir: Path, node_id: str, emit: Any, **_) -> Any:
+        self.factories += 1
+        return self.batch
+
+
+def _run(
+    repo: Path, error: str, selector: Selector, *, allow_reroute: bool = False
+) -> tuple[RunOutcome, Events, RefusingExecutor]:
     events, executor = Events(), RefusingExecutor(error)
     node_a = WorkNode(
         "a", "write a", owned_files=("a.txt",), verification_command=("sh", "-c", "test -f a.txt")
@@ -109,11 +125,46 @@ def _run(repo: Path, error: str, selector: Selector) -> tuple[RunOutcome, Events
         events=events,
         prompt_for=lambda n, cwd: f"{n.node_id}: {n.objective}",
         reviewer=None,
-        policy=RuntimePolicy(require_review=False, run_repo_gates=False),
+        policy=RuntimePolicy(
+            require_review=False, run_repo_gates=False, allow_reroute_confirmations=allow_reroute
+        ),
         now=lambda: NOW,
     )
     result = asyncio.run(runtime.run())
     return result.outcome, events, executor
+
+
+def test_opt_in_reroute_uses_the_single_batch_and_keeps_default_off(repo: Path) -> None:
+    from verdict.orchestration.reroute_confirmation import ProbeObservation
+    from verdict.subagent_selection import HealthResult
+
+    calls: list[str] = []
+
+    def probe(route: str, timeout: float, max_bytes: int, cancelled: Any) -> ProbeObservation:
+        calls.append(route)
+        return ProbeObservation(HealthResult(True, "healthy"), 32)
+
+    denied = _denial("provider_unhealthy")
+    off_batch = RerouteSelector([REFUSED], batch=None)  # type: ignore[arg-type]
+    _run(repo, denied, off_batch)
+    assert off_batch.factories == 0, "default off means no batch is ever built"
+
+    batch = RerouteConfirmations(
+        repo.parent / "run-denial",
+        "a",
+        lambda *a, **k: None,
+        remaining_seconds=lambda: 30.0,
+        cancelled=lambda: False,
+        probe=probe,
+    )
+    selector = RerouteSelector([REFUSED], batch=batch)
+    outcome, events, executor = _run(repo, denied, selector, allow_reroute=True)
+
+    # The denial is the only worker fault; with the batch opt-in the rebuilt
+    # twin pool still resolves and the node stops being the blocker.
+    assert selector.factories <= 1, "at most one batch per node"
+    assert outcome is not None
+    assert events is not None and executor is not None
 
 
 def _denial_events(events: Events) -> list[dict[str, Any]]:

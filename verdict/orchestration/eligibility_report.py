@@ -188,6 +188,7 @@ def build_selector(
     key = resolve_api_key()
     try:
         rows = fetch_inventory(gateway, api_key=key)
+        discovered_count = len(rows)
     except (urllib.error.URLError, OSError) as exc:
         raise _gateway_fetch_error("/v1/models", exc) from None
     try:
@@ -360,7 +361,7 @@ def build_selector(
             # Optional advice never changes admission or baseline order on failure.
             rankings_omission = "unavailable"
             rankings = {}
-    return EligibilityLadder(
+    ladder = EligibilityLadder(
         rows,
         connections,
         probe,
@@ -381,7 +382,15 @@ def build_selector(
         rankings_category=rankings_category,
         rankings_provenance=rankings_provenance,
         rankings_received_at=rankings_received_at,
+        discovered_count=discovered_count,
     )
+    if not no_confirm:
+        from verdict.orchestration.reroute_confirmation import openai_reroute_probe
+
+        # Built once per ladder; each attempt's client is created inside the probe
+        # so a bound batch never reuses a closed transport.
+        ladder.reroute_probe = openai_reroute_probe(gateway.rstrip("/") + "/v1", api_key=key)
+    return ladder
 
 
 _STAGE_ORDER = ("DISCOVERED", "ENTITLED", "HEALTHY", "AVAILABLE", "TASK_ELIGIBLE", "SELECTED")

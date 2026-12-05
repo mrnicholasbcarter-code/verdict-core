@@ -60,27 +60,13 @@ def _capacity_filter(raw: str) -> tuple[str, ...]:
 _ESCALATION_TIER0_BASE = frozenset({CapacityClass.SUBSCRIPTION, CapacityClass.FREE})
 
 
-def _attempts_for_pool(selector: object, explicit: int | None) -> int:
-    """Per-node attempts scale with the discovered route pool when not set explicitly.
-
-    A small pool (an operator --scope) needs few attempts; a broad gateway with
-    thousands of routes and a long tail of unhealthy or unmapped picks needs more
-    to ride out a run of bad picks before a node is declared BLOCKED (ADR-055).
-    The explicit flag always wins. Bounds keep a pathological pool from turning a
-    single node into an unbounded retry loop.
-    """
+def _attempts_for_pool(discovered_count: int, explicit: int | None) -> int:
+    """Size the dispatch attempt ceiling from discovery, not from admissible supply."""
     if explicit is not None:
-        return int(explicit)
-    count = 0
-    routes_fn = getattr(selector, "routes", None)
-    if callable(routes_fn):
-        try:
-            count = len(routes_fn())
-        except Exception:
-            count = 0
-    if count >= 500:
+        return explicit
+    if discovered_count >= 500:
         return 12
-    if count >= 50:
+    if discovered_count >= 50:
         return 8
     return 4
 
@@ -143,6 +129,15 @@ def add_parsers(subparsers: Any) -> None:
         help=(
             "verdict serve address for workers that route through it (the opencode executor); "
             "default: VERDICT_SERVE_URL, else http://127.0.0.1:8000"
+        ),
+    )
+    orch.add_argument(
+        "--allow-reroute-confirmations",
+        action="store_true",
+        help=(
+            "Consent to one bounded batch (8 one-token confirmations, 1 MiB, 120 s) "
+            "for worker routes deferred by the first-pass cap on a reroute; never "
+            "widens admission, metered or unknown-cost routes are excluded"
         ),
     )
     orch.add_argument("--max-parallel", type=int, default=3)
@@ -1017,12 +1012,13 @@ def _orchestrate(args: argparse.Namespace) -> int:
     policy = RuntimePolicy(
         max_parallel=args.max_parallel,
         max_attempts_per_node=_attempts_for_pool(
-            selector, getattr(args, "max_attempts_per_node", None)
+            getattr(selector, "discovered_count", 0), getattr(args, "max_attempts_per_node", None)
         ),
         attempt_timeout_seconds=args.attempt_timeout,
         run_deadline_seconds=args.run_deadline,
         require_review=True,
         require_dispatch_permit=True,
+        allow_reroute_confirmations=bool(getattr(args, "allow_reroute_confirmations", False)),
         escalation_tier0_capacity_classes=_escalation_tier0_cap(getattr(args, "capacity", ())),
     )
     from verdict.admit_prove_confirm import passport_confirmation

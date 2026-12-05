@@ -48,6 +48,14 @@ supported harness that is not the default. Select it with `--executor prime-head
 `--executor`, which is OpenCode when it is not given. The planner is its own role (`--planner-executor`, whose only
 value is `direct-gateway`, an answer-only call) and is not affected by `--executor`.
 
+A worker reroute normally stops when its per-select confirmation cap is spent with candidates still unprobed.
+`--allow-reroute-confirmations` (default off) consents to **one** extra batch per run for exactly those
+candidates: at most 8 one-output-token confirmations, 1 MiB of response bytes and 120 seconds, reserved once
+in the run directory and never refilled by `--resume` or a supervisor restart. It never widens admission,
+skips metered or unknown-cost routes, and a cap-limited stop is reported as `probe_budget_exhausted`, not
+`pool_exhausted`. `--max-attempts-per-node` scales dispatch attempts from the discovered inventory
+(4 below 50 routes, 8 from 50, 12 from 500) and grants no probe authority.
+
 - Route visibility follows the executor. Plain `verdict eligibility` and the
   default run (OpenCode, like the direct gateway) read the live gateway catalog; Prime's model registry
   (`models.json`) is read only when Prime is selected or with

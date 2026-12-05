@@ -4,6 +4,7 @@ import argparse
 
 import pytest
 
+from verdict.admission import RuntimeEvidence
 from verdict.orchestration import cli, eligibility_report, run
 from verdict.orchestration.eligibility import HarnessVisibility
 from verdict.subagent_selection import HealthResult
@@ -18,7 +19,7 @@ def _parser():
 def test_optional_bounds_preserve_defaults():
     args = _parser().parse_args(["orchestrate", "goal"])
     assert args.capacity == ()
-    assert args.max_attempts_per_node == 4
+    assert args.max_attempts_per_node is None
     args = _parser().parse_args(
         ["orchestrate", "goal", "--capacity", "free,subscription", "--max-attempts-per-node", "2"]
     )
@@ -32,6 +33,59 @@ def test_optional_bounds_preserve_defaults():
 def test_invalid_bounds_rejected(option, value):
     with pytest.raises(SystemExit):
         _parser().parse_args(["orchestrate", "goal", option, value])
+
+
+@pytest.mark.parametrize(
+    ("discovered_count", "expected"), [(0, 4), (49, 4), (50, 8), (499, 8), (500, 12), (4339, 12)]
+)
+def test_worker_attempts_scale_with_discovered_count(discovered_count, expected):
+    assert cli._attempts_for_pool(discovered_count, None) == expected
+
+
+@pytest.mark.parametrize(("extra", "expected"), [((), 12), (("--max-attempts-per-node", "2"), 2)])
+def test_orchestrate_sizes_attempts_from_one_unfiltered_snapshot(
+    tmp_path, monkeypatch, extra, expected
+):
+    rows = [{"id": "local/worker"}, *({"id": f"other/route-{i}"} for i in range(499))]
+    inventory_fetches = []
+
+    def fetch_inventory(gateway, **_kwargs):
+        inventory_fetches.append(gateway)
+        return rows
+
+    async def capture_run(_goal, *, selector, policy, **_kwargs):
+        assert selector.inventory_route_ids() == ["local/worker"]
+        assert policy.max_attempts_per_node == expected
+        return run.GoldenRunResult(tmp_path, "COMPLETE", "", tmp_path / "receipt.json")
+
+    gateway = "http://127.0.0.1:1"
+    monkeypatch.setenv("VERDICT_OMNIROUTE_API_KEY", "fixture-only")
+    monkeypatch.setattr(run, "fetch_inventory", fetch_inventory)
+    monkeypatch.setattr(run, "fetch_connections", lambda *_a, **_kw: [])
+    monkeypatch.setattr(
+        "verdict.omniroute_health.load_omniroute_health", lambda *_a, **_kw: RuntimeEvidence()
+    )
+    monkeypatch.setattr(run, "run_golden_path", capture_run)
+    monkeypatch.setattr(cli, "_executor", lambda _args: object())
+    monkeypatch.setattr(cli, "_planner_executor", lambda _args: object())
+    args = _parser().parse_args(
+        [
+            "orchestrate",
+            "goal",
+            "--repo",
+            str(tmp_path),
+            "--json",
+            "--gateway",
+            gateway,
+            "--scope",
+            "local/",
+            "--no-review",
+            *extra,
+        ]
+    )
+
+    assert cli._orchestrate(args) == 0
+    assert inventory_fetches == [gateway]
 
 
 @pytest.mark.parametrize("capacity", [(), ("free", "subscription")])

@@ -221,6 +221,8 @@ class RuntimePolicy:
     # BOD-433 authority mode: every worker send needs a minted dispatch permit.
     # Without a DispatchAuthority to prove routes, every send is denied.
     require_dispatch_permit: bool = False
+    # #1461: one bounded, opt-in confirmation batch on an ordinary worker reroute.
+    allow_reroute_confirmations: bool = False
     # Capacity classes allowed for tier-0 escalation.  When a tier-1 route
     # accumulates K judged failures, the runtime attempts to escalate to tier-0
     # but restricts selection to these classes so that METERED (pay-per-token)
@@ -322,6 +324,8 @@ class NodeRun:
     selected_context_window: int | None = None
     # BOD-433: proof for the bound route; committed to a permit just before the send.
     dispatch_proof: AdmissionProof | None = None
+    # #1461: the node's single opt-in confirmation batch (None = not authorized).
+    reroute_batch: Any | None = None
     # BOD-433: the permit the current attempt was sent under (None = no send yet).
     permit: DispatchPermit | None = None
     # Per-attempt chosen effort. Reset on every reselection so a replaced
@@ -627,6 +631,7 @@ class DagRuntime:
         self.repo, self.run_dir, self.graph = repo, run_dir, graph
         self.dispatch_authority = dispatch_authority
         self.selector, self.executor, self.classifier = selector, executor, classifier
+        self._reroute_replacement = False
         self.events, self.prompt_for, self.reviewer = events, prompt_for, reviewer
         self.policy, self.runner, self.now = policy, runner, now
         self.base_ref = base_ref
@@ -698,11 +703,31 @@ class DagRuntime:
         )
 
     def _select_with_stats(
-        self, requirements: TaskRequirements, now: datetime
+        self, requirements: TaskRequirements, now: datetime, reroute: Any | None = None
     ) -> tuple[RouteVerdict | None, tuple[RouteVerdict, ...], dict[str, int]]:
         """Select and read post-probe stats (BOD-203) on the same worker thread."""
-        choice, considered = self.selector.select(requirements, now=now)
+        reroute_select = getattr(self.selector, "select_with_reroute", None)
+        if reroute is not None and callable(reroute_select):
+            choice, considered = reroute_select(requirements, now=now, reroute=reroute)
+        else:
+            choice, considered = self.selector.select(requirements, now=now)
         return choice, considered, getattr(self.selector, "last_select_stats", {})
+
+    def _new_reroute_batch(self, node_id: str) -> Any | None:
+        """One batch object per reroute selection, bound to the ladder's transport."""
+        factory = getattr(self.selector, "new_reroute_confirmation", None)
+        if not callable(factory):
+            return None
+        return factory(
+            self.run_dir,
+            node_id,
+            self.events.emit,
+            remaining_seconds=self._remaining_run_seconds,
+            cancelled=lambda: self._reroute_cancelled(),
+        )
+
+    def _reroute_cancelled(self) -> bool:
+        return self._cancel_requested
 
     def route_load(self, route_id: str) -> int:
         return sum(1 for r in self.inflight.values() if r == route_id)
@@ -1037,6 +1062,8 @@ class DagRuntime:
         tried = run.excluded_routes
         waited_once = False
         revocations = 0
+        # #1461: the node's single opt-in confirmation batch, reused across rounds.
+        _node_batch = getattr(run, "reroute_batch", None)
 
         while True:
             if run.attempt >= self.policy.max_attempts_per_node:
@@ -1139,8 +1166,17 @@ class DagRuntime:
                     exclude_routes=frozenset(tried),
                     exclude_pools=frozenset(run.excluded_pools),
                 )
+                # One batch object per node lives in NodeRun, so retry rounds
+                # share the run's single non-renewable reservation.
+                if (
+                    _node_batch is None
+                    and self._reroute_replacement
+                    and self.policy.allow_reroute_confirmations
+                ):
+                    _node_batch = self._new_reroute_batch(node_id)
+                    run.reroute_batch = _node_batch
                 choice, considered, _post = await asyncio.to_thread(
-                    self._select_with_stats, requirements, self.now()
+                    self._select_with_stats, requirements, self.now(), _node_batch
                 )
             counts = _ladder_counts(considered)
             accounting = (_post or {}).pop("selection_accounting", None)
@@ -1201,12 +1237,20 @@ class DagRuntime:
                     + (f"{hint}; " if hint else "")
                     + _explain_exhaustion(considered)
                 )
+                # #1461: a spent confirmation cap that left candidates unchecked
+                # is not an empty pool; name the real limit so the receipt shows it.
+                _batch = getattr(run, "reroute_batch", None)
+                _cap_limited = _batch is not None and any(
+                    v.reason == "probe_budget_exhausted" for v in considered
+                )
+                if _cap_limited and _batch is not None:
+                    run.reason += f"; probe_budget_exhausted ({_batch.stop_reason})"
                 self.events.emit("eligibility", node_id, **counts, **_evidence, selected=None)
                 self._set(run, NodeState.BLOCKED, reason=run.reason)
                 self.events.emit(
                     "failure",
                     node_id,
-                    category="pool_exhausted",
+                    category="probe_budget_exhausted" if _cap_limited else "pool_exhausted",
                     action="FAIL_CLOSED",
                     route_id="",
                     evidence=run.reason,
@@ -1349,6 +1393,7 @@ class DagRuntime:
                 continue
             if ok:
                 return
+            self._reroute_replacement = True
             run.failure_feedback = ""
             if failures:
                 last = failures[-1]
