@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import httpx
+import pytest
 
 from verdict.orchestration.receipt import EventLog
 from verdict.orchestration.reroute_confirmation import (
@@ -40,22 +44,238 @@ def test_reroute_reservation_has_one_winner_and_survives_resume(tmp_path: Path) 
     assert [(e.node_id, e.data["state"]) for e in events] == [("worker", "RESERVED")]
 
 
-def test_failed_reservation_audit_neither_authorizes_nor_burns_the_batch(tmp_path: Path) -> None:
-    def failed_audit(*_args: Any, **_kwargs: Any) -> None:
-        raise OSError("fixture write failure")
+def test_claim_fsync_failure_releases_only_its_own_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch = _batch(tmp_path)
+    claim = tmp_path / "reroute-confirmations.claim"
+    real_fsync = os.fsync
 
-    batch = _batch(tmp_path, emit=failed_audit, probe=lambda *_: None)
-    assert not batch.reserve(8, 11)  # nothing sent
+    def fail_claim_fsync(fd: int) -> None:
+        if not claim.exists():
+            real_fsync(fd)
+            return
+        raise OSError("claim fsync failed")
+
+    monkeypatch.setattr(os, "fsync", fail_claim_fsync)
+    assert not batch.reserve(8, 11)
     assert batch.stop_reason == "reservation_unavailable"
-    # The claim was released: a later, healthy reservation still gets the batch.
-    healthy = _batch(tmp_path, probe=lambda *_: ProbeObservation(HealthResult(True, ""), 1))
-    assert healthy.reserve(8, 11)
+    assert not claim.exists()
+
+
+@pytest.mark.parametrize("failure", ["directory_open", "directory_fsync", "events_read", "audit"])
+def test_pre_send_failure_leaves_no_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    import stat
+
+    def fail_audit(*args: Any, **kwargs: Any) -> None:
+        raise OSError("fixture audit write failure")
+
+    batch = _batch(tmp_path, **({"emit": fail_audit} if failure == "audit" else {}))
+    claim = tmp_path / "reroute-confirmations.claim"
+    real_open, real_fsync, real_read = os.open, os.fsync, EventLog.read
+
+    def fail_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if failure == "directory_open" and path == tmp_path and flags & os.O_DIRECTORY:
+            raise OSError("fixture directory open failure")
+        return real_open(path, flags, *args, **kwargs)
+
+    def fail_fsync(fd: int) -> None:
+        if failure == "directory_fsync" and stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("fixture directory fsync failure")
+        real_fsync(fd)
+
+    def fail_read(log: EventLog) -> Any:
+        if failure == "events_read" and claim.exists():
+            raise OSError("fixture event-log read failure")
+        return real_read(log)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", fail_open)
+        patch.setattr(os, "fsync", fail_fsync)
+        patch.setattr(EventLog, "read", fail_read)
+        assert not batch.reserve(8, 1)
+    assert batch.stop_reason == "reservation_unavailable"
+    assert batch.requests == 0
+    assert not claim.exists()
+    assert _batch(tmp_path).reserve(8, 1)
+
+
+def test_failed_reservation_audit_keeps_a_replacement_claim(tmp_path: Path) -> None:
+    claim = tmp_path / "reroute-confirmations.claim"
+    first_claim = tmp_path / "first-claim"
+
+    def replace_claim_and_fail(*args: Any, **kwargs: Any) -> None:
+        claim.rename(first_claim)
+        with claim.open("x") as replacement:
+            replacement.write("contender")
+        raise OSError("fixture audit write failure")
+
+    batch = _batch(tmp_path, emit=replace_claim_and_fail)
+    assert not batch.reserve(8, 1)
+    assert claim.read_text() == "contender"
+    assert not _batch(tmp_path).reserve(8, 1)
+
+
+async def test_oversized_wire_chunk_is_rejected_without_waiting_for_the_next_chunk() -> None:
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            yield b"x" * 8193
+            pytest.fail("read past an oversized raw transport chunk")
+
+    class Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"X-OmniRoute-Provider": "cc", "X-OmniRoute-Model": "wanted"},
+                stream=Stream(),
+            )
+
+    out = await openai_reroute_probe("http://127.0.0.1:20128/v1", transport=Transport())(
+        "cc/wanted", 5.0, 8192, lambda: False
+    )
+    assert out.result is not None and out.result.category == "response_byte_limit"
+    assert out.response_bytes == 8193
+
+
+async def test_cancellation_before_stream_completion_cannot_mint_health() -> None:
+    cancelled = asyncio.Event()
+    body = b'{"choices":[{"message":{"role":"assistant","content":"OK"}}]}'
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            cancelled.set()
+            yield body
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"X-OmniRoute-Provider": "cc", "X-OmniRoute-Model": "wanted"},
+            stream=Stream(),
+        )
+
+    probe = openai_reroute_probe(
+        "http://127.0.0.1:20128/v1", transport=httpx.MockTransport(handler)
+    )
+    out = await probe("cc/wanted", 5.0, 8192, cancelled.is_set)
+    assert out.result is None and out.stop_reason == "cancelled"
+    assert out.response_bytes == len(body)
+
+
+async def test_transport_cancels_an_inflight_send_before_headers() -> None:
+    cancelled = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        cancelled.set()
+        try:
+            await asyncio.Future()
+        finally:
+            stopped.set()
+        raise AssertionError("the request must be cancelled")
+
+    probe = openai_reroute_probe(
+        "http://127.0.0.1:20128/v1", transport=httpx.MockTransport(handler)
+    )
+    out = await asyncio.wait_for(probe("cc/wanted", 5.0, 8192, cancelled.is_set), timeout=1.0)
+    assert out.stop_reason == "cancelled"
+    assert stopped.is_set()
+
+
+async def test_chunked_response_cannot_overrun_batch_byte_budget() -> None:
+    class ChunkedTransport(httpx.AsyncBaseTransport):
+        def __init__(self) -> None:
+            self.maximum_chunk = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert request.headers["content-type"] == "application/json"
+
+            class Stream(httpx.AsyncByteStream):
+                async def __aiter__(self) -> AsyncIterator[bytes]:
+                    yield b"x" * 4096
+                    transport.maximum_chunk = 4096
+                    yield b"y" * 4096
+
+                async def aclose(self) -> None:
+                    return None
+
+            return httpx.Response(
+                200,
+                request=request,
+                headers={"X-OmniRoute-Provider": "cc", "X-OmniRoute-Model": "wanted"},
+                stream=Stream(),
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    transport = ChunkedTransport()
+    out = await openai_reroute_probe(
+        "http://127.0.0.1:20128/v1", transport=transport, clock=lambda: 0.0
+    )("cc/wanted", 5.0, 4096, lambda: False)
+    assert out.result is not None and out.result.category == "response_byte_limit"
+    assert out.response_bytes == 4097
+    assert transport.maximum_chunk == 4096
+
+
+def test_transport_exception_is_accounted_without_retrying_route(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    async def raising_probe(route: str, *_args: Any) -> ProbeObservation:
+        calls.append(route)
+        raise RuntimeError("synthetic transport failure")
+
+    batch = _batch(tmp_path, probe=raising_probe)
+    assert batch.reserve(8, 2)
+    assert batch.confirm("cc/a", "cc") is None
+    assert batch.stop_reason == "transport_exception"
+    assert batch.requests == 1 and calls == ["cc/a"]
+    assert batch.confirm("cc/a", "cc") is None
+    assert batch.confirm("cc/b", "cc") is None
+    batch.finish("exhausted", deferred_remaining=1)
+    log = tmp_path / "events.jsonl"
+    finished = EventLog(log).read()[-1].data
+    assert finished["stop_reason"] == "transport_exception"
+    assert finished["extra_probes"] == 1 and finished["providers"] == {"cc": 1}
+    assert "synthetic transport failure" not in log.read_text()
+    assert not _batch(tmp_path).reserve(8, 2)
+
+
+async def test_async_transport_deadline_cancels_trickling_response() -> None:
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    class SlowBody(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            started.set()
+            yield b"{"
+            await asyncio.sleep(1.0)
+            yield b"}"
+
+        async def aclose(self) -> None:
+            closed.set()
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"X-OmniRoute-Provider": "cc", "X-OmniRoute-Model": "wanted"},
+            stream=SlowBody(),
+        )
+
+    result = await openai_reroute_probe(
+        "http://127.0.0.1:20128/v1", transport=httpx.MockTransport(handler)
+    )("cc/wanted", 0.05, 4096, lambda: False)
+    assert closed.is_set()
+    assert result.response_bytes == 1
+    assert started.is_set()
+    assert result.result is None and result.stop_reason == "deadline"
 
 
 def test_batch_debits_request_and_byte_limits(tmp_path: Path) -> None:
     sent: list[tuple[str, int]] = []
 
-    def probe(route: str, timeout: float, max_bytes: int, cancelled: Any) -> ProbeObservation:
+    async def probe(route: str, timeout: float, max_bytes: int, cancelled: Any) -> ProbeObservation:
         assert 0 < timeout <= 60.0
         assert not cancelled()
         sent.append((route, max_bytes))
@@ -80,7 +300,7 @@ def test_batch_debits_request_and_byte_limits(tmp_path: Path) -> None:
 def test_byte_exhaustion_stops_before_request_ceiling(tmp_path: Path) -> None:
     calls = 0
 
-    def probe(*_: Any) -> ProbeObservation:
+    async def probe(*_: Any) -> ProbeObservation:
         nonlocal calls
         calls += 1
         return ProbeObservation(None, 1_048_576, "response_byte_limit")
@@ -96,7 +316,7 @@ def test_byte_exhaustion_stops_before_request_ceiling(tmp_path: Path) -> None:
 def test_transport_requires_exact_served_route_and_bounds_wire_bytes() -> None:
     seen: list[dict[str, Any]] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    async def handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
         return httpx.Response(
             200,
@@ -111,11 +331,11 @@ def test_transport_requires_exact_served_route_and_bounds_wire_bytes() -> None:
     probe = openai_reroute_probe(
         "http://127.0.0.1:20128/v1", transport=httpx.MockTransport(handler), clock=lambda: 0.0
     )
-    wrong = probe("cc/other", 20.0, 4096, lambda: False)
+    wrong = asyncio.run(probe("cc/other", 20.0, 4096, lambda: False))
     assert wrong.result is not None
     assert (wrong.result.healthy, wrong.result.category) == (False, "served_identity_mismatch")
     assert wrong.response_bytes == 0
-    right = probe("cc/wanted", 20.0, 4096, lambda: False)
+    right = asyncio.run(probe("cc/wanted", 20.0, 4096, lambda: False))
     assert right.result is not None
     assert (right.result.healthy, right.result.category) == (False, "response_byte_limit")
     assert right.response_bytes == 4097  # over-report by 1 so batch records byte limit
@@ -126,7 +346,7 @@ def test_transport_stops_on_cancel_and_does_not_retry_or_redirect() -> None:
     calls = 0
     cancelled = False
 
-    def handler(_request: httpx.Request) -> httpx.Response:
+    async def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls, cancelled
         calls += 1
         cancelled = True
@@ -135,7 +355,7 @@ def test_transport_stops_on_cancel_and_does_not_retry_or_redirect() -> None:
     probe = openai_reroute_probe(
         "http://127.0.0.1:20128/v1", transport=httpx.MockTransport(handler), clock=lambda: 0.0
     )
-    out = probe("cc/a", 20.0, 4096, lambda: cancelled)
+    out = asyncio.run(probe("cc/a", 20.0, 4096, lambda: cancelled))
     assert calls == 1
     assert out.result is None and out.response_bytes == 0
 
@@ -191,7 +411,9 @@ def test_ladder_continues_past_the_first_pass_cap_for_a_reroute(
 
     # A fresh ladder over the same routes so the first pass starts clean; the
     # point under test is the continuation, not reusing a cooled health cache.
-    healthy = lambda *_a: ProbeObservation(HealthResult(True, "healthy"), 32)  # noqa: E731
+    async def healthy(*_args: Any) -> ProbeObservation:
+        return ProbeObservation(HealthResult(True, "healthy"), 32)
+
     batch = _batch(tmp_path, probe=healthy)
     rerun = EligibilityLadder(
         rows,
@@ -220,7 +442,10 @@ def test_exhausted_batch_records_the_real_reason_not_cancelled(tmp_path: Path) -
 
 def test_run_scoped_batch_refuses_a_second_node(tmp_path: Path) -> None:
     """One batch per run: a claim survives finish() and a fresh object."""
-    probe = lambda *_: ProbeObservation(HealthResult(True, "healthy"), 1)  # noqa: E731
+
+    async def probe(*_args: Any) -> ProbeObservation:
+        return ProbeObservation(HealthResult(True, "healthy"), 1)
+
     first = _batch(tmp_path, probe=probe)
     assert first.reserve(8, 2)
     assert first.confirm("cc/a", "cc") is not None

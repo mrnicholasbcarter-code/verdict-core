@@ -1,14 +1,13 @@
 """Authority and accounting for one opt-in confirmation batch per run."""
 
-from __future__ import annotations
-
+import asyncio
 import contextlib
 import json
 import math
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,14 +33,16 @@ class ProbeObservation:
     stop_reason: str = ""
 
 
-BoundedProbe = Callable[[str, float, int, Callable[[], bool]], ProbeObservation]
+BoundedProbe = Callable[
+    [str, float, int, Callable[[], bool]], Coroutine[Any, Any, ProbeObservation]
+]
 
 
 class RerouteConfirmations:
     """An exclusive, non-refundable run claim and a bounded sequence of sends.
 
     The selector calls this synchronously in its worker thread. The runtime may
-    close it from the event-loop thread; no lock is held across transport I/O.
+    signal cancellation from the event-loop thread without discarding accounting.
     """
 
     def __init__(
@@ -61,6 +62,7 @@ class RerouteConfirmations:
         self._run_remaining = remaining_seconds
         self._cancelled = cancelled
         self._closed = threading.Event()
+        self._cancel_signal = threading.Event()
         self._lock = threading.Lock()
         self._reserved = False
         self._deadline = 0.0
@@ -80,8 +82,14 @@ class RerouteConfirmations:
             else 0.0
         )
 
+    def cancel(self) -> None:
+        self._cancel_signal.set()
+
+    def _is_cancelled(self) -> bool:
+        return self._closed.is_set() or self._cancel_signal.is_set() or self._cancelled()
+
     def _stop_for_authority(self) -> str:
-        if self._closed.is_set() or self._cancelled():
+        if self._is_cancelled():
             return "cancelled"
         if self._remaining() <= 0:
             return "deadline"
@@ -90,27 +98,30 @@ class RerouteConfirmations:
     def _audit(self, state: str, **fields: Any) -> None:
         self._emit("controller", self._node_id, phase=_PHASE, state=state, **fields)
 
-    def _claim(self) -> None:
-        # O_EXCL serializes competing nodes *and* controllers. Closing the fd
-        # does not release the claim. Neither a torn audit nor a partial batch
-        # may remove it. Also refuse a prior audit if the marker went missing.
-        fd = os.open(
-            self._run_dir / "reroute-confirmations.claim",
-            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
-            0o600,
-        )
+    @contextlib.contextmanager
+    def _claim(self) -> Generator[None, None, None]:
+        # Only the O_EXCL winner can clean up, and only before a durable
+        # reservation. Keep its fd open so its inode cannot be reused.
+        path = self._run_dir / "reroute-confirmations.claim"
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         try:
             os.fsync(fd)
+            directory = os.open(self._run_dir, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            events = EventLog(self._run_dir / "events.jsonl", repair=False).read()
+            if any(e.type == "controller" and e.data.get("phase") == _PHASE for e in events):
+                raise FileExistsError("the run already recorded a confirmation batch")
+            yield
+        except BaseException:
+            with contextlib.suppress(OSError):
+                if os.path.samestat(os.fstat(fd), path.lstat()):
+                    path.unlink()
+            raise
         finally:
             os.close(fd)
-        directory = os.open(self._run_dir, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-        events = EventLog(self._run_dir / "events.jsonl", repair=False).read()
-        if any(e.type == "controller" and e.data.get("phase") == _PHASE for e in events):
-            raise FileExistsError("the run already recorded a confirmation batch")
 
     def reserve(self, first_pass_probes: int, deferred_count: int) -> bool:
         with self._lock:
@@ -123,28 +134,20 @@ class RerouteConfirmations:
             if self.stop_reason:
                 return False
             try:
-                self._claim()
+                with self._claim():
+                    self._audit(
+                        "RESERVED",
+                        first_pass_probes=first_pass_probes,
+                        deferred_count=deferred_count,
+                        max_requests=_MAX_REQUESTS,
+                        max_output_tokens=1,
+                        max_response_bytes=_MAX_BYTES,
+                        max_duration_seconds=max(0.0, self._remaining()),
+                    )
             except FileExistsError:
                 self.stop_reason = "reservation_spent"
                 return False
             except (OSError, OrchestrationError, ValueError):
-                self.stop_reason = "reservation_unavailable"
-                return False
-            try:
-                self._audit(
-                    "RESERVED",
-                    first_pass_probes=first_pass_probes,
-                    deferred_count=deferred_count,
-                    max_requests=_MAX_REQUESTS,
-                    max_output_tokens=1,
-                    max_response_bytes=_MAX_BYTES,
-                    max_duration_seconds=max(0.0, self._remaining()),
-                )
-            except (OSError, OrchestrationError, ValueError):
-                # Nothing has been sent yet, so the claim may be released: a
-                # failed audit must not make the run's one batch unusable.
-                with contextlib.suppress(OSError):
-                    (self._run_dir / "reroute-confirmations.claim").unlink(missing_ok=True)
                 self.stop_reason = "reservation_unavailable"
                 return False
             self._first_pass = first_pass_probes
@@ -181,7 +184,16 @@ class RerouteConfirmations:
             self._attempted.add(route_id)
             self.requests += 1
             self._providers[provider] = self._providers.get(provider, 0) + 1
-        observation = probe(route_id, timeout, max_bytes, lambda: bool(self._stop_for_authority()))
+        try:
+            # Selection owns a worker thread; the probe owns its wall-clock
+            # timeout so it can return the bytes read before cancellation.
+            observation = asyncio.run(probe(route_id, timeout, max_bytes, self._is_cancelled))
+        except asyncio.TimeoutError:
+            observation = ProbeObservation(None, 0, "deadline")
+        except asyncio.CancelledError:
+            observation = ProbeObservation(None, 0, "cancelled")
+        except Exception:
+            observation = ProbeObservation(None, 0, "transport_exception")
         with self._lock:
             # Charge what was read, even on a failed probe: a trickling body
             # must not get free bytes. Clamp to the batch allowance.
@@ -225,7 +237,7 @@ def openai_reroute_probe(
     base_url: str,
     *,
     api_key: str | None = None,
-    transport: httpx.BaseTransport | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> BoundedProbe:
     """One exact-route confirmation over a bounded, non-redirecting stream.
@@ -236,7 +248,7 @@ def openai_reroute_probe(
     """
     endpoint = base_url.rstrip("/") + "/chat/completions"
 
-    def probe(
+    async def probe(
         route_id: str, timeout: float, max_bytes: int, cancelled: Callable[[], bool]
     ) -> ProbeObservation:
         if cancelled():
@@ -255,75 +267,116 @@ def openai_reroute_probe(
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         limit = min(timeout, _MAX_SECONDS)
         started = clock()
-        client = httpx.Client(
-            transport=transport or httpx.HTTPTransport(retries=0),
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + limit
+
+        def stop() -> str:
+            if cancelled():
+                return "cancelled"
+            if loop.time() >= deadline or clock() - started >= limit:
+                return "deadline"
+            return ""
+
+        client = httpx.AsyncClient(
+            transport=transport or httpx.AsyncHTTPTransport(retries=0),
             timeout=httpx.Timeout(max(0.001, limit)),
             follow_redirects=False,
             trust_env=False,
         )
-        # Closing the client is the only portable way to bound a stalled read in
-        # a worker thread; the stream then raises and is classified below.
-        timer = threading.Timer(limit, client.close)
-        timer.daemon = True
-        timer.start()
         used = 0
         try:
-            with client.stream("POST", endpoint, content=body, headers=headers) as response:
-                if cancelled():
-                    return ProbeObservation(None, used, "cancelled")
-                if 300 <= response.status_code < 400:
-                    return ProbeObservation(
-                        HealthResult(False, "redirect_refused", response.status_code), used
-                    )
-                served = served_identity_from_headers(dict(response.headers))
-                if check_served(route_id, served).status != "verified":
-                    return ProbeObservation(
-                        HealthResult(False, "served_identity_mismatch", response.status_code), used
-                    )
-                declared = response.headers.get("content-length", "").strip()
-                if declared.isdigit() and int(declared) > max_bytes:
-                    return ProbeObservation(
-                        HealthResult(False, "response_byte_limit", response.status_code),
-                        max_bytes + 1,
-                    )
-                chunks = bytearray()
-                for chunk in response.iter_raw():
-                    if cancelled() or clock() - started > limit:
-                        return ProbeObservation(None, used, "cancelled")
-                    used += len(chunk)
-                    if used > max_bytes:
-                        # Over-report by one: the batch must record the byte
-                        # limit, never "exhausted", after a real overrun.
+
+            async def read_response() -> ProbeObservation:
+                async with client:
+                    if reason := stop():
+                        return ProbeObservation(None, used, reason)
+                    return await read_body()
+
+            async def read_body() -> ProbeObservation:
+                nonlocal used
+                async with client.stream(
+                    "POST", endpoint, content=body, headers=headers
+                ) as response:
+                    if reason := stop():
+                        return ProbeObservation(None, used, reason)
+                    if 300 <= response.status_code < 400:
+                        return ProbeObservation(
+                            HealthResult(False, "redirect_refused", response.status_code), used
+                        )
+                    served = served_identity_from_headers(dict(response.headers))
+                    if check_served(route_id, served).status != "verified":
+                        return ProbeObservation(
+                            HealthResult(False, "served_identity_mismatch", response.status_code),
+                            used,
+                        )
+                    declared = response.headers.get("content-length", "").strip()
+                    if declared.isdigit() and int(declared) > max_bytes:
                         return ProbeObservation(
                             HealthResult(False, "response_byte_limit", response.status_code),
                             max_bytes + 1,
                         )
-                    chunks.extend(chunk)
-                if used > 65_536:
+                    chunks = bytearray()
+                    # No HTTPX rechunking: reject an oversized raw chunk before
+                    # copying it or asking the transport for another one.
+                    async for chunk in response.aiter_raw():
+                        if len(chunk) > max_bytes - used:
+                            used = max_bytes + 1
+                            return ProbeObservation(
+                                HealthResult(False, "response_byte_limit", response.status_code),
+                                used,
+                            )
+                        used += len(chunk)
+                        if reason := stop():
+                            return ProbeObservation(None, used, reason)
+                        if used > 65_536:
+                            return ProbeObservation(
+                                HealthResult(False, "malformed_response", response.status_code),
+                                used,
+                            )
+                        chunks.extend(chunk)
+                    try:
+                        answer = json.loads(chunks) if chunks else {}
+                    except (TypeError, ValueError):
+                        return ProbeObservation(
+                            HealthResult(False, "malformed_response", response.status_code), used
+                        )
+                    if not 200 <= response.status_code < 300:
+                        return ProbeObservation(
+                            HealthResult(False, "unhealthy", response.status_code), used
+                        )
+                    if not _has_inference_output(answer):
+                        return ProbeObservation(
+                            HealthResult(False, "malformed_response", response.status_code), used
+                        )
                     return ProbeObservation(
-                        HealthResult(False, "malformed_response", response.status_code), used
+                        HealthResult(True, "healthy", response.status_code), used
                     )
-                try:
-                    answer = json.loads(chunks) if chunks else {}
-                except (TypeError, ValueError):
-                    return ProbeObservation(
-                        HealthResult(False, "malformed_response", response.status_code), used
-                    )
-                if not 200 <= response.status_code < 300:
-                    return ProbeObservation(
-                        HealthResult(False, "unhealthy", response.status_code), used
-                    )
-                if not _has_inference_output(answer):
-                    return ProbeObservation(
-                        HealthResult(False, "malformed_response", response.status_code), used
-                    )
-                return ProbeObservation(HealthResult(True, "healthy", response.status_code), used)
-        except (httpx.HTTPError, OSError):
+
+            task = asyncio.create_task(read_response())
+            try:
+                while not (stop_reason := stop()):
+                    # Observe run cancellation even when a send stalls before
+                    # headers or between body chunks. Never close from a thread.
+                    remaining = deadline - loop.time()
+                    done, _ = await asyncio.wait((task,), timeout=min(0.05, remaining))
+                    if done:
+                        observation = task.result()
+                        if reason := stop():
+                            return ProbeObservation(None, observation.response_bytes, reason)
+                        return observation
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+            return ProbeObservation(None, used, stop_reason)
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            return ProbeObservation(None, used, "deadline")
+        except Exception:
             if cancelled():
                 return ProbeObservation(None, used, "cancelled")
-            return ProbeObservation(HealthResult(False, "transport", None), used)
-        finally:
-            timer.cancel()
-            client.close()
+            if clock() - started >= limit:
+                return ProbeObservation(None, used, "deadline")
+            return ProbeObservation(None, used, "transport_exception")
 
     return probe

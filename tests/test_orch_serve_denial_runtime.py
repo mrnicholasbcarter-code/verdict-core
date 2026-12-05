@@ -169,7 +169,7 @@ def test_opt_in_reroute_uses_the_single_batch_and_keeps_default_off(repo: Path) 
 
     calls: list[str] = []
 
-    def probe(route: str, timeout: float, max_bytes: int, cancelled: Any) -> ProbeObservation:
+    async def probe(route: str, timeout: float, max_bytes: int, cancelled: Any) -> ProbeObservation:
         calls.append(route)
         return ProbeObservation(HealthResult(True, "healthy"), 32)
 
@@ -194,6 +194,70 @@ def test_opt_in_reroute_uses_the_single_batch_and_keeps_default_off(repo: Path) 
     assert selector.continuation_calls >= 1, "select_with_reroute was called"
     assert calls, "the batch probe was actually invoked"
     assert outcome is RunOutcome.COMPLETE, f"reroute resolved the node: {outcome}"
+
+
+def test_default_reroute_reports_cap_exhaustion_without_sending(repo: Path) -> None:
+    from verdict.orchestration.contracts import EligibilityStage, RouteVerdict
+
+    class CappedSelector(RerouteSelector):
+        def select(self, requirements: Any, *, now: datetime) -> Any:
+            if REFUSED not in requirements.exclude_routes:
+                return super().select(requirements, now=now)
+            return None, (
+                RouteVerdict(
+                    TWIN, "cc", EligibilityStage.TASK_ELIGIBLE, None, "probe_budget_exhausted"
+                ),
+            )
+
+    selector = CappedSelector([REFUSED, TWIN], batch=None)
+    outcome, events, executor = _run(repo, _denial("provider_unhealthy"), selector)
+    assert outcome is RunOutcome.BLOCKED
+    assert executor.attempts == [("a", REFUSED)]
+    assert selector.factories == 0
+    failures = events.of("failure", "a")
+    assert failures[-1]["category"] == "probe_budget_exhausted"
+    assert "not_authorized" in failures[-1]["evidence"]
+
+
+def test_cancel_node_drains_reroute_probe_and_records_debit(repo: Path) -> None:
+    from verdict.orchestration.controls import request_control
+    from verdict.orchestration.reroute_confirmation import ProbeObservation
+
+    run_dir = repo.parent / "run-denial"
+
+    class CancellingSelector(RerouteSelector):
+        def new_reroute_confirmation(
+            self, run_dir: Path, node_id: str, emit: Any, **kwargs: Any
+        ) -> RerouteConfirmations:
+            async def probe(
+                _route: str, _timeout: float, _max_bytes: int, cancelled: Any
+            ) -> ProbeObservation:
+                request_control(run_dir, "cancel_node", node_id=node_id)
+                for _ in range(100):
+                    if cancelled():
+                        return ProbeObservation(None, 1, "cancelled")
+                    await asyncio.sleep(0.01)
+                return ProbeObservation(None, 1, "fixture_cancellation_not_observed")
+
+            return RerouteConfirmations(run_dir, node_id, emit, probe=probe, **kwargs)
+
+        def select_with_reroute(self, requirements: Any, *, now: Any, reroute: Any) -> Any:
+            try:
+                return super().select_with_reroute(requirements, now=now, reroute=reroute)
+            finally:
+                reroute.finish("exhausted")
+
+    selector = CancellingSelector([REFUSED, TWIN], batch=None)
+    outcome, events, executor = _run(
+        repo, _denial("provider_unhealthy"), selector, allow_reroute=True
+    )
+    assert outcome is RunOutcome.BLOCKED
+    assert executor.attempts == [("a", REFUSED)]
+    assert (run_dir / "reroute-confirmations.claim").exists()
+    finished = [e for e in events.of("controller", "a") if e.get("state") == "FINISHED"]
+    assert len(finished) == 1
+    assert finished[0]["stop_reason"] == "cancelled"
+    assert finished[0]["extra_probes"] == 1 and finished[0]["response_bytes"] == 1
 
 
 def _denial_events(events: Events) -> list[dict[str, Any]]:

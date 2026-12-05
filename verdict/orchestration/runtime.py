@@ -964,6 +964,8 @@ class DagRuntime:
                 if time.monotonic() - started > self.policy.run_deadline_seconds:
                     for task in pending.values():
                         task.cancel()
+                    await asyncio.gather(*pending.values(), return_exceptions=True)
+                    pending.clear()
                     return await self._finish(RunOutcome.BLOCKED, "run deadline exceeded")
                 # Poll external control channel
                 cancel = self._poll_controls(pending)
@@ -1173,9 +1175,25 @@ class DagRuntime:
                 if _node_batch is None and _is_reroute and self.policy.allow_reroute_confirmations:
                     _node_batch = self._new_reroute_batch(node_id)
                     run.reroute_batch = _node_batch
-                choice, considered, _post = await asyncio.to_thread(
-                    self._select_with_stats, requirements, self.now(), _node_batch
-                )
+                if _node_batch is None:
+                    choice, considered, _post = await asyncio.to_thread(
+                        self._select_with_stats, requirements, self.now()
+                    )
+                else:
+                    # Cancelling to_thread's await does not stop the selector.
+                    # Signal the probe and drain its audit before the node exits.
+                    selection = asyncio.create_task(
+                        asyncio.to_thread(
+                            self._select_with_stats, requirements, self.now(), _node_batch
+                        )
+                    )
+                    try:
+                        choice, considered, _post = await asyncio.shield(selection)
+                    except asyncio.CancelledError:
+                        _node_batch.cancel()
+                        with contextlib.suppress(Exception):
+                            await selection
+                        raise
             counts = _ladder_counts(considered)
             accounting = (_post or {}).pop("selection_accounting", None)
             if _post:
