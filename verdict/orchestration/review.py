@@ -54,7 +54,7 @@ from verdict.orchestration.controller_operations import (
     owned_worker_command,
 )
 from verdict.orchestration.eligibility import _OPAQUE_PREFIXES
-from verdict.orchestration.health_cache import default_cache_path, default_cache_path
+from verdict.orchestration.health_cache import default_cache_path
 from verdict.orchestration.provider_catalog import aliased_pools_for
 
 __all__ = [
