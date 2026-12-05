@@ -448,6 +448,12 @@ def run_refresh(
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     breaker = _Breaker()
     deadline = time.monotonic() + wall_budget_s
+    # Pace serial probes within each pool (off by default; set by the refresh
+    # timer) so a burst does not trip the provider's rate window (ADR-055).
+    try:
+        probe_pause_s = max(0.0, float(os.getenv("DISCOVERY_PROBE_PAUSE_S", "0") or "0"))
+    except ValueError:
+        probe_pause_s = 0.0
     entries: list[RegistryEntry] = []
 
     # Build lookup for carry-forward and rotation.
@@ -519,13 +525,20 @@ def run_refresh(
     def _probe_pool_serial(pool_items: list[tuple[Route, str, str]]) -> None:
         local_probed: list[tuple[tuple[Route, str, str], ProbeResult]] = []
         local_skipped: list[tuple[tuple[Route, str, str], str]] = []
-        for item in pool_items:
+        for probe_index, item in enumerate(pool_items):
             route = item[0]
             with _breaker_lock:
                 is_open = breaker.is_open(route)
             if is_open:
                 local_skipped.append((item, "pool_breaker_open"))
             else:
+                # Pace serial probes within a pool so a burst does not trip the
+                # provider's per-minute window before the 429 breaker fires. The
+                # default is off; the refresh/timer sets DISCOVERY_PROBE_PAUSE_S.
+                if probe_index and probe_pause_s > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining > probe_pause_s:
+                        time.sleep(probe_pause_s)
                 remaining = deadline - time.monotonic()
                 if remaining < _MIN_PROBE_BUDGET_S:
                     # Not enough time for a useful probe; skip rather than

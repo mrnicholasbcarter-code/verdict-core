@@ -99,6 +99,9 @@ def manage_service(
                 "[Service]\nType=oneshot\n"
                 f"WorkingDirectory={_escape_path(root)}\n"
                 f"ExecStart={command}\n"
+                # Pace serial probes within each pool so a burst does not trip a
+                # provider's per-minute window before the 429 breaker fires (ADR-055).
+                "Environment=DISCOVERY_PROBE_PAUSE_S=12\n"
                 "TimeoutStartSec=10min\n"
                 "Nice=10\nMemoryMax=512M\n"
             ),

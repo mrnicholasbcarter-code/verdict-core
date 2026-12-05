@@ -898,12 +898,10 @@ def _screen_options(
 ) -> None:
     if not allow_live_probe:
         raise ValueError("live_probe_consent_required: use --allow-live-probe")
-    if max_per_provider is None:
-        max_per_provider = max_routes if max_routes is not None else 1024
-    if max_routes is None:
-        max_routes = max_per_provider if max_per_provider is not None else 1024
-    if min(max_per_provider, max_routes) < 1:
-        raise ValueError("screen_caps_required: positive --max-per-provider and --max-routes")
+    if max_per_provider is None or max_routes is None or min(max_per_provider, max_routes) < 1:
+        raise ValueError(
+            "screen_caps_required: positive --max-per-provider and --max-routes required"
+        )
     if max_capability_tier is not None and not 0 <= max_capability_tier <= 3:
         raise ValueError("invalid_max_capability_tier: --max-capability-tier must be 0 to 3")
     if min_context_tokens is not None and min_context_tokens < 1:
