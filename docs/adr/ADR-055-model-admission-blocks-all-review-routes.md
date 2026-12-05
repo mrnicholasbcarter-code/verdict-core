@@ -60,3 +60,54 @@ Proposed: treat this as a Verdict admission defect. The admission ladder should 
 2. Is the route absent from OmniRoute's catalog, present but unhealthy, or present and healthy but lacking recorded session evidence?
 3. Does `session_evidence_insufficient` mean no successful task execution was ever recorded for review on this route — a bootstrap paradox for new routes?
 4. Is `kilocode/baidu/ernie-5.5-flash-preview:free` the only route with all four proofs, indicating the evidence requirements are too strict for review?
+
+## Diagnosis (resolved 2026-12-05) and the fixes that landed
+
+The review path had three separate defects, all fixed and installed, all verified live:
+
+- **Passport TTL mismatch.** `skipped_fresh` in the screen used the 24h health-cache agentic
+  TTL while `choose`/dispatch read a 6h passport with a 10-minute permit window, so a route was
+  skipped as "fresh" for 18 of every 24 hours while its passport was dead. Fixed in
+  `e4647551`: the screen now also requires a live passport before `skipped_fresh`.
+- **Review bootstrap paradox.** No route could pass review because a clean review was never
+  recorded as proof of itself. Fixed in `61ceabba`: a clean OCR review mints `review_pass`
+  session evidence for the route.
+- **Stale session veto.** `session_evidence_insufficient` rejected any route below a 0.5
+  14-day score even when its only failure was older than the 7-day window and it held a fresh
+  passport and a fresh probe pass. Fixed in `3171273c`: only a recent (7-day) failure vetoes.
+
+Verified on installed main `d6bb362a`: `nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b`,
+`codex/gpt-6-luna`, and `codex/gpt-6.2-sol` all probe PASS and admit for review.
+
+Screen fairness and pacing were the 429 storm's cause and are fixed: least-recently-probed
+ordering, 12s provider-chunk pause, and large wall-bounded caps (`08ddbec9`, `ff1e8212`), with
+discovery given the same `DISCOVERY_PROBE_PAUSE_S` pause.
+
+## Still open: the worker layer (blocks #1460 live acceptance)
+
+Live `verdict orchestrate` on installed main now clears review admission but blocks at the
+**worker** layer:
+
+- Attempt 1 dispatched `codestral/codestral-latest`; `verdict serve` denied it
+  `serve_denied:provider_unhealthy`.
+- The reroute then failed closed with `pool_exhausted`: "2180 free route(s) have no recorded
+  tool-use (agentic) check", even though 57 routes are tool-proven in the health cache.
+
+Two defects remain, out of scope for the admission fix:
+
+1. **Reroute pool far smaller than the tool-proven set.** After one routed denial the worker
+   selector sees a pool that excludes the 57 tool-proven routes instead of choosing among
+   them. The evidence string counts 2,180 unproven free routes but the proven ones are not
+   being selected — the worker eligibility/reroute path is narrower than `choose --task-class
+   review`.
+2. **`unmapped` for the worker, by policy.** The models.dev map (`verdict/data/
+   omniroute_models_dev_map.json`) has only 2 explicit entries; its note says "Do not
+   fuzzy-match", so every other route is a correct `unmapped` drop for worker dispatch. This
+   is intended (BOD-100), not a bug — the worker path is deliberately gated to explicitly
+   mapped models, so the effective worker pool is small by design.
+
+Related: `_attempts_for_pool` (`b7944873`) was meant to scale attempts with the pool but
+returned 4 in the live run because `selector.routes()` did not return the full inventory at
+policy-build time; it needs the discovered count passed explicitly from `fetch_inventory`, not
+read off the selector. Filed as a follow-up.
+
