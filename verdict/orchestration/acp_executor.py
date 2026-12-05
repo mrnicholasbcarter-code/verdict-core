@@ -39,13 +39,14 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from verdict.orchestration.acp_client import AcpTurn, FailureKind, run_turn
 from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, WorkerTerminal
 from verdict.orchestration.executor_opencode import (
     TASK_PROMPT,
     _build_child_env,
+    _redact,
     _sanitize,
     _task_file_problem,
     _UnsignableError,
@@ -82,6 +83,11 @@ _SERVE_REFUSAL_MESSAGE = "authentication failed"
 #: Setup-stage ACP failures (initialize, session/new, set_config_option) are
 #: non-retryable harness_configuration per ADR-054 Decision 6.
 _SETUP_STAGES = frozenset({"initialize", "session/new", "session/set_config_option"})
+# What the agent did, as opposed to Verdict's own deadline, cancel, spawn or rule:
+# a refusal the rule recorded outranks these (#1443).
+_AGENT_FAILURES = frozenset(
+    {FailureKind.EARLY_EXIT, FailureKind.MALFORMED, FailureKind.RPC_ERROR, FailureKind.PROTOCOL}
+)
 
 #: The environment variable that carries the worker assignment.  The attempt config names it
 #: (``{env:VERDICT_WORKER_API_KEY}``); its value is only ever in the child's environment.
@@ -118,6 +124,125 @@ def _write_attempt_files(
         return f"config_write_failed: {_sanitize(str(exc), secrets=secrets)}"
     problem = _task_file_problem(config_dir)
     return None if problem is None else f"config_write_failed: {problem}"
+
+
+_MAX_RAW_INPUT_DEPTH = 8
+
+# The stop reasons ACP defines for session/prompt. Any other value the agent sends
+# is replaced with ``unknown``: it is agent text, which can carry a secret or claim
+# one of Verdict's own labels (``stalled``, ``timeout``).
+ACP_STOP_REASONS = frozenset(
+    {"end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"}
+)
+
+
+def _path_field(key: str) -> str | None:
+    """``"one"`` or ``"many"`` when a rawInput key names a path, else ``None``.
+
+    ``path``, ``filePath``, ``file_path``, ``notebook_path`` name one path;
+    ``paths``, ``filePaths`` name a list of them.
+    """
+    name = key.replace("_", "").replace("-", "").lower()
+    if name.endswith("paths"):
+        return "many"
+    return "one" if name.endswith("path") else None
+
+
+def _checkable_path(value: Any) -> TypeGuard[str]:
+    """True when ``value`` is a path string the rule can resolve.
+
+    A path must be a non-empty string that the file system encoding can encode
+    (``os.fsencode``) and that holds no NUL byte: ``os.path.realpath`` raises
+    ``UnicodeEncodeError`` on a lone surrogate and ``ValueError`` on an embedded
+    NUL, and the rule must answer a denial, never raise (the client would turn the
+    exception into a callback error and abort the turn) (#1443).
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        encoded = os.fsencode(value)
+    except UnicodeError:
+        return False
+    return b"\x00" not in encoded
+
+
+def _raw_input_paths(value: Any, paths: list[str], depth: int = 0) -> bool:
+    """Collect every path field in a rawInput value, at any depth.
+
+    Returns ``False`` when the value has a shape the permission rule cannot
+    check: a single-path field that is not a non-empty string without a NUL byte, a list field
+    that is not a list of them, or nesting deeper than ``_MAX_RAW_INPUT_DEPTH``.
+    """
+    if depth > _MAX_RAW_INPUT_DEPTH:
+        return False
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                return False
+            field = _path_field(key)
+            if field is not None:
+                values = item if field == "many" else [item]
+                if not isinstance(values, list) or not all(_checkable_path(p) for p in values):
+                    return False
+                paths.extend(values)
+            elif not _raw_input_paths(item, paths, depth + 1):
+                return False
+        return True
+    if isinstance(value, list):
+        return all(_raw_input_paths(item, paths, depth + 1) for item in value)
+    return True
+
+
+def _location_paths(locations: Any, paths: list[str]) -> bool:
+    """Collect ACP ``locations`` paths; ``False`` on a shape that cannot be checked."""
+    if not isinstance(locations, list):
+        return False
+    for loc in locations:
+        path = loc.get("path") if isinstance(loc, Mapping) else loc
+        if not _checkable_path(path):
+            return False
+        paths.append(path)
+    return True
+
+
+def _permission_request_facts(request: Any) -> tuple[str | None, list[str]] | None:
+    """The tool kind and every path a permission request names, or ``None``.
+
+    The tool details can sit at the top level of the request, under
+    ``toolCall`` (the ACP shape), or both. Both places are read in full:
+    ``kind``, every ``locations`` entry, and every path field of ``rawInput``
+    at any depth. ``None`` means the shape is not recognised (a non-object
+    ``toolCall``, a non-string kind, kinds that disagree, a malformed location
+    or path field, any of them an explicit null), and the caller must reject
+    the request.
+    """
+    if not isinstance(request, Mapping):
+        return None
+    # Presence first, then type: an explicit null is a field of the wrong type,
+    # never the same as leaving the field out.
+    views: list[Mapping[str, Any]] = [request]
+    if "toolCall" in request:
+        tool_call = request["toolCall"]
+        if not isinstance(tool_call, Mapping):
+            return None
+        views.append(tool_call)
+    kinds: set[str] = set()
+    paths: list[str] = []
+    for view in views:
+        if "kind" in view:
+            kind = view["kind"]
+            if not isinstance(kind, str):
+                return None
+            kinds.add(kind)
+        if "locations" in view and not _location_paths(view["locations"], paths):
+            return None
+        if "rawInput" in view:
+            raw = view["rawInput"]
+            if not (isinstance(raw, Mapping) and _raw_input_paths(raw, paths)):
+                return None
+    if len(kinds) > 1:
+        return None
+    return (next(iter(kinds)) if kinds else None), paths
 
 
 def _looks_like_serve_refusal(status: int | None, message: str) -> bool:
@@ -355,32 +480,18 @@ class ACPExecutor:
         is allowed only when at least one path is named and every path, resolved
         with realpath, is inside the node's worktree. A request with no path is
         rejected.
+
+        The client passes the request as the agent sent it, so the tool details
+        can sit at the top level, under ``toolCall``, or both. Every path field
+        in both places is checked, and a shape the rule does not recognise is
+        rejected (see ``_permission_request_facts``).
         """
-        kind = request.get("kind")
-        tool_call: Any = None
-        if kind is None:
-            tool_call = request.get("toolCall")
-            if isinstance(tool_call, dict):
-                kind = tool_call.get("kind")
+        facts = _permission_request_facts(request)
+        if facts is None:
+            return False
+        kind, paths = facts
         if kind == "execute":
             return True
-        paths: list[str] = []
-        for loc in request.get("locations", ()) or ():
-            if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                paths.append(loc["path"])
-            elif isinstance(loc, str):
-                paths.append(loc)
-        if not paths and isinstance(tool_call, dict):
-            for loc in tool_call.get("locations", ()) or ():
-                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                    paths.append(loc["path"])
-                elif isinstance(loc, str):
-                    paths.append(loc)
-        raw = request.get("rawInput")
-        if isinstance(raw, dict):
-            for p in raw.get("paths", ()) or ():
-                if isinstance(p, str):
-                    paths.append(p)
         worktree_resolved = os.path.realpath(str(cwd))
         if not paths:
             return False
@@ -439,7 +550,9 @@ class ACPExecutor:
             turn_timeout=timeout_seconds,
             sink=sink,
             permission_rule=permission_rule,
-            config={"model": route_id},
+            # ADR-054 decision 3: the per-attempt config offers each model as
+            # ``verdict/<route>``, the same value the OpenCode executor passes.
+            config={"model": f"verdict/{route_id}"},
             cancel=cancel,
             secrets=secrets,
             cancel_grace=2.0,
@@ -447,10 +560,28 @@ class ACPExecutor:
             idle_output_seconds=self.idle_output_seconds,
         )
 
-        return self._map_result(turn, route_id, timeout_seconds)
+        return self._map_result(turn, route_id, timeout_seconds, secrets=secrets)
 
-    def _map_result(self, turn: AcpTurn, route_id: str, timeout_seconds: float) -> WorkerTerminal:
-        if turn.failure is not None:
+    def _map_result(
+        self, turn: AcpTurn, route_id: str, timeout_seconds: float, *, secrets: Sequence[str] = ()
+    ) -> WorkerTerminal:
+        # The local cancellation origin decides before any client failure (#1443):
+        # when Verdict cancelled the turn for the idle bound or for its caller, an
+        # agent that then ignores session/cancel makes the client report a cancel
+        # timeout, an exit or a malformed line, but the attempt deadline never
+        # passed. Such a turn falls through to the stalled or cancelled result below.
+        own_cancel = turn.cancel_sent and turn.cancel_reason in {"idle", "caller"}
+        # Then a refusal the rule recorded, then what the agent did (#1443): an exit,
+        # a malformed line or a protocol error after the rule refused does not hide
+        # the refusal. Verdict's own deadline and setup failures still come first.
+        rule_refused = any(p.decision is False for p in turn.permissions)
+        agent_failure_after_refusal = (
+            rule_refused
+            and turn.failure is not None
+            and turn.failure.kind in _AGENT_FAILURES
+            and turn.failure.stage not in _SETUP_STAGES
+        )
+        if turn.failure is not None and not own_cancel and not agent_failure_after_refusal:
             failure = turn.failure
             kind = failure.kind
             message = failure.message or ""
@@ -521,66 +652,27 @@ class ACPExecutor:
                 stop_reason="",
             )
 
-        stop_reason = turn.stop_reason or ""
+        # Only ``None`` means the agent gave no stop reason. Any string outside the
+        # ACP allowlist, the empty string included, is reported as ``unknown`` (#1443).
+        if turn.stop_reason is None:
+            stop_reason = ""
+        elif turn.stop_reason in ACP_STOP_REASONS:
+            stop_reason = turn.stop_reason
+        else:
+            stop_reason = "unknown"
         usage = self._map_usage(turn.usage)
-        output = turn.text or ""
+        # The agent holds the assignment in its environment, so anything it says
+        # may echo it: scrub before the cap, so a cut cannot split a secret.
+        output = _redact(turn.text or "", secrets)
         # Cap output at the ADR-054 maximum so a runaway agent cannot exhaust memory.
         if len(output) > self.max_output_bytes:
             output = output[: self.max_output_bytes] + "\n[output truncated by verdict]"
 
-        # A refused permission (ADR-054 Decision 6): Verdict's own refusal takes
-        # priority over whatever stop reason the agent then gave.
-        refused = [p for p in turn.permissions if not p.allowed]
-        if refused:
-            first = refused[0]
-            req = first.request
-            kind = req.get("kind", "unknown")
-            if kind == "unknown":
-                tool_call = req.get("toolCall")
-                if isinstance(tool_call, dict):
-                    kind = tool_call.get("kind", "unknown")
-            paths: list[str] = []
-            for loc in req.get("locations", ()) or ():
-                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                    paths.append(loc["path"])
-                elif isinstance(loc, str):
-                    paths.append(loc)
-            if not paths:
-                tool_call = req.get("toolCall")
-                if isinstance(tool_call, dict):
-                    for loc in tool_call.get("locations", ()) or ():
-                        if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                            paths.append(loc["path"])
-                        elif isinstance(loc, str):
-                            paths.append(loc)
-            raw = req.get("rawInput")
-            if isinstance(raw, dict):
-                for p in raw.get("paths", ()) or ():
-                    if isinstance(p, str):
-                        paths.append(p)
-            path_parts: list[str] = []
-            for loc in paths:
-                if isinstance(loc, dict) and isinstance(loc.get("path"), str):
-                    path_parts.append(loc["path"])
-                elif isinstance(loc, str):
-                    path_parts.append(loc)
-            path_str = ", ".join(path_parts)
-            return WorkerTerminal(
-                executor_kind="live",
-                ok=False,
-                model=route_id,
-                harness="acp",
-                error=f"worker_blocked: {kind} {path_str}".strip(),
-                status_code=None,
-                retry_after_seconds=None,
-                duration_seconds=0.0,
-                stop_reason=stop_reason,
-                output=output,
-                usage=usage,
-            )
-
         # Verdict cancelled the turn: never success, even without output.
-        # An idle (no output) cancel is reported as stalled.
+        # An idle (no output) cancel is reported as stalled. Verdict's own cancel
+        # comes before a refusal (#1443): cancelling answers every permission
+        # request still pending as cancelled, and records it as not allowed,
+        # which is not a refusal the permission rule made.
         if turn.cancel_sent:
             stop_reason = "stalled" if turn.cancel_reason == "idle" else "cancelled"
             error = (
@@ -594,6 +686,30 @@ class ACPExecutor:
                 model=route_id,
                 harness="acp",
                 error=error,
+                status_code=None,
+                retry_after_seconds=None,
+                duration_seconds=0.0,
+                stop_reason=stop_reason,
+                output=output,
+                usage=usage,
+            )
+
+        # A refused permission (ADR-054 Decision 6): Verdict's own refusal takes
+        # priority over whatever stop reason the agent then gave.
+        # Only the rule's own decision is a refusal: a request the client answered
+        # ``cancelled`` because the prompt ended first (decision ``None``) is not.
+        refused = [p for p in turn.permissions if p.decision is False]
+        if refused:
+            facts = _permission_request_facts(refused[0].request)
+            tool_kind, paths = facts if facts is not None else (None, [])
+            path_str = _sanitize(", ".join(paths), secrets=secrets)
+            kind_str = _sanitize(tool_kind or "unknown", secrets=secrets)
+            return WorkerTerminal(
+                executor_kind="live",
+                ok=False,
+                model=route_id,
+                harness="acp",
+                error=f"worker_blocked: {kind_str} {path_str}".strip(),
                 status_code=None,
                 retry_after_seconds=None,
                 duration_seconds=0.0,

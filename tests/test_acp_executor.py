@@ -9,8 +9,11 @@ process reaping.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import signal
+import subprocess
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -135,6 +138,191 @@ def test_permission_rule_by_tool_kind(tmp_path: Path) -> None:
     # nested inside worktree allowed
     sub = tmp_path / "sub" / "deep.txt"
     assert executor.permission_rule(_perm("edit", [str(sub)]), cwd=tmp_path) is True
+
+
+def _acp_perm(tool_call: Any, **top: Any) -> dict[str, Any]:
+    """A request in the shape ACP sends: the tool details sit under ``toolCall``."""
+    return {"sessionId": "ses_1", "toolCall": tool_call, "options": [], **top}
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/w/a\ud800b"}]},
+        {"toolCallId": "c", "kind": "edit", "rawInput": {"path": "\ud800"}},
+        {"toolCallId": "c", "kind": "edit", "rawInput": {"paths": ["ok.txt", "x\udfff"]}},
+    ],
+)
+def test_permission_rule_denies_a_path_that_cannot_be_encoded(
+    tmp_path: Path, tool_call: dict[str, Any]
+) -> None:
+    """#1443: a lone surrogate (which ``surrogateescape`` cannot encode) makes
+    ``os.path.realpath`` raise ``UnicodeEncodeError``. The rule denies the request
+    during collection instead of raising, so the turn is not aborted."""
+    executor = _make_executor()
+    assert executor.permission_rule(_acp_perm(tool_call), cwd=tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "a\x00b"}]},
+        {"toolCallId": "c", "kind": "edit", "rawInput": {"path": "/w/a\x00b"}},
+        {"toolCallId": "c", "kind": "edit", "rawInput": {"paths": ["ok.txt", "x\x00"]}},
+    ],
+)
+def test_permission_rule_denies_a_path_with_an_embedded_nul(
+    tmp_path: Path, tool_call: dict[str, Any]
+) -> None:
+    """#1443: a path string with a NUL byte cannot be resolved (``os.path.realpath``
+    raises ``ValueError``). The rule denies it during collection instead of raising,
+    so the client answers a refusal rather than aborting the turn."""
+    executor = _make_executor()
+    assert executor.permission_rule(_acp_perm(tool_call), cwd=tmp_path) is False
+
+
+def test_permission_rule_checks_nested_raw_input_paths(tmp_path: Path) -> None:
+    """An in-worktree location cannot hide an out-of-worktree path in nested rawInput."""
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    request = _acp_perm(
+        {
+            "toolCallId": "call_1",
+            "kind": "edit",
+            "locations": [{"path": inside}],
+            "rawInput": {"paths": ["/etc/passwd"]},
+        }
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+    # The same request with every path inside the worktree is approved.
+    request["toolCall"]["rawInput"] = {"paths": [str(tmp_path / "b.txt")]}
+    assert executor.permission_rule(request, cwd=tmp_path) is True
+
+
+def test_permission_rule_checks_top_level_and_nested_paths_together(tmp_path: Path) -> None:
+    """Nested locations count even when the top level names a kind and an inside path."""
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    request = _acp_perm(
+        {"toolCallId": "call_1", "locations": [{"path": "/etc/hosts"}]},
+        kind="edit",
+        locations=[{"path": inside}],
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+    # Top-level rawInput and nested locations: both are checked.
+    request = _acp_perm(
+        {"toolCallId": "call_1", "kind": "edit", "locations": [{"path": inside}]},
+        rawInput={"paths": ["/etc/hosts"]},
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "raw_input",
+    [
+        {"filePath": "/etc/hosts"},
+        {"file_path": "/etc/hosts"},
+        {"path": "/etc/hosts"},
+        {"edits": [{"filePath": "/etc/hosts"}]},
+        {"paths": ["/etc/hosts"], "notebook_path": "/etc/hosts"},
+    ],
+)
+def test_permission_rule_checks_every_path_field_in_raw_input(
+    tmp_path: Path, raw_input: dict[str, Any]
+) -> None:
+    """Each supported rawInput path field, at any depth, must be inside the worktree."""
+    executor = _make_executor()
+    request = _acp_perm(
+        {
+            "toolCallId": "call_1",
+            "kind": "edit",
+            "locations": [{"path": str(tmp_path / "a.txt")}],
+            "rawInput": raw_input,
+        }
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        "not an object",
+        {"toolCallId": "c", "kind": 7, "locations": [{"path": "INSIDE"}]},
+        {"toolCallId": "c", "kind": "edit", "locations": "INSIDE"},
+        {"toolCallId": "c", "kind": "edit", "locations": [{"line": 3}]},
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": 5}]},
+        {"toolCallId": "c", "kind": "edit", "locations": [["INSIDE"]]},
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "INSIDE"}], "rawInput": "x"},
+        {
+            "toolCallId": "c",
+            "kind": "edit",
+            "locations": [{"path": "INSIDE"}],
+            "rawInput": {"paths": "INSIDE"},
+        },
+        {
+            "toolCallId": "c",
+            "kind": "edit",
+            "locations": [{"path": "INSIDE"}],
+            "rawInput": {"filePath": 3},
+        },
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": ""}]},
+    ],
+)
+def test_permission_rule_fails_closed_on_unrecognised_shapes(
+    tmp_path: Path, tool_call: Any
+) -> None:
+    """A request shape the rule does not recognise is rejected, never approved."""
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    if isinstance(tool_call, dict):
+        tool_call = json.loads(json.dumps(tool_call).replace("INSIDE", inside))
+    assert executor.permission_rule(_acp_perm(tool_call), cwd=tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        # Each would be approved with the null field left out.
+        {"sessionId": "s", "toolCall": None, "kind": "execute"},
+        {"sessionId": "s", "toolCall": {"toolCallId": "c", "kind": None}, "kind": "execute"},
+        {"sessionId": "s", "kind": None, "toolCall": {"toolCallId": "c", "kind": "execute"}},
+        {
+            "sessionId": "s",
+            "toolCall": {"toolCallId": "c", "kind": None, "locations": [{"path": "IN"}]},
+        },
+        {
+            "sessionId": "s",
+            "toolCall": {"toolCallId": "c", "kind": "edit", "locations": None},
+            "locations": [{"path": "IN"}],
+        },
+        {
+            "sessionId": "s",
+            "toolCall": {
+                "toolCallId": "c",
+                "kind": "edit",
+                "locations": [{"path": "IN"}],
+                "rawInput": None,
+            },
+        },
+    ],
+)
+def test_permission_rule_rejects_explicit_nulls(tmp_path: Path, request_: dict[str, Any]) -> None:
+    """An explicit ``null`` is a field with the wrong type, not a missing field (#1443):
+    ``toolCall``, ``kind``, ``locations`` and ``rawInput`` are checked for presence, then type."""
+    executor = _make_executor()
+    request = json.loads(json.dumps(request_).replace('"IN"', json.dumps(str(tmp_path / "a.txt"))))
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+
+
+def test_permission_rule_rejects_conflicting_kinds(tmp_path: Path) -> None:
+    """A top-level kind that disagrees with the nested kind is rejected: execute cannot be smuggled in."""
+    executor = _make_executor()
+    request = _acp_perm(
+        {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/etc/hosts"}]}, kind="execute"
+    )
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+    # Nested execute alone is still the shell rule (decision 5).
+    assert executor.permission_rule(_acp_perm({"toolCallId": "c", "kind": "execute"}), cwd=tmp_path)
 
 
 # --------------------------------------------------------------------------- terminal mapping (ADR-054 decision 6)
@@ -275,6 +463,7 @@ def test_terminal_permission_refused() -> None:
                 },
                 allowed=False,
                 option_id=None,
+                decision=False,
             ),
         ),
     )
@@ -328,6 +517,146 @@ def test_classifier_stalled_row() -> None:
     assert classification.category == "stalled"
     assert classification.action == "REROUTE"
     assert classification.scope == "route"
+
+
+def test_classifier_idle_cancel_the_agent_ignored_is_stalled_not_a_deadline() -> None:
+    """#1443: only the idle bound expired. The agent then ignored ``session/cancel``,
+    so the client reports a cancel timeout; the local idle reason still decides."""
+    failure = Failure(
+        FailureKind.TIMEOUT, "session/prompt", "no answer to session/cancel within 2s"
+    )
+    turn = replace(_turn(failure=failure, text=""), cancel_sent=True, cancel_reason="idle")
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.stop_reason == "stalled"
+    assert terminal.error is not None and terminal.error.startswith("stalled:")
+    assert _classify(terminal).category == "stalled"
+
+
+@pytest.mark.parametrize(
+    ("reason", "stop_reason", "category"),
+    [("idle", "stalled", "stalled"), ("caller", "cancelled", None)],
+)
+def test_verdicts_own_cancel_comes_before_a_permission_it_cancelled(
+    reason: str, stop_reason: str, category: str | None
+) -> None:
+    """#1443: when Verdict cancels, a permission request that was still pending is
+    answered ``cancelled`` and recorded as not allowed. Verdict's own cancel decides
+    the result; that record is not read as a refusal (``worker_blocked``)."""
+    pending = PermissionRecord(
+        request={"toolCall": {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/w/a"}]}},
+        allowed=False,
+        option_id=None,
+    )
+    turn = replace(
+        _turn(stop_reason="cancelled", text=""),
+        cancel_sent=True,
+        cancel_reason=reason,
+        permissions=[pending],
+    )
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.stop_reason == stop_reason
+    assert terminal.error is not None and not terminal.error.startswith("worker_blocked")
+    if category is not None:
+        assert _classify(terminal).category == category
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Failure(FailureKind.TIMEOUT, "session/prompt", "no answer to session/cancel within 2s"),
+        Failure(FailureKind.EARLY_EXIT, "session/prompt", "the agent exited (code -9)"),
+        Failure(FailureKind.MALFORMED, "session/prompt", "agent wrote a non-JSON line"),
+    ],
+)
+def test_caller_cancel_the_agent_ignored_is_cancelled_not_a_client_failure(
+    failure: Failure,
+) -> None:
+    """#1443: the caller cancelled the turn, then the agent ignored ``session/cancel``
+    through the grace (or exited, or wrote garbage). The local cancellation origin
+    decides, before any generic client failure: the result is ``cancelled``, never an
+    attempt deadline or a worker error."""
+    turn = replace(_turn(failure=failure, text=""), cancel_sent=True, cancel_reason="caller")
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.stop_reason == "cancelled"
+    assert terminal.error is not None and terminal.error.startswith("cancelled:")
+    assert "timeout" not in terminal.error and "worker_error" not in terminal.error
+
+
+def test_a_permission_cancelled_when_the_prompt_ended_is_not_a_refusal() -> None:
+    """#1443: the prompt result arrived while a permission request was still pending.
+    The client answered it ``cancelled`` (the rule never decided) without sending
+    ``session/cancel``. That wire outcome is not the rule's refusal: no
+    ``worker_blocked``."""
+    pending = PermissionRecord(
+        request={"toolCall": {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/w/a"}]}},
+        allowed=False,
+        option_id=None,
+        decision=None,
+    )
+    turn = replace(_turn(stop_reason="end_turn", text="done"), permissions=(pending,))
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.error is None or not terminal.error.startswith("worker_blocked")
+    assert terminal.stop_reason == "end_turn"
+
+
+def test_a_rule_refusal_is_still_worker_blocked_without_a_cancel() -> None:
+    """The rule's own refusal, recorded as its decision, stays ``worker_blocked``."""
+    refused = PermissionRecord(
+        request={"toolCall": {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/x"}]}},
+        allowed=False,
+        option_id="reject",
+        decision=False,
+    )
+    turn = replace(_turn(stop_reason="end_turn", text="done"), permissions=(refused,))
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.error is not None and terminal.error.startswith("worker_blocked: edit")
+
+
+_REFUSED = PermissionRecord(
+    request={"toolCall": {"toolCallId": "c", "kind": "edit", "locations": [{"path": "/x"}]}},
+    allowed=False,
+    option_id="reject",
+    decision=False,
+)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Failure(FailureKind.EARLY_EXIT, "session/prompt", "the agent exited (code 1)"),
+        Failure(FailureKind.MALFORMED, "session/prompt", "agent wrote a non-JSON line"),
+    ],
+)
+def test_a_recorded_refusal_outranks_a_later_agent_failure(failure: Failure) -> None:
+    """#1443: the order is Verdict's own deadline or cancel, then a refusal the rule
+    recorded, then what the agent did. The rule refused, then the agent exited or
+    wrote a malformed line: the result is the refusal, not a worker error."""
+    turn = replace(_turn(failure=failure, text=""), permissions=(_REFUSED,))
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.ok is False
+    assert terminal.error is not None and terminal.error.startswith("worker_blocked: edit")
+
+
+def test_the_attempt_deadline_outranks_a_recorded_refusal() -> None:
+    """#1443: Verdict's own deadline comes before a refusal the rule recorded."""
+    turn = replace(
+        _turn(failure=Failure(FailureKind.TIMEOUT, "session/prompt", "turn timeout"), text=""),
+        cancel_sent=True,
+        cancel_reason="timeout",
+        permissions=(_REFUSED,),
+    )
+    terminal = _make_executor()._map_result(turn, ROUTE, 900.0)
+    assert terminal.error is not None and terminal.error.startswith("timeout:")
+
+
+@pytest.mark.parametrize("stop_reason", ["", "bogus", "END_TURN"])
+def test_a_stop_reason_outside_the_allowlist_is_unknown_even_when_empty(stop_reason: str) -> None:
+    """#1443: only ``None`` means the agent sent no stop reason. Any string outside the
+    ACP allowlist, the empty string included, is reported as ``unknown``."""
+    terminal = _make_executor()._map_result(_turn(stop_reason=stop_reason), ROUTE, 900.0)
+    assert terminal.stop_reason == "unknown"
+    assert terminal.ok is False
 
 
 def test_classifier_worker_blocked_row() -> None:
@@ -485,7 +814,7 @@ async def test_run_passes_expected_args_to_run_turn(tmp_path: Path) -> None:
     assert call["argv"] == ["opencode", "acp"]
     assert call["cwd"] == str(tmp_path)
     assert call["turn_timeout"] == 900.0
-    assert call["config"] == {"model": ROUTE}
+    assert call["config"] == {"model": f"verdict/{ROUTE}"}  # ADR-054 decision 3
     assert call["cancel_grace"] == 2.0
     assert call["exit_grace"] == 2.0
     # Environment disables model-list fetching and auto-update (ADR-054 decision 8)
@@ -571,7 +900,9 @@ async def test_no_process_left_on_success(tmp_path: Path) -> None:
     assert not Path(config_dir).exists()
 
 
-async def _run_real_executor(executor, tmp_path, *, mode: str, timeout: float = 900.0):
+async def _run_real_executor(
+    executor, tmp_path, *, mode: str, timeout: float = 900.0, idle_output_seconds=None
+):
     """Drive the executor against the real fake agent subprocess in the given mode."""
     old_mode = os.environ.pop("FAKE_ACP_MODE", None)
     old_pids = os.environ.pop("FAKE_ACP_PIDS", None)
@@ -584,6 +915,7 @@ async def _run_real_executor(executor, tmp_path, *, mode: str, timeout: float = 
             key_provider=executor._key_provider,
             clock=executor._clock,
             argv=[sys.executable, str(FAKE_AGENT)],
+            idle_output_seconds=idle_output_seconds,
         )
         return await executor_with_env.run(
             "do the task",
@@ -624,6 +956,144 @@ async def test_run_real_agent_success(tmp_path: Path) -> None:
     assert terminal.output != ""
 
 
+async def test_run_real_agent_silent_past_the_idle_bound_is_stalled(tmp_path: Path) -> None:
+    """#1443: a silent agent that ignores the idle-triggered cancel is a stall, not
+    an attempt deadline, and the turn still ends within the idle bound plus grace."""
+    executor = _make_executor()
+    executor._key_provider = lambda: b"k" * 32
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    terminal = await asyncio.wait_for(
+        _run_real_executor(executor, tmp_path, mode="deaf", idle_output_seconds=0.3), timeout=30
+    )
+    assert terminal.stop_reason == "stalled"
+    assert terminal.error is not None and terminal.error.startswith("stalled:")
+    assert _classify(terminal).category == "stalled"
+
+
+async def test_run_scrubs_the_assignment_from_output_and_permission_diagnostics(
+    tmp_path: Path,
+) -> None:
+    """An agent that echoes its assignment cannot put it in the terminal result (#1443).
+
+    The fake agent reads the (test-only) assignment from its environment, asks to
+    edit a path that names it, and repeats it in its answer. The refused-permission
+    diagnostic and the output both pass through the attempt's secret scrubber.
+    """
+    from verdict.orchestration import acp_executor as acp_executor_module
+
+    executor = _make_executor()
+    executor._key_provider = lambda: b"k" * 32
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    seen: dict[str, str] = {}
+    real_run_turn = acp_executor_module.run_turn
+
+    async def spy(*args: Any, **kwargs: Any) -> AcpTurn:
+        seen["key"] = kwargs["env"]["VERDICT_WORKER_API_KEY"]
+        return await real_run_turn(*args, **kwargs)
+
+    with patch("verdict.orchestration.acp_executor.run_turn", spy):
+        terminal = await _run_real_executor(executor, tmp_path, mode="leak")
+    secret = seen["key"]
+    assert len(secret) > 16
+    assert terminal.error is not None and terminal.error.startswith("worker_blocked: edit")
+    assert "my key is" in terminal.output
+    assert secret not in terminal.output
+    assert secret not in terminal.error
+    assert secret not in repr(terminal)
+    assert REDACTED in terminal.output and REDACTED in terminal.error
+    assert terminal.stop_reason == "unknown"  # not an ACP stop reason: never copied
+
+
+async def test_run_never_copies_an_agent_stop_reason_it_does_not_know(tmp_path: Path) -> None:
+    """A stop reason outside ACP's list cannot carry a secret or a label into the
+    terminal (#1443): the fake agent answers ``stalled <assignment>``."""
+    from verdict.orchestration import acp_executor as acp_executor_module
+
+    executor = _make_executor()
+    executor._key_provider = lambda: b"k" * 32
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    seen: dict[str, str] = {}
+    real_run_turn = acp_executor_module.run_turn
+
+    async def spy(*args: Any, **kwargs: Any) -> AcpTurn:
+        seen["key"] = kwargs["env"]["VERDICT_WORKER_API_KEY"]
+        return await real_run_turn(*args, **kwargs)
+
+    with patch("verdict.orchestration.acp_executor.run_turn", spy):
+        terminal = await _run_real_executor(executor, tmp_path, mode="leak-stop")
+    assert len(seen["key"]) > 16
+    assert seen["key"] not in repr(terminal)
+    assert terminal.stop_reason == "unknown"
+    assert terminal.ok is False
+
+
+@pytest.mark.parametrize(
+    "stop_reason", ["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"]
+)
+def test_map_result_keeps_the_acp_stop_reasons(stop_reason: str) -> None:
+    """The ACP stop reasons pass through unchanged."""
+    terminal = _make_executor()._map_result(_turn(stop_reason=stop_reason), ROUTE, 900.0)
+    assert terminal.stop_reason == stop_reason
+
+
+@pytest.mark.parametrize("stop_reason", ["stalled", "timeout", "end_turn sk-x"])
+def test_map_result_replaces_a_stop_reason_acp_does_not_define(stop_reason: str) -> None:
+    """An agent cannot claim Verdict's own labels (``stalled``, ``timeout``) or put text
+    in the stop reason: anything outside ACP's list becomes ``unknown``."""
+    terminal = _make_executor()._map_result(_turn(stop_reason=stop_reason), ROUTE, 900.0)
+    assert terminal.stop_reason == "unknown"
+    assert terminal.ok is False
+
+
+@pytest.mark.parametrize("key_env", [None, ""])
+def test_fake_agent_config_check_fails_without_the_assignment(
+    tmp_path: Path, key_env: str | None
+) -> None:
+    """The fake agent's ``config-check`` cannot pass when it has no key to check the
+    per-attempt files against (#1443): a missing or empty assignment fails it."""
+    from verdict.orchestration.acp_executor import _write_attempt_files
+
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    problem = _write_attempt_files(
+        config_dir,
+        task="task",
+        route_id=FAKE_ROUTE,
+        serve_base_url="http://127.0.0.1:8000",
+        cwd=tmp_path,
+        secrets=[],
+    )
+    assert problem is None
+    env = {k: v for k, v in os.environ.items() if k != "VERDICT_WORKER_API_KEY"}
+    env.update(
+        FAKE_ACP_MODE="config-check",
+        FAKE_ACP_PIDS=str(tmp_path / "pids"),
+        OPENCODE_CONFIG_DIR=str(config_dir),
+        VERDICT_WORKER_ROUTE=FAKE_ROUTE,
+    )
+    if key_env is not None:
+        env["VERDICT_WORKER_API_KEY"] = key_env
+    agent = subprocess.Popen(
+        [sys.executable, str(FAKE_AGENT)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        # Past the check the agent starts its helper, which holds the pipes: the
+        # bounded wait then fails the test instead of passing it.
+        _out, err = agent.communicate(timeout=10)
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(agent.pid, signal.SIGKILL)
+        agent.wait()
+    assert agent.returncode == 3, (agent.returncode, err)
+    assert "VERDICT_WORKER_API_KEY" in err
+
+
 async def test_run_writes_the_attempt_config_a_real_agent_needs(tmp_path: Path) -> None:
     """The agent finds its provider config and task file in OPENCODE_CONFIG_DIR (#1443).
 
@@ -647,23 +1117,54 @@ async def test_run_writes_the_attempt_config_a_real_agent_needs(tmp_path: Path) 
     assert facts["prompt"] == TASK_PROMPT
 
 
-async def test_run_fails_closed_when_the_attempt_config_cannot_be_written(tmp_path: Path) -> None:
-    """A config or task file that cannot be written ends the attempt before launch (#1443).
+@pytest.mark.parametrize("failing_step", ["directory", "opencode.json", "task file"])
+async def test_run_fails_closed_when_the_attempt_config_cannot_be_written(
+    tmp_path: Path, failing_step: str
+) -> None:
+    """A per-attempt write that fails ends the attempt before launch (#1443).
 
-    Mapped as the OpenCode executor maps it: ``config_write_failed:``, and nothing is started.
-    A task with a lone surrogate cannot be encoded, as on the OpenCode path.
+    Mapped as the OpenCode executor maps it: ``config_write_failed:``, and nothing is
+    started. Each step can fail: creating the directory, writing ``opencode.json``
+    (here after a partial write), or writing the task file (a task with a lone
+    surrogate cannot be encoded, as on the OpenCode path, after ``opencode.json``
+    was written). The real directory the executor made is gone afterwards.
     """
+    from verdict.orchestration import acp_executor as acp_executor_module
+
     call_capture = _RunTurnCall()
     executor = _make_executor()
     key = b"k" * 32
     executor._key_provider = lambda: key
     executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    attempts_root = tmp_path / "attempts"
+    attempts_root.mkdir()
+    made: list[Path] = []
+    real_mkdtemp = acp_executor_module.tempfile.mkdtemp
+    real_write_config = acp_executor_module._write_attempt_config
 
-    with patch("verdict.orchestration.acp_executor.run_turn", call_capture):
+    def mkdtemp(*args: Any, **kwargs: Any) -> str:
+        if failing_step == "directory":
+            raise OSError(28, "No space left on device")
+        path = real_mkdtemp(*args, **{**kwargs, "dir": str(attempts_root)})
+        made.append(Path(path))
+        return path
+
+    def write_config(config_dir: Path, **kwargs: Any) -> None:
+        if failing_step == "opencode.json":
+            (config_dir / "opencode.json").write_text('{"partial', encoding="utf-8")
+            raise OSError(5, "Input/output error")
+        real_write_config(config_dir, **kwargs)
+
+    task = "task \udc80" if failing_step == "task file" else "task"
+    with (
+        patch("verdict.orchestration.acp_executor.run_turn", call_capture),
+        patch("verdict.orchestration.acp_executor.tempfile.mkdtemp", mkdtemp),
+        patch("verdict.orchestration.acp_executor._write_attempt_config", write_config),
+    ):
         terminal = await executor.run(
-            "task \udc80",
+            task,
             route_id=ROUTE,
-            cwd=tmp_path,
+            cwd=tmp_path / "worktree",
             timeout_seconds=900.0,
             run_id=RUN_ID,
             node_id=NODE_ID,
@@ -673,6 +1174,13 @@ async def test_run_fails_closed_when_the_attempt_config_cannot_be_written(tmp_pa
     assert terminal.error.startswith("config_write_failed: "), terminal.error
     assert terminal.harness == "acp"
     assert call_capture.calls == []
+    if failing_step == "directory":
+        assert made == []
+        assert "per-attempt directory" in terminal.error
+    else:
+        assert len(made) == 1  # the executor did make its directory ...
+        assert not made[0].exists()  # ... and removed it, partial files and all
+    assert list(attempts_root.iterdir()) == []
 
 
 async def test_run_real_agent_timeout(tmp_path: Path) -> None:
