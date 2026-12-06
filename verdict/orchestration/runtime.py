@@ -26,8 +26,10 @@ import os
 import secrets
 import shlex
 import shutil
+import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -132,6 +134,8 @@ from verdict.subagent_selection import CONTEXT_LENGTH_CATEGORY
 # Serve-denial recovery: run-scoped cooldowns, in seconds (never persisted).
 _DENIAL_PREFIX_COOLDOWN_S = 300.0
 _DENIAL_ROUTE_COOLDOWN_S = 60.0
+
+_REROUTE_CLEANUP_SECONDS = 1.0
 
 # Indirection for testing
 _sleep = asyncio.sleep
@@ -712,6 +716,54 @@ class DagRuntime:
             choice, considered = self.selector.select(requirements, now=now)
         return choice, considered, getattr(self.selector, "last_select_stats", {})
 
+    async def _select_reroute(
+        self, node_id: str, requirements: TaskRequirements, batch: Any
+    ) -> tuple[RouteVerdict | None, tuple[RouteVerdict, ...], dict[str, int]]:
+        # A stuck selector must not hold asyncio.run()'s default executor open.
+        result: Future[tuple[RouteVerdict | None, tuple[RouteVerdict, ...], dict[str, int]]]
+        result = Future()
+        now = self.now()
+
+        def select() -> None:
+            if not result.set_running_or_notify_cancel():
+                return
+            try:
+                result.set_result(self._select_with_stats(requirements, now, batch))
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        selection = asyncio.wrap_future(result)
+        threading.Thread(target=select, name="verdict-reroute-select", daemon=True).start()
+        try:
+            return await asyncio.shield(selection)
+        except asyncio.CancelledError:
+            batch.cancel()
+            deadline = asyncio.get_running_loop().time() + _REROUTE_CLEANUP_SECONDS
+            while not selection.done():
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                try:
+                    await asyncio.wait((selection,), timeout=remaining)
+                except asyncio.CancelledError:
+                    # A second cancellation cannot interrupt accounting or reset the bound.
+                    continue
+            if not selection.done():
+                batch.fence_audit()
+                selection.cancel()
+                self.events.emit(
+                    "controller", node_id, phase="reroute_confirmations", state="CLEANUP_UNKNOWN"
+                )
+            elif not selection.cancelled() and (exc := selection.exception()) is not None:
+                self.events.emit(
+                    "controller",
+                    node_id,
+                    phase="reroute_confirmations",
+                    state="CLEANUP_FAILED",
+                    error_type=type(exc).__name__,
+                )
+            raise
+
     def _new_reroute_batch(self, node_id: str) -> Any | None:
         """One batch object per reroute selection, bound to the ladder's transport."""
         factory = getattr(self.selector, "new_reroute_confirmation", None)
@@ -1180,20 +1232,9 @@ class DagRuntime:
                         self._select_with_stats, requirements, self.now()
                     )
                 else:
-                    # Cancelling to_thread's await does not stop the selector.
-                    # Signal the probe and drain its audit before the node exits.
-                    selection = asyncio.create_task(
-                        asyncio.to_thread(
-                            self._select_with_stats, requirements, self.now(), _node_batch
-                        )
+                    choice, considered, _post = await self._select_reroute(
+                        node_id, requirements, _node_batch
                     )
-                    try:
-                        choice, considered, _post = await asyncio.shield(selection)
-                    except asyncio.CancelledError:
-                        _node_batch.cancel()
-                        with contextlib.suppress(Exception):
-                            await selection
-                        raise
             counts = _ladder_counts(considered)
             accounting = (_post or {}).pop("selection_accounting", None)
             if _post:

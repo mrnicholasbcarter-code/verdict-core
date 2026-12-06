@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import os
 import threading
@@ -24,6 +25,7 @@ _MAX_REQUESTS = 8
 _MAX_BYTES = 1_048_576
 _MAX_SECONDS = 120.0
 _PHASE = "reroute_confirmations"
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,8 @@ class RerouteConfirmations:
         self._closed = threading.Event()
         self._cancel_signal = threading.Event()
         self._lock = threading.Lock()
+        self._audit_lock = threading.Lock()
+        self._audit_fenced = False
         self._reserved = False
         self._deadline = 0.0
         self._first_pass = 0
@@ -85,6 +89,14 @@ class RerouteConfirmations:
     def cancel(self) -> None:
         self._cancel_signal.set()
 
+    def fence_audit(self) -> None:
+        """Prevent a detached selector from appending to the terminal run log."""
+        with self._audit_lock:
+            self._audit_fenced = True
+
+    def selection_active(self) -> bool:
+        return not (self._cancel_signal.is_set() or self._cancelled()) and self._run_remaining() > 0
+
     def _is_cancelled(self) -> bool:
         return self._closed.is_set() or self._cancel_signal.is_set() or self._cancelled()
 
@@ -96,7 +108,10 @@ class RerouteConfirmations:
         return ""
 
     def _audit(self, state: str, **fields: Any) -> None:
-        self._emit("controller", self._node_id, phase=_PHASE, state=state, **fields)
+        with self._audit_lock:
+            if self._audit_fenced:
+                raise OrchestrationError("reroute audit closed")
+            self._emit("controller", self._node_id, phase=_PHASE, state=state, **fields)
 
     @contextlib.contextmanager
     def _claim(self) -> Generator[None, None, None]:
@@ -220,7 +235,7 @@ class RerouteConfirmations:
             )
             # Accounting must never break the run; the claim already holds,
             # so a lost FINISHED event cannot re-authorize a send.
-            with contextlib.suppress(OSError, OrchestrationError, ValueError):
+            try:
                 self._audit(
                     "FINISHED",
                     first_pass_probes=self._first_pass,
@@ -231,6 +246,8 @@ class RerouteConfirmations:
                     providers=dict(self._providers),
                     stop_reason=self.stop_reason,
                 )
+            except (OSError, OrchestrationError, ValueError) as exc:
+                _LOG.warning("Reroute audit finalization failed: %s", type(exc).__name__)
 
 
 def openai_reroute_probe(

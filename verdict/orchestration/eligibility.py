@@ -1633,6 +1633,8 @@ class EligibilityLadder:
     def _select(
         self, requirements: TaskRequirements, *, now: datetime, reroute: RerouteConfirmation | None
     ) -> tuple[RouteVerdict | None, tuple[RouteVerdict, ...]]:
+        if reroute is not None and not reroute.selection_active():
+            return None, ()
         assessments, candidates = self._assess_all(requirements, now)
         # BOD-292 selection-before-dispatch: give the bounded refresh coordinator
         # the candidate ids so it can refresh needed non-fresh prepaid evidence
@@ -1643,6 +1645,8 @@ class EligibilityLadder:
         refresh_results: Mapping[str, str] | None = None
         if refresh_hook is not None and candidates:
             with contextlib.suppress(Exception):
+                if reroute is not None and not reroute.selection_active():
+                    return None, ()
                 refresh_results = refresh_hook([a.route_id for a in candidates], now)
         if isinstance(refresh_results, Mapping):
             for candidate in candidates:
@@ -1738,6 +1742,8 @@ class EligibilityLadder:
                     a.reason = "probe_budget_exhausted"
                     deferred.append(a)
                     continue
+                if reroute is not None and not reroute.selection_active():
+                    break
                 probes_used += 1
                 result = self._probe(a.route_id)
                 self._record_health(a.route_id, result, now, provider=a.provider)

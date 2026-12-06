@@ -45,7 +45,9 @@ worker permit, and admission only narrows.
 
 Selection stays inside `EligibilityLadder`; the runtime only authorizes one batch on an
 ordinary worker reroute. The probe runs on the selector's worker thread with its own
-wall-clock bound, and cancellation is drained before the run audit closes. No change to
+wall-clock bound. Cancellation drains accounting before the run audit closes when cleanup
+settles within one second; otherwise the controller fences further batch audit writes and
+records cleanup as unknown. No change to
 context packing, memory, or reviewer routing.
 
 ## Migration / rollback

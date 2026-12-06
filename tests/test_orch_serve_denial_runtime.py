@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -258,6 +259,45 @@ def test_cancel_node_drains_reroute_probe_and_records_debit(repo: Path) -> None:
     assert len(finished) == 1
     assert finished[0]["stop_reason"] == "cancelled"
     assert finished[0]["extra_probes"] == 1 and finished[0]["response_bytes"] == 1
+
+
+def test_cancel_run_fences_a_stalled_reroute_audit(repo: Path) -> None:
+    from verdict.orchestration.controls import request_control
+
+    release = threading.Event()
+    finished = threading.Event()
+
+    class StalledSelector(RerouteSelector):
+        def new_reroute_confirmation(
+            self, run_dir: Path, node_id: str, emit: Any, **kwargs: Any
+        ) -> RerouteConfirmations:
+            return RerouteConfirmations(run_dir, node_id, emit, **kwargs)
+
+        def select_with_reroute(self, requirements: Any, *, now: Any, reroute: Any) -> Any:
+            assert reroute.reserve(1, 1)
+            request_control(repo.parent / "run-denial", "cancel_run")
+            try:
+                release.wait(3)
+                reroute.finish("exhausted")
+                raise RuntimeError("late selector error")
+            finally:
+                finished.set()
+
+    selector = StalledSelector([REFUSED, TWIN], batch=None)
+    try:
+        outcome, events, executor = _run(
+            repo, _denial("provider_unhealthy"), selector, allow_reroute=True
+        )
+        assert outcome is RunOutcome.CANCELLED
+        assert not finished.is_set()
+        assert executor.attempts == [("a", REFUSED)]
+        assert (repo.parent / "run-denial" / "reroute-confirmations.claim").exists()
+    finally:
+        release.set()
+        assert finished.wait(1)
+    states = [e.get("state") for e in events.of("controller", "a")]
+    assert "CLEANUP_UNKNOWN" in states
+    assert "FINISHED" not in states
 
 
 def _denial_events(events: Events) -> list[dict[str, Any]]:
