@@ -1,4 +1,4 @@
-# Bounded worker reroute implementation plan (#1461)
+# Tasks
 
 **Goal:** Recover from a capped worker replacement selection without admitting new routes or authorizing implicit live probes.
 
@@ -18,7 +18,7 @@
 
 - [x] 3.1 Add red tests in `tests/test_orch_serve_denial_runtime.py` and `tests/test_orchestration_launch_gate.py`: deny the initial worker with `provider_unhealthy`, fail eight replacement confirmations, confirm the ninth, and assert one permit-backed replacement dispatch with no repeated or cooled-route probes. Cover a newly revoked route, lease conflict, failed exact-route identity check, disabled probing, a genuine empty pool, and cap deferral without opt-in. Verify defaults, planner/reviewer/escalation, and a first-pass success do not send extra confirmations.
 - [x] 3.2 Implement the selector-local continuation in `verdict/orchestration/eligibility.py` and pass authority only from the ordinary reroute branch in `verdict/orchestration/runtime.py`. Emit `probe_budget_exhausted` only for a cap-limited miss; preserve true pool exhaustion and existing cooldown handling. Run the focused tests from tasks 1–3 plus `tests/test_admission.py`, `tests/test_orch_eligibility.py`, `tests/test_orch_runtime.py`, and `tests/test_orch_recovery.py` offline.
-- [ ] 3.3 Document the operator flag, independent limits, and stop reason. Run strict OpenSpec validation, applicable lint/type/proof gates, and independent cross-family review before advancing the story.
+- [x] 3.3 Document the operator flag, independent limits, and stop reason in `docs/CONFIGURATION.md` and this change. Strict OpenSpec validation, ruff, mypy --strict, doc-link, proof-path, reachability, and DoD gates pass; the offline full suite passes (17,422 passed, 0 failures). The round-two OpenCodeReview of `4a060b74` completed (13/13 files, 41 reviewer calls, 0 failures); its seven findings are fixed and verified in `d78edb15`. No third cross-family review was run, per the operator's pause on new cross-model reviews.
 
 ## 4. Verify installed main
 

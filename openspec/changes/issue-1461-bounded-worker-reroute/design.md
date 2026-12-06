@@ -1,10 +1,64 @@
 # Bounded worker reroute design (#1461)
 
-## Decision
+## Context
+
+An installed run (`20261205T131837Z`, `b7944873`) denied a worker's route with
+`provider_unhealthy`; the replacement selection spent its confirmation cap, deferred a
+candidate, and selected nothing, yet the runtime reported `pool_exhausted`. The default
+attempt ceiling also read a `selector.routes()` the production ladder does not provide, so it
+fell back to 4 despite a catalog of more than 500 rows.
+
+## Goals / Non-Goals
+
+- **Goal:** let an ordinary worker reroute confirm cap-deferred candidates in one opt-in,
+  durable, run-scoped batch without widening admission.
+- **Goal:** report a cap-limited miss as `probe_budget_exhausted`, distinct from a genuinely
+  empty pool.
+- **Goal:** size the default attempt ceiling from the discovered inventory count.
+- **Non-goal:** applying the extra batch to initial dispatch, planner, reviewer, or escalation
+  selection.
+- **Non-goal:** enabling extra live probes by default or changing admission, identity, or
+  reviewer policy.
+
+## Decisions
 
 Keep the additional confirmation pass inside `EligibilityLadder`. The runtime can authorize one batch on an ordinary worker reroute, but cannot nominate new candidates or treat an inconclusive probe as proof. This preserves a single eligibility and confirmation path and leaves planner, reviewer, initial worker selection, and escalation selection unchanged.
 
 A runtime-driven second selection would reassess, rerank, and refresh the entire pool; avoiding repeated or newly introduced probes would require carrying selection state between calls. Raising the shared probe cap would change unrelated callers' behavior and spend. Fixing diagnostics and worker-attempt sizing alone would report the blocker but leave eligible deferred routes unchecked.
+
+## Risks / Trade-offs
+
+The extra batch can spend up to eight confirmations, 1 MiB, and `min(120 s, remaining run
+deadline)` on an opted-in reroute; the durable reservation and per-send rechecks bound that
+spend. A cap-limited stop is reported explicitly so an unexamined route is never treated as
+safe to dispatch. The attempt ceiling is bounded by the discovered count so a broad pool
+cannot turn one node into an unbounded retry loop.
+
+## Security / trust implications
+
+The batch is opt-in, per run, and durable; a crash, supervisor restart, or `--resume` cannot
+refill it. Exact-route served identity is still required, redirects and retries are refused,
+and metered or unknown-cost routes are never probed. A confirmation is not tool proof or a
+worker permit, and admission only narrows.
+
+## Routing / context / memory implications
+
+Selection stays inside `EligibilityLadder`; the runtime only authorizes one batch on an
+ordinary worker reroute. The probe runs on the selector's worker thread with its own
+wall-clock bound, and cancellation is drained before the run audit closes. No change to
+context packing, memory, or reviewer routing.
+
+## Migration / rollback
+
+The behavior is off by default and additive. Rollback is removing the `--allow-reroute-confirmations`
+flag and the continuation branch; no data migration is needed and the durable claim is
+inert without the flag.
+
+## ADR impact
+
+Implements [ADR-012](../../../docs/adr/ADR-012-consented-budgeted-probes.md) (consent and
+budgets) and [ADR-036](../../../docs/adr/ADR-036-goal-to-receipt-orchestration.md) (bounded
+recovery). No new ADR is required; the governing route-selection contract is unchanged.
 
 ## Worker reroute
 
