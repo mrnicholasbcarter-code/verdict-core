@@ -37,3 +37,4 @@ Governing constraints: [ADR-012: consent and budgets](../../../docs/adr/ADR-012-
 - With `--allow-reroute-confirmations`, one durable per-run batch confirms a distinct cap-deferred route and yields exactly one permit-backed worker dispatch, with no repeated or cooled-route probes (test).
 - A genuinely empty pool still reports `pool_exhausted`; planner, reviewer, escalation, and first-pass-success selections send no extra confirmation (test).
 - On merged main, an installed reroute enters continuation and produces a digest-verified receipt (post-merge, separate authorization).
+

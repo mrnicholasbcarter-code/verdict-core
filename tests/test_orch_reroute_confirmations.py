@@ -233,6 +233,10 @@ def test_transport_exception_is_accounted_without_retrying_route(tmp_path: Path)
     assert batch.requests == 1 and calls == ["cc/a"]
     assert batch.confirm("cc/a", "cc") is None
     assert batch.confirm("cc/b", "cc") is None
+    assert all(
+        "synthetic transport failure" not in str(e.data)
+        for e in EventLog(tmp_path / "events.jsonl").read()
+    )
     batch.finish("exhausted", deferred_remaining=1)
     log = tmp_path / "events.jsonl"
     finished = EventLog(log).read()[-1].data
