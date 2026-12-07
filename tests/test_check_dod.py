@@ -1243,3 +1243,156 @@ def test_fresh_run_of_one_criterion_may_be_the_first_run_of_another(repo):
     second["fresh_run"] = _run(root, first["first_run"]["sha"], "2099-01-03T02:00:00Z", "third.txt")
     evidence["acceptance"].append(second)
     assert _check(root, evidence) == []
+
+
+def _draft_errors(
+    root: Path, evidence: dict[str, Any], artifacts: Path, *, draft: bool = True
+) -> list[str]:
+    path = root / "docs/proof/dod/gate.json"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    return check_dod.check_evidence(root, path, draft=draft, artifacts=artifacts)
+
+
+def _copy_outputs(root: Path, artifacts: Path) -> None:
+    shutil.copytree(root / "docs/proof/dod", artifacts / "docs/proof/dod", dirs_exist_ok=True)
+
+
+class TestDraftMode:
+    def test_draft_without_a_confirmation_passes_when_everything_else_holds(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path
+    ) -> None:
+        root, evidence = repo
+        del evidence["parent_confirmation"]
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        assert _draft_errors(root, evidence, artifacts) == []
+
+    def test_draft_never_prints_done(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        root, evidence = repo
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        path = root / "docs/proof/dod/gate.json"
+        path.write_text(json.dumps(evidence), encoding="utf-8")
+        code = check_dod.main(
+            ["--draft", "--evidence-root", str(artifacts), "--root", str(root), str(path)]
+        )
+        out = capsys.readouterr().out
+        assert code == 0
+        assert "DRAFT OK (pending: parent_confirmation, openspec archive)" in out
+        assert "DONE" not in out
+
+    def test_draft_with_a_missing_confirmation_does_not_return_early(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path
+    ) -> None:
+        root, evidence = repo
+        del evidence["parent_confirmation"]
+        evidence["acceptance"][0]["expect"] = "something else"
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        errors = _draft_errors(root, evidence, artifacts)
+        assert any("expected text is not in the raw output" in e for e in errors), errors
+        assert not any("parent_confirmation" in e for e in errors), errors
+
+    def test_draft_still_rejects_a_wrong_digest(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path
+    ) -> None:
+        root, evidence = repo
+        evidence["acceptance"][0]["first_run"]["raw_output"]["sha256"] = "0" * 64
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        errors = _draft_errors(root, evidence, artifacts)
+        assert any("does not match its sha256" in e for e in errors), errors
+
+    def test_draft_still_rejects_an_ancestry_violation(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path
+    ) -> None:
+        root, evidence = repo
+        evidence["acceptance"][0]["first_run"]["sha"] = "1" * 40
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        errors = _draft_errors(root, evidence, artifacts)
+        assert any("not the merged sha or a later commit" in e for e in errors), errors
+
+    def test_draft_still_rejects_a_fresh_run_inside_the_window(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path
+    ) -> None:
+        root, evidence = repo
+        evidence["acceptance"][0]["fresh_run"]["at"] = "2099-01-01T12:00:00Z"
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        errors = _draft_errors(root, evidence, artifacts)
+        assert any("freshness window" in e for e in errors), errors
+
+    def test_draft_still_rejects_an_unredacted_output(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path
+    ) -> None:
+        root, evidence = repo
+        evidence["acceptance"][0]["first_run"]["raw_output"] = _artifact(
+            root, "leak.txt", "sk-" + "a1b2c3d4e5f6g7h8i9j0" * 2 + "\n"
+        )
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        errors = _draft_errors(root, evidence, artifacts)
+        assert any("unredacted credential" in e for e in errors), errors
+
+    def test_draft_still_checks_a_confirmation_that_is_present(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path
+    ) -> None:
+        root, evidence = repo
+        evidence["parent_confirmation"]["by"] = evidence["author"]
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        errors = _draft_errors(root, evidence, artifacts)
+        assert any("cannot confirm their own" in e for e in errors), errors
+
+
+class TestDraftRoots:
+    def test_draft_reads_outputs_from_the_evidence_root_and_git_from_the_repository_root(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        root, evidence = repo
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        for text in (root / "docs/proof/dod").glob("*.txt"):
+            text.unlink()
+        path = root / "docs/proof/dod/gate.json"
+        path.write_text(json.dumps(evidence), encoding="utf-8")
+        code = check_dod.main(
+            ["--draft", "--evidence-root", str(artifacts), "--root", str(root), str(path)]
+        )
+        assert code == 0
+        assert "DRAFT OK" in capsys.readouterr().out
+
+    def test_draft_is_refused_in_the_wrong_shapes(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        root, evidence = repo
+        artifacts = tmp_path / "draft"
+        path = root / "docs/proof/dod/gate.json"
+        path.write_text(json.dumps(evidence), encoding="utf-8")
+        for argv in (
+            ["--draft", "--all", "--evidence-root", str(artifacts)],
+            ["--draft", str(path)],
+            ["--draft", "--root", str(root), "--evidence-root", str(root / "nested"), str(path)],
+            ["--evidence-root", str(artifacts), str(path)],
+        ):
+            with pytest.raises(SystemExit) as excinfo:
+                check_dod.main(argv)
+            assert excinfo.value.code == 2
+        assert capsys.readouterr().err
+
+    def test_ci_does_not_use_draft_mode(self) -> None:
+        text = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        assert "--draft" not in text
+
+    def test_strict_mode_is_unchanged(
+        self, repo: tuple[Path, dict[str, Any]], tmp_path: Path
+    ) -> None:
+        root, evidence = repo
+        artifacts = tmp_path / "draft"
+        _copy_outputs(root, artifacts)
+        del evidence["parent_confirmation"]
+        errors = _draft_errors(root, evidence, artifacts, draft=False)
+        assert any("parent_confirmation" in e for e in errors), errors

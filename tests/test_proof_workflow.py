@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from scripts.proof.contract import load_contract
@@ -209,16 +210,60 @@ def test_the_matrix_freshness_job_is_still_there() -> None:
     assert "proof-matrix-freshness" in _jobs()
 
 
+_PROTECTION_NEEDLES = ("required_status_checks", "/protection")
+
+# The one file allowed to name the protection endpoints: it reads the required checks of the
+# default branch with a bare ``gh api`` GET, to learn which checks a merge must show green
+# (D5 of dod-closeout-command). It is exempt by exact path, so any other file that names an
+# endpoint, a read or a write alike, is still an offender.
+_PROTECTION_READER = "verdict/closeout/onmain.py"
+
+
+def _protection_offenders(files: dict[str, str]) -> list[str]:
+    """The files (by path relative to the repo) that name a branch-protection endpoint."""
+    return [
+        path
+        for path, text in files.items()
+        if path != _PROTECTION_READER and any(n in text for n in _PROTECTION_NEEDLES)
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "run: gh api -X PATCH repos/o/r/branches/main/protection/required_status_checks",
+        'requests.request("put", url + "/protection")',
+        'session.request(method="patch", url=url + "/protection/required_status_checks")',
+        "gh api repos/o/r/branches/main/protection/required_status_checks -Fstrict=true",
+        "gh api repos/o/r/branches/main/protection/required_status_checks -fstrict=true",
+        'argv = ("gh", "api", "repos/{owner}/{repo}/branches/main/protection/required_status_checks")',
+    ],
+)
+def test_naming_a_protection_endpoint_is_an_offence_outside_the_reader(text: str) -> None:
+    assert _protection_offenders({"scripts/anything.py": text}) == ["scripts/anything.py"]
+
+
+def test_the_exemption_is_that_exact_path_and_nothing_broader() -> None:
+    named = 'argv = ("gh", "api", "repos/{owner}/{repo}/branches/main/protection/required_status_checks")'
+    files = {
+        "verdict/closeout/onmain.py": named,
+        "verdict/closeout/onmain_other.py": named,
+        "verdict/closeout/onmain.py.bak": named,
+        "verdict/onmain.py": named,
+        "scripts/verdict/closeout/onmain.py": named,
+        "verdict/closeout/other.py": named,
+    }
+    assert _protection_offenders(files) == [path for path in files if path != _PROTECTION_READER]
+
+
 def test_no_workflow_or_script_writes_branch_protection() -> None:
-    needles = ("required_status_checks", "/protection")
-    offenders: list[str] = []
     candidates = [*(ROOT / ".github").rglob("*.yml"), *(ROOT / "scripts").rglob("*.py")]
     candidates += list((ROOT / "verdict").rglob("*.py"))
-    for path in candidates:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if any(n in text for n in needles):
-            offenders.append(path.relative_to(ROOT).as_posix())
-    assert offenders == []
+    files = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8", errors="replace")
+        for path in candidates
+    }
+    assert _protection_offenders(files) == []
 
 
 # ---------------------------------------------------------------------------

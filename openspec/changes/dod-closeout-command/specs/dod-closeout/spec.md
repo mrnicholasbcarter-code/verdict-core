@@ -21,7 +21,7 @@ scenario title in snake case.
 tree of installed main, validated against `proof/closeout.schema.json`. It SHALL NOT read the DoD tracker,
 an issue or a pull request body to learn a story, a command or an expectation. A declaration holds the
 story name, `kind: product`, `author` (an agent identity, not a GitHub login), the pull request number,
-`freshness_window_hours` (at least 1), `stays_true_job`, the OpenSpec change or a not-applicable reason,
+`freshness_window_hours` (at least 1, at most 8760), `stays_true_job`, the OpenSpec change or a not-applicable reason,
 `live: false`, and one or more acceptance items: `criterion`, `argv` (a list of strings), `expect`,
 `expect_exit_code`, `real_state_marker` and `timeout_seconds` (at most 600). Any other key SHALL be
 refused. A refused declaration SHALL stop only its own story, and its reason SHALL name the field.
@@ -32,6 +32,10 @@ refused. A refused declaration SHALL stop only its own story, and its reason SHA
 
 #### Scenario: Window below one hour is refused
 - **WHEN** `freshness_window_hours` is 0.25 or 0.99
+- **THEN** the story is refused naming `freshness_window_hours` and no command of it runs
+
+#### Scenario: Window that is not finite or not representable is refused
+- **WHEN** `freshness_window_hours` is not a finite number, or is above 8760 (one year)
 - **THEN** the story is refused naming `freshness_window_hours` and no command of it runs
 
 #### Scenario: Unknown key is refused
@@ -539,7 +543,7 @@ it, once. `status` SHALL NOT show such a draft as offered: until a `run` withdra
 ### Requirement: Closeout SHALL write only under its home and never change anything else
 
 Every file closeout creates or changes SHALL be under `<closeout home>/` and SHALL be written through one
-helper that refuses an absolute path, `..` or a symlink that leaves the home. Closeout SHALL NOT write in
+helper that refuses an absolute path, `..`, a symlink anywhere on the path, a file with other hard links and anything that is not a regular file. Closeout SHALL NOT write in
 installed main, in any other repository, in `~/.verdict` outside the closeout home, or in GitHub, and it
 SHALL NOT archive an OpenSpec change, tick a task, mark a story done, install or restart a service, or
 reinstall installed main. Two invocations SHALL NOT run at once: a second finds the lock held, changes
@@ -547,12 +551,18 @@ nothing and exits 3. The exit status of `run` SHALL be 0 when every story progre
 not merged, merge commit not installed, window open, required checks pending), and 1 when any story failed, was refused, needs a
 person or was skipped for another reason. `verdict closeout status` SHALL spawn nothing and write nothing.
 
+The one accepted exception (operator, 2026-12-07): the `doctor` step starts `gh` and `opencode`, which write their
+own state into five folders of the real home on every cycle: `.local/state/gh`, `.local/share/opencode`,
+`.local/state/opencode`, `.cache/opencode` and `.config/opencode` (and the parent directories they need).
+Changes under those five folders SHALL be tolerated only in a run that has the real `PATH`; a run with an empty
+`PATH` SHALL show no change outside `.verdict/closeout/` at all, which proves Verdict's own code writes nothing else.
+
 #### Scenario: A full cycle writes only under the closeout home
 - **WHEN** a story runs first and fresh cycles against a temporary home and a fake installed main
-- **THEN** a before and after snapshot of the temporary home differs only under `.verdict/closeout/`, the fake installed main has no changed, added or removed file and an identical index, and no file under the closeout home holds the home path or `/home/`
+- **THEN** a before and after snapshot of the temporary home differs only under `.verdict/closeout/` (and, in a run with the real `PATH` only, under the five tool-state folders of the exception above), the fake installed main has no changed, added or removed file and an identical index, and no file under the closeout home holds the home path or `/home/`
 
 #### Scenario: Escaping path is refused
-- **WHEN** the write helper is given an absolute path, `..` or a story directory that is a symlink out of the home
+- **WHEN** the write helper is given an absolute path, `..`, a story directory that is a symlink, or an existing file with another hard link
 - **THEN** it raises a named error and nothing is written outside
 
 #### Scenario: Waiting exits zero and any other skip exits one

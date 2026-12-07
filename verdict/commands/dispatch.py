@@ -1287,6 +1287,10 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
                 args.max_wall_seconds if args.max_wall_seconds is not None else 600.0
             ),
         )
+    elif args.command == "closeout":
+        from verdict.closeout.cli import main as closeout_main
+
+        raise SystemExit(closeout_main(args))
     elif args.command == "census":
         from verdict.census_passports import cmd_census
 
