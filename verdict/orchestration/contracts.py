@@ -595,7 +595,13 @@ class WorkerTerminal:
 # and calibration read them.
 POOL_EXHAUSTED = "pool_exhausted"
 PROBE_BUDGET_EXHAUSTED = "probe_budget_exhausted"
-NO_ROUTE_CATEGORIES = frozenset({POOL_EXHAUSTED, PROBE_BUDGET_EXHAUSTED})
+# A reroute selection that ended because the run was cancelled or out of time is
+# not an empty pool; these name the real stop so the receipt does not claim one.
+NO_ROUTE_DEADLINE = "deadline"
+NO_ROUTE_CANCELLED = "cancelled"
+NO_ROUTE_CATEGORIES = frozenset(
+    {POOL_EXHAUSTED, PROBE_BUDGET_EXHAUSTED, NO_ROUTE_DEADLINE, NO_ROUTE_CANCELLED}
+)
 
 
 @dataclass(frozen=True)

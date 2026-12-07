@@ -45,6 +45,8 @@ from verdict.orchestration.candidate_builder import build_candidates as _build_c
 from verdict.orchestration.candidate_builder import build_rejections as _build_rejections
 from verdict.orchestration.contracts import (
     EFFORT_OMITTED,
+    NO_ROUTE_CANCELLED,
+    NO_ROUTE_DEADLINE,
     POOL_EXHAUSTED,
     PROBE_BUDGET_EXHAUSTED,
     TRANSITIONS,
@@ -755,25 +757,51 @@ class DagRuntime:
                 # Bounded: a stalled audit writer must not hang cancellation.
                 drained = batch.fence_audit()
                 selection.cancel()
-                self.events.emit(
-                    "controller",
-                    node_id,
-                    phase="reroute_confirmations",
-                    state="CLEANUP_UNKNOWN",
-                    audit_drained=drained,
-                )
+                await self._emit_cleanup(node_id, state="CLEANUP_UNKNOWN", audit_drained=drained)
             elif not selection.cancelled() and (exc := selection.exception()) is not None:
-                self.events.emit(
-                    "controller",
-                    node_id,
-                    phase="reroute_confirmations",
-                    state="CLEANUP_FAILED",
-                    error_type=type(exc).__name__,
+                await self._emit_cleanup(
+                    node_id, state="CLEANUP_FAILED", error_type=type(exc).__name__
                 )
             raise
 
+    async def _emit_cleanup(self, node_id: str, **fields: Any) -> None:
+        """Record a reroute cleanup event without waiting on a stalled log writer.
+
+        The stalled audit append that makes the fence report ``audit_drained=False``
+        holds ``EventLog._lock`` inside ``emit``. Writing the cleanup event from the
+        event loop would queue behind that same lock and hang cancellation, so the
+        write runs on a daemon thread and is abandoned after the cleanup bound.
+        The event is lost only when the log itself is already stalled.
+        """
+        outcome: Future[None] = Future()
+
+        def write() -> None:
+            try:
+                self.events.emit("controller", node_id, phase="reroute_confirmations", **fields)
+                outcome.set_result(None)
+            except BaseException as exc:  # the caller is already unwinding a cancel
+                outcome.set_exception(exc)
+
+        threading.Thread(target=write, name="verdict-reroute-cleanup", daemon=True).start()
+        waiting = asyncio.wrap_future(outcome)
+        deadline = asyncio.get_running_loop().time() + _REROUTE_CLEANUP_SECONDS
+        while not waiting.done():
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait((waiting,), timeout=remaining)
+            except asyncio.CancelledError:
+                continue
+        if not waiting.cancelled():
+            waiting.exception()  # consumed: a failed cleanup write must not mask the cancel
+
     def _new_reroute_batch(self, node_id: str) -> Any | None:
-        """One batch object per reroute selection, bound to the ladder's transport."""
+        """One batch object per node, bound to the ladder's transport.
+
+        The caller keeps it in ``NodeRun.reroute_batch`` so every later round of
+        the node shares the run's single non-renewable reservation.
+        """
         factory = getattr(self.selector, "new_reroute_confirmation", None)
         if not callable(factory):
             return None
@@ -1125,6 +1153,7 @@ class DagRuntime:
         revocations = 0
         # #1461: the node's single opt-in confirmation batch, reused across rounds.
         _node_batch = getattr(run, "reroute_batch", None)
+        _is_reroute = False
 
         while True:
             if run.attempt >= self.policy.max_attempts_per_node:
@@ -1312,17 +1341,36 @@ class DagRuntime:
                 # #1461: a spent confirmation cap that left candidates unchecked
                 # is not an empty pool; name the real limit so the receipt shows it.
                 # This holds even without opt-in: the cap was still the blocker.
-                _cap_limited = any(v.reason == PROBE_BUDGET_EXHAUSTED for v in considered)
+                # A cap of 0 (--no-confirm) is a decision, not a spent budget.
+                _cap = getattr(self.selector, "confirmation_cap", 1)
+                _cap_hit = any(v.reason == PROBE_BUDGET_EXHAUSTED for v in considered)
+                _cap_limited = _cap_hit and _cap > 0
+                # Only a round that used the batch may quote its state; the batch
+                # outlives rounds, so an earlier round's stop_reason is stale.
+                _used = _node_batch if _is_reroute else None
+                _inactive = _used.inactive_reason() if _used is not None else ""
+                _category = POOL_EXHAUSTED
                 if _cap_limited:
-                    _batch = getattr(run, "reroute_batch", None)
-                    _stop = _batch.stop_reason if _batch is not None else "not_authorized"
+                    if _used is None:
+                        _stop = "not_authorized"
+                    elif _used.stop_reason:
+                        _stop = _used.stop_reason
+                    else:
+                        _stop = "not_reserved" if not _used.reserved else "no_stop_recorded"
                     run.reason += f"; {PROBE_BUDGET_EXHAUSTED} ({_stop})"
+                    _category = PROBE_BUDGET_EXHAUSTED
+                elif _cap_hit:
+                    run.reason += "; confirmations disabled (--no-confirm)"
+                elif _inactive:
+                    # Cancelled or out of time: the pool was not found empty.
+                    run.reason = f"no eligible model: reroute selection stopped ({_inactive})"
+                    _category = NO_ROUTE_DEADLINE if _inactive == "deadline" else NO_ROUTE_CANCELLED
                 self.events.emit("eligibility", node_id, **counts, **_evidence, selected=None)
                 self._set(run, NodeState.BLOCKED, reason=run.reason)
                 self.events.emit(
                     "failure",
                     node_id,
-                    category=PROBE_BUDGET_EXHAUSTED if _cap_limited else POOL_EXHAUSTED,
+                    category=_category,
                     action="FAIL_CLOSED",
                     route_id="",
                     evidence=run.reason,

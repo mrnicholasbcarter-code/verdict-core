@@ -240,7 +240,7 @@ constraint-dependencies = [
     # GHSA-6v38-4h7w-rj9h, GHSA-c73q-w75p-j82v and PYSEC-2026-4354..4360.
     "authlib>=1.9.1",
     # GHSA-69hj-f68j-2879, GHSA-8mx5-7m5m-r77g (fixed releases require Python 3.11).
-    "filelock>=4.3.0; python_version >= '3.11'", 
+    "filelock>=4.3.0; python_version >= '3.11'",
     # GHSA-9pg5-8c7x-5hfx, GHSA-jpxq-7h8p-2q76.
     "joserfc>=1.7.6",
     # GHSA-j586-36cw-2gc2.

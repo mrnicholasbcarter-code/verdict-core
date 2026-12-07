@@ -805,6 +805,11 @@ class EligibilityLadder:
             return "healthy", ""
         return "unhealthy", str(entry.get("category", "unknown"))
 
+    @property
+    def confirmation_cap(self) -> int:
+        """Confirmations one select may send; 0 means confirmations are disabled."""
+        return self._max_probes
+
     def dispatch_blocker(self, route_id: str, *, now: datetime) -> str | None:
         """Launch-critical re-check immediately before dispatch (BOD-223).
 

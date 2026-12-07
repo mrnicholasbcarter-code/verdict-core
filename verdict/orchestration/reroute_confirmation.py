@@ -22,7 +22,7 @@ from verdict.http_safety import (
     untrusted_response_reason,
 )
 from verdict.orchestration.contracts import OrchestrationError
-from verdict.orchestration.provider_catalog import is_inband_billing_refusal
+from verdict.orchestration.provider_catalog import is_catalog_stale_error, is_inband_billing_refusal
 from verdict.orchestration.receipt import EventLog
 from verdict.served_identity import check_served, served_identity_from_headers
 from verdict.subagent_selection import (
@@ -51,6 +51,22 @@ class ProbeObservation:
 BoundedProbe = Callable[
     [str, float, int, Callable[[], bool]], Coroutine[Any, Any, ProbeObservation]
 ]
+
+
+# Canonical phrases the ladder's classifiers already match. A probe emits one of
+# these, never the upstream wording, so nothing from a provider payload persists.
+_CATALOG_STALE_FLAG = "not available in the active live catalog"
+_KEY_LIMIT_FLAG = "key limit exceeded"
+
+
+def _sanitized_flag(body: str) -> str:
+    """Reduce an upstream error body to a fixed flag, or ``""`` when it has none."""
+    if is_catalog_stale_error(body):
+        return _CATALOG_STALE_FLAG
+    lowered = body.lower()
+    if "key limit" in lowered or "total limit" in lowered:
+        return _KEY_LIMIT_FLAG
+    return ""
 
 
 class RerouteConfirmations:
@@ -129,6 +145,23 @@ class RerouteConfirmations:
         if self._is_cancelled():
             return "cancelled"
         if self._remaining() <= 0:
+            return "deadline"
+        return ""
+
+    @property
+    def reserved(self) -> bool:
+        """True once this batch took the run's single non-renewable reservation."""
+        return self._reserved
+
+    def inactive_reason(self) -> str:
+        """Why selection is inactive: ``cancelled``, ``deadline``, or ``""`` if it is live.
+
+        Unlike ``stop_reason`` this reads the live signals, so it is correct for a
+        batch that never reserved. A finished (closed) batch is not "inactive".
+        """
+        if self._cancel_signal.is_set() or self._cancelled():
+            return "cancelled"
+        if self._run_remaining() <= 0 or (self._reserved and self._remaining() <= 0):
             return "deadline"
         return ""
 
@@ -404,13 +437,18 @@ def openai_reroute_probe(
                             ),
                             body=chunks.decode("utf-8", errors="replace"),
                         )
-                        # Classify using the body, but never publish upstream error text.
+                        # Classify using the body, but never publish upstream error text:
+                        # only a fixed-vocabulary flag reaches ``error_message`` so the
+                        # ladder can still scope catalog-stale and key-limit failures.
                         return ProbeObservation(
                             HealthResult(
                                 False,
                                 result.category,
                                 result.status_code,
                                 result.retry_after_seconds,
+                                error_message=_sanitized_flag(
+                                    chunks.decode("utf-8", errors="replace")
+                                ),
                             ),
                             used,
                         )
