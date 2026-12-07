@@ -218,9 +218,11 @@ def _check_run_truth(
             errors.append(f"{where}: review status {status} is not PASS (PASS required)")
 
 
-def _artifact(root: Path, artifact: dict[str, str], where: str, errors: list[str]) -> str | None:
-    path = (root / artifact["path"]).resolve()
-    if not path.is_relative_to((root / EVIDENCE_DIR).resolve()):
+def _artifact(
+    artifacts: Path, artifact: dict[str, str], where: str, errors: list[str]
+) -> str | None:
+    path = (artifacts / artifact["path"]).resolve()
+    if not path.is_relative_to((artifacts / EVIDENCE_DIR).resolve()):
         errors.append(f"{where}: raw output {artifact['path']} is outside {EVIDENCE_DIR}")
         return None
     try:
@@ -237,7 +239,13 @@ def _artifact(root: Path, artifact: dict[str, str], where: str, errors: list[str
 
 
 def _run(
-    root: Path, evidence: dict[str, Any], run: dict[str, Any], where: str, errors: list[str]
+    root: Path,
+    evidence: dict[str, Any],
+    run: dict[str, Any],
+    where: str,
+    errors: list[str],
+    *,
+    artifacts: Path | None = None,
 ) -> str | None:
     merged = evidence["merged_sha"]
     if not _is_ancestor(root, merged, run["sha"]):
@@ -250,7 +258,7 @@ def _run(
         run["real_state_marker"]
     ):
         errors.append(f"{where}: a github-actions run needs its run URL as the real-state marker")
-    text = _artifact(root, run["raw_output"], where, errors)
+    text = _artifact(artifacts or root, run["raw_output"], where, errors)
     if text is not None and run["real_state_marker"] not in text:
         errors.append(f"{where}: real-state marker is not in the raw output")
     return text
@@ -306,13 +314,26 @@ def _no_openspec_change(root: Path, story: str, merged: str, errors: list[str]) 
             errors.append(f"openspec: not_applicable, but change {name} is named after this story")
 
 
-def check_evidence(root: Path, path: Path) -> list[str]:
-    """Return every reason the evidence file at ``path`` does not prove DONE."""
+def check_evidence(
+    root: Path, path: Path, *, draft: bool = False, artifacts: Path | None = None
+) -> list[str]:
+    """Return every reason the evidence file at ``path`` does not prove DONE.
+
+    With ``draft`` the file need not carry a parent confirmation or an archived
+    OpenSpec change: those are what a draft is still pending. Raw outputs are read
+    from ``artifacts`` (the repository root by default) while git stays in ``root``.
+    """
     try:
         evidence = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, *NOT_JSON) as exc:
         return [f"cannot read {path}: {exc}"]
+    artifacts = artifacts or root
     schema = json.loads((ROOT / SCHEMA_PATH).read_text(encoding="utf-8"))
+    if draft:
+        schema = {
+            **schema,
+            "required": [key for key in schema["required"] if key != "parent_confirmation"],
+        }
     schema_errors = sorted(
         Draft202012Validator(schema).iter_errors(evidence), key=lambda e: list(e.path)
     )
@@ -336,10 +357,10 @@ def check_evidence(root: Path, path: Path) -> list[str]:
     elif evidence["setup_doctor"]["status"] != "green":
         errors.append("a product story needs a green setup/doctor result")
     if evidence["setup_doctor"]["status"] == "green":
-        _artifact(root, evidence["setup_doctor"]["raw_output"], "setup_doctor", errors)
+        _artifact(artifacts, evidence["setup_doctor"]["raw_output"], "setup_doctor", errors)
 
     on_main = evidence["on_main"]
-    _run(root, evidence, on_main, "on_main", errors)
+    _run(root, evidence, on_main, "on_main", errors, artifacts=artifacts)
     if on_main["sha"] != merged:
         errors.append("on_main: sha must be the merged sha")
     if on_main["exit_code"] != 0:
@@ -357,7 +378,7 @@ def check_evidence(root: Path, path: Path) -> list[str]:
         wanted[first["command"]] = want
         for label, run in (("first_run", first), ("fresh_run", fresh)):
             where = f"acceptance[{index}].{label}"
-            text = texts[where] = _run(root, evidence, run, where, errors)
+            text = texts[where] = _run(root, evidence, run, where, errors, artifacts=artifacts)
             if text is not None and item["expect"] not in text:
                 errors.append(f"{where}: expected text is not in the raw output")
             if run["exit_code"] != want:
@@ -372,7 +393,8 @@ def check_evidence(root: Path, path: Path) -> list[str]:
             errors.append(f"acceptance[{index}].fresh_run: not after the freshness window")
 
     if "change" in evidence["openspec"]:
-        _openspec(root, evidence["openspec"]["change"], errors)
+        if not draft:
+            _openspec(root, evidence["openspec"]["change"], errors)
     else:
         _no_openspec_change(root, evidence["story"], merged, errors)
 
@@ -381,11 +403,12 @@ def check_evidence(root: Path, path: Path) -> list[str]:
         for label in ("first_run", "fresh_run")
         for index, item in enumerate(evidence["acceptance"])
     ]
-    confirmation = evidence["parent_confirmation"]
-    run_artifacts.append(("parent_confirmation", confirmation, None))
-    texts["parent_confirmation"] = _artifact(
-        root, confirmation["raw_output"], "parent_confirmation", errors
-    )
+    confirmation = evidence.get("parent_confirmation")
+    if confirmation is not None:
+        run_artifacts.append(("parent_confirmation", confirmation, None))
+        texts["parent_confirmation"] = _artifact(
+            artifacts, confirmation["raw_output"], "parent_confirmation", errors
+        )
     cited: dict[tuple[str, str, str, str], int] = {}
     seen_files: dict[Path, str] = {}
     seen_digests: dict[str, str] = {}
@@ -399,7 +422,7 @@ def check_evidence(root: Path, path: Path) -> list[str]:
             if cited.setdefault(citation, criterion) != criterion:
                 continue
         # One file is one run, however its path is spelled.
-        file = (root / run["raw_output"]["path"]).resolve()
+        file = (artifacts / run["raw_output"]["path"]).resolve()
         reused = seen_files.get(file)
         seen_files.setdefault(file, where)
         text = texts[where]
@@ -421,24 +444,26 @@ def check_evidence(root: Path, path: Path) -> list[str]:
                 f"the same run_id cannot serve as two runs: {run_ids[run_id]} and {where}"
             )
         run_ids.setdefault(run_id, where)
-    if confirmation["by"] == evidence["author"]:
-        errors.append("parent_confirmation: the author cannot confirm their own story")
-    if confirmation["command"] not in expected:
-        errors.append("parent_confirmation: command is not one of the acceptance commands")
-    if _time(confirmation["at"]) < merged_at:
-        errors.append("parent_confirmation: confirmed before the merge")
-    text = texts["parent_confirmation"]
-    if text is not None:
-        # The confirmation re-runs one acceptance command and must end as that item expects.
-        _check_run_truth(
-            confirmation,
-            text,
-            "parent_confirmation",
-            errors,
-            want=wanted.get(confirmation["command"], 0),
-        )
-    if text is not None and expected.get(confirmation["command"], "\0") not in text:
-        errors.append("parent_confirmation: expected text is not in the raw output")
+    if confirmation is not None:
+        if confirmation["by"] == evidence["author"]:
+            errors.append("parent_confirmation: the author cannot confirm their own story")
+        if confirmation["command"] not in expected:
+            errors.append("parent_confirmation: command is not one of the acceptance commands")
+        if _time(confirmation["at"]) < merged_at:
+            errors.append("parent_confirmation: confirmed before the merge")
+        text = texts["parent_confirmation"]
+        if text is not None:
+            # The confirmation re-runs one acceptance command and must end as that
+            # item expects.
+            _check_run_truth(
+                confirmation,
+                text,
+                "parent_confirmation",
+                errors,
+                want=wanted.get(confirmation["command"], 0),
+            )
+        if text is not None and expected.get(confirmation["command"], "\0") not in text:
+            errors.append("parent_confirmation: expected text is not in the raw output")
     return errors
 
 
@@ -463,8 +488,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("evidence", nargs="*", type=Path)
     parser.add_argument("--all", action="store_true", help="check every evidence file")
     parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument(
+        "--evidence-root",
+        type=Path,
+        help="read raw outputs from this root (paths stay docs/proof/dod/...); needs --draft",
+    )
+    parser.add_argument(
+        "--draft",
+        action="store_true",
+        help="a candidate draft: parent confirmation and OpenSpec archive may be missing",
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
+    if args.draft:
+        if args.all:
+            parser.error("--draft cannot be used with --all")
+        if args.evidence_root is None:
+            parser.error("--draft requires --evidence-root")
+        artifacts = args.evidence_root.resolve()
+        if artifacts == root or root in artifacts.parents:
+            parser.error("--evidence-root must not be inside --root")
+    else:
+        if args.evidence_root is not None:
+            parser.error("--evidence-root requires --draft")
+        artifacts = root
     files = list(args.evidence)
     if args.all:
         files += sorted((root / EVIDENCE_DIR).glob("*.json"))
@@ -474,9 +521,17 @@ def main(argv: list[str] | None = None) -> int:
     failed = False
     encoding = sys.stdout.encoding or "utf-8"
     for path in files:
-        errors = check_evidence(root, path)
+        errors = check_evidence(root, path, draft=args.draft, artifacts=artifacts)
         failed |= bool(errors)
-        print(f"{'NOT DONE' if errors else 'DONE'}: {path}")
+        if args.draft:
+            state = (
+                "DRAFT FAILED"
+                if errors
+                else "DRAFT OK (pending: parent_confirmation, openspec archive)"
+            )
+        else:
+            state = "NOT DONE" if errors else "DONE"
+        print(f"{state}: {path}")
         for error in errors:
             # An error can quote raw output, and JSON can decode to text stdout cannot encode.
             print(f"  - {error}".encode(encoding, "backslashreplace").decode(encoding))
