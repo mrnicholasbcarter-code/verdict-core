@@ -1,0 +1,22 @@
+== A: preflight (true), healthy
+rc=0
+== B: XDG_RUNTIME_DIR unset (env -i PATH only)
+Failed to connect to bus: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined (consider using --machine=<user>@.host --user to connect to bus of other user)
+rc=1
+== C: XDG_RUNTIME_DIR set but no bus socket (/nonexistent)
+Failed to connect to bus: No such file or directory
+rc=1
+== D: bogus DBUS_SESSION_BUS_ADDRESS
+rc=0
+== E: duplicate unit name, production argv, agent=sh -c 'echo RAN'
+Failed to start transient scope unit: Unit vr4-e-17387.scope already exists.
+rc=1
+== F: missing executable, production argv
+/usr/bin/env: ‘/nonexistent/agent’: No such file or directory
+rc=127
+== G: agent exits 1 itself
+rc=1
+== H: agent exits 127 itself
+rc=127
+== I: env -u of a variable the agent environment lacks, missing exe: message source
+/usr/bin/env: ‘/nonexistent’: No such file or directory

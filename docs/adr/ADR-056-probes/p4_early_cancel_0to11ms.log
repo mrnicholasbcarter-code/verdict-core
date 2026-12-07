@@ -1,0 +1,6 @@
+runs 200
+   151 not-found
+    44 failed/resources/no-cgroup
+     5 active/success/procs=0
+  delay  0-15ms: {'not-found': 151, 'failed/resources/no-cgroup': 44, 'active/success/procs=0': 5}
+left after kill+stop: 44 | after stop+reset-failed: 0

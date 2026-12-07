@@ -1,0 +1,6 @@
+start      {'Result': 'success', 'ControlGroup': '/user.slice/user-1001.slice/user@1001.service/app.slice/vr4-6e7d6228ef.scope', 'LoadState': 'loaded', 'ActiveState': 'active'} pids ['3017972', '3017979', '3017980']
+after stop {'LoadState': 'loaded', 'ActiveState': 'failed', 'Result': 'timeout'} pids ['3017972', '3017979', '3017980']
+reset-failed rc 0
+after reset {'LoadState': 'loaded', 'ActiveState': 'inactive', 'Result': 'success'} pids ['3017972', '3017979', '3017980']
+after reset {'LoadState': 'loaded', 'ActiveState': 'inactive', 'Result': 'success'} pids ['3017972', '3017979', '3017980']
+end        not-found
