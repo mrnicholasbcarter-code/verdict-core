@@ -80,8 +80,12 @@ def spawn_checker(
         except OSError as exc:
             return CheckOutput(None, f"the draft check could not run: {exc}")
         text = execute.scrub_output(result.stdout, result.stderr, cut=result.cut)
-        if result.failure is not None and result.exit_code is None:
-            text = f"{text}\n{result.failure}: {result.detail}".strip()
+        if result.failure is not None:
+            # Any capture failure (timeout, cap, a pipe held open) is no answer, whatever the
+            # direct child's exit code: a partial check output must not offer a candidate.
+            detail = execute.scrub_text(result.detail)
+            text = f"{text}\n{result.failure}: {detail}".strip()
+            return CheckOutput(None, text)
         return CheckOutput(result.exit_code, text)
 
     return run

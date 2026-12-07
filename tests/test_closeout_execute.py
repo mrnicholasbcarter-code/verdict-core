@@ -668,3 +668,144 @@ class TestRunAdapter:
         run = execute.make_run(tmp_path)
         done = run("git", ("git", "--version"), cwd=tmp_path, timeout=20)
         assert done.exit_code == 0 and done.stdout.startswith("git version")
+
+
+class TestCaptureFailuresAreFailures:
+    """A cut or unfinished capture is a failed step whatever the direct child's exit code."""
+
+    PARTIAL = "token=" + SK[:-6]  # a credential cut mid-key: redaction by shape would miss it
+
+    @pytest.mark.parametrize("failure", ["timeout", "output_too_large", "pipe_held_open"])
+    def test_make_run_cuts_the_stream_and_reports_failure(
+        self, tmp_path: Path, failure: str
+    ) -> None:
+        raw = f"first\nsecond\n{self.PARTIAL}".encode()
+        result = execute.SpawnResult(("x",), 0, failure, raw, b"", True)
+        run = execute.make_run(tmp_path, spawn=lambda *a, **k: result)
+        done = run("gh_api", ("gh", "api", "x"), cwd=tmp_path, timeout=5)
+        assert done.exit_code != 0
+        assert done.stdout == "first\nsecond\n"
+        assert done.timed_out is (failure == "timeout")
+
+    def test_a_pipe_held_open_with_exit_zero_is_not_a_pass(self, tmp_path: Path) -> None:
+        from verdict.closeout import onmain
+
+        protection = json.dumps({"checks": [{"context": "ci-ok", "app_id": None}]}) + "\n"
+        result = execute.SpawnResult(("x",), 0, "pipe_held_open", protection.encode(), b"", True)
+        run = execute.make_run(tmp_path, spawn=lambda *a, **k: result)
+        done = onmain.run_on_main(run, root=tmp_path, merge_sha="a" * 40)
+        assert done.outcome == onmain.UNKNOWN
+
+    def test_a_merge_lookup_that_held_its_pipe_open_is_not_a_merge(self, tmp_path: Path) -> None:
+        from verdict.closeout import identity
+
+        body = json.dumps({"state": "MERGED", "mergeCommit": {"oid": "b" * 40}}) + "\n"
+        result = execute.SpawnResult(("x",), 0, "pipe_held_open", body.encode(), b"", True)
+        run = execute.make_run(tmp_path, spawn=lambda *a, **k: result)
+        found = identity.lookup_merge(7, run, cwd=tmp_path)
+        assert isinstance(found, identity.Skip)
+
+    def test_the_draft_check_adapter_rejects_a_held_pipe_with_exit_zero(
+        self, tmp_path: Path
+    ) -> None:
+        from verdict.closeout import draft
+
+        result = execute.SpawnResult(("x",), 0, "pipe_held_open", b"ok\n", b"", True, "held")
+        check = draft.spawn_checker(lambda *a, **k: result, tmp_path, 5)
+        done = check(["--draft", "x"])
+        assert done.exit_code is None
+        assert "pipe_held_open" in done.text
+
+    @pytest.mark.parametrize("failure", ["timeout", "output_too_large"])
+    def test_the_draft_check_text_is_cut_and_scrubbed(self, tmp_path: Path, failure: str) -> None:
+        from verdict.closeout import draft
+
+        raw = f"fine\n{self.PARTIAL}".encode()
+        result = execute.SpawnResult(("x",), None, failure, raw, raw, True)
+        check = draft.spawn_checker(lambda *a, **k: result, tmp_path, 5)
+        assert self.PARTIAL not in check(["--draft", "x"]).text
+
+
+class TestRepositoryRedirection:
+    """Variables that move git or gh to another repository never reach a child."""
+
+    GIT_REDIRECTS = (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GH_REPO",
+        "GH_HOST",
+    )
+
+    def test_child_environment_drops_every_redirection(self) -> None:
+        base = {name: "x" for name in self.GIT_REDIRECTS} | {"KEEP": "1"}
+        assert execute.child_environment(base) == {"KEEP": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+
+    @staticmethod
+    def _repo(path: Path) -> str:
+        path.mkdir()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+        for args in (
+            ["init", "-q"],
+            [
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                path.name,
+            ],
+        ):
+            subprocess.run(["git", *args], cwd=path, env=env, check=True, capture_output=True)
+        out = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=path,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return out.stdout.strip()
+
+    def test_a_decoy_repository_cannot_answer_for_the_root(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real = self._repo(tmp_path / "real")
+        decoy = self._repo(tmp_path / "decoy")
+        assert real != decoy
+        monkeypatch.setenv("GIT_DIR", str(tmp_path / "decoy" / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "decoy"))
+        monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "decoy" / ".git" / "index"))
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+        result = execute.spawn("git", ["rev-parse", "HEAD"], root=tmp_path / "real", timeout=20)
+        assert result.failure is None, result.stderr
+        assert result.stdout.decode().strip() == real
+
+    def test_gh_runs_without_repository_or_host_overrides(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        gh = bin_dir / "gh"
+        gh.write_text(
+            f"#!{sys.executable}\nimport json, os\n"
+            "print(json.dumps({k: os.environ.get(k) for k in ('GH_REPO', 'GH_HOST')}))\n"
+        )
+        gh.chmod(0o755)
+        root = tmp_path / "root"
+        root.mkdir()
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+        monkeypatch.setenv("GH_REPO", "decoy/decoy")
+        monkeypatch.setenv("GH_HOST", "decoy.example.invalid")
+        result = execute.spawn("gh_pr_view", ["7"], root=root, timeout=20)
+        assert json.loads(result.stdout) == {"GH_REPO": None, "GH_HOST": None}

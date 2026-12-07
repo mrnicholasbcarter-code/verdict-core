@@ -64,7 +64,27 @@ _STRIPPED_ENVIRONMENT = (
     "PYTHONHOME",
     "PYTHONPATH",
     "PYTHONSAFEPATH",
+    # Repository redirection: these would move git or gh from installed main to another repository.
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GH_REPO",
+    "GH_HOST",
 )
+#: Numbered ``GIT_CONFIG_KEY_<n>`` / ``GIT_CONFIG_VALUE_<n>`` pairs inject config the same way.
+_STRIPPED_PREFIXES = ("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
 _POLL_SECONDS = 0.02
 _READ_CHUNK = 64 * 1024
 
@@ -89,8 +109,12 @@ class SpawnResult:
 
 
 def child_environment(base: Mapping[str, str]) -> dict[str, str]:
-    """Closeout's environment minus the consent and import-path switches (D4)."""
-    env = {k: v for k, v in base.items() if k not in _STRIPPED_ENVIRONMENT}
+    """Closeout's environment minus the consent, import-path and repository-redirection variables (D4)."""
+    env = {
+        k: v
+        for k, v in base.items()
+        if k not in _STRIPPED_ENVIRONMENT and not k.startswith(_STRIPPED_PREFIXES)
+    }
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
@@ -386,7 +410,8 @@ def make_run(
     give the full program words (``("gh", "pr", "view", "7", ...)``); the adapter checks
     they are the ones ``kind`` allows and hands :func:`spawn` the rest, so what runs is
     exactly the allowlisted prefix plus the caller's arguments and nothing else.
-    A step that did not exit (timeout, cap, pipe held open) comes back as exit code -1;
+    A step that did not exit or whose capture failed (timeout, cap, pipe held open) comes back as
+    a failure (exit code -1 unless the child exited non-zero) with its stream cut at a line;
     a program that did not start raises ``OSError`` for the caller's own handling.
     """
     do_spawn = spawn if spawn is not None else globals()["spawn"]
@@ -403,9 +428,17 @@ def make_run(
         result = do_spawn(kind, rest, root=cwd, timeout=timeout, cap=cap)
         if result.failure == SPAWN_ERROR:
             raise OSError(result.detail or "spawn_error")
+        # Any capture failure is a failure, whatever the direct child's own exit code: a
+        # partial answer must not read as a complete one. A cut stream keeps whole lines only.
+        exit_code = result.exit_code
+        if exit_code is None or (result.failure is not None and exit_code == 0):
+            exit_code = -1
+        stdout = result.stdout
+        if result.cut:
+            stdout = stdout[: stdout.rfind(b"\n") + 1]
         return Completed(
-            exit_code=-1 if result.exit_code is None else result.exit_code,
-            stdout=result.stdout.decode("utf-8", errors="replace"),
+            exit_code=exit_code,
+            stdout=stdout.decode("utf-8", errors="replace"),
             timed_out=result.failure == TIMEOUT,
         )
 
