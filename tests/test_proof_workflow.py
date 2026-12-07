@@ -212,66 +212,58 @@ def test_the_matrix_freshness_job_is_still_there() -> None:
 
 _PROTECTION_NEEDLES = ("required_status_checks", "/protection")
 
-# ``gh api`` is a GET unless it is given a method other than GET or a body flag
-# (``-f``, ``-F``, ``--field``, ``--raw-field``, ``--input`` turn it into a POST).
-_WRITE_METHOD = re.compile(r"(?i)(?:-X|--method)[\s=\"',\[\]()]*(?!GET\b)[A-Za-z]")
-_WRITE_VERB = re.compile(r"\b(?:PATCH|PUT|POST|DELETE)\b|\.(?:patch|put|post|delete)\(")
-_BODY_FLAG = re.compile(r"(?:--(?:raw-)?field|--input)\b|(?<![\w-])-[fF](?![\w-])")
+# The one file allowed to name the protection endpoints: it reads the required checks of the
+# default branch with a bare ``gh api`` GET, to learn which checks a merge must show green
+# (D5 of dod-closeout-command). It is exempt by exact path, so any other file that names an
+# endpoint, a read or a write alike, is still an offender.
+_PROTECTION_READER = "verdict/closeout/onmain.py"
 
 
-def _writes_branch_protection(text: str) -> bool:
-    """True when ``text`` names the protection endpoints and can change them.
-
-    Naming the endpoint is not a write: ``verdict/closeout/onmain.py`` reads the required
-    checks with a bare ``gh api`` GET. A file that also carries a write method or a body
-    flag is a write, whatever it is called.
-    """
-    if not any(n in text for n in _PROTECTION_NEEDLES):
-        return False
-    return bool(_WRITE_METHOD.search(text) or _WRITE_VERB.search(text) or _BODY_FLAG.search(text))
+def _protection_offenders(files: dict[str, str]) -> list[str]:
+    """The files (by path relative to the repo) that name a branch-protection endpoint."""
+    return [
+        path
+        for path, text in files.items()
+        if path != _PROTECTION_READER and any(n in text for n in _PROTECTION_NEEDLES)
+    ]
 
 
 @pytest.mark.parametrize(
     "text",
     [
         "run: gh api -X PATCH repos/o/r/branches/main/protection/required_status_checks",
-        'argv = ("gh", "api", "--method", "PUT", "repos/o/r/branches/main/protection")',
-        'argv = ["gh", "api", "-XDELETE", "repos/o/r/branches/main/protection"]',
-        "gh api --method=patch repos/o/r/branches/main/protection/required_status_checks",
-        "gh api repos/o/r/branches/main/protection/required_status_checks --input body.json",
-        "gh api repos/o/r/branches/main/protection/required_status_checks -f strict=true",
-        'argv = ("gh", "api", "repos/o/r/branches/main/protection", "-F", "x=1")',
-        'requests.post(url + "/protection/required_status_checks")',
-        'requests.request("PUT", url + "/protection")',
-    ],
-)
-def test_a_protection_write_is_detected(text: str) -> None:
-    assert _writes_branch_protection(text)
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
+        'requests.request("put", url + "/protection")',
+        'session.request(method="patch", url=url + "/protection/required_status_checks")',
+        "gh api repos/o/r/branches/main/protection/required_status_checks -Fstrict=true",
+        "gh api repos/o/r/branches/main/protection/required_status_checks -fstrict=true",
         'argv = ("gh", "api", "repos/{owner}/{repo}/branches/main/protection/required_status_checks")',
-        "gh api --method GET repos/o/r/branches/main/protection/required_status_checks",
-        "gh api -X GET repos/o/r/branches/main/protection/required_status_checks",
-        'argv = ("gh", "api", "--paginate", "x", "--jq", ".a")  # no endpoint named here',
-        "gh api -X PATCH repos/o/r/issues/1",
     ],
 )
-def test_a_protection_read_or_unrelated_write_is_not_flagged(text: str) -> None:
-    assert not _writes_branch_protection(text)
+def test_naming_a_protection_endpoint_is_an_offence_outside_the_reader(text: str) -> None:
+    assert _protection_offenders({"scripts/anything.py": text}) == ["scripts/anything.py"]
+
+
+def test_the_exemption_is_that_exact_path_and_nothing_broader() -> None:
+    named = 'argv = ("gh", "api", "repos/{owner}/{repo}/branches/main/protection/required_status_checks")'
+    files = {
+        "verdict/closeout/onmain.py": named,
+        "verdict/closeout/onmain_other.py": named,
+        "verdict/closeout/onmain.py.bak": named,
+        "verdict/onmain.py": named,
+        "scripts/verdict/closeout/onmain.py": named,
+        "verdict/closeout/other.py": named,
+    }
+    assert _protection_offenders(files) == [path for path in files if path != _PROTECTION_READER]
 
 
 def test_no_workflow_or_script_writes_branch_protection() -> None:
     candidates = [*(ROOT / ".github").rglob("*.yml"), *(ROOT / "scripts").rglob("*.py")]
     candidates += list((ROOT / "verdict").rglob("*.py"))
-    offenders = [
-        path.relative_to(ROOT).as_posix()
+    files = {
+        path.relative_to(ROOT).as_posix(): path.read_text(encoding="utf-8", errors="replace")
         for path in candidates
-        if _writes_branch_protection(path.read_text(encoding="utf-8", errors="replace"))
-    ]
-    assert offenders == []
+    }
+    assert _protection_offenders(files) == []
 
 
 # ---------------------------------------------------------------------------
