@@ -156,12 +156,14 @@ class RerouteConfirmations:
     def inactive_reason(self) -> str:
         """Why selection is inactive: ``cancelled``, ``deadline``, or ``""`` if it is live.
 
-        Unlike ``stop_reason`` this reads the live signals, so it is correct for a
-        batch that never reserved. A finished (closed) batch is not "inactive".
+        Unlike ``stop_reason`` this reads the live run signals, so it is correct for
+        a batch that never reserved. The batch's own confirmation window is left
+        out on purpose: it starts at ``reserve`` and a node's later rounds outlive
+        it, so a spent window says nothing about why this round found no route.
         """
         if self._cancel_signal.is_set() or self._cancelled():
             return "cancelled"
-        if self._run_remaining() <= 0 or (self._reserved and self._remaining() <= 0):
+        if self._run_remaining() <= 0:
             return "deadline"
         return ""
 

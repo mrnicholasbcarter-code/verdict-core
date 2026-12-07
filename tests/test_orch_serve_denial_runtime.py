@@ -370,7 +370,9 @@ def test_a_retry_infra_round_does_not_reuse_an_unspent_batch(
 
     monkeypatch.setattr(sys.modules[__name__], "RefusingExecutor", BusyThenWorking)
     selector = UnspendingSelector([REFUSED, TWIN], batch=None)  # type: ignore[arg-type]
-    selector.new_reroute_confirmation = lambda *a, **k: object()  # type: ignore[method-assign]
+    selector.new_reroute_confirmation = (  # type: ignore[method-assign]
+        lambda run_dir, node_id, emit, **kw: RerouteConfirmations(run_dir, node_id, emit, **kw)
+    )
     outcome, events, _ = _run(repo, _denial("provider_unhealthy"), selector, allow_reroute=True)
     busy = [e for e in events.of("failure", "a") if e.get("action") == "RETRY_INFRA"]
     assert busy, f"the harness must produce a RETRY_INFRA round: {events.of('failure', 'a')}"

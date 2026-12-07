@@ -366,7 +366,13 @@ def _run_with(repo: Path, error: str, selector: Any, events: Any) -> RunOutcome:
 
 
 def _drive(
-    repo: Path, selector: Any, *, attempt: int = 1, dispatched: int = 1, reroute: bool = True
+    repo: Path,
+    selector: Any,
+    *,
+    attempt: int = 1,
+    dispatched: int = 1,
+    reroute: bool = True,
+    ceiling: int | None = None,
 ) -> tuple[RunOutcome, Events]:
     """Run one node; ``reroute`` seeds a previous round that ended in REROUTE.
 
@@ -396,6 +402,7 @@ def _drive(
     )
     run = runtime.nodes["a"]
     run.attempt, run.dispatched_attempt = attempt, dispatched
+    run.escalation_tier_ceiling = ceiling
     if reroute:
         run.failures.append(FailureClassification("rate_limited", "REROUTE", 0, "route", "seed"))
     return asyncio.run(runtime.run()).outcome, events
@@ -523,10 +530,13 @@ class _FixedSelector(RerouteSelector):
     def __init__(self, considered: tuple[Any, ...], batch: Any, cap: int | None = None) -> None:
         super().__init__(["cc/x"], batch=batch)
         self.considered = considered
+        self.stop: str | None = None
         if cap is not None:
             self.confirmation_cap = cap
 
     def select_with_reroute(self, requirements: Any, *, now: Any, reroute: Any) -> Any:
+        if self.stop is not None:
+            reroute.stop_reason = self.stop  # what a real selection leaves behind
         return None, self.considered
 
     def select(self, requirements: Any, *, now: Any) -> Any:
@@ -611,8 +621,9 @@ def test_l3_a_reason_left_by_an_earlier_round_is_not_reported(repo: Path) -> Non
 
 def test_l3_a_reason_the_batch_set_this_round_is_reported(repo: Path) -> None:
     batch = _real_batch(repo)
-    batch.stop_reason = "request_limit"
-    _, events = _drive(repo, _FixedSelector((CAP_VERDICT,), batch))
+    selector = _FixedSelector((CAP_VERDICT,), batch)
+    selector.stop = "request_limit"
+    _, events = _drive(repo, selector)
     assert "(request_limit)" in _failure(events)["evidence"]
 
 
@@ -727,3 +738,259 @@ def test_l4_the_flags_keep_key_limit_scoping_route_only(tmp_path: Path) -> None:
     assert "provider:openrouter" not in flagged and "pool:openrouter" not in flagged, flagged
     unflagged = cooldowns("")  # what a probe that drops the text used to hand over
     assert "provider:openrouter" in unflagged or "pool:openrouter" in unflagged, unflagged
+
+
+# ------------------------------------------------------------------ N1, N2, N6
+def _spent_batch(repo: Path) -> RerouteConfirmations:
+    """A batch an earlier round reserved and finished, whose 120 s window is gone."""
+    import time
+
+    batch = _real_batch(repo)
+    assert batch.reserve(8, 1)
+    batch.finish("selected")
+    batch._deadline = time.monotonic() - 1
+    return batch
+
+
+def test_n1_a_spent_confirmation_window_does_not_relabel_an_empty_pool(repo: Path) -> None:
+    """A replacement worker may run past the window; the next round still found no pool."""
+    batch = _spent_batch(repo)
+    assert batch.inactive_reason() == ""
+    _, events = _drive(repo, _FixedSelector((), batch))
+    failure = _failure(events)
+    assert failure["category"] == "pool_exhausted"
+    assert "deadline" not in failure["evidence"]
+
+
+def test_n1_an_inactive_stop_is_appended_to_the_reason_not_substituted(repo: Path) -> None:
+    batch = _real_batch(repo, cancelled=lambda: True)
+    _, events = _drive(repo, _FixedSelector((CAP_VERDICT,), batch, cap=0))
+    failure = _failure(events)
+    assert failure["category"] == "pool_exhausted"  # cap 0 wins, the reason is kept
+    inactive = _real_batch(repo, cancelled=lambda: True)
+    _, events = _drive(repo, _FixedSelector((), inactive))
+    evidence = _failure(events)["evidence"]
+    assert "; reroute selection stopped (cancelled)" in evidence, evidence
+
+
+def test_n2_a_stop_reason_from_an_earlier_round_is_not_quoted_on_a_reroute_round(
+    repo: Path,
+) -> None:
+    """The batch outlives its round; a reroute round that sends nothing set no reason."""
+    batch = _real_batch(repo)
+    assert batch.reserve(8, 1)
+    batch.finish("selected")  # stop_reason is now "selected" from the earlier round
+    assert batch.stop_reason
+    _, events = _drive(repo, _FixedSelector((CAP_VERDICT,), batch))
+    evidence = _failure(events)["evidence"]
+    assert f"({batch.stop_reason})" not in evidence, evidence
+    assert "(no_stop_this_round)" in evidence
+
+
+def test_n6_a_cleanup_write_after_run_finished_is_dropped(repo: Path) -> None:
+    """An abandoned cleanup thread must not append after ``run_finished``."""
+    import asyncio
+
+    node = WorkNode(
+        "a", "write a", owned_files=("a.txt",), verification_command=("sh", "-c", "test -f a.txt")
+    )
+    events = Events()
+    runtime = DagRuntime(
+        repo=repo,
+        run_dir=repo.parent / "run-n6",
+        graph=WorkGraph("g", (node,)),
+        selector=RerouteSelector(["cc/x"], batch=None),  # type: ignore[arg-type]
+        executor=RefusingExecutor("unused"),
+        classifier=FailureIntelligence(),
+        events=events,
+        prompt_for=lambda n, cwd: n.objective,
+        reviewer=None,
+        policy=RuntimePolicy(require_review=False, run_repo_gates=False),
+        now=lambda: NOW,
+    )
+
+    async def scenario() -> None:
+        await runtime.run()
+        # A cleanup write that was abandoned earlier and only now gets to run.
+        await runtime._emit_cleanup("a", state="CLEANUP_UNKNOWN", audit_drained=False)
+        await asyncio.sleep(0.2)
+
+    asyncio.run(scenario())
+    kinds = [row["type"] for row in events.rows]
+    assert "run_finished" in kinds
+    assert "controller" not in kinds[kinds.index("run_finished") + 1 :], kinds
+
+
+def test_n6_a_cleanup_write_before_run_finished_is_kept(repo: Path) -> None:
+    import asyncio
+
+    events = Events()
+    runtime = DagRuntime(
+        repo=repo,
+        run_dir=repo.parent / "run-n6b",
+        graph=WorkGraph(
+            "g",
+            (
+                WorkNode(
+                    "a",
+                    "write a",
+                    owned_files=("a.txt",),
+                    verification_command=("sh", "-c", "test -f a.txt"),
+                ),
+            ),
+        ),
+        selector=RerouteSelector(["cc/x"], batch=None),  # type: ignore[arg-type]
+        executor=RefusingExecutor("unused"),
+        classifier=FailureIntelligence(),
+        events=events,
+        prompt_for=lambda n, cwd: n.objective,
+        reviewer=None,
+        policy=RuntimePolicy(require_review=False, run_repo_gates=False),
+        now=lambda: NOW,
+    )
+    asyncio.run(runtime._emit_cleanup("a", state="CLEANUP_UNKNOWN", audit_drained=False))
+    assert [r["state"] for r in events.of("controller", "a")] == ["CLEANUP_UNKNOWN"]
+
+
+# ------------------------------------------------------------------------- N3
+def test_n3_a_reservation_is_refused_when_the_event_log_already_holds_a_batch(
+    tmp_path: Path,
+) -> None:
+    """The claim file is gone (a resumed run), but ``events.jsonl`` remembers the batch."""
+    first = _batch(tmp_path)
+    assert first.reserve(8, 2)
+    (tmp_path / "reroute-confirmations.claim").unlink()
+    second = _batch(tmp_path)
+    assert not second.reserve(8, 2)
+    assert second.stop_reason == "reservation_spent"
+
+
+def test_n3_a_reservation_needs_a_first_pass_probe_and_a_deferred_route(tmp_path: Path) -> None:
+    for name in "abc":
+        (tmp_path / name).mkdir()
+    assert not _batch(tmp_path / "a").reserve(0, 3), "no first-pass probe: not a spent budget"
+    assert not _batch(tmp_path / "b").reserve(3, 0), "nothing deferred: nothing to confirm"
+    assert _batch(tmp_path / "c").reserve(1, 1)
+
+
+def test_n3_a_response_that_overruns_the_byte_budget_stops_the_batch(tmp_path: Path) -> None:
+    from verdict.orchestration import reroute_confirmation as rc
+
+    async def probe(route: str, *_a: Any) -> ProbeObservation:
+        return ProbeObservation(HealthResult(True, "healthy"), rc._MAX_BYTES + 1)
+
+    batch = _batch(tmp_path, probe=probe)
+    assert batch.reserve(1, 2)
+    assert batch.confirm("cc/r1", "cc") is None, "an overrun healthy answer is not trusted"
+    assert batch.stop_reason == "response_byte_limit"
+
+
+def test_n3_an_active_escalation_ceiling_takes_the_reroute_authority_away(repo: Path) -> None:
+    """Escalation found nothing under its ceiling; the fallback is not a reroute round."""
+
+    class NoEscalationRoute(RerouteSelector):
+        def select(self, requirements: Any, *, now: Any) -> Any:
+            if getattr(requirements, "escalation_max_tier", None) is not None:
+                return None, ()
+            return super().select(requirements, now=now)
+
+    plain = NoEscalationRoute(["cc/x"], batch=None)  # type: ignore[arg-type]
+    _drive(repo, plain)
+    assert plain.factories == 1, "control: the same round does build a batch"
+    escalating = NoEscalationRoute(["cc/x"], batch=None)  # type: ignore[arg-type]
+    _drive(repo, escalating, ceiling=1)
+    assert escalating.factories == 0
+
+
+def test_n3_the_run_deadline_waits_for_node_tasks_before_run_finished(repo: Path) -> None:
+    """Node tasks unwind (and write their cleanup events) before the run is finished."""
+    import asyncio
+
+    events = Events()
+
+    class SlowExecutor(RefusingExecutor):
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            try:
+                await asyncio.sleep(30)
+            finally:
+                await asyncio.sleep(0.05)  # a cleanup that takes a moment
+                events.emit("controller", "a", state="WORKER_UNWOUND")
+
+    node = WorkNode(
+        "a", "write a", owned_files=("a.txt",), verification_command=("sh", "-c", "test -f a.txt")
+    )
+    runtime = DagRuntime(
+        repo=repo,
+        run_dir=repo.parent / "run-deadline",
+        graph=WorkGraph("g", (node,)),
+        selector=RerouteSelector(["cc/x"], batch=None),  # type: ignore[arg-type]
+        executor=SlowExecutor("unused"),
+        classifier=FailureIntelligence(),
+        events=events,
+        prompt_for=lambda n, cwd: n.objective,
+        reviewer=None,
+        policy=RuntimePolicy(require_review=False, run_repo_gates=False, run_deadline_seconds=0.5),
+        now=lambda: NOW,
+    )
+    result = asyncio.run(runtime.run())
+    assert result.outcome is RunOutcome.BLOCKED
+    states = [(r["type"], r.get("state")) for r in events.rows]
+    assert ("controller", "WORKER_UNWOUND") in states, states
+    assert states.index(("controller", "WORKER_UNWOUND")) < [t for t, _ in states].index(
+        "run_finished"
+    )
+
+
+def test_n3_select_does_not_assess_when_the_selection_is_already_inactive(tmp_path: Path) -> None:
+    sent: list[str] = []
+    ladder = _capped_ladder(tmp_path, ROUTES, _first_pass_fails)
+    batch = _batch(
+        tmp_path, probe=_recording_batch(tmp_path / "unused", sent)._probe, cancelled=lambda: True
+    )
+    reassessed = _count_reassessments(ladder)
+    original = ladder._assess_all
+    assessed: list[int] = []
+    ladder._assess_all = lambda *a, **k: assessed.append(1) or original(*a, **k)
+    chosen, verdicts = ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert (chosen, verdicts) == (None, ())
+    assert assessed == [] and reassessed == [] and sent == []
+
+
+def test_n3_select_does_not_refresh_when_cancelled_before_the_refresh(tmp_path: Path) -> None:
+    sent: list[str] = []
+    ladder = _capped_ladder(tmp_path, ROUTES, _first_pass_fails)
+    state = {"cancelled": False}
+    batch = _batch(
+        tmp_path,
+        probe=_recording_batch(tmp_path / "unused", sent)._probe,
+        cancelled=lambda: state["cancelled"],
+    )
+    refreshed: list[Any] = []
+    ladder._refresh_hook = lambda ids, now: refreshed.append(ids) or {}
+    original = ladder._assess_all
+
+    def assess_then_cancel(*args: Any, **kwargs: Any) -> Any:
+        out = original(*args, **kwargs)
+        state["cancelled"] = True  # cancelled between assessing and refreshing
+        return out
+
+    ladder._assess_all = assess_then_cancel
+    ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert refreshed == []
+    assert sent == []
+
+
+def test_n3_select_stops_probing_when_cancelled_mid_pass(tmp_path: Path) -> None:
+    """The first route's probe cancels the selection; the second must not be probed."""
+    probed: list[str] = []
+    state = {"cancelled": False}
+
+    def first_pass(route: str) -> HealthResult:
+        probed.append(route)
+        state["cancelled"] = True
+        return HealthResult(False, "rate_limited")
+
+    ladder = _ladder(tmp_path, ["cc/r0", "cc/r1", "cc/r2"], first_pass=first_pass, max_probes=3)
+    batch = _batch(tmp_path, cancelled=lambda: state["cancelled"])
+    ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert probed == ["cc/r0"], probed

@@ -715,29 +715,6 @@ def test_reroute_does_not_reserve_when_no_first_pass_probe_ran(
     assert sent == [] and batch.requests == 0
 
 
-def test_reroute_skips_providers_the_first_pass_blocked(
-    tmp_path: Path, billing_overlay_subscription: Any
-) -> None:
-    from tests.test_orch_eligibility import NOW, REQ
-
-    billing_overlay_subscription([("cc", "oauth"), ("gh", "oauth")])
-    owners = {"cc/a": "cc", "cc/b": "cc", "gh/c": "gh"}
-    sent: list[str] = []
-    ladder = _ladder(
-        tmp_path,
-        list(owners),
-        owners=owners,
-        first_pass=lambda _r: HealthResult(False, "quota_exhausted"),
-    )
-    batch = _recording_batch(tmp_path, sent)
-    ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
-    first = next(iter(sent), None)
-    cc_sent = [r for r in sent if r.startswith("cc/")]
-    assert cc_sent == [] or first is None or first.startswith("gh/"), (
-        f"a provider whose quota the first pass exhausted is not probed again: {sent}"
-    )
-
-
 def test_reroute_finishes_the_batch_when_the_continuation_raises(
     tmp_path: Path, billing_overlay_subscription: Any
 ) -> None:

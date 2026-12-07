@@ -661,6 +661,9 @@ class DagRuntime:
         # Controls -------------------------------------------------------
         self._controls = ControlReader(run_dir)
         self._cancel_requested = False
+        # Orders late reroute cleanup writes against ``run_finished``: see _emit_cleanup.
+        self._cleanup_gate = threading.Lock()
+        self._events_closed = False
         self._processed_controls: set[str] = set()
         self._recovery_budget = RecoveryBudget(max_attempts_per_node=policy.max_attempts_per_node)
         # The 900s attempt timeout ceiling (see _execute's min(..., 900.0)) is a
@@ -777,7 +780,14 @@ class DagRuntime:
 
         def write() -> None:
             try:
-                self.events.emit("controller", node_id, phase="reroute_confirmations", **fields)
+                # The gate is held across the append, so a write that began before
+                # the run finished lands before ``run_finished`` and any later one
+                # is dropped: an abandoned write can never follow the receipt.
+                with self._cleanup_gate:
+                    if not self._events_closed:
+                        self.events.emit(
+                            "controller", node_id, phase="reroute_confirmations", **fields
+                        )
                 outcome.set_result(None)
             except BaseException as exc:  # the caller is already unwinding a cancel
                 outcome.set_exception(exc)
@@ -1154,6 +1164,7 @@ class DagRuntime:
         # #1461: the node's single opt-in confirmation batch, reused across rounds.
         _node_batch = getattr(run, "reroute_batch", None)
         _is_reroute = False
+        _stop_before, _requests_before = "", 0
 
         while True:
             if run.attempt >= self.policy.max_attempts_per_node:
@@ -1276,6 +1287,7 @@ class DagRuntime:
                         self._select_with_stats, requirements, self.now()
                     )
                 else:
+                    _stop_before, _requests_before = _node_batch.stop_reason, _node_batch.requests
                     choice, considered, _post = await self._select_reroute(
                         node_id, requirements, _node_batch
                     )
@@ -1353,17 +1365,21 @@ class DagRuntime:
                 if _cap_limited:
                     if _used is None:
                         _stop = "not_authorized"
-                    elif _used.stop_reason:
-                        _stop = _used.stop_reason
+                    elif _used.stop_reason and (
+                        _used.stop_reason != _stop_before or _used.requests != _requests_before
+                    ):
+                        _stop = _used.stop_reason  # set by this round's own selection
+                    elif not _used.reserved:
+                        _stop = "not_reserved"
                     else:
-                        _stop = "not_reserved" if not _used.reserved else "no_stop_recorded"
+                        _stop = "no_stop_this_round"
                     run.reason += f"; {PROBE_BUDGET_EXHAUSTED} ({_stop})"
                     _category = PROBE_BUDGET_EXHAUSTED
                 elif _cap_hit:
                     run.reason += "; confirmations disabled (--no-confirm)"
                 elif _inactive:
                     # Cancelled or out of time: the pool was not found empty.
-                    run.reason = f"no eligible model: reroute selection stopped ({_inactive})"
+                    run.reason += f"; reroute selection stopped ({_inactive})"
                     _category = NO_ROUTE_DEADLINE if _inactive == "deadline" else NO_ROUTE_CANCELLED
                 self.events.emit("eligibility", node_id, **counts, **_evidence, selected=None)
                 self._set(run, NodeState.BLOCKED, reason=run.reason)
@@ -3536,9 +3552,11 @@ class DagRuntime:
         integration: str = "",
         review: ReviewResult | None = None,
     ) -> RunResult:
-        self.events.emit(
-            "run_finished", outcome=outcome.value, reason=reason, integration_ref=integration
-        )
+        with self._cleanup_gate:
+            self._events_closed = True
+            self.events.emit(
+                "run_finished", outcome=outcome.value, reason=reason, integration_ref=integration
+            )
         return RunResult(outcome, reason, self.nodes, integration, review)
 
 

@@ -328,12 +328,12 @@ flowchart TD
     GRAPH --> READY["DagRuntime.run() -- loop while nodes remain PLANNED/RUNNING; dispatch _ready() nodes whose deps are VALIDATED"]
     READY --> DRIVE["_drive(node_id) per node, tasks bounded by asyncio.Semaphore(min(policy.max_parallel, graph.max_parallel))"]
 
-    DRIVE --> ATTLOOP{"run.attempt >= policy.max_attempts_per_node (4)?"}
+    DRIVE --> ATTLOOP{"run.attempt >= policy.max_attempts_per_node (4, 8 or 12 by discovered pool size)?"}
     ATTLOOP -- yes --> POOLX["node -> BLOCKED, emit('failure', category='pool_exhausted', action='FAIL_CLOSED')"]
     ATTLOOP -- no --> LADDER["TaskRequirements.for_node(run.node, exclude_routes=tried); selector.select(requirements, now)"]
     LADDER -. "choice is None, no prior wait this node" .-> COOLWAIT["find earliest AVAILABLE-stage cooldown <= max_cooldown_wait_seconds (120); emit('cooldown', key='pool', category='waiting_for_capacity'); sleep; retry once"]
     COOLWAIT --> LADDER
-    LADDER -. "choice is still None" .-> POOLX2["node -> BLOCKED, reason='no eligible model: ' + _explain_exhaustion(considered); emit('failure', category='pool_exhausted' (or 'probe_budget_exhausted' when the probe cap stopped selection), action='FAIL_CLOSED'); both are in NO_ROUTE_CATEGORIES, so neither counts as a failed attempt for retry or calibration"]
+    LADDER -. "choice is still None" .-> POOLX2["node -> BLOCKED, reason='no eligible model: ' + _explain_exhaustion(considered); emit('failure', category='pool_exhausted' (or 'probe_budget_exhausted' when the probe cap stopped selection, or 'deadline' / 'cancelled' when a reroute selection was stopped by the run), action='FAIL_CLOSED'); all four are in NO_ROUTE_CATEGORIES, so none counts as a failed attempt for retry or calibration"]
 
     LADDER --> ATTEMPT["_attempt(run, failures): ADMITTED -> DISPATCHED -> RUNNING; hydrate_node_prompt(node, repo, goal, max_context_bytes=60_000)"]
     ATTEMPT --> EXEC["executor.run(prompt, route_id, cwd, timeout_seconds) -> WorkerTerminal(ok, output, model, error, status_code, retry_after_seconds)"]
@@ -456,7 +456,7 @@ exactly one outcome. `RETRY_INFRA` retries the same route after a gateway-local 
 `non-recoverable: <category>`. Context overflow can repack and retry the same route once;
 verification failure can pass failure feedback for one bounded same-route repair. Other
 recoverable failures reselect from admitted routes and emit a `reassign` event ([`verdict/orchestration/runtime.py:788-794`](../verdict/orchestration/runtime.py#L788-L794)).
-After `max_attempts_per_node` (4), or with no admitted route left, the node ends in `pool_exhausted` /
+After `max_attempts_per_node` (4, 8 or 12 by discovered pool size, or `--max-attempts-per-node`), or with no admitted route left, the node ends in `pool_exhausted` /
 `FAIL_CLOSED` ([`:637-648`](../verdict/orchestration/runtime.py#L637-L648)). Tests:
 [`tests/test_orch_recovery.py`](../tests/test_orch_recovery.py), [`tests/test_orch_runtime.py`](../tests/test_orch_runtime.py).
 
