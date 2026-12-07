@@ -302,7 +302,13 @@ def openai_reroute_probe(
             "temperature": 0,
             "stream": False,
         }
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        # The byte cap counts decoded bytes only if the reply is not compressed:
+        # ask for identity and refuse an encoded reply rather than inflating it.
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+        }
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         headers.update(omniroute_evidence_headers())
@@ -361,6 +367,10 @@ def openai_reroute_probe(
                                 ),
                                 used,
                             )
+                    encoding = response.headers.get("content-encoding", "").strip().lower()
+                    if encoding not in ("", "identity"):
+                        # Not a verdict on the route: nothing is recorded.
+                        return ProbeObservation(None, used, "encoded_response")
                     declared = response.headers.get("content-length", "").strip()
                     if declared.isdigit() and int(declared) > max_bytes:
                         return ProbeObservation(

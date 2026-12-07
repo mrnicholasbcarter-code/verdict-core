@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 
 from verdict.decision_signals.calibration import CalibrationRecord, evaluate, load_records
-from verdict.orchestration.contracts import WorkGraph, WorkNode
+from verdict.orchestration.contracts import NO_ROUTE_CATEGORIES, WorkGraph, WorkNode
 from verdict.orchestration.receipt import EventLog, build_run_receipt
 
 _SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "build_calibration_records.py"
@@ -161,16 +161,19 @@ def test_an_environment_or_infrastructure_failure_gets_no_task_label(
     assert loaded.outcome is None and loaded.excluded_reason == category
 
 
+@pytest.mark.parametrize("category", sorted(NO_ROUTE_CATEGORIES))
 @pytest.mark.parametrize("route", ["", "gh/gpt-5"])  # "" is what "no eligible model" emits
-def test_pool_exhaustion_before_any_dispatch_gets_no_task_label(tmp_path: Path, route: str) -> None:
+def test_no_route_before_any_dispatch_gets_no_task_label(
+    tmp_path: Path, route: str, category: str
+) -> None:
     run_dir, log = _new_run(tmp_path)
-    log.emit("failure", node_id="a", category="pool_exhausted", action="FAIL_CLOSED",
+    log.emit("failure", node_id="a", category=category, action="FAIL_CLOSED",
              route_id=route)  # fmt: skip
 
     record = _record(_finish(run_dir, log, complete=False))
 
     assert record["outcome"] is None
-    assert record["excluded_reason"] == "pool_exhausted"
+    assert record["excluded_reason"] == category
     assert record["attempts"] == 0
 
 

@@ -403,6 +403,42 @@ async def test_transport_classifies_bounded_replies(
         assert observation.result.retry_after_seconds == 17
 
 
+@pytest.mark.parametrize("encoding", ["gzip", "br", "deflate", "zstd"])
+async def test_transport_refuses_an_encoded_reply_without_recording_route_health(
+    encoding: str,
+) -> None:
+    """The byte cap only bounds what is read if nothing inflates it; ask for identity."""
+    import gzip
+
+    seen: dict[str, str] = {}
+    body = gzip.compress(b'{"choices": [{"message": {"content": "OK"}}]}' * 200)
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen["accept-encoding"] = request.headers.get("accept-encoding", "")
+
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield body
+
+        return httpx.Response(
+            200,
+            headers={
+                "Content-Encoding": encoding,
+                "X-OmniRoute-Provider": "cc",
+                "X-OmniRoute-Model": "wanted",
+            },
+            stream=Body(),
+        )
+
+    probe = openai_reroute_probe(
+        "http://127.0.0.1:20128/v1", transport=httpx.MockTransport(handler)
+    )
+    observation = await probe("cc/wanted", 2.0, 4096, lambda: False)
+    assert seen["accept-encoding"] == "identity"
+    assert observation.result is None, "an unreadable reply is not a verdict on the route"
+    assert observation.stop_reason == "encoded_response"
+
+
 def test_transport_stops_on_cancel_and_does_not_retry_or_redirect() -> None:
     calls = 0
     cancelled = False
@@ -523,7 +559,7 @@ def test_reroute_rechecks_cooldown_before_sending_a_deferred_route(
     routes = [f"cc/r{i}" for i in range(2)]
     sent: list[str] = []
 
-    async def healthy(_client: Any, route: str, *_args: Any) -> ProbeObservation:
+    async def healthy(route: str, *_args: Any) -> ProbeObservation:
         sent.append(route)
         return ProbeObservation(HealthResult(True, "healthy"), 32)
 
@@ -559,7 +595,7 @@ def test_reroute_skips_a_deferred_route_that_became_metered(
     routes = [f"cc/r{i}" for i in range(2)]
     sent: list[str] = []
 
-    async def healthy(_client: Any, route: str, *_args: Any) -> ProbeObservation:
+    async def healthy(route: str, *_args: Any) -> ProbeObservation:
         sent.append(route)
         return ProbeObservation(HealthResult(True, "healthy"), 32)
 
@@ -589,6 +625,138 @@ def test_reroute_skips_a_deferred_route_that_became_metered(
     assert sent == [] and batch.requests == 0, "a route that turned metered must not be probed"
 
 
+def _ladder(
+    tmp_path: Path,
+    routes: list[str],
+    *,
+    owners: dict[str, str] | None = None,
+    first_pass: Any = None,
+    cache: Any = None,
+    max_probes: int = 1,
+) -> Any:
+    from tests.test_orch_eligibility import NOW, conn, row
+    from verdict.admission import RuntimeEvidence, admit
+    from verdict.orchestration.eligibility import EligibilityLadder
+
+    owners = owners or {}
+    providers = sorted({owners.get(r, "cc") for r in routes})
+    rows = [row(r, owned_by=owners.get(r, "cc")) for r in routes]
+    connections = [conn(p) for p in providers]
+    return EligibilityLadder(
+        rows,
+        connections,
+        first_pass or (lambda _r: HealthResult(False, "rate_limited")),
+        tmp_path / "state.json",
+        harness_visible=lambda _r: True,
+        admitted=admit(rows, connections, RuntimeEvidence(), now=NOW),
+        prefer_providers=tuple(providers),
+        max_probes_per_select=max_probes,
+        health_cache=cache,
+    )
+
+
+def _recording_batch(tmp_path: Path, sent: list[str], *, healthy: bool = True) -> Any:
+    async def probe(route: str, *_args: Any) -> ProbeObservation:
+        sent.append(route)
+        result = HealthResult(healthy, "healthy" if healthy else "server_error")
+        return ProbeObservation(result, 32)
+
+    return _batch(tmp_path, probe=probe)
+
+
+def test_reroute_confirms_deferred_routes_in_ranked_order(
+    tmp_path: Path, billing_overlay_subscription: Any
+) -> None:
+    from tests.test_orch_eligibility import NOW, REQ
+
+    billing_overlay_subscription([("cc", "oauth")])
+    routes = [f"cc/r{i}" for i in range(4)]
+    sent: list[str] = []
+    ladder = _ladder(tmp_path, routes)
+    batch = _recording_batch(tmp_path, sent, healthy=False)
+    chosen, _ = ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert chosen is None
+    # r0 took the first-pass probe; the rest were deferred in ranked (catalog) order.
+    assert sent == ["cc/r1", "cc/r2", "cc/r3"]
+
+
+def test_reroute_stops_sending_once_the_selection_is_cancelled(
+    tmp_path: Path, billing_overlay_subscription: Any
+) -> None:
+    from tests.test_orch_eligibility import NOW, REQ
+
+    billing_overlay_subscription([("cc", "oauth")])
+    sent: list[str] = []
+    batch_ref: dict[str, Any] = {}
+
+    async def cancelling(route: str, *_args: Any) -> ProbeObservation:
+        sent.append(route)
+        batch_ref["b"].cancel()
+        return ProbeObservation(HealthResult(False, "server_error"), 32)
+
+    ladder = _ladder(tmp_path, [f"cc/r{i}" for i in range(5)])
+    batch = _batch(tmp_path, probe=cancelling)
+    batch_ref["b"] = batch
+    ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert len(sent) == 1, "an inactive batch ends the loop before the next send"
+
+
+def test_reroute_does_not_reserve_when_no_first_pass_probe_ran(
+    tmp_path: Path, billing_overlay_subscription: Any
+) -> None:
+    """With nothing deferred by a probe cap there is no reroute work and no reservation."""
+    from tests.test_orch_eligibility import NOW, REQ
+
+    billing_overlay_subscription([("cc", "oauth")])
+    sent: list[str] = []
+    ladder = _ladder(tmp_path, ["cc/only"], max_probes=1)
+    batch = _recording_batch(tmp_path, sent)
+    ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert sent == [] and batch.requests == 0
+
+
+def test_reroute_skips_providers_the_first_pass_blocked(
+    tmp_path: Path, billing_overlay_subscription: Any
+) -> None:
+    from tests.test_orch_eligibility import NOW, REQ
+
+    billing_overlay_subscription([("cc", "oauth"), ("gh", "oauth")])
+    owners = {"cc/a": "cc", "cc/b": "cc", "gh/c": "gh"}
+    sent: list[str] = []
+    ladder = _ladder(
+        tmp_path,
+        list(owners),
+        owners=owners,
+        first_pass=lambda _r: HealthResult(False, "quota_exhausted"),
+    )
+    batch = _recording_batch(tmp_path, sent)
+    ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    first = next(iter(sent), None)
+    cc_sent = [r for r in sent if r.startswith("cc/")]
+    assert cc_sent == [] or first is None or first.startswith("gh/"), (
+        f"a provider whose quota the first pass exhausted is not probed again: {sent}"
+    )
+
+
+def test_reroute_finishes_the_batch_when_the_continuation_raises(
+    tmp_path: Path, billing_overlay_subscription: Any
+) -> None:
+    from tests.test_orch_eligibility import NOW, REQ
+
+    billing_overlay_subscription([("cc", "oauth")])
+    ladder = _ladder(tmp_path, [f"cc/r{i}" for i in range(3)])
+    batch = _recording_batch(tmp_path, [])
+
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("continuation failed")
+
+    ladder._continue_deferred_confirmation = boom  # type: ignore[method-assign]
+    assert batch.reserve(1, 2)  # a reserved batch must not be left claimed on a raise
+    with pytest.raises(RuntimeError):
+        ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert batch.stop_reason == "error", "the batch is finished, not left running"
+
+
 def test_reroute_counts_every_extra_send_in_select_stats(
     tmp_path: Path, billing_overlay_subscription: Any
 ) -> None:
@@ -599,7 +767,7 @@ def test_reroute_counts_every_extra_send_in_select_stats(
     routes = [f"cc/r{i}" for i in range(4)]
     sent: list[str] = []
 
-    async def flaky(_client: Any, route: str, *_args: Any) -> ProbeObservation:
+    async def flaky(route: str, *_args: Any) -> ProbeObservation:
         sent.append(route)
         healthy = len(sent) == 3
         return ProbeObservation(HealthResult(healthy, "healthy" if healthy else "server_error"), 32)

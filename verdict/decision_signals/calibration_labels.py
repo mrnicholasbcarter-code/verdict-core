@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
+from verdict.orchestration.contracts import NO_ROUTE_CATEGORIES
+
 if TYPE_CHECKING:
     from verdict.orchestration.contracts import RunEvent
 
@@ -26,7 +28,7 @@ if TYPE_CHECKING:
 NON_TASK_FAILURES = frozenset(
     {
         "environment_error",
-        "pool_exhausted",
+        *NO_ROUTE_CATEGORIES,
         "waiting_for_capacity",
         "model_mismatch",
         "route_denied",

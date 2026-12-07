@@ -1795,9 +1795,14 @@ class EligibilityLadder:
             break
         if chosen is None and deferred and reroute is not None:
             requests_before = reroute.requests
-            chosen, chosen_rank = self._continue_deferred_confirmation(
-                deferred, requirements, now, rank_of, probes_used, blocked, reroute
-            )
+            try:
+                chosen, chosen_rank = self._continue_deferred_confirmation(
+                    deferred, requirements, now, rank_of, probes_used, blocked, reroute
+                )
+            except BaseException:
+                # A raise must not leave the claimed batch unfinished and stuck "running".
+                reroute.finish("error", deferred_remaining=0)
+                raise
             probes_used += reroute.requests - requests_before
         deferred_remaining = (
             sum(a.reason == "probe_budget_exhausted" for a in deferred) if chosen is None else 0

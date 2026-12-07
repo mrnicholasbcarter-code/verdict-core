@@ -105,9 +105,10 @@ class RerouteSelector(HookSelector):
 
     def select_with_reroute(self, requirements: Any, *, now: Any, reroute: Any) -> Any:
         self.continuation_calls += 1
-        # Drive the batch: reserve then confirm the first available route.
-        if self.routes and reroute is not None:
-            route = self.routes[0]
+        # Drive the batch: reserve then confirm the first route not excluded.
+        candidates = [r for r in self.routes if r not in requirements.exclude_routes]
+        if candidates and reroute is not None:
+            route = candidates[0]
             if reroute.reserve(1, 1):
                 result = reroute.confirm(route, route.split("/")[0])
                 if result is not None and result.healthy:

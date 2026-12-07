@@ -536,6 +536,62 @@ async def test_permit_denied_before_send_grants_no_reroute_authority(
     assert BatchSpy.factories == 0
 
 
+async def test_real_ladder_reroute_runs_end_to_end_under_the_permit_gate(
+    repo: Path, tmp_path: Path, billing_overlay_subscription: Any
+) -> None:
+    """Quota refusal -> one bounded confirmation send -> a second attempt under one new permit."""
+    import dataclasses
+
+    from tests.test_orch_eligibility import conn, row
+    from verdict.admission import RuntimeEvidence, admit
+    from verdict.orchestration.eligibility import EligibilityLadder
+    from verdict.orchestration.reroute_confirmation import ProbeObservation
+    from verdict.subagent_selection import HealthResult
+
+    # A quota failure cools the whole credential pool, so the twin lives in another pool.
+    billing_overlay_subscription([("cc", "oauth"), ("gh", "oauth")])
+    routes = ["cc/first", "gh/second", "gh/third"]
+    rows = [row(route, owned_by=route.split("/")[0]) for route in routes]
+    connections = [conn("cc"), conn("gh")]
+    sent: list[str] = []
+
+    async def transport(route: str, *_args: Any) -> ProbeObservation:
+        sent.append(route)
+        return ProbeObservation(HealthResult(True, "healthy"), 32)
+
+    ladder = EligibilityLadder(
+        rows,
+        connections,
+        # The first-pass probe budget is one, so only the best route is confirmed there.
+        lambda route: HealthResult(route == "cc/first", "healthy" if route == "cc/first" else "x"),
+        tmp_path / "state.json",
+        harness_visible=lambda _r: True,
+        admitted=admit(rows, connections, RuntimeEvidence(), now=NOW),
+        prefer_providers=("cc", "gh"),
+        max_probes_per_select=1,
+    )
+    ladder.reroute_probe = transport  # type: ignore[attr-defined]
+    passports = {route: _passport(route) for route in routes}
+    ex = PermitSpy({("a", "cc/first"): "quota"})
+    rt, ev = _make(repo, ex, routes, _authority(passports))
+    rt.selector = ladder  # the real ladder, not a stub
+    rt.policy = dataclasses.replace(rt.policy, allow_reroute_confirmations=True)
+    result = await rt.run()
+
+    assert result.outcome is RunOutcome.COMPLETE
+    node_calls = [c for c in ex.calls if c[0] == "a"]
+    assert node_calls == [("a", "cc/first"), ("a", "gh/third")], "the exact two attempts"
+    assert sent == ["gh/third"], "exactly one bounded confirmation send, to a different pool"
+    assert len(ex.attempt_ids) == 2 and len(set(ex.attempt_ids)) == 2
+    assert ex.states_at_send == [PERMIT_STATE_MAYBE_SENT] * 2, "each send ran under a permit"
+    failure = ev.of("failure", "a")
+    assert [(f["category"], f["action"]) for f in failure] == [("quota_exhausted", "REROUTE")]
+    assert failure[0]["permit_id"], "the failed attempt's permit is recorded"
+    minted = [e for e in ev.of("controller", "a") if e.get("phase") == "dispatch_permit"]
+    assert len(minted) == 2, "one permit for the original attempt and exactly one for the reroute"
+    assert len({m["permit_id"] for m in minted}) == 2
+
+
 # ------------------------------------------- dispatch origin: OpenCode serve (#1326)
 
 SERVE = "http://127.0.0.1:8000"

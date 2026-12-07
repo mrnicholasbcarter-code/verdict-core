@@ -45,6 +45,8 @@ from verdict.orchestration.candidate_builder import build_candidates as _build_c
 from verdict.orchestration.candidate_builder import build_rejections as _build_rejections
 from verdict.orchestration.contracts import (
     EFFORT_OMITTED,
+    POOL_EXHAUSTED,
+    PROBE_BUDGET_EXHAUSTED,
     TRANSITIONS,
     CapacityClass,
     EligibilityStage,
@@ -1134,7 +1136,7 @@ class DagRuntime:
                 self.events.emit(
                     "failure",
                     node_id,
-                    category="pool_exhausted",
+                    category=POOL_EXHAUSTED,
                     action="FAIL_CLOSED",
                     route_id=run.route_id,
                     evidence=run.reason,
@@ -1310,17 +1312,17 @@ class DagRuntime:
                 # #1461: a spent confirmation cap that left candidates unchecked
                 # is not an empty pool; name the real limit so the receipt shows it.
                 # This holds even without opt-in: the cap was still the blocker.
-                _cap_limited = any(v.reason == "probe_budget_exhausted" for v in considered)
+                _cap_limited = any(v.reason == PROBE_BUDGET_EXHAUSTED for v in considered)
                 if _cap_limited:
                     _batch = getattr(run, "reroute_batch", None)
                     _stop = _batch.stop_reason if _batch is not None else "not_authorized"
-                    run.reason += f"; probe_budget_exhausted ({_stop})"
+                    run.reason += f"; {PROBE_BUDGET_EXHAUSTED} ({_stop})"
                 self.events.emit("eligibility", node_id, **counts, **_evidence, selected=None)
                 self._set(run, NodeState.BLOCKED, reason=run.reason)
                 self.events.emit(
                     "failure",
                     node_id,
-                    category="probe_budget_exhausted" if _cap_limited else "pool_exhausted",
+                    category=PROBE_BUDGET_EXHAUSTED if _cap_limited else POOL_EXHAUSTED,
                     action="FAIL_CLOSED",
                     route_id="",
                     evidence=run.reason,
@@ -1351,7 +1353,7 @@ class DagRuntime:
                     self.events.emit(
                         "failure",
                         node_id,
-                        category="pool_exhausted",
+                        category=POOL_EXHAUSTED,
                         action="FAIL_CLOSED",
                         route_id=choice.route_id,
                         evidence=run.reason,
@@ -1381,7 +1383,7 @@ class DagRuntime:
                         self.events.emit(
                             "failure",
                             node_id,
-                            category="pool_exhausted",
+                            category=POOL_EXHAUSTED,
                             action="FAIL_CLOSED",
                             route_id=choice.route_id,
                             evidence=run.reason,
@@ -1454,7 +1456,7 @@ class DagRuntime:
                     self.events.emit(
                         "failure",
                         node_id,
-                        category="pool_exhausted",
+                        category=POOL_EXHAUSTED,
                         action="FAIL_CLOSED",
                         route_id=choice.route_id,
                         evidence=run.reason,
