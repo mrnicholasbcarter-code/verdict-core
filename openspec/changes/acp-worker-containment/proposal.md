@@ -10,7 +10,7 @@ How this serves the mission (ETHOS.md): ACP workers are how Verdict drives free-
 
 ## What Changes
 
-The decisions are in [ADR-056](../../../docs/adr/ADR-056-acp-worker-containment.md) (Proposed, revision 5). In short:
+The decisions are in [ADR-056](../../../docs/adr/ADR-056-acp-worker-containment.md) (Proposed, revision 6). In short:
 
 - **Mechanism (recommended, Option C):** each ACP attempt runs in its own transient systemd user scope, started directly: `systemd-run --user --scope --quiet --unit=verdict-acp-<token>.scope ... -- <agent>`. There is no gate, no extra descriptor and no `go`. Cleanup is `systemctl --user kill`, `stop` and `show` by unit name, and "verified" means the launcher was reaped and the unit reads `not-found` on two reads at least 200 ms apart (`inactive`/`success` is not evidence).
 - **Three exclusive outcomes:** case A, launched and cleanup verified, keeps the turn's own result; case B, refused before any launch (`containment_unavailable`), blocks the node with no route cooldown and quarantines nothing; case C, anything else after launch (`containment_unverified`), fails the attempt and keeps the checkout quarantined.

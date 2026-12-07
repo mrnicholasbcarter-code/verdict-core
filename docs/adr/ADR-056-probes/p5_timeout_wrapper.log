@@ -1,0 +1,2 @@
+timeout -k 1 1 sleep: returncode=124 after 1.0s
+timeout -k 1 1 sh: returncode=-9 after 2.0s
