@@ -2,7 +2,7 @@
 
 ## Context
 
-[ADR-055](../../../docs/adr/ADR-055-acp-worker-containment.md) holds the decision, the sources, the probes and the answer to each review finding. This file turns the recommended option, C (revision 3), into build detail. If the operator chooses Option S, ADR-055 S1 to S10 replace section 1 below and the rest stands.
+[ADR-056](../../../docs/adr/ADR-056-acp-worker-containment.md) holds the decision, the sources, the probes and the answer to each review finding. This file turns the recommended option, C (revision 3), into build detail. If the operator chooses Option S, ADR-056 S1 to S10 replace section 1 below and the rest stands.
 
 The ACP client starts the agent with `start_new_session=True` and ends it with `os.killpg(self.proc.pid, signal.SIGKILL)` in `_Run.shutdown` (and `os.killpg(os.getpgid(proc.pid), ...)` on a cancel during spawn). A `setsid` helper is not in that group and survives. Revision 2 added a gate process, two inherited descriptors, a `go` byte and path-based cgroup checks, and the second review found 17 problems in that protocol. Revision 3 removes it.
 
@@ -17,33 +17,33 @@ The ACP client starts the agent with `start_new_session=True` and ends it with `
 
 **Non-Goals**
 
-- Containing a hostile same-uid agent (ADR-055 C10, Q3).
-- The default, Prime and verification-runner kill paths (ADR-055 Decision 5).
+- Containing a hostile same-uid agent (ADR-056 C10, Q3).
+- The default, Prime and verification-runner kill paths (ADR-056 Decision 5).
 - Any change to `verdict/` outside the five files in the proposal.
 
 ## Decisions
 
 ### 1. The containment module: `verdict/orchestration/acp_containment.py`, stdlib only
 
-- `build_argv(unit, agent_argv, run_for, stop_after, expand_ok) -> list[str]`: the `systemd-run` argv of ADR-055 C1. `expand_ok` is `True` when `systemd-run --help` lists `--expand-environment=`, checked once per process under a short timeout.
+- `build_argv(unit, agent_argv, run_for, stop_after, expand_ok) -> list[str]`: the `systemd-run` argv of ADR-056 C1. `expand_ok` is `True` when `systemd-run --help` lists `--expand-environment=`, checked once per process under a short timeout.
 - `new_unit_name() -> str`: `verdict-acp-<secrets.token_hex(16)>.scope`.
 - `async preflight() -> bool`: the same argv with `/usr/bin/true` and a `verdict-acp-pre-<token>` unit. Exit 0 means a scope can start. It runs a bounded asyncio subprocess and stops a left-over preflight unit.
-- `async cleanup(unit, proc, deadline) -> Verified | Unverified`:
-  - step 0: `proc.kill()` if `proc` is a `Process` and `returncode is None`;
-  - steps 1 and 2: `systemctl --user kill --kill-who=all --signal=SIGKILL`, `stop --no-block`;
-  - step 3: `await proc.wait()` under the deadline;
-  - step 4: `show -p LoadState -p ActiveState -p Result`, twice at least 200 ms apart, repeating steps 1 and 2 while the unit is present;
-  - a `failed` unit gets `reset-failed`.
-  Verified only when the launcher is reaped and both reads show `not-found`, or `inactive` with `Result=success`.
+- `async cleanup(unit, proc, deadline) -> Containment`:
+  - `systemctl --user kill --signal=SIGKILL` and `stop --no-block`, repeated about every 100 ms until the launcher is reaped (no signal to any process number, and no `Process.kill`);
+  - a bounded poll of the launcher's `returncode`;
+  - `show -p LoadState -p ActiveState -p Result -p ControlGroup -p InvocationID`, twice at least 200 ms apart;
+  - the verdict latches at the first read that is not `not-found` after the reap, or at the deadline;
+  - `reset-failed` only after the verdict, only for a `failed` unit with an empty `ControlGroup`.
+  Verified only when the launcher is reaped and both reads show `not-found`; `inactive`/`success` is never evidence.
 - Every `systemctl` call is `asyncio.create_subprocess_exec` under `asyncio.wait_for(remaining)`; on timeout the call's own `Process` is killed and reaped. The module opens no file under `/sys`, reads no cgroup file, uses neither `to_thread` nor the default executor, and signals no pid or group by number.
 
-*Why no cgroup path or descriptor:* the manager holds the identity and the end state; going around it by path is what findings 3 and 5 attack, and held descriptors would only guard operations that this design does not perform (ADR-055, "Alternative inside C").
+*Why no cgroup path or descriptor:* the manager holds the identity and the end state; going around it by path is what findings 3 and 5 attack, and held descriptors would only guard operations that this design does not perform (ADR-056, "Alternative inside C").
 
 ### 2. The client: `run_turn` and `_Run.shutdown`
 
 - Before the spawn the client takes the unit name and the marker (the executor writes the marker first; section 3). It starts the launcher as a tracked task `_Run.spawn_task`, with `stdin`, `stdout`, `stderr` pipes and no other descriptor, with a launcher environment equal to the agent's plus `XDG_RUNTIME_DIR` (and the bus address if set). It does not set `start_new_session`: no group is ever signalled, and the launcher is the agent's pid.
 - `shutdown(deadline)`: revoke authorization (a flag; no later step may start a turn or answer an agent request); run `cleanup` (which does not wait for the spawn); then await the spawn task, all within the one absolute deadline together with the polite-exit grace and the drain. When the spawn task finishes, the client owns its process, transport and pipes and closes the pipes one at a time. It does not close the subprocess transport unless cleanup is verified. When the spawn is not done at the deadline, the result is unverified and a done-callback on the task closes what the task later returns and repeats `cleanup`, clearing the marker only on proof.
-- The result carries `contained: bool` and `containment: "verified" | "unverified" | "unavailable"`. The client keeps no pid, pgid or inode anywhere.
+- The result carries `Containment(outcome: "verified" | "unverified" | "unavailable" | "not_launched", unit, reason)`, set on every path including `CancelledError` (through `_Run.containment`), with `contained` derived from it. The client keeps no pid, pgid or inode anywhere.
 - A turn's own result (success, crash, timeout, protocol error, cancellation record) is kept in case A. Case B is returned before any spawn. Case C overrides a successful result.
 
 ### 3. The executor: `acp_executor.py`
@@ -64,9 +64,9 @@ The ACP client starts the agent with `start_new_session=True` and ends it with `
 Each test names the mutation it must fail on.
 
 - **Helpers are ended.** Helper kinds {same group, `setsid`, double-fork}, each with a readiness file asserted before shutdown; after `run_turn` no process of the attempt is alive (state other than `Z`, and the unit absent), the helpers' second file is never written, and the post-cleanup write check compares file size across a fixed window. Paths: normal end, deadline, repeated cancel, agent exited first. Fails if cleanup is skipped.
-- **Verification.** A fake `systemctl` drives each branch of ADR-055 C5: reaped plus two absent reads is verified; `active`, `deactivating`, `failed`, `Result=timeout`, a timeout and an unreaped launcher are not; **a same-named replacement `active` unit is never evidence**. Fails if the check reads state without the reap, or reads the replacement.
-- **Three cases.** Case B (non-Linux, no `systemd-run`, no `XDG_RUNTIME_DIR`, preflight exit 1, marker write failure): readiness file absent, no marker, BLOCKED, no cooldown. Case C (`show` always `active`; a `show` timeout; a scope ending `failed`): marker kept, not BLOCKED. Case A after a crash: the agent's failure kept, no marker. Fails if any failure after launch becomes BLOCK.
-- **No signal by number.** `os.kill`, `os.killpg` and `signal.pidfd_send_signal` are counted as zero on every path; `Process.kill` on an unreaped launcher is the only direct signal.
+- **Verification.** A fake `systemctl` drives each branch of ADR-056 C5: reaped plus two absent reads is verified; `active`, `deactivating`, `failed`, `Result=timeout`, a timeout and an unreaped launcher are not; **a same-named replacement `active` unit is never evidence**. Fails if the check reads state without the reap, or reads the replacement.
+- **Three cases.** Case B (non-Linux, no `systemd-run`, no `XDG_RUNTIME_DIR`, preflight exit 1, marker write failure): readiness file absent, no marker, BLOCKED, no cooldown. Case C (`show` always `active`; a `show` timeout; a scope ending `failed`, a populated scope that `reset-failed` has turned `inactive`/`success`): marker kept, not BLOCKED. Case A after a crash: the agent's failure kept, no marker. Fails if any failure after launch becomes BLOCK.
+- **No signal by number.** `os.kill`, `os.killpg`, `signal.pidfd_send_signal` and `Process.kill` are counted as zero on every path; the only signals are the by-name `systemctl kill` calls.
 - **Cancellation, split.** Before the spawn call: nothing starts. After it: by-name cleanup; case A or C. While the spawn is pending (a fake `systemd-run` that sleeps before the exec): cleanup by name runs without a handle, the task's process and pipes are closed by the client, and an unresolved spawn at the deadline is unverified and repeats the cleanup in the callback.
 - **No blocking.** A fake `systemctl` that never answers with a heartbeat task on the loop; a saturated default executor; the call killed at the deadline.
 - **Transport.** A failure path closes no subprocess transport and signals nothing through it; pipes close one at a time. On Python 3.10 and 3.12.
@@ -78,8 +78,8 @@ Each test names the mutation it must fail on.
 ## Risks / Trade-offs
 
 - **Dependency on the user manager.** Hosts without one refuse ACP attempts (case B). The default executor is unaffected.
-- **Controller death.** The scope runs until `RuntimeMaxSec`, observed to end a `SIGTERM`-ignoring tree in about 5.8 s on one host. A backstop, not a bound; the checkout stays quarantined (ADR-055 C8, Q2).
-- **Deliberate escape.** A same-uid process can leave the scope by migration or by asking the manager for another unit. The guarantee names the scope's tree only (ADR-055 C10, Q3).
+- **Controller death.** The scope runs until `RuntimeMaxSec`, observed to end a `SIGTERM`-ignoring tree in about 5.8 s on one host. A backstop, not a bound; the checkout stays quarantined (ADR-056 C8, Q2).
+- **Deliberate escape.** A same-uid process can leave the scope by migration or by asking the manager for another unit. The guarantee names the scope's tree only (ADR-056 C10, Q3).
 - **Version drift.** systemd 259 expands `$` in agent arguments unless `--expand-environment=no` is given; 249 rejects the option. The builder checks `--help`, and the CI test uses literal `$X` and `%h`.
 - **Failed scopes stay loaded** without `--collect` until `reset-failed`; the client runs it after reading the state.
 - **Cost per attempt.** One preflight (median 11 ms, max 29 ms here) and one `systemd-run`.
@@ -87,7 +87,7 @@ Each test names the mutation it must fail on.
 
 ## Security / trust implications
 
-The launcher environment holds `XDG_RUNTIME_DIR` and possibly the bus address; the `env -u` wrapper removes them and `INVOCATION_ID` before the agent starts. The agent's own environment is exactly what the executor passes today, and the client must not log it. The agent can still reach the user manager's default bus path as the same uid (ADR-055 C10). No privileges are needed. The marker sits outside the worktree, but it is not a security boundary: a surviving same-uid process could delete it. It exists for the runtime's correctness, not against a hostile agent.
+The launcher environment holds `XDG_RUNTIME_DIR` and possibly the bus address; the `env -u` wrapper removes them and `INVOCATION_ID` before the agent starts. The agent's own environment is exactly what the executor passes today, and the client must not log it. The agent can still reach the user manager's default bus path as the same uid (ADR-056 C10). No privileges are needed. The marker sits outside the worktree, but it is not a security boundary: a surviving same-uid process could delete it. It exists for the runtime's correctness, not against a hostile agent.
 
 ## Routing / context / memory implications
 
@@ -99,8 +99,8 @@ ACP is opt-in and stays so. Rollback is reverting merge 2, then merge 1. Merge 1
 
 ## ADR impact
 
-[ADR-055](../../../docs/adr/ADR-055-acp-worker-containment.md), Proposed, amends ADR-054 Decision 7. ADR-054 is not edited.
+[ADR-056](../../../docs/adr/ADR-056-acp-worker-containment.md), Proposed, amends ADR-054 Decision 7. ADR-054 is not edited.
 
 ## Open questions
 
-The operator's four decisions are in ADR-055 "Open questions" (Q1 mechanism, Q2 controller death, Q3 guarantee scope, Q4 hosts without a user manager); each has a recommended default that this design uses. One matter is answered only by the live check: whether `verdict orchestrate` under the operator's installed services reaches the user manager (`XDG_RUNTIME_DIR`). If it does not, the attempt is refused, which is safe but makes ACP unusable there until the environment is fixed. This host's `verdict-serve.service` does have it (ADR-055 P3-15).
+The operator's four decisions are in ADR-056 "Open questions" (Q1 mechanism: C; Q2 controller death: backstop plus marker plus a scheduled sweep that never runs `reset-failed` on a populated unit; Q3 guarantee scope: accept, with ACP staying off unattended runs and not the default; Q4 hosts without a user manager: refuse); each is a recommended default that this design uses and the operator confirms before approval. One matter is answered only by the live check: whether `verdict orchestrate` under the operator's installed services reaches the user manager (`XDG_RUNTIME_DIR`). If it does not, the attempt is refused, which is safe but makes ACP unusable there until the environment is fixed. This host's `verdict-serve.service` does have it (ADR-056 P3-15).

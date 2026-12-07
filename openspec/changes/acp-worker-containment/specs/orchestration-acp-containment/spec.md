@@ -23,31 +23,41 @@ On Linux the ACP client SHALL start every ACP agent with `systemd-run --user --s
 
 ### Requirement: Cleanup acts and verifies by unit name only
 
-The client SHALL first `Process.kill` a launcher that is not yet reaped, and SHALL end an attempt's processes by `systemctl --user kill --kill-who=all --signal=SIGKILL <unit>` followed by `systemctl --user stop --no-block <unit>`, and SHALL await the launcher's reap and then read the result by `systemctl --user show <unit> -p LoadState -p ActiveState -p Result`. It SHALL NOT signal, open or compare a process id, a cgroup path, a device or an inode of the attempt. A state read from a unit of the same name SHALL count as evidence only for the first unit of that name the client started; the state of a later same-named unit SHALL never be evidence. Cleanup SHALL be **verified** only when the launcher process has been reaped by the client and two reads at least 200 ms apart show `LoadState=not-found`, or `ActiveState=inactive` with `Result=success`. A unit that is `active`, `deactivating` or `failed`, a `Result` other than `success`, a failed or timed-out `systemctl` call, or a launcher not reaped SHALL be unverified. The guarantee covers the named scope's cgroup tree and no process outside it.
+The client SHALL end an attempt's processes by `systemctl --user kill --signal=SIGKILL <unit>` followed by `systemctl --user stop --no-block <unit>`, repeated about every 100 ms until the launcher process has been reaped, and SHALL read the result by `systemctl --user show <unit> -p LoadState -p ActiveState -p Result -p ControlGroup -p InvocationID`. It SHALL send no signal to any process number, directly or through a process handle, and SHALL NOT open or compare a cgroup path, a device or an inode. The client SHALL record the unit's `InvocationID` at its first read and SHALL read evidence only from a unit with that `InvocationID`; a unit of the same name with another `InvocationID` SHALL NOT be killed by the client and SHALL be read as unverified. Cleanup SHALL be **verified** only when the launcher has been reaped (`returncode is not None`) and two reads at least 200 ms apart both show `LoadState=not-found`. `ActiveState=inactive` with `Result=success` SHALL NOT be evidence. The verdict SHALL be latched: the first read that is not `not-found` after the reap, or a deadline expiry, fixes the verdict `unverified`, and a later `not-found` read SHALL NOT make it verified. The client SHALL run `reset-failed` only after the verdict is recorded, only on a unit that is `failed` with an empty `ControlGroup`, and never on a unit with a non-empty `ControlGroup`; `reset-failed` SHALL NOT clear a quarantine marker. The guarantee covers the named scope's cgroup tree and no process outside it.
 
 #### Scenario: Escaped helpers inside the scope are ended
 
 - **WHEN** the agent has started a `setsid` helper and a double-forked helper and then the turn ends
-- **THEN** after cleanup the unit reads `not-found` or `inactive` with `Result=success`, no process of the attempt is alive, and the result says contained
+- **THEN** after cleanup the unit reads `not-found` twice, no process of the attempt is alive, and the result says contained
 
 #### Scenario: A scope that ended failed is not verified
 
 - **WHEN** the unit's final state is `failed` with `Result=timeout`
-- **THEN** the cleanup is unverified, the marker stays, and the client runs `reset-failed` on the unit
+- **THEN** the cleanup is unverified, the marker stays, and the client does not run `reset-failed` while the unit's `ControlGroup` is non-empty
 
-#### Scenario: A same-named replacement is not evidence
+#### Scenario: reset-failed does not hide a populated scope
 
-- **WHEN** after the attempt's unit ended, another unit with the same name is started and is `active`
-- **THEN** the client does not treat that state as an answer about its own unit, and the cleanup result is taken only from the reads of the client's own unit before that
+- **WHEN** a failed scope still has live processes and `reset-failed` has turned it into `inactive` with `Result=success`
+- **THEN** the unit is still read as unverified, because it is loaded and not `not-found`
+
+#### Scenario: A unit with another invocation is not ours
+
+- **WHEN** after the attempt's unit ended, another unit of the same name with a different `InvocationID` is started
+- **THEN** the client does not signal it, does not read evidence from it, and reports the attempt unverified unless its own unit was read `not-found` twice before that
 
 #### Scenario: A launcher killed after the scope exists leaves an empty scope
 
 - **WHEN** the launcher is killed after the scope was created and before the agent started
 - **THEN** `kill` leaves the empty scope `active`, `stop` ends it, and cleanup is verified only after that
 
+#### Scenario: A launcher killed before its pid was attached leaves a failed scope with no cgroup
+
+- **WHEN** the launcher is killed in the instant before the manager attached it, leaving the unit `failed` with `Result=resources` and an empty `ControlGroup`
+- **THEN** the cleanup is unverified, the marker stays, and the unit may be reset after the verdict is recorded
+
 ### Requirement: An attempt ends in exactly one of three cases
 
-An ACP attempt is launched from the moment the client calls `create_subprocess_exec` for the launcher argv. The outcome SHALL be exactly one of: case A, launched and cleanup verified, where the turn keeps its own result and `contained` is true; case B, refused before launch because the platform is not Linux, `systemd-run` or `systemctl` is missing, `XDG_RUNTIME_DIR` is unset, the quarantine marker could not be written, or the per-attempt preflight (the same argv with `/usr/bin/true`) exited non-zero and its unit reads absent after the launcher was reaped, where the terminal's error starts `containment_unavailable:` and nothing is quarantined; case C, any other outcome after launch, where the result is `containment_unverified` and the marker stays. A node SHALL end BLOCKED for containment only in case B, with no route cooldown. The same three cases SHALL apply to the cancellation record that an out-of-band cancellation produces.
+An ACP attempt is launched from the moment the client calls `create_subprocess_exec` for the launcher argv. The outcome SHALL be exactly one of: case A, launched and cleanup verified, where the turn keeps its own result and `contained` is true; case B, refused before launch because the platform is not Linux, `systemd-run` or `systemctl` is missing, `XDG_RUNTIME_DIR` is unset, the quarantine marker could not be written, or the per-attempt preflight (the same argv with `/usr/bin/true`) did not exit 0 or timed out, where the terminal's error starts `containment_unavailable:` and nothing is quarantined; case C, any other outcome after launch, where the result is `containment_unverified` and the marker stays. A node SHALL end BLOCKED for containment only in case B, with no route cooldown. The outcome SHALL reach the executor as a `Containment(outcome, unit, reason)` value with outcome `verified`, `unverified`, `unavailable` or `not_launched`, on every path including `CancelledError`, through the turn result or `_Run.containment`; a result with none SHALL be treated as `unverified`. A cancellation before the launcher is spawned, or during the preflight, SHALL give `not_launched` (contained, nothing quarantined). The same cases SHALL apply to the cancellation record that an out-of-band cancellation produces.
 
 #### Scenario: A verified cleanup after a failing turn keeps the failure
 
@@ -56,7 +66,7 @@ An ACP attempt is launched from the moment the client calls `create_subprocess_e
 
 #### Scenario: A host without a user manager refuses before launch
 
-- **WHEN** `XDG_RUNTIME_DIR` is unset
+- **WHEN** `XDG_RUNTIME_DIR` is unset, or is set but holds no bus socket
 - **THEN** no process is started, the terminal's error starts `containment_unavailable:`, no marker is left, and the node ends BLOCKED with no route cooldown
 
 #### Scenario: A failure after launch with unproven cleanup is not a block
@@ -86,11 +96,11 @@ On cancellation or error the client SHALL revoke authorization at once, keep the
 #### Scenario: A failure path does not close a live agent's transport
 
 - **WHEN** cleanup fails to verify
-- **THEN** the subprocess transport is not closed; the launcher is signalled only by `Process.kill` on a launcher that is not yet reaped, and never by process number
+- **THEN** the subprocess transport is not closed, and no signal is sent to a process number or through the process handle
 
 ### Requirement: Controller death leaves the checkout quarantined
 
-The scope SHALL be created with `RuntimeMaxSec` of the turn deadline plus the shutdown bound plus a stated margin, `TimeoutStopSec` and `KillSignal=SIGKILL`, as a backstop. The backstop SHALL NOT be claimed as a bound on the time to empty. The protection SHALL be the quarantine marker written before the spawn, which SHALL still exist after the controller is killed.
+The scope SHALL be created with `RuntimeMaxSec` equal to `SETUP_BOUND + turn_timeout + SHUTDOWN_BOUND + MARGIN` (proposed 30 s, the executor's turn timeout, 20 s, 30 s), with `TimeoutStopSec=10 s` and `KillSignal=SIGKILL`, as a backstop; the constants SHALL be named module constants. The backstop SHALL NOT be claimed as a bound on the time to empty. The protection SHALL be the quarantine marker written before the spawn, which SHALL still exist after the controller is killed.
 
 #### Scenario: The controller is killed while a helper runs
 
@@ -99,7 +109,7 @@ The scope SHALL be created with `RuntimeMaxSec` of the turn deadline plus the sh
 
 ### Requirement: The runtime never commits, integrates or deletes a quarantined checkout
 
-The ACP executor SHALL create `<worktree path>.containment` and flush it to disk before the preflight and the spawn, and a failed write SHALL refuse the attempt as case B. It SHALL delete the marker only in case A or case B. `Git._remove_worktree_unlocked` SHALL check the marker first, under the worktree lock, and SHALL NOT remove or `shutil.rmtree` a marked worktree; `Git.add_worktree`, which calls that helper directly, SHALL check before `git worktree add -f -B` and raise instead of overwriting; `Git.remove_worktree` SHALL return without removing. In `DagRuntime._attempt`, immediately after the executor returns and before the success checks and `commit_all`, the runtime SHALL check the marker and, if it is present, turn the attempt into a `containment_unverified` failure whatever the terminal says, with no commit and no integration. `DagRuntime._fail` SHALL NOT salvage owned files from a marked worktree. The runtime SHALL emit at most one `acp_worker_quarantined` event per `(node, attempt)` from a set it holds; a missed event is allowed, never retried under cancellation, and the marker on disk is authoritative.
+The ACP executor SHALL create `<worktree path>.containment`, a JSON object with `v`, `run_id`, `node_id`, `attempt`, `unit`, `worktree`, `written_at` and `phase`, flush it to disk before the preflight and the spawn, and rewrite `phase` from `preflight` to `launched` atomically before the launcher is spawned; a failed write SHALL refuse the attempt as case B. It SHALL delete the marker only for outcomes `verified`, `unavailable` and `not_launched`, and `verdict doctor` SHALL report every remaining marker with its unit, phase and age. `Git._remove_worktree_unlocked` SHALL check the marker first, under the worktree lock, and SHALL NOT remove or `shutil.rmtree` a marked worktree; `Git.add_worktree`, which calls that helper directly, SHALL check before `git worktree add -f -B` and raise instead of overwriting; `Git.remove_worktree` SHALL return without removing. In `DagRuntime._attempt`, immediately after the executor returns and before the success checks and `commit_all`, the runtime SHALL check the marker and, if it is present, turn the attempt into a `containment_unverified` failure whatever the terminal says, with no commit and no integration. `DagRuntime._fail` SHALL NOT salvage owned files from a marked worktree. The `acp_worker_quarantined` type SHALL be added to the event types, and the runtime SHALL emit at most one such event per `(node, attempt)` from a set it holds; a missed event is allowed, never retried under cancellation, and the marker on disk is authoritative.
 
 #### Scenario: A plain OK terminal with a marker publishes nothing
 
@@ -132,9 +142,18 @@ The client's result and the documentation SHALL state two things only: the agent
 
 ### Requirement: The mechanism is tested unprivileged on the CI systemd
 
-A mandatory unprivileged CI test SHALL use the production argv builder and a real `systemd-run --user --scope` on the CI runner, and SHALL fail, not skip, when a scope cannot be started there. It SHALL check the stdio round trip, that the launcher pid is the agent pid, that `$X` and `%h` arguments are literal, and the unit-name cleanup of this change.
+An unprivileged CI test SHALL use the production argv builder and a real `systemd-run --user --scope`, and, when `VERDICT_REQUIRE_SYSTEMD_SCOPE=1` (set in the CI workflow), SHALL fail, not skip, when a scope cannot be started; without the switch it SHALL skip with a stated reason. It SHALL check the stdio round trip, that the launcher pid is the agent pid, that `$X` and `%h` arguments are literal, and the unit-name cleanup of this change.
 
 #### Scenario: The CI runner cannot start a scope
 
-- **WHEN** the CI test cannot start `systemd-run --user --scope`
+- **WHEN** the CI test cannot start `systemd-run --user --scope` and `VERDICT_REQUIRE_SYSTEMD_SCOPE=1`
 - **THEN** the test fails and does not skip
+
+### Requirement: Containment failures are classified as infrastructure facts
+
+`classify_failure` SHALL map an error starting `containment_unavailable:` to category `containment_unavailable` with action `BLOCK` and no route cooldown, and an error starting `containment_unverified:` to category `containment_unverified` with action `RETRY_INFRA`, no route cooldown, retried on the node's attempt budget in a new worktree. Both categories SHALL be excluded from the session ledger, so that a containment failure never revokes or penalises a route.
+
+#### Scenario: A containment failure does not reach the session ledger
+
+- **WHEN** an attempt ends `containment_unverified` or `containment_unavailable`
+- **THEN** `record_session_outcome` is not called for it and no route cooldown is set

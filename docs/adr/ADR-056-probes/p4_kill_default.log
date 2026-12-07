@@ -1,0 +1,4 @@
+/tmp/rev4probes/./p4_kill_default.sh: line 5: 3047995 Killed                  systemd-run --user --scope --quiet --unit=$U -- sh -c '(setsid sleep 20 &) ; sleep 20 & wait'
+kill (no --kill-who) rc=0
+LoadState=not-found ActiveState=inactive 
+0
