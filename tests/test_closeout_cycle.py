@@ -23,6 +23,7 @@ from tests.helpers.closeout_fixture import (  # noqa: F401
     StoryHarness,
     merged_answer,
     pr_view_argv,
+    run_line,
     spawned,
 )
 from verdict.closeout import cycle, declaration, ledger
@@ -367,7 +368,7 @@ class TestMergeCache:
         assert [e for e in h.entries() if e.kind == "merge"] == []
         second = h.invoke()
         assert h.log.count("gh_pr_view") == 2
-        assert [e.kind for e in h.entries() if e.kind != "skip"][0] == "merge"
+        assert next(e.kind for e in h.entries() if e.kind != "skip") == "merge"
         assert second.ran and second.state == "waiting_window"
 
     def test_changed_pull_request_refreshes_the_merge_lookup(self, h: StoryHarness) -> None:
@@ -629,3 +630,55 @@ class TestNeedsPersonSpawnsNothing:
 
         assert result.state == "needs_person"
         assert seen == []
+
+
+class TestDerivedFieldsAreScrubbed:
+    """Fields derived from remote answers are scrubbed like the output beside them."""
+
+    def test_required_names_and_marker_hold_no_home_path(
+        self, h: StoryHarness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", "/srv/hh")
+        name = "ci-/srv/hh/check"
+        merge = h.main.merge
+        h.set_protection((name, None))
+        h.set_runs(run_line(1, name, head_sha=merge))
+        h.invoke()
+
+        entry = next(e for e in h.entries() if e.fields.get("step") == "on_main")
+
+        assert entry.fields["required"] == ["ci-~/check"]
+        assert "/srv/hh" not in json.dumps(entry.fields)
+
+    def test_a_marker_holding_a_credential_is_redacted(self, h: StoryHarness) -> None:
+        merge = h.main.merge
+        run = run_line(1, "ci-ok", head_sha=merge)
+        run["details_url"] = "https://github.example/runs/1?token=" + closeout_fixture_secret()
+        h.set_runs(run)
+        h.invoke()
+
+        entry = next(e for e in h.entries() if e.fields.get("step") == "on_main")
+
+        assert closeout_fixture_secret() not in json.dumps(entry.fields)
+
+
+def closeout_fixture_secret() -> str:
+    return "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
+
+
+class TestStepTimestampsAreSpawnTime:
+    def test_a_slow_step_is_stamped_when_it_started(self, h: StoryHarness) -> None:
+        start = h.clock()
+        inner = h.spawn
+
+        def slow(*args: Any, **kwargs: Any) -> Any:
+            h.clock.advance(minutes=45)
+            return inner(*args, **kwargs)
+
+        runtime = dataclasses.replace(h.runtime(), spawn=slow)
+
+        cycle.run_story(h.decl, runtime)
+
+        stamps = [datetime.fromisoformat(e.fields["at"]) for e in h.step_entries()]
+        assert stamps[0] == start
+        assert stamps == sorted(stamps)

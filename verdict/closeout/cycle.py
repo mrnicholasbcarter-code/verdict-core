@@ -489,6 +489,7 @@ def _command_step(
 ) -> None:
     root = runtime.installed.root
     command = declaration.canonical_command(argv)
+    started = runtime.clock()  # a step is stamped when it began, not when its output was judged
     try:
         result = runtime.spawn("verdict", list(argv), root=root, timeout=timeout)
     except (OSError, RefusalError) as exc:
@@ -507,7 +508,7 @@ def _command_step(
             "sha": sha,
             "command": command,
             "exit_code": result.exit_code,
-            "at": _stamp(runtime.clock()),
+            "at": _stamp(started),
             "failed": failed,
         },
         output=text.encode("utf-8"),
@@ -539,12 +540,12 @@ def _on_main_step(
 ) -> None:
     fields: dict[str, Any] = {**base, "step": "on_main"}
     root = runtime.installed.root
+    now = runtime.clock()  # when the step began: it stamps the entry and starts any wait
     try:
         result = onmain.run_on_main(runtime.run, root=root, merge_sha=oid)
     except OSError as exc:
         _skip(decl, runtime, fields, str(exc))
         return
-    now = runtime.clock()
     failed = result.reason if result.outcome in (onmain.FAILED, onmain.UNKNOWN) else None
     pending = result.outcome == onmain.PENDING
     if pending:
@@ -567,9 +568,9 @@ def _on_main_step(
             "at": _stamp(now),
             "failed": failed,
             "pending": pending,
-            "required": list(result.required),
+            "required": [execute.scrub_text(name) for name in result.required],
             "detail": execute.scrub_text(result.detail),
-            "marker": result.marker,
+            "marker": execute.scrub_text(result.marker),
             "required_output": {"path": rel, "sha256": hashlib.sha256(required_text).hexdigest()},
         },
         output=execute.scrub_text(result.stdout).encode("utf-8"),
