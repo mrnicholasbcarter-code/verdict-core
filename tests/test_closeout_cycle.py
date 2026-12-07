@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import os
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -366,7 +367,7 @@ class TestMergeCache:
         assert [e for e in h.entries() if e.kind == "merge"] == []
         second = h.invoke()
         assert h.log.count("gh_pr_view") == 2
-        assert next(e.kind for e in h.entries()) == "merge"
+        assert [e.kind for e in h.entries() if e.kind != "skip"][0] == "merge"
         assert second.ran and second.state == "waiting_window"
 
     def test_changed_pull_request_refreshes_the_merge_lookup(self, h: StoryHarness) -> None:
@@ -515,3 +516,116 @@ class TestFingerprintFunction:
         assert declaration.canonical_command(("doctor", "--json")) == "verdict doctor --json"
         swapped = dataclasses.replace(h.decl, acceptance=h.decl.acceptance[::-1])
         assert declaration.fingerprint(swapped) != declaration.fingerprint(h.decl)
+
+
+def _observed(h: StoryHarness) -> tuple[cycle.Runtime, list[tuple[str, tuple[str, ...]]]]:
+    """A runtime whose every spawn (git included) records the ledger kinds present at that moment."""
+    runtime = h.runtime()
+    seen: list[tuple[str, tuple[str, ...]]] = []
+    inner = runtime.run
+
+    def run(kind: str, argv: Sequence[str], *, cwd: Path, timeout: float) -> Completed:
+        seen.append((kind, tuple(e.kind for e in h.entries())))
+        return inner(kind, argv, cwd=cwd, timeout=timeout)
+
+    return dataclasses.replace(runtime, run=run), seen
+
+
+class TestSpawnOrdering:
+    """Withdraw, derive, and only then spawn: nothing runs for a story that is only waiting."""
+
+    def test_waiting_window_spawns_no_git_and_no_gh(self, h: StoryHarness) -> None:
+        h.invoke()
+        h.clock.advance(minutes=30)
+        runtime, seen = _observed(h)
+
+        result = cycle.run_story(h.decl, runtime)
+
+        assert result.state == "waiting_window"
+        assert seen == []
+
+    def test_a_cycle_checks_ancestry_once_just_before_it_runs(self, h: StoryHarness) -> None:
+        h.invoke()
+        h.clock.advance(minutes=61)
+        runtime, seen = _observed(h)
+
+        result = cycle.run_story(h.decl, runtime)
+
+        assert result.ran
+        assert {kind for kind, _ in seen} == {"git"}  # the merge is cached: no gh lookup
+        assert all(kinds[-1] != "skip" for _, kinds in seen)
+
+    def test_an_unmerged_story_spawns_the_lookup_only(self, h: StoryHarness) -> None:
+        h.gh.answer(pr_view_argv(), *_bad("OPEN"))
+        runtime, seen = _observed(h)
+
+        result = cycle.run_story(h.decl, runtime)
+
+        assert result.state == "waiting_install"
+        assert [kind for kind, _ in seen] == ["gh_pr_view"]
+
+
+class TestMergeSkipsAreRecorded:
+    @pytest.mark.parametrize(
+        ("answer", "reason", "field"),
+        [
+            ("OPEN", "pr_not_merged", None),
+            ("failing", "lookup_failed", None),
+            ("timeout", "lookup_timeout", None),
+            ("malformed", "lookup_malformed", "output"),
+        ],
+    )
+    def test_a_lookup_skip_is_a_named_ledger_entry(
+        self, h: StoryHarness, answer: str, reason: str, field: str | None
+    ) -> None:
+        h.gh.answer(pr_view_argv(), *_bad(answer))
+
+        first = h.invoke()
+
+        skips = [e for e in h.entries() if e.kind == "skip"]
+        assert len(skips) == 1
+        assert skips[0].fields["reason"] == reason == first.reason
+        assert skips[0].fields.get("field") == field
+        assert skips[0].fields["pr"] == h.decl.pr
+        assert "step" not in skips[0].fields and "cycle" not in skips[0].fields
+        # the story is no longer "not started": something was recorded, and it is named
+        status = h.status()
+        assert status.state == "waiting_install" and status.reason == reason
+
+    def test_a_malformed_state_names_its_field(self, h: StoryHarness) -> None:
+        body = Completed(0, json.dumps({"state": "MERGED", "mergeCommit": {"oid": "nope"}}))
+        h.gh.answer(pr_view_argv(), body)
+
+        h.invoke()
+
+        (skip,) = [e for e in h.entries() if e.kind == "skip"]
+        assert skip.fields["reason"] == "lookup_malformed"
+        assert skip.fields["field"] == "mergeCommit.oid"
+
+    def test_an_ancestry_skip_is_a_named_ledger_entry_and_nothing_ran(
+        self, h: StoryHarness
+    ) -> None:
+        h.gh.answer(pr_view_argv(), merged_answer("c" * 40))
+
+        result = h.invoke()
+
+        assert result.state == "waiting_install" and not result.ran
+        (skip,) = [e for e in h.entries() if e.kind == "skip"]
+        assert skip.fields["reason"] == result.reason
+        assert h.step_entries() == []
+        assert [e.kind for e in h.entries()] == ["merge", "skip"]
+
+
+class TestNeedsPersonSpawnsNothing:
+    def test_a_story_that_needs_a_person_spawns_no_git_and_no_gh(self, h: StoryHarness) -> None:
+        h.set_commands(item_one_exit=3)
+        for _ in range(3):
+            h.invoke()
+            h.clock.advance(minutes=61)
+        assert h.status().state == "needs_person"
+        runtime, seen = _observed(h)
+
+        result = cycle.run_story(h.decl, runtime)
+
+        assert result.state == "needs_person"
+        assert seen == []

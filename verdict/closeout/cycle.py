@@ -222,6 +222,15 @@ def _derive(
     return state
 
 
+def _last_merge_skip(entries: Sequence[ledger.Entry]) -> str | None:
+    """The reason of the newest step-less ``skip`` (a merge lookup or ancestry skip), if any."""
+    for entry in reversed(entries):
+        if entry.kind == "skip" and not _is_step(entry):
+            reason = entry.fields.get("reason")
+            return reason if isinstance(reason, str) else None
+    return None
+
+
 def _derive_state(
     decl: declaration.Declaration, entries: Sequence[ledger.Entry], now: datetime
 ) -> StoryResult:
@@ -230,7 +239,7 @@ def _derive_state(
     if not entries:
         return StoryResult(story, NOT_STARTED)
     if _merge_oid(entries, decl.pr) is None:
-        return StoryResult(story, WAITING_INSTALL, "pr_not_merged")
+        return StoryResult(story, WAITING_INSTALL, _last_merge_skip(entries) or "pr_not_merged")
     cycles = _cycles(entries, decl, fp)
     if not cycles:
         changed = any(_is_step(e) and e.fields.get("fingerprint") != fp for e in entries)
@@ -291,24 +300,18 @@ def story_status(decl: declaration.Declaration, clock: Callable[[], datetime]) -
 # --- running a cycle ---------------------------------------------------------------------
 
 
-def _merge_identity(
-    decl: declaration.Declaration, runtime: Runtime, entries: Sequence[ledger.Entry]
-) -> tuple[str | None, StoryResult | None]:
-    """The merge commit for ``decl.pr`` (cache first; a lookup only on a miss) or why not."""
-    root = runtime.installed.root
-    oid = _merge_oid(entries, decl.pr)
-    if oid is None:
-        found = identity.lookup_merge(decl.pr, runtime.run, cwd=root)
-        if isinstance(found, identity.Skip):
-            return None, _skipped(decl.story, found)
-        oid = found.oid
-        ledger.append(
-            decl.story, "merge", {"pr": decl.pr, "oid": oid, "at": _stamp(runtime.clock())}
-        )
-    problem = identity.check_merge_installed(oid, runtime.installed.sha, runtime.run, cwd=root)
-    if problem is not None:
-        return None, _skipped(decl.story, problem)
-    return oid, None
+def _record_skip(
+    decl: declaration.Declaration, runtime: Runtime, skip: identity.Skip
+) -> StoryResult:
+    """Write the named skip (and its broken field) to the ledger; return the story's result.
+
+    The entry has no ``step`` or ``cycle``, so it is not a run and never counts toward one.
+    """
+    fields: dict[str, Any] = {"reason": skip.reason, "pr": decl.pr, "at": _stamp(runtime.clock())}
+    if skip.field is not None:
+        fields["field"] = skip.field
+    ledger.append(decl.story, "skip", fields)
+    return _skipped(decl.story, skip)
 
 
 def _skipped(story: str, skip: identity.Skip) -> StoryResult:
@@ -322,20 +325,34 @@ def _skipped(story: str, skip: identity.Skip) -> StoryResult:
 
 
 def run_story(decl: declaration.Declaration, runtime: Runtime) -> StoryResult:
-    """One invocation for one story: identity, withdrawal, replay, at most one cycle, the draft."""
+    """One invocation for one story: replay, withdrawal, state, then identity only for a cycle.
+
+    Nothing is spawned until the state says a cycle may run (or the merge is still unknown):
+    a story in its window or waiting for a person asks neither ``gh`` nor ``git``.
+    """
     entries, corrupt = _replayed(decl.story)
     if corrupt is not None:
         return corrupt
-    oid, skipped = _merge_identity(decl, runtime, entries)
-    # A changed declaration takes its offered draft back once the identity checks are done and
-    # before any command is spawned for the story, whatever those checks found.
+    # A changed declaration takes its offered draft back before any command is spawned.
     draft.withdraw_stale(decl, runtime.clock())
-    if skipped is not None or oid is None:
-        return skipped if skipped is not None else StoryResult(decl.story, WAITING_INSTALL)
     entries = ledger.replay(decl.story)
+    root = runtime.installed.root
+    oid = _merge_oid(entries, decl.pr)
+    if oid is None:
+        found = identity.lookup_merge(decl.pr, runtime.run, cwd=root)
+        if isinstance(found, identity.Skip):
+            return _record_skip(decl, runtime, found)
+        oid = found.oid
+        ledger.append(
+            decl.story, "merge", {"pr": decl.pr, "oid": oid, "at": _stamp(runtime.clock())}
+        )
+        entries = ledger.replay(decl.story)
     state = _derive(decl, entries, runtime.clock())
     ran = False
     if state.state in _RUNNABLE:
+        problem = identity.check_merge_installed(oid, runtime.installed.sha, runtime.run, cwd=root)
+        if problem is not None:
+            return _record_skip(decl, runtime, problem)
         _run_cycle(decl, runtime, entries, oid)
         ran = True
         entries = ledger.replay(decl.story)
