@@ -367,6 +367,17 @@ def _git_read_only(verb: str) -> bool:
     }  # fmt: skip
 
 
+_GIT_OPTIONS_WITH_ARGUMENT = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path")
+
+
+def _git_verb(words: Sequence[str]) -> str:
+    """The verb of a ``git`` call: every leading option is skipped, with its argument if it takes one."""
+    rest = list(words[1:])
+    while rest and rest[0].startswith("-"):
+        rest = rest[2:] if rest[0] in _GIT_OPTIONS_WITH_ARGUMENT else rest[1:]
+    return rest[0] if rest else ""
+
+
 _GH_API_WRITE_FLAGS = ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input")
 
 
@@ -378,10 +389,7 @@ def classify(kind: str, argv: Sequence[str]) -> str | None:
     if kind == "git":
         if not words or words[0] != "git":
             return "git kind that is not git"
-        rest = words[1:]
-        while rest and rest[0] in ("-C", "-c"):
-            rest = rest[2:]
-        verb = rest[0] if rest else ""
+        verb = _git_verb(words)
         return None if _git_read_only(verb) else f"git write verb {verb!r}"
     if kind == "gh_pr_view":
         ok = words[:3] == ["gh", "pr", "view"]
@@ -421,6 +429,9 @@ def test_the_classifier_catches_what_the_boundary_forbids() -> None:
         ("git", ["git", "push", "origin", "main"]),
         ("git", ["git", "-C", "/x", "commit", "-m", "m"]),
         ("git", ["git", "checkout", "main"]),
+        ("git", ["git", "--no-optional-locks", "push", "origin", "main"]),
+        ("git", ["git", "--no-optional-locks", "commit", "-m", "m"]),
+        ("git", ["git", "--no-optional-locks", "-C", "/x", "tag", "v1"]),
         ("verdict", ["gh", "pr", "merge", "1"]),
     ]
     for kind, argv in bad:
@@ -429,6 +440,7 @@ def test_the_classifier_catches_what_the_boundary_forbids() -> None:
         ("git", ["git", "rev-parse", "HEAD"]),
         ("git", ["git", "status", "--porcelain", "--untracked-files=all"]),
         ("git", ["git", "merge-base", "--is-ancestor", "a", "b"]),
+        ("git", ["git", "--no-optional-locks", "-C", "/x", "rev-parse", "HEAD"]),
         ("gh_pr_view", list(pr_view_argv())),
         ("gh_api", list(check_runs_argv("a" * 40))),
         ("verdict", ["doctor", "--json"]),
@@ -509,7 +521,7 @@ class TestBoundary:
         assert kinds == set(FIVE_KINDS), kinds  # all five are used, and nothing else
         violations = [(k, a, classify(k, a)) for k, a in recorded if classify(k, a)]
         assert violations == []
-        verbs = {a[1] for k, a in recorded if k == "git"}
+        verbs = {_git_verb(a) for k, a in recorded if k == "git"}
         assert verbs and all(_git_read_only(v) for v in verbs)
 
     def test_real_home_is_refused_by_the_test_guard(
