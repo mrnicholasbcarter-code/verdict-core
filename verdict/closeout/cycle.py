@@ -29,14 +29,11 @@ from verdict.closeout.status import (
     LEDGER_CORRUPT,
     MAX_FAILED_CYCLES,
     NEEDS_DRAFT,
-    NEEDS_FIRST,
-    NEEDS_FRESH,
     NEEDS_PERSON,
     ON_MAIN_WAIT,
     REFUSED,
+    RUNNABLE,
     WAIT_EXCEEDED,
-    WAITING_CHECKS,
-    WAITING_INSTALL,
     StoryResult,
     cycles_of,
     derive,
@@ -44,6 +41,7 @@ from verdict.closeout.status import (
     merge_oid,
     on_main_passed,
     replayed,
+    skip_result,
     stamp,
     story_status,
     wait_start,
@@ -57,6 +55,7 @@ __all__ = [
     "InstalledMain",
     "Runtime",
     "StoryResult",
+    "contained",
     "production_runtime",
     "reset_story",
     "run_story",
@@ -68,8 +67,7 @@ DOCTOR_TIMEOUT_SECONDS = 180
 DOCTOR_FAILED = "doctor_not_green"
 
 
-_RUNNABLE = (NEEDS_FIRST, NEEDS_FRESH, WAITING_CHECKS)
-_WAITING_SKIPS = ("pr_not_merged", "merge_commit_not_installed")
+_RUNNABLE = RUNNABLE
 
 
 @dataclass(frozen=True)
@@ -113,16 +111,27 @@ def _record_skip(
 
 
 def _skipped(story: str, skip: identity.Skip) -> StoryResult:
-    state = (
-        WAITING_INSTALL
-        if skip.reason.startswith("lookup_") or skip.reason in _WAITING_SKIPS
-        else REFUSED
-    )
-    code = 0 if skip.reason in _WAITING_SKIPS else 1
-    return StoryResult(story, state, skip.reason, exit_code=code, skip=skip)
+    return dataclasses.replace(skip_result(story, skip.reason), skip=skip)
+
+
+def contained(story: str, exc: Exception) -> StoryResult:
+    """The result that names an error which stopped one story, so the others can go on."""
+    if isinstance(exc, ledger.LedgerCorruptError):
+        return StoryResult(story, LEDGER_CORRUPT, str(exc), seq=exc.seq, exit_code=1)
+    if isinstance(exc, ledger.PathRefusedError):
+        return StoryResult(story, REFUSED, f"path_refused: {exc}", exit_code=1)
+    return StoryResult(story, REFUSED, f"io_error: {exc}", exit_code=1)
 
 
 def run_story(decl: declaration.Declaration, runtime: Runtime) -> StoryResult:
+    """One invocation for one story; an error in its ledger or files stops this story alone."""
+    try:
+        return _run_story(decl, runtime)
+    except (ledger.LedgerCorruptError, ledger.PathRefusedError, OSError) as exc:
+        return contained(decl.story, exc)
+
+
+def _run_story(decl: declaration.Declaration, runtime: Runtime) -> StoryResult:
     """One invocation for one story: replay, withdrawal, state, then identity only for a cycle.
 
     Nothing is spawned until the state says a cycle may run (or the merge is still unknown):
@@ -346,6 +355,10 @@ def _on_main_step(
         start = wait_start(entries, base["fingerprint"]) or now
         if now - start >= ON_MAIN_WAIT:
             failed, pending = WAIT_EXCEEDED, False
+    stdout = execute.scrub_text(result.stdout)
+    marker = execute.scrub_text(result.marker)
+    if failed is None and not pending and marker not in stdout:
+        failed = "marker_missing"  # judged on what is stored, which is the scrubbed output
     seq = len(ledger.replay(decl.story)) + 1
     required_text = execute.scrub_text(result.required_text).encode("utf-8")
     rel = f"runs/{seq}-on_main-required.txt"
@@ -363,8 +376,8 @@ def _on_main_step(
             "pending": pending,
             "required": [execute.scrub_text(name) for name in result.required],
             "detail": execute.scrub_text(result.detail),
-            "marker": execute.scrub_text(result.marker),
+            "marker": marker,
             "required_output": {"path": rel, "sha256": hashlib.sha256(required_text).hexdigest()},
         },
-        output=execute.scrub_text(result.stdout).encode("utf-8"),
+        output=stdout.encode("utf-8"),
     )

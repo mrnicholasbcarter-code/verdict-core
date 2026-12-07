@@ -309,6 +309,39 @@ class TestCli:
         assert rows["story-two"]["refusals"][0]["field"] == "live"
         assert rows["story-one"]["loaded"] is True
 
+    @pytest.mark.parametrize(
+        ("error", "state", "text"),
+        [
+            (lambda: ledger.LedgerCorruptError("story-one", 7, "bad"), "ledger_corrupt", "entry 7"),
+            (lambda: ledger.PathRefusedError("link on path"), "refused", "path_refused"),
+            (lambda: OSError("disk full"), "refused", "io_error"),
+        ],
+        ids=["corrupt", "path_refused", "os_error"],
+    )
+    def test_an_error_in_one_story_does_not_stop_the_next(
+        self,
+        cli: Cli,
+        monkeypatch: pytest.MonkeyPatch,
+        error: Callable[[], Exception],
+        state: str,
+        text: str,
+    ) -> None:
+        _write_story(cli, "story-two")
+        real_append = ledger.append
+
+        def failing(story: str, kind: str, fields: dict[str, Any], **kw: Any) -> ledger.Entry:
+            if story == "story-one":
+                raise error()
+            return real_append(story, kind, fields, **kw)
+
+        monkeypatch.setattr(ledger, "append", failing)
+        assert cli.run() == 1
+        lines = cli.out.getvalue().splitlines()
+        assert len(lines) == 2
+        assert lines[0].startswith(f"story-one: {state}") and text in lines[0]
+        assert lines[1].startswith("story-two: ") and "refused" not in lines[1]
+        assert ledger.replay("story-two") and not ledger.replay("story-one")
+
     def test_reset_restarts_a_story_that_needs_a_person(self, cli: Cli) -> None:
         h = cli.h
         h.set_commands(item_one_exit=1)

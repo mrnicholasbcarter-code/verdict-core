@@ -26,7 +26,7 @@ from tests.helpers.closeout_fixture import (  # noqa: F401
     run_line,
     spawned,
 )
-from verdict.closeout import cycle, declaration, ledger
+from verdict.closeout import cycle, declaration, identity, ledger
 from verdict.closeout.identity import Completed
 
 VERDICT_STEPS = [
@@ -619,6 +619,53 @@ class TestMergeSkipsAreRecorded:
         assert skip.fields["reason"] == result.reason
         assert h.step_entries() == []
         assert [e.kind for e in h.entries()] == ["merge", "skip"]
+
+
+class TestStatusAfterASkip:
+    """``status`` replays the latest merge or ancestry skip of the current ``pr`` (D8)."""
+
+    def test_an_ancestry_skip_is_reported_with_its_reason(self, h: StoryHarness) -> None:
+        h.gh.answer(pr_view_argv(), merged_answer("c" * 40))
+        ran = h.invoke()
+        assert ran.reason == "merge_commit_not_installed"
+
+        status = h.status()
+
+        assert status.state == "waiting_install" == ran.state
+        assert status.reason == "merge_commit_not_installed"
+        assert status.exit_code == ran.exit_code
+
+    def test_a_refusing_ancestry_skip_is_reported_as_refused(self, h: StoryHarness) -> None:
+        h.invoke()
+        h.clock.advance(minutes=61)
+        skip = identity.Skip(reason="merge_commit_not_ancestor")
+        cycle._record_skip(h.decl, h.runtime(), skip)
+
+        status = h.status()
+
+        assert status.state == "refused" and status.reason == "merge_commit_not_ancestor"
+        assert status.exit_code == 1
+
+    def test_a_skip_of_another_pr_is_not_reported(self, h: StoryHarness) -> None:
+        h.gh.answer(pr_view_argv(), *_bad("failing"))
+        assert h.invoke().reason == "lookup_failed"
+        moved = dataclasses.replace(h.decl, pr=h.decl.pr + 1)
+
+        status = cycle.story_status(moved, h.clock)
+
+        assert status.state == "waiting_install" and status.reason == "pr_not_merged"
+
+    def test_a_skip_that_a_later_cycle_supersedes_is_not_reported(self, h: StoryHarness) -> None:
+        h.invoke()
+        h.clock.advance(minutes=61)
+        cycle._record_skip(h.decl, h.runtime(), identity.Skip(reason="merge_commit_not_installed"))
+        assert h.status().reason == "merge_commit_not_installed"
+
+        assert h.invoke().ran  # the check now passes: a fresh cycle runs
+
+        status = h.status()
+        assert status.reason != "merge_commit_not_installed"
+        assert status.state != "waiting_install"
 
 
 class TestNeedsPersonSpawnsNothing:

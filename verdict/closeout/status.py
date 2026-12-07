@@ -20,6 +20,10 @@ ON_MAIN_WAIT = timedelta(hours=24)
 
 WAIT_EXCEEDED = "on_main_wait_exceeded"
 
+# The skips of the merge lookup and of the ancestry check made just before a cycle (D8).
+WAITING_SKIPS = ("pr_not_merged", "merge_commit_not_installed")
+MERGE_SKIP_PREFIXES = ("lookup_", "pr_not_merged", "merge_")
+
 # States (the ``status`` vocabulary, spec "status").
 NOT_STARTED = "not_started"
 WAITING_INSTALL = "waiting_install"
@@ -33,6 +37,8 @@ AWAITING_CONFIRMATION = "awaiting_confirmation"
 NEEDS_PERSON = "needs_person"
 LEDGER_CORRUPT = "ledger_corrupt"
 REFUSED = "refused"
+
+RUNNABLE = (NEEDS_FIRST, NEEDS_FRESH, WAITING_CHECKS)
 
 
 @dataclass(frozen=True)
@@ -169,13 +175,28 @@ def derive(
     return state
 
 
-def _last_merge_skip(entries: Sequence[ledger.Entry]) -> str | None:
-    """The reason of the newest step-less ``skip`` (a merge lookup or ancestry skip), if any."""
+def _last_merge_skip(entries: Sequence[ledger.Entry], pr: int) -> str | None:
+    """The reason of the newest merge-lookup or ancestry skip of ``pr`` that nothing has followed.
+
+    A step (a cycle that ran, or one of its own skips) and a later ``merge`` entry of this ``pr``
+    supersede it: the check that skipped has since passed. Skips of another ``pr`` and skips of
+    other kinds (a rejected draft) count for nothing here.
+    """
     for entry in reversed(entries):
-        if entry.kind == "skip" and not is_step(entry):
-            reason = entry.fields.get("reason")
-            return reason if isinstance(reason, str) else None
+        if is_step(entry) or (entry.kind == "merge" and entry.fields.get("pr") == pr):
+            return None
+        if entry.kind != "skip" or entry.fields.get("pr") != pr:
+            continue
+        reason = entry.fields.get("reason")
+        if isinstance(reason, str) and reason.startswith(MERGE_SKIP_PREFIXES):
+            return reason
     return None
+
+
+def skip_result(story: str, reason: str) -> StoryResult:
+    """The state a merge-lookup or ancestry skip leaves a story in (D8)."""
+    state = WAITING_INSTALL if reason.startswith("lookup_") or reason in WAITING_SKIPS else REFUSED
+    return StoryResult(story, state, reason, exit_code=0 if reason in WAITING_SKIPS else 1)
 
 
 def _derive_state(
@@ -186,7 +207,12 @@ def _derive_state(
     if not entries:
         return StoryResult(story, NOT_STARTED)
     if merge_oid(entries, decl.pr) is None:
-        return StoryResult(story, WAITING_INSTALL, _last_merge_skip(entries) or "pr_not_merged")
+        reason = _last_merge_skip(entries, decl.pr)
+        return (
+            skip_result(story, reason)
+            if reason
+            else StoryResult(story, WAITING_INSTALL, "pr_not_merged")
+        )
     cycles = cycles_of(entries, decl, fp)
     if not cycles:
         changed = any(is_step(e) and e.fields.get("fingerprint") != fp for e in entries)
@@ -241,4 +267,14 @@ def story_status(decl: declaration.Declaration, clock: Callable[[], datetime]) -
     entries, corrupt = replayed(decl.story)
     if corrupt is not None:
         return corrupt
-    return derive(decl, entries, clock())
+    now = clock()
+    state = derive(decl, entries, now)
+    if state.state in RUNNABLE:  # an ancestry skip just before the cycle that would have run
+        reason = _last_merge_skip(entries, decl.pr)
+        if reason is not None:
+            state = dataclasses.replace(
+                skip_result(decl.story, reason),
+                failed_cycles=state.failed_cycles,
+                draft=state.draft,
+            )
+    return state

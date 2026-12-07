@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shlex
 from pathlib import Path
 from typing import Any
@@ -289,6 +290,24 @@ _SKIPPABLE_JOBS = ("install-smoke", "build", "typescript-contract-parity", "clie
 _CODE_ONLY = "needs.changes.outputs.code == 'true'"
 
 
+_CODE_OUTPUT = re.compile(
+    r'if \[ "\$\{\{ github\.event_name \}\}" = "pull_request" \]; then\s+'
+    r'echo "code=\$\{\{ steps\.filter\.outputs\.code \}\}" >> "\$GITHUB_OUTPUT"\s+'
+    r'else\s+echo "code=true" >> "\$GITHUB_OUTPUT"\s+fi'
+)
+
+
+def _sets_code_outside_pull_requests(job: object) -> bool:
+    """Only a pull request may be filtered by paths: every other event (a push) has code=true."""
+    steps = job.get("steps") if isinstance(job, dict) else None
+    return any(
+        isinstance(step, dict)
+        and step.get("id") == "set"
+        and _CODE_OUTPUT.search(str(step.get("run", ""))) is not None
+        for step in steps or []
+    )
+
+
 def _job_problems(workflow: dict[Any, Any]) -> list[str]:
     """What would let ``ci-ok`` pass, or go missing, without the required jobs having run.
 
@@ -310,6 +329,8 @@ def _job_problems(workflow: dict[Any, Any]) -> list[str]:
             problems.append(f"{name} job is missing")
         elif name not in needs:
             problems.append(f"ci-ok does not need {name}")
+    if not _sets_code_outside_pull_requests(jobs.get("changes")):
+        problems.append("changes does not set code=true for events other than pull_request")
     for name in _REQUIRED_JOBS:
         if isinstance(jobs.get(name), dict) and "if" in jobs[name]:
             problems.append(f"required job {name} has a job-level if")
@@ -318,6 +339,16 @@ def _job_problems(workflow: dict[Any, Any]) -> list[str]:
         if condition is not None and condition != _CODE_ONLY:
             problems.append(f"skippable job {name} has an unexpected if: {condition}")
     return problems
+
+
+def _security_problems(workflow: dict[Any, Any]) -> list[str]:
+    """The required ``osv-security / osv-scan`` check comes from this job; it must exist."""
+    jobs = workflow.get("jobs") or {}
+    return (
+        []
+        if isinstance(jobs.get("osv-security"), dict)
+        else ["security.yml does not define osv-security"]
+    )
 
 
 class TestWorkflowAssumption:
@@ -362,6 +393,38 @@ class TestWorkflowAssumption:
         workflow = self._real()
         workflow["jobs"]["ci-ok"]["needs"].remove(name)
         assert _job_problems(workflow) == [f"ci-ok does not need {name}"]
+
+    @staticmethod
+    def _set_step(workflow: dict[Any, Any]) -> dict[str, Any]:
+        steps = workflow["jobs"]["changes"]["steps"]
+        return next(step for step in steps if step.get("id") == "set")
+
+    def test_changes_not_setting_code_true_off_pull_requests_is_caught(self) -> None:
+        workflow = self._real()
+        step = self._set_step(workflow)
+        step["run"] = step["run"].replace('echo "code=true"', 'echo "code=false"')
+        assert _job_problems(workflow) == [
+            "changes does not set code=true for events other than pull_request"
+        ]
+
+    def test_changes_gating_code_on_something_other_than_pull_request_is_caught(self) -> None:
+        workflow = self._real()
+        step = self._set_step(workflow)
+        step["run"] = step["run"].replace("pull_request", "workflow_dispatch")
+        assert _job_problems(workflow) == [
+            "changes does not set code=true for events other than pull_request"
+        ]
+
+    def test_security_workflow_defines_osv_security(self) -> None:
+        root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        workflow = yaml.safe_load((root / "security.yml").read_text(encoding="utf-8"))
+        assert _security_problems(workflow) == []
+
+    def test_security_workflow_without_osv_security_is_caught(self) -> None:
+        root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        workflow = yaml.safe_load((root / "security.yml").read_text(encoding="utf-8"))
+        del workflow["jobs"]["osv-security"]
+        assert _security_problems(workflow) == ["security.yml does not define osv-security"]
 
     def test_a_skippable_job_with_another_condition_is_caught(self) -> None:
         workflow = self._real()
