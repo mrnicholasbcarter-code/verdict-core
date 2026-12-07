@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import inspect
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -187,6 +188,44 @@ class TestCycle:
         assert results[0].seq == 2
         assert len(other.log) - before == 3  # only story-two spawned
         assert h.status().state == "ledger_corrupt"
+
+
+class TestUnsafeLedgerIsIsolated:
+    """A symlinked story directory or an unreadable ledger stops only that story."""
+
+    def _break(self, h: StoryHarness, how: str, tmp_path: Path) -> None:
+        story_dir = ledger.closeout_home() / h.decl.story
+        if how == "symlink":
+            moved = tmp_path / "moved-story"
+            story_dir.rename(moved)
+            os.symlink(moved, story_dir)
+        elif how == "directory":
+            (story_dir / "ledger.jsonl").unlink()
+            (story_dir / "ledger.jsonl").mkdir()
+        else:
+            (story_dir / "ledger.jsonl").chmod(0)
+
+    @pytest.mark.parametrize("how", ["symlink", "directory", "unreadable"])
+    def test_other_stories_still_run(
+        self, h: StoryHarness, fake_installed_main: FakeInstalledMain, tmp_path: Path, how: str
+    ) -> None:
+        if how == "unreadable" and os.geteuid() == 0:
+            pytest.skip("root reads any file")
+        other = StoryHarness(fake_installed_main, story="story-two")
+        runtime = other.runtime()
+        assert [r.state for r in cycle.run_all([h.decl, other.decl], runtime)] == [
+            "waiting_window",
+            "waiting_window",
+        ]
+        self._break(h, how, tmp_path)
+        other.clock.advance(minutes=61)
+
+        results = cycle.run_all([h.decl, other.decl], runtime)
+
+        assert [r.state for r in results] == ["ledger_corrupt", "needs_draft"]
+        assert results[0].exit_code == 1
+        assert h.status().state == "ledger_corrupt"
+        assert h.reset().state == "ledger_corrupt"
 
 
 class TestWindow:
