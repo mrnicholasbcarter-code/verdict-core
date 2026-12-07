@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 from scripts.proof.contract import load_contract
@@ -209,15 +210,67 @@ def test_the_matrix_freshness_job_is_still_there() -> None:
     assert "proof-matrix-freshness" in _jobs()
 
 
+_PROTECTION_NEEDLES = ("required_status_checks", "/protection")
+
+# ``gh api`` is a GET unless it is given a method other than GET or a body flag
+# (``-f``, ``-F``, ``--field``, ``--raw-field``, ``--input`` turn it into a POST).
+_WRITE_METHOD = re.compile(r"(?i)(?:-X|--method)[\s=\"',\[\]()]*(?!GET\b)[A-Za-z]")
+_WRITE_VERB = re.compile(r"\b(?:PATCH|PUT|POST|DELETE)\b|\.(?:patch|put|post|delete)\(")
+_BODY_FLAG = re.compile(r"(?:--(?:raw-)?field|--input)\b|(?<![\w-])-[fF](?![\w-])")
+
+
+def _writes_branch_protection(text: str) -> bool:
+    """True when ``text`` names the protection endpoints and can change them.
+
+    Naming the endpoint is not a write: ``verdict/closeout/onmain.py`` reads the required
+    checks with a bare ``gh api`` GET. A file that also carries a write method or a body
+    flag is a write, whatever it is called.
+    """
+    if not any(n in text for n in _PROTECTION_NEEDLES):
+        return False
+    return bool(_WRITE_METHOD.search(text) or _WRITE_VERB.search(text) or _BODY_FLAG.search(text))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "run: gh api -X PATCH repos/o/r/branches/main/protection/required_status_checks",
+        'argv = ("gh", "api", "--method", "PUT", "repos/o/r/branches/main/protection")',
+        'argv = ["gh", "api", "-XDELETE", "repos/o/r/branches/main/protection"]',
+        "gh api --method=patch repos/o/r/branches/main/protection/required_status_checks",
+        "gh api repos/o/r/branches/main/protection/required_status_checks --input body.json",
+        "gh api repos/o/r/branches/main/protection/required_status_checks -f strict=true",
+        'argv = ("gh", "api", "repos/o/r/branches/main/protection", "-F", "x=1")',
+        'requests.post(url + "/protection/required_status_checks")',
+        'requests.request("PUT", url + "/protection")',
+    ],
+)
+def test_a_protection_write_is_detected(text: str) -> None:
+    assert _writes_branch_protection(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'argv = ("gh", "api", "repos/{owner}/{repo}/branches/main/protection/required_status_checks")',
+        "gh api --method GET repos/o/r/branches/main/protection/required_status_checks",
+        "gh api -X GET repos/o/r/branches/main/protection/required_status_checks",
+        'argv = ("gh", "api", "--paginate", "x", "--jq", ".a")  # no endpoint named here',
+        "gh api -X PATCH repos/o/r/issues/1",
+    ],
+)
+def test_a_protection_read_or_unrelated_write_is_not_flagged(text: str) -> None:
+    assert not _writes_branch_protection(text)
+
+
 def test_no_workflow_or_script_writes_branch_protection() -> None:
-    needles = ("required_status_checks", "/protection")
-    offenders: list[str] = []
     candidates = [*(ROOT / ".github").rglob("*.yml"), *(ROOT / "scripts").rglob("*.py")]
     candidates += list((ROOT / "verdict").rglob("*.py"))
-    for path in candidates:
-        text = path.read_text(encoding="utf-8", errors="replace")
-        if any(n in text for n in needles):
-            offenders.append(path.relative_to(ROOT).as_posix())
+    offenders = [
+        path.relative_to(ROOT).as_posix()
+        for path in candidates
+        if _writes_branch_protection(path.read_text(encoding="utf-8", errors="replace"))
+    ]
     assert offenders == []
 
 
