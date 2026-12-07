@@ -3577,6 +3577,7 @@ def main() -> None:
         parsers_admission,
         parsers_autodev,
         parsers_census,
+        parsers_closeout,
         parsers_config,
         parsers_credentials,
         parsers_deliver,
@@ -3609,6 +3610,7 @@ def main() -> None:
     parsers_admission.register(subparsers)
     parsers_autodev.register(subparsers)
     parsers_census.register(subparsers)
+    parsers_closeout.register(subparsers)
     parsers_deliver.register(subparsers)
     parsers_discovery.register(subparsers)
     parsers_identify.register(subparsers)
