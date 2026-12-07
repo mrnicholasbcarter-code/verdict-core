@@ -273,10 +273,13 @@ def prompt(i: int, cwd: str) -> None:
             )
         reply(i, {"stopReason": stop})
     elif MODE == "flood":  # notifications without end, until a cancel arrives
-        while not select.select([sys.stdin], [], [], 0)[0]:
+        while True:
+            if select.select([sys.stdin], [], [], 0.001)[0]:
+                while (msg := read()) is not None and msg.get("method") != "session/cancel":
+                    pass
+                break  # a cancel arrived, or the client closed stdin: either way stop
             chunk("x")
-        while (msg := read()) is not None and msg.get("method") != "session/cancel":
-            pass
+            time.sleep(0.001)
         reply(i, {"stopReason": "cancelled"})
     elif MODE == "deaf":
         time.sleep(300)

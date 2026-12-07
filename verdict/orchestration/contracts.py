@@ -589,6 +589,21 @@ class WorkerTerminal:
     worker_assignment: dict[str, Any] | None = None
 
 
+# Node-level FAIL_CLOSED categories recorded when no route could be selected. They
+# name no attempt and carry no verdict on the task, so retry counting and
+# calibration labels skip them. Defined once: the runtime emits them, controls
+# and calibration read them.
+POOL_EXHAUSTED = "pool_exhausted"
+PROBE_BUDGET_EXHAUSTED = "probe_budget_exhausted"
+# A reroute selection that ended because the run was cancelled or out of time is
+# not an empty pool; these name the real stop so the receipt does not claim one.
+NO_ROUTE_DEADLINE = "deadline"
+NO_ROUTE_CANCELLED = "cancelled"
+NO_ROUTE_CATEGORIES = frozenset(
+    {POOL_EXHAUSTED, PROBE_BUDGET_EXHAUSTED, NO_ROUTE_DEADLINE, NO_ROUTE_CANCELLED}
+)
+
+
 @dataclass(frozen=True)
 class FailureClassification:
     """Normalized failure and bounded corrective action."""
