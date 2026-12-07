@@ -18,11 +18,13 @@ absolute path, ``..``, and any path that resolves outside ``<home>``.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
+import stat
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -80,8 +82,8 @@ def closeout_home() -> Path:
     return verdict_home() / "closeout"
 
 
-def _checked_path(rel: str | Path) -> Path:
-    """Join ``rel`` onto the closeout home, resolve it, and refuse any way out of the home."""
+def _parts(rel: str | Path) -> tuple[str, ...]:
+    """The components of ``rel``; refuse an empty, NUL-holding, absolute or ``..`` path."""
     text = os.fspath(rel)
     if not text or "\0" in text:
         raise PathRefusedError(f"refused path {text!r}: empty or holds a NUL")
@@ -90,36 +92,106 @@ def _checked_path(rel: str | Path) -> Path:
         raise PathRefusedError(f"refused path {text!r}: absolute")
     if ".." in relative.parts:
         raise PathRefusedError(f"refused path {text!r}: holds '..'")
-    base = closeout_home().resolve()
-    resolved = (base / relative).resolve()
-    if resolved == base or base not in resolved.parents:
-        raise PathRefusedError(f"refused path {text!r}: resolves outside the closeout home")
-    return resolved
+    if not relative.parts:
+        raise PathRefusedError(f"refused path {text!r}: names the home itself")
+    return relative.parts
 
 
-def _open_checked(rel: str | Path, flags: int) -> int:
-    """Open a checked path, creating its directories; the final component is never a symlink."""
-    path = _checked_path(rel)
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return os.open(path, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+def _open_dir(name: str, dir_fd: int | None = None) -> int:
+    """Open a directory without following a symlink; a link or a non-directory is refused."""
+    try:
+        return os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd
+        )
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise PathRefusedError(f"refused path {name!r}: a link or not a directory") from exc
+        raise
+
+
+@contextlib.contextmanager
+def _directory(parts: tuple[str, ...], *, create: bool) -> Iterator[int]:
+    """Yield a descriptor for the directory ``parts`` under the closeout home.
+
+    The home is opened once (its own path may hold links, as ``/tmp`` or ``/home`` do); every
+    component below it is opened relative to the descriptor before it with ``O_NOFOLLOW``, so a
+    directory swapped for a symlink after any earlier look cannot lead out of the home.
+    Missing directories are made (mode 0700) when ``create``; otherwise ``FileNotFoundError``.
+    """
+    base = closeout_home()
+    if create:
+        base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = _open_dir(os.fspath(base.resolve()))
+    try:
+        for name in parts:
+            try:
+                nxt = _open_dir(name, fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                os.mkdir(name, 0o700, dir_fd=fd)
+                nxt = _open_dir(name, fd)
+            os.close(fd)
+            fd = nxt
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _open_checked(rel: str | Path, flags: int, *, create: bool = True) -> int:
+    """Open ``rel`` under the home and return a descriptor for a regular file.
+
+    Never follows a symlink, never blocks on a FIFO, and refuses a file with other hard links
+    when it is opened for writing (the caller truncates, after this check, on the descriptor).
+    """
+    parts = _parts(rel)
+    with _directory(parts[:-1], create=create) as parent:
+        try:
+            fd = os.open(
+                parts[-1],
+                flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                0o600,
+                dir_fd=parent,
+            )
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENXIO, errno.EISDIR):
+                raise PathRefusedError(
+                    f"refused path {os.fspath(rel)!r}: not a regular file"
+                ) from exc
+            raise
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise PathRefusedError(f"refused path {os.fspath(rel)!r}: not a regular file")
+        if info.st_nlink > 1 and flags & (os.O_WRONLY | os.O_RDWR):
+            raise PathRefusedError(f"refused path {os.fspath(rel)!r}: has other hard links")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _display(rel: str | Path) -> Path:
+    return closeout_home().resolve().joinpath(*_parts(rel))
 
 
 def write_file(rel: str | Path, data: bytes, *, append: bool = False) -> Path:
     """Write ``data`` to ``rel`` under the closeout home, flushed to disk; return the path.
 
     ``append`` adds to the file (one ``write`` on an ``O_APPEND`` descriptor); otherwise the
-    file is created or truncated.
+    file is created or truncated, after the descriptor is known to be a lone regular file.
     """
-    mode = os.O_APPEND if append else os.O_TRUNC
-    fd = _open_checked(rel, os.O_WRONLY | os.O_CREAT | mode)
+    fd = _open_checked(rel, os.O_WRONLY | os.O_CREAT | (os.O_APPEND if append else 0))
     try:
+        if not append:
+            os.ftruncate(fd, 0)
         view = memoryview(data)
         while view:
             view = view[os.write(fd, view) :]
         os.fsync(fd)
     finally:
         os.close(fd)
-    return _checked_path(rel)
+    return _display(rel)
 
 
 @contextlib.contextmanager
@@ -250,9 +322,12 @@ def replay(story: str) -> list[Entry]:
     """
     _check_name("story", story)
     try:
-        raw = _checked_path(f"{story}/{_LEDGER_NAME}").read_bytes()
+        raw = read_file(f"{story}/{_LEDGER_NAME}")
     except FileNotFoundError:
         return []
+    except (PathRefusedError, OSError) as exc:
+        # An unsafe or unreadable ledger is that story's corruption, not a crash of the run.
+        raise LedgerCorruptError(story, 1, f"ledger is not readable safely ({exc})") from exc
     chunks = raw.split(b"\n")
     if chunks.pop() != b"":
         raise LedgerCorruptError(story, len(chunks) + 1, "last line is not newline-terminated")
@@ -304,40 +379,57 @@ def _verify_output(
     if not isinstance(step, str) or cited != f"runs/{seq}-{step}.txt":
         raise bad(f"output {cited!r} is not runs/<seq>-<step>.txt")
     try:
-        data = _checked_path(_output_rel(story, seq, step)).read_bytes()
+        data = read_file(_output_rel(story, seq, step))
     except FileNotFoundError as exc:
         raise bad(f"output file {cited} is missing") from exc
-    except PathRefusedError as exc:
+    except (PathRefusedError, OSError) as exc:
         raise bad(f"output file {cited} is not readable safely ({exc})") from exc
     if hashlib.sha256(data).hexdigest() != body.get("output_sha256"):
         raise bad(f"output file {cited} does not match its digest")
 
 
 def read_file(rel: str | Path) -> bytes:
-    """The bytes of ``rel`` under the closeout home (a checked path; a symlink is refused)."""
-    path = _checked_path(rel)
-    if path.is_symlink():
-        raise PathRefusedError(f"refused path {os.fspath(rel)!r}: a symbolic link")
-    return path.read_bytes()
+    """The bytes of ``rel`` under the closeout home (a link, FIFO or directory is refused)."""
+    fd = _open_checked(rel, os.O_RDONLY, create=False)
+    with os.fdopen(fd, "rb") as handle:
+        return handle.read()
 
 
 def exists(rel: str | Path) -> bool:
-    """Whether a checked ``rel`` exists under the closeout home."""
-    return _checked_path(rel).exists()
+    """Whether ``rel`` exists under the closeout home; a symlink anywhere on it is refused."""
+    parts = _parts(rel)
+    try:
+        with _directory(parts[:-1], create=False) as parent:
+            info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        raise PathRefusedError(f"refused path {os.fspath(rel)!r}: a symbolic link")
+    return True
 
 
 def move_dir(src: str | Path, dst: str | Path) -> Path:
     """Move the directory ``src`` to a new ``dst``, both under the closeout home; return ``dst``.
 
-    ``dst`` must not exist, so a move never merges into or overwrites anything. It is a rename
-    in one filesystem, so it either happened or did not.
+    ``dst`` must not exist, so a move never merges into or overwrites anything. Both parents
+    are pinned descriptors and the move is one ``renameat``, so it either happened or did not.
     """
-    source = _checked_path(src)
-    target = _checked_path(dst)
-    if source.is_symlink() or not source.is_dir():
-        raise PathRefusedError(f"refused move {os.fspath(src)!r}: not a directory")
-    if target.exists() or target.is_symlink():
-        raise PathRefusedError(f"refused move to {os.fspath(dst)!r}: already exists")
-    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.rename(source, target)
-    return target
+    src_parts, dst_parts = _parts(src), _parts(dst)
+    with (
+        _directory(src_parts[:-1], create=False) as src_parent,
+        _directory(dst_parts[:-1], create=True) as dst_parent,
+    ):
+        try:
+            info = os.stat(src_parts[-1], dir_fd=src_parent, follow_symlinks=False)
+        except FileNotFoundError:
+            info = None
+        if info is None or not stat.S_ISDIR(info.st_mode):
+            raise PathRefusedError(f"refused move {os.fspath(src)!r}: not a directory")
+        try:
+            os.stat(dst_parts[-1], dir_fd=dst_parent, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise PathRefusedError(f"refused move to {os.fspath(dst)!r}: already exists")
+        os.rename(src_parts[-1], dst_parts[-1], src_dir_fd=src_parent, dst_dir_fd=dst_parent)
+    return _display(dst)

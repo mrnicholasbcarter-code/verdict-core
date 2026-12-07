@@ -240,7 +240,7 @@ class TestWriteHelper:
 
         with pytest.raises(ledger.PathRefusedError):
             ledger.write_file(f"{STORY}/ledger.jsonl", b"x", append=True)
-        with pytest.raises(ledger.PathRefusedError):
+        with pytest.raises(ledger.LedgerCorruptError):  # append replays first
             ledger.append(STORY, "skip", _fields("on_main"))
 
         assert list(outside.iterdir()) == []
@@ -270,13 +270,15 @@ class TestWriteHelper:
 
         assert target.read_bytes() == b"keep"
 
-    def test_symlink_that_stays_inside_the_home_is_allowed(self, home: Path) -> None:
+    def test_symlink_that_stays_inside_the_home_is_refused_too(self, home: Path) -> None:
+        # Pinned, no-follow opens cannot tell a harmless alias from a swapped directory.
         (home / "real").mkdir(parents=True)
         os.symlink(home / "real", home / "alias")
 
-        written = ledger.write_file("alias/x.txt", b"x")
+        with pytest.raises(ledger.PathRefusedError):
+            ledger.write_file("alias/x.txt", b"x")
 
-        assert written == (home / "real" / "x.txt").resolve()
+        assert list((home / "real").iterdir()) == []
 
     def test_replay_will_not_read_through_a_symlinked_runs_directory(
         self, home: Path, tmp_path: Path
@@ -285,6 +287,144 @@ class TestWriteHelper:
         outside = tmp_path / "outside"
         (home / STORY / "runs").rename(outside)
         os.symlink(outside, home / STORY / "runs")
+
+        with pytest.raises(ledger.LedgerCorruptError) as excinfo:
+            ledger.replay(STORY)
+
+        assert excinfo.value.seq == 1
+
+
+class TestPinnedNoFollowIO:
+    """Directory-relative opens: a swapped parent or a hard link cannot move a write out."""
+
+    def test_a_parent_swapped_for_a_symlink_after_the_check_is_not_followed(
+        self, home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (home / STORY / "runs").mkdir(parents=True)
+        real_open = os.open
+        armed = [True]
+
+        def swapping_open(*args: Any, **kwargs: Any) -> int:
+            if armed[0]:
+                armed[0] = False
+                (home / STORY / "runs").rmdir()
+                os.symlink(outside, home / STORY / "runs")
+            return real_open(*args, **kwargs)
+
+        monkeypatch.setattr(os, "open", swapping_open)
+        with pytest.raises(ledger.PathRefusedError):
+            ledger.write_file(f"{STORY}/runs/1-doctor.txt", b"x")
+
+        assert list(outside.iterdir()) == []
+
+    def test_a_hard_linked_file_is_not_truncated(self, home: Path, tmp_path: Path) -> None:
+        outside = tmp_path / "outside.txt"
+        outside.write_bytes(b"keep")
+        (home / STORY / "runs").mkdir(parents=True)
+        os.link(outside, home / STORY / "runs" / "1-doctor.txt")
+
+        with pytest.raises(ledger.PathRefusedError):
+            ledger.write_file(f"{STORY}/runs/1-doctor.txt", b"new")
+
+        assert outside.read_bytes() == b"keep"
+
+    def test_a_hard_linked_ledger_is_not_appended_to(self, home: Path, tmp_path: Path) -> None:
+        outside = tmp_path / "outside.jsonl"
+        outside.write_bytes(b"keep\n")
+        (home / STORY).mkdir(parents=True)
+        os.link(outside, home / STORY / "ledger.jsonl")
+
+        with pytest.raises(ledger.PathRefusedError):
+            ledger.write_file(f"{STORY}/ledger.jsonl", b"x\n", append=True)
+
+        assert outside.read_bytes() == b"keep\n"
+
+    def test_an_overwrite_of_an_ordinary_file_truncates_it(self, home: Path) -> None:
+        ledger.write_file("a/x.txt", b"long contents")
+        ledger.write_file("a/x.txt", b"short")
+
+        assert (home / "a" / "x.txt").read_bytes() == b"short"
+
+    def test_a_fifo_in_place_of_a_file_does_not_hang(self, home: Path) -> None:
+        (home / "a").mkdir(parents=True)
+        os.mkfifo(home / "a" / "x.txt")
+
+        with pytest.raises(ledger.PathRefusedError):
+            ledger.write_file("a/x.txt", b"x")
+        with pytest.raises(ledger.PathRefusedError):
+            ledger.read_file("a/x.txt")
+
+    def test_reads_exists_and_moves_refuse_a_symlinked_parent(
+        self, home: Path, tmp_path: Path
+    ) -> None:
+        outside = tmp_path / "outside"
+        (outside / "d").mkdir(parents=True)
+        (outside / "x.txt").write_bytes(b"secret")
+        home.mkdir(parents=True)
+        os.symlink(outside, home / "link")
+
+        with pytest.raises(ledger.PathRefusedError):
+            ledger.read_file("link/x.txt")
+        with pytest.raises(ledger.PathRefusedError):
+            ledger.exists("link/x.txt")
+        with pytest.raises(ledger.PathRefusedError):
+            ledger.move_dir("link/d", "moved")
+        with pytest.raises(ledger.PathRefusedError):
+            (home / "real").mkdir()
+            ledger.move_dir("real", "link/d2")
+
+        assert (outside / "d").is_dir()
+        assert not (outside / "d2").exists()
+
+    def test_exists_is_false_for_a_missing_path(self, home: Path) -> None:
+        assert ledger.exists("nothing/here.txt") is False
+        home.mkdir(parents=True)
+        assert ledger.exists("nothing") is False
+
+    def test_move_dir_renames_inside_the_home(self, home: Path) -> None:
+        ledger.write_file("s/draft/x.txt", b"x")
+
+        target = ledger.move_dir("s/draft", "s/withdrawn/1")
+
+        assert target == (home / "s" / "withdrawn" / "1").resolve()
+        assert (home / "s" / "withdrawn" / "1" / "x.txt").read_bytes() == b"x"
+        assert not (home / "s" / "draft").exists()
+
+
+class TestUnsafeLedgerIsCorrupt:
+    """An unsafe or unreadable ledger is a named corruption, never an escaping exception."""
+
+    def test_symlinked_story_directory(self, home: Path, tmp_path: Path) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        home.mkdir(parents=True)
+        os.symlink(outside, home / STORY)
+
+        with pytest.raises(ledger.LedgerCorruptError) as excinfo:
+            ledger.replay(STORY)
+
+        assert excinfo.value.seq == 1
+
+    def test_ledger_that_is_a_directory(self, home: Path) -> None:
+        (home / STORY / "ledger.jsonl").mkdir(parents=True)
+
+        with pytest.raises(ledger.LedgerCorruptError):
+            ledger.replay(STORY)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+    def test_unreadable_ledger(self, home: Path) -> None:
+        _three_entries()
+        (home / STORY / "ledger.jsonl").chmod(0)
+
+        with pytest.raises(ledger.LedgerCorruptError):
+            ledger.replay(STORY)
+
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+    def test_unreadable_cited_output(self, home: Path) -> None:
+        _three_entries()
+        (home / STORY / "runs" / "1-doctor.txt").chmod(0)
 
         with pytest.raises(ledger.LedgerCorruptError) as excinfo:
             ledger.replay(STORY)
