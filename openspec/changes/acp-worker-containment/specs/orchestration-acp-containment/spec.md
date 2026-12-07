@@ -4,7 +4,7 @@
 
 ### Requirement: An ACP agent starts directly inside its attempt's own systemd scope
 
-On Linux the ACP client SHALL start every ACP agent with `systemd-run --user --scope --quiet`, with a unit name `verdict-acp-<token>.scope` whose 128-bit random token is chosen before the spawn, and without `--collect`. The agent SHALL be the launcher's own process: the client SHALL pass no inherited descriptor other than the agent's stdin, stdout and stderr, and SHALL run no gate, helper or wrapper process between the client and the agent except `/usr/bin/env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS -u INVOCATION_ID --`, which executes the agent in the same process. The first instruction of the agent SHALL run inside the named scope. The client SHALL pass `--expand-environment=no` whenever `systemd-run --help` lists that option, so that no systemd version expands `$` or `%` in agent arguments.
+On Linux the ACP client SHALL start every ACP agent with `systemd-run --user --scope --quiet`, with a unit name `verdict-acp-<token>.scope` whose 128-bit random token is chosen before the spawn, and without `--collect`. The agent SHALL be the launcher's own process: the client SHALL pass no inherited descriptor other than the agent's stdin, stdout and stderr, and SHALL run no gate, helper or wrapper process between the client and the agent except `/usr/bin/env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS -u INVOCATION_ID --`, which executes the agent in the same process. The first instruction of the agent SHALL run inside the named scope. The client SHALL pass `--expand-environment=no` when `systemd-run --help` lists that option, and SHALL refuse the attempt as `not_launched` (spawning nothing) when it does not list it, so that no systemd version expands `$` or `%` in agent arguments.
 
 #### Scenario: The agent is the launcher and is in the scope from its first instruction
 
@@ -23,7 +23,7 @@ On Linux the ACP client SHALL start every ACP agent with `systemd-run --user --s
 
 ### Requirement: Cleanup acts and verifies by unit name only
 
-The client SHALL end an attempt's processes by `systemctl --user kill --signal=SIGKILL <unit>` followed by `systemctl --user stop --no-block <unit>`, repeated about every 100 ms until the launcher process has been reaped, and SHALL read the result by `systemctl --user show <unit> -p LoadState -p ActiveState -p Result -p ControlGroup -p InvocationID`. It SHALL send no signal to any process number, directly or through a process handle, and SHALL NOT open or compare a cgroup path, a device or an inode. The client SHALL record the unit's `InvocationID` at its first read and SHALL read evidence only from a unit with that `InvocationID`; a unit of the same name with another `InvocationID` SHALL NOT be killed by the client and SHALL be read as unverified. Cleanup SHALL be **verified** only when the launcher has been reaped (`returncode is not None`) and two reads at least 200 ms apart both show `LoadState=not-found`. `ActiveState=inactive` with `Result=success` SHALL NOT be evidence. The verdict SHALL be latched: the first read that is not `not-found` after the reap, or a deadline expiry, fixes the verdict `unverified`, and a later `not-found` read SHALL NOT make it verified. The client SHALL run `reset-failed` only after the verdict is recorded, only on a unit that is `failed` with an empty `ControlGroup`, and never on a unit with a non-empty `ControlGroup`; `reset-failed` SHALL NOT clear a quarantine marker. The guarantee covers the named scope's cgroup tree and no process outside it.
+The client SHALL end an attempt's processes by `systemctl --user kill --signal=SIGKILL <unit>` followed by `systemctl --user stop --no-block <unit>`, repeated about every 100 ms until the launcher process has been reaped, and SHALL read the result by `systemctl --user show <unit> -p LoadState -p ActiveState -p Result -p ControlGroup -p InvocationID`. It SHALL send no signal to any process number, directly or through a process handle (every `systemctl` call SHALL bound itself with `timeout -k` and be waited for by polling its return code), SHALL never cancel a task that owns a subprocess (the spawn task in particular), and SHALL NOT open or compare a cgroup path, a device or an inode. The client SHALL record the unit's `InvocationID` at its first read and SHALL read evidence only from a unit with that `InvocationID`; a unit of the same name with another `InvocationID` SHALL NOT be killed by the client once that ID has been read, and SHALL be read as unverified. The `InvocationID` SHALL be recorded when the launcher is known alive (right after the spawn returns, before any kill). Cleanup SHALL be **verified** only when the launcher has been reaped (`returncode is not None`) and two reads at least 200 ms apart both show `LoadState=not-found`. `ActiveState=inactive` with `Result=success` SHALL NOT be evidence of absence, and SHALL NOT by itself fix the verdict either: while the unit is loaded and shows no failure evidence (`active`, `deactivating`, or `loaded`/`inactive`/`success`) the client SHALL keep reading, repeating `kill` and `stop`, until two `not-found` reads or the deadline. The verdict SHALL be latched `unverified` by failure evidence only, which is exactly: `ActiveState=failed`; a `Result` other than `success`; an `InvocationID` other than the recorded one; a `systemctl` error other than "not loaded", or a `systemctl` timeout; or the deadline. A later `not-found` read SHALL NOT make a latched verdict verified. The client SHALL run `reset-failed` only after the verdict is recorded, only on a unit that is `failed` with an empty `ControlGroup`, and never on a unit with a non-empty `ControlGroup`; `reset-failed` SHALL NOT clear a quarantine marker. The guarantee covers the named scope's cgroup tree and no process outside it.
 
 #### Scenario: Escaped helpers inside the scope are ended
 
@@ -38,7 +38,12 @@ The client SHALL end an attempt's processes by `systemctl --user kill --signal=S
 #### Scenario: reset-failed does not hide a populated scope
 
 - **WHEN** a failed scope still has live processes and `reset-failed` has turned it into `inactive` with `Result=success`
-- **THEN** the unit is still read as unverified, because it is loaded and not `not-found`
+- **THEN** the unit is still read as unverified at the deadline, because it is loaded and never reaches `not-found`
+
+#### Scenario: A correct cleanup that passes through loaded and inactive is verified
+
+- **WHEN** the agent exits first and leaves a helper holding at least 200 MiB, so the first read after the reap is `loaded`/`inactive`/`success`
+- **THEN** the client keeps reading, then reads `not-found` twice, and the result is contained with no marker left
 
 #### Scenario: A unit with another invocation is not ours
 
@@ -81,7 +86,7 @@ On cancellation or error the client SHALL revoke authorization at once, keep the
 #### Scenario: Cancelled before the spawn call
 
 - **WHEN** the attempt is cancelled before `create_subprocess_exec` is called
-- **THEN** nothing starts, no unit exists, and the result is case B or the cancellation without a launch
+- **THEN** nothing starts, no unit exists, and the result is `not_launched`
 
 #### Scenario: Cancelled while the spawn is pending
 
@@ -100,7 +105,7 @@ On cancellation or error the client SHALL revoke authorization at once, keep the
 
 ### Requirement: Controller death leaves the checkout quarantined
 
-The scope SHALL be created with `RuntimeMaxSec` equal to `SETUP_BOUND + turn_timeout + SHUTDOWN_BOUND + MARGIN` (proposed 30 s, the executor's turn timeout, 20 s, 30 s), with `TimeoutStopSec=10 s` and `KillSignal=SIGKILL`, as a backstop; the constants SHALL be named module constants. The backstop SHALL NOT be claimed as a bound on the time to empty. The protection SHALL be the quarantine marker written before the spawn, which SHALL still exist after the controller is killed.
+The scope SHALL be created with `RuntimeMaxSec` equal to `SETUP_BOUND + turn_timeout + cancel_grace + SHUTDOWN_BOUND + MARGIN` (proposed 30 s, the executor's turn timeout, the cancel grace, 20 s, 30 s). Setup (the preflight, the spawn, `initialize`, `session/new`) SHALL share one `SETUP_BOUND` deadline, and `turn_timeout` SHALL be the executor's timeout minus `SETUP_BOUND`, `cancel_grace` and `SHUTDOWN_BOUND`, so that setup, turn, grace and shutdown fit inside the executor's own timeout and that timeout is below `RuntimeMaxSec`, with `TimeoutStopSec=10 s` and `KillSignal=SIGKILL`, as a backstop; the constants SHALL be named module constants. The backstop SHALL NOT be claimed as a bound on the time to empty. The protection SHALL be the quarantine marker written before the spawn, which SHALL still exist after the controller is killed.
 
 #### Scenario: The controller is killed while a helper runs
 
@@ -151,9 +156,9 @@ An unprivileged CI test SHALL use the production argv builder and a real `system
 
 ### Requirement: Containment failures are classified as infrastructure facts
 
-`classify_failure` SHALL map an error starting `containment_unavailable:` to category `containment_unavailable` with action `BLOCK` and no route cooldown, and an error starting `containment_unverified:` to category `containment_unverified` with action `RETRY_INFRA`, no route cooldown, retried on the node's attempt budget in a new worktree. Both categories SHALL be excluded from the session ledger, so that a containment failure never revokes or penalises a route.
+`FailureIntelligence.classify` SHALL map an error starting `containment_unavailable:` to category `containment_unavailable` with action `BLOCK` and no route cooldown, and an error starting `containment_unverified:` to category `containment_unverified` with action `RETRY_INFRA`, no route cooldown, retried on the node's attempt budget in a new worktree. Both categories SHALL be excluded from the session ledger by a guard in `DagRuntime._fail` that skips `_record_session_outcome` for them (the guard lands before the categories can be produced), so that a containment failure never revokes or penalises a route.
 
 #### Scenario: A containment failure does not reach the session ledger
 
 - **WHEN** an attempt ends `containment_unverified` or `containment_unavailable`
-- **THEN** `record_session_outcome` is not called for it and no route cooldown is set
+- **THEN** `DagRuntime._fail` does not call `_record_session_outcome` for it, the SessionLedger is unchanged, and no route cooldown is set
