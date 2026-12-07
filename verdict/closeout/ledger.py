@@ -366,6 +366,7 @@ def _verify_line(story: str, seq: int, chunk: bytes, prev: str) -> Entry:
         raise bad("sha256 does not match the entry")
     _verify_output(story, seq, body, bad)
     _verify_required_output(story, seq, body, bad)
+    _verify_on_main_marker(story, seq, body, bad)
     _verify_draft_evidence(story, seq, body, bad)
     return _entry(body, claimed)
 
@@ -381,24 +382,23 @@ def _verify_output(
     step = body.get("step")
     if not isinstance(step, str) or cited != f"runs/{seq}-{step}.txt":
         raise bad(f"output {cited!r} is not runs/<seq>-<step>.txt")
-    try:
-        data = read_file(_output_rel(story, seq, step))
-    except FileNotFoundError as exc:
-        raise bad(f"output file {cited} is missing") from exc
-    except (PathRefusedError, OSError) as exc:
-        raise bad(f"output file {cited} is not readable safely ({exc})") from exc
-    if hashlib.sha256(data).hexdigest() != body.get("output_sha256"):
+    actual = _cited_digest(story, [cited], f"output file {cited}", bad)
+    if actual != body.get("output_sha256"):
         raise bad(f"output file {cited} does not match its digest")
 
 
-def _digest_of(story: str, rels: list[str]) -> str | None:
-    """The sha256 of the first of ``rels`` (under ``story``) that exists; None when none does."""
+def _cited_digest(
+    story: str, rels: list[str], what: str, bad: Callable[[str], LedgerCorruptError]
+) -> str:
+    """The sha256 of the first of ``rels`` (under ``story``) that exists, else a corrupt ledger."""
     for rel in rels:
         try:
             return hashlib.sha256(read_file(f"{story}/{rel}")).hexdigest()
         except FileNotFoundError:
             continue
-    return None
+        except (PathRefusedError, OSError) as exc:
+            raise bad(f"{what} is not readable safely ({exc})") from exc
+    raise bad(f"{what} is missing")
 
 
 def _verify_required_output(
@@ -409,26 +409,38 @@ def _verify_required_output(
     if cited is None:
         return
     expected = f"runs/{seq}-on_main-required.txt"
-    if (
-        not isinstance(cited, dict)
-        or cited.get("path") != expected
-        or not isinstance(cited.get("sha256"), str)
-    ):
+    digest = cited.get("sha256") if isinstance(cited, dict) else None
+    if not isinstance(digest, str) or cited.get("path") != expected:
         raise bad(f"required_output must cite {expected} with a sha256")
-    try:
-        actual = _digest_of(story, [expected])
-    except (PathRefusedError, OSError) as exc:
-        raise bad(f"required_output file {expected} is not readable safely ({exc})") from exc
-    if actual is None:
-        raise bad(f"required_output file {expected} is missing")
-    if actual != cited["sha256"]:
+    actual = _cited_digest(story, [expected], f"required_output file {expected}", bad)
+    if actual != digest:
         raise bad(f"required_output file {expected} does not match its digest")
+
+
+def _verify_on_main_marker(
+    story: str, seq: int, body: dict[str, Any], bad: Callable[[str], LedgerCorruptError]
+) -> None:
+    """An ``on_main`` step recorded as passed has its marker in the scrubbed output it stored."""
+    marker = body.get("marker")
+    if body.get("step") != "on_main" or body.get("kind") == "skip" or not marker:
+        return
+    if body.get("failed") is not None or body.get("pending") is not False:
+        return
+    try:
+        text = read_file(_output_rel(story, seq, "on_main")).decode("utf-8", errors="replace")
+    except (OSError, PathRefusedError):  # _verify_output names an unreadable output
+        text = ""
+    if not isinstance(marker, str) or marker not in text:
+        raise bad("on_main marker is not in the output stored for the step")
 
 
 def _verify_draft_evidence(
     story: str, seq: int, body: dict[str, Any], bad: Callable[[str], LedgerCorruptError]
 ) -> None:
-    """A ``draft`` entry's evidence is intact where the draft is, or where its withdrawal put it."""
+    """A ``draft`` entry's evidence is intact at its own location (``withdrawn/<seq>`` first).
+
+    A newer ``draft/`` (a later offer, or an interrupted build) is never held against it.
+    """
     if body.get("kind") != "draft":
         return
     cited = body.get("evidence")
@@ -436,12 +448,7 @@ def _verify_draft_evidence(
     if cited != expected or not isinstance(body.get("evidence_sha256"), str):
         raise bad(f"draft evidence must cite {expected} with an evidence_sha256")
     moved = f"withdrawn/{seq}/{expected.removeprefix('draft/')}"
-    try:
-        actual = _digest_of(story, [expected, moved])
-    except (PathRefusedError, OSError) as exc:
-        raise bad(f"draft evidence is not readable safely ({exc})") from exc
-    if actual is None:
-        raise bad(f"draft evidence {expected} is missing")
+    actual = _cited_digest(story, [moved, expected], f"draft evidence {expected}", bad)
     if actual != body["evidence_sha256"]:
         raise bad(f"draft evidence {expected} does not match its evidence_sha256")
 

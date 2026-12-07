@@ -506,8 +506,9 @@ class TestWithdrawal:
 
         monkeypatch.setattr(ledger, "append", flaky)
         mark = h.mark()
-        with pytest.raises(OSError, match="disk full"):
-            h.invoke()
+        stopped = h.invoke()  # the error stops this story and is named, not raised
+        assert stopped.state == "refused" and "io_error" in stopped.reason
+        assert "disk full" in stopped.reason and stopped.exit_code == 1
         assert h.spawned_since(mark)[0] == 0
         assert not (story / "draft").exists()  # the move came first
         assert _tree(story / "withdrawn" / str(built.seq)) == before
@@ -524,3 +525,50 @@ class TestWithdrawal:
         assert len(h.entries()) == count
         assert len(_kinds(h, "withdraw")) == 1
         assert h.spawned_since(mark) == (0, 0)
+
+
+class TestSecondDraftAfterWithdrawal:
+    """A withdrawn draft's evidence lives in ``withdrawn/<seq>``; a newer ``draft/`` is not its."""
+
+    def _withdrawn_and_recycled(self, h: StoryHarness) -> ledger.Entry:
+        assert _complete(h).state == "awaiting_confirmation"
+        first = _kinds(h, "draft")[0]
+        h.decl = CHANGES["criterion"](h.decl)
+        assert h.invoke().state == "waiting_window"  # withdraws, then a new first cycle
+        assert len(_kinds(h, "withdraw")) == 1
+        h.clock.advance(minutes=61)
+        return first
+
+    def test_second_offered_draft_leaves_the_ledger_verifiable(self, h: StoryHarness) -> None:
+        first = self._withdrawn_and_recycled(h)
+        assert h.invoke().state == "awaiting_confirmation"  # builds the second draft
+        drafts = _kinds(h, "draft")
+        assert drafts[0].seq == first.seq and len(drafts) == 2
+        assert drafts[0].fields["evidence_sha256"] != drafts[1].fields["evidence_sha256"]
+        assert len(ledger.replay(h.decl.story)) == len(h.entries())  # replay verifies every line
+        assert h.invoke().state == "awaiting_confirmation"  # and a further run still reads it
+        assert (_story_dir(h) / "withdrawn" / str(first.seq)).is_dir()
+
+    def test_interrupted_second_build_does_not_corrupt_the_ledger(
+        self, h: StoryHarness, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        first = self._withdrawn_and_recycled(h)
+        real_append = ledger.append
+        failures: list[str] = []
+
+        def flaky(story_name: str, kind: str, fields: dict[str, Any], **kw: Any) -> ledger.Entry:
+            if kind == "draft" and not failures:
+                failures.append(kind)
+                raise OSError("disk full")
+            return real_append(story_name, kind, fields, **kw)
+
+        monkeypatch.setattr(ledger, "append", flaky)
+        stopped = h.invoke()
+        assert stopped.state == "refused" and "disk full" in stopped.reason
+        assert (_story_dir(h) / "draft").exists()  # the interrupted build's leftover
+        assert ledger.replay(h.decl.story)  # the older, withdrawn entry is still verifiable
+        assert [d.seq for d in _kinds(h, "draft")] == [first.seq]
+
+        assert h.invoke().state == "awaiting_confirmation"  # leftover set aside, draft rebuilt
+        assert len(_kinds(h, "draft")) == 2
+        assert len(ledger.replay(h.decl.story)) == len(h.entries())

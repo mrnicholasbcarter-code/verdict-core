@@ -555,3 +555,49 @@ class TestCitedArtifactsAreVerified:
 
         with pytest.raises(ledger.LedgerCorruptError):
             ledger.replay(STORY)
+
+
+class TestOnMainMarkerIsInItsStoredOutput:
+    """A recorded-as-passed ``on_main`` entry's marker is in its stored scrubbed output (#9)."""
+
+    URL = "https://github.example/runs/2"
+
+    def _on_main(self, marker: str, output: bytes, **extra: Any) -> None:
+        data = b"ci-ok\n"
+        rel = "runs/1-on_main-required.txt"
+        ledger.write_file(f"{STORY}/{rel}", data)
+        ledger.append(
+            STORY,
+            "first",
+            {
+                **_fields("on_main"),
+                "failed": None,
+                "pending": False,
+                "marker": marker,
+                "required_output": {"path": rel, "sha256": hashlib.sha256(data).hexdigest()},
+                **extra,
+            },
+            output=output,
+        )
+
+    def test_a_marker_in_the_output_replays(self, home: Path) -> None:
+        self._on_main(self.URL, f'{{"details_url": "{self.URL}"}}\n'.encode())
+
+        assert [e.seq for e in ledger.replay(STORY)] == [1]
+
+    def test_a_marker_missing_from_the_output_is_corrupt(self, home: Path) -> None:
+        self._on_main(self.URL, b'{"details_url": "https://github.example/runs/9"}\n')
+
+        with pytest.raises(ledger.LedgerCorruptError, match="marker") as caught:
+            ledger.replay(STORY)
+        assert caught.value.seq == 1
+
+    @pytest.mark.parametrize(
+        "extra", [{"failed": "on_main_not_green"}, {"pending": True}], ids=["failed", "pending"]
+    )
+    def test_a_step_that_did_not_pass_is_not_judged(
+        self, home: Path, extra: dict[str, Any]
+    ) -> None:
+        self._on_main(self.URL, b"[]\n", **extra)
+
+        assert [e.seq for e in ledger.replay(STORY)] == [1]
