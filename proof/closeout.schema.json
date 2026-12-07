@@ -39,7 +39,8 @@
     "freshness_window_hours": {
       "type": "number",
       "minimum": 1,
-      "description": "Hours between the first and the fresh run; at least 1."
+      "maximum": 8760,
+      "description": "Hours between the first and the fresh run; at least 1 and at most 8760 (one year)."
     },
     "stays_true_job": {
       "type": "string",

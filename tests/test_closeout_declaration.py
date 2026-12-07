@@ -84,6 +84,33 @@ class TestDeclaration:
             assert result.declaration is None
             assert _fields(result) == ["freshness_window_hours"], window
 
+    @pytest.mark.parametrize(
+        "window", [float("nan"), float("inf"), float("-inf"), 8761, 1e9, 1e300, 2**70]
+    )
+    def test_window_that_is_not_finite_or_representable_is_refused(
+        self, tmp_path: Path, window: float
+    ) -> None:
+        result = _load(tmp_path, _valid(freshness_window_hours=window))
+
+        assert not result.ok
+        assert result.declaration is None
+        assert _fields(result) == ["freshness_window_hours"]
+
+    @pytest.mark.parametrize("window", [1, 1.5, 24, 8760])
+    def test_window_within_bounds_is_a_usable_timedelta(
+        self, tmp_path: Path, window: float
+    ) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        result = _load(tmp_path, _valid(freshness_window_hours=window))
+
+        assert result.ok
+        assert result.declaration is not None
+        end = datetime(9000, 1, 1, tzinfo=timezone.utc) + timedelta(
+            hours=result.declaration.freshness_window_hours
+        )
+        assert end > datetime(9000, 1, 1, tzinfo=timezone.utc)
+
     @pytest.mark.parametrize("key", ["shell", "env", "cwd", "binary", "surprise"])
     def test_unknown_key_is_refused(self, tmp_path: Path, key: str) -> None:
         story_level = _load(tmp_path / "a", _valid(**{key: "x"}))

@@ -21,7 +21,7 @@ scenario title in snake case.
 tree of installed main, validated against `proof/closeout.schema.json`. It SHALL NOT read the DoD tracker,
 an issue or a pull request body to learn a story, a command or an expectation. A declaration holds the
 story name, `kind: product`, `author` (an agent identity, not a GitHub login), the pull request number,
-`freshness_window_hours` (at least 1), `stays_true_job`, the OpenSpec change or a not-applicable reason,
+`freshness_window_hours` (at least 1, at most 8760), `stays_true_job`, the OpenSpec change or a not-applicable reason,
 `live: false`, and one or more acceptance items: `criterion`, `argv` (a list of strings), `expect`,
 `expect_exit_code`, `real_state_marker` and `timeout_seconds` (at most 600). Any other key SHALL be
 refused. A refused declaration SHALL stop only its own story, and its reason SHALL name the field.
@@ -32,6 +32,10 @@ refused. A refused declaration SHALL stop only its own story, and its reason SHA
 
 #### Scenario: Window below one hour is refused
 - **WHEN** `freshness_window_hours` is 0.25 or 0.99
+- **THEN** the story is refused naming `freshness_window_hours` and no command of it runs
+
+#### Scenario: Window that is not finite or not representable is refused
+- **WHEN** `freshness_window_hours` is not a finite number, or is above 8760 (one year)
 - **THEN** the story is refused naming `freshness_window_hours` and no command of it runs
 
 #### Scenario: Unknown key is refused

@@ -21,6 +21,7 @@ import copy
 import functools
 import hashlib
 import json
+import math
 import shlex
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -214,6 +215,10 @@ def _semantic_refusals(data: Mapping[str, Any], stem: str) -> list[Refusal]:
     story = data.get("story")
     if isinstance(story, str) and story != stem:
         found.append(Refusal("story", "must equal the file name without its extension"))
+    window = data.get("freshness_window_hours")
+    if isinstance(window, float) and not math.isfinite(window):
+        # NaN passes a numeric ``minimum`` and infinity cannot be added to a timestamp.
+        found.append(Refusal("freshness_window_hours", "must be a finite number of hours"))
     items = data.get("acceptance")
     for index, item in enumerate(items if isinstance(items, list) else []):
         if not isinstance(item, dict):
