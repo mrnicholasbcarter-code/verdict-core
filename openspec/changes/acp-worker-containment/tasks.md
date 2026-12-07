@@ -1,6 +1,6 @@
 # Tasks: containing an ACP worker's processes
 
-Build only after the operator approves ADR-055 (and chooses Option C or S) and this change. The tasks below are for Option C, the recommendation. If the operator chooses S, slice 2 is rewritten against ADR-055 S1 to S10, and the rest stands.
+Build only after the operator approves ADR-055 (and chooses Option C or S) and this change. The tasks below are for Option C, the recommendation, as revised in revision 3 (a direct `systemd-run --scope` launch, cleanup by unit name; no gate, no inherited descriptor, no cgroup path). If the operator chooses S, slice 2 is rewritten against ADR-055 S1 to S10, and the rest stands.
 
 Landing (ADR-055 Decision 6):
 
@@ -12,52 +12,55 @@ Landing (ADR-055 Decision 6):
 
 Files: `verdict/orchestration/runtime.py`, `tests/test_orch_runtime_quarantine.py` (new). Verification: the tests below, each shown failing before the change.
 
-- [ ] 1.1 Tests first, shown failing, all with a hand-made `<worktree>.containment` marker:
+- [ ] 1.1 Tests first, shown failing on main, all with a hand-made `<worktree>.containment` marker:
   - `Git.remove_worktree` leaves the worktree;
+  - `Git._remove_worktree_unlocked` does not run `git worktree remove --force` or `shutil.rmtree` on it, called directly and through `add_worktree`;
+  - `Git.add_worktree` raises `CheckoutQuarantined` before `git worktree add -f -B` runs, and the marked directory is untouched;
   - `DagRuntime._fail` saves no salvage from it, and salvage from an earlier attempt stays;
-  - `Git.add_worktree` refuses the path, and the node goes on with the next attempt number;
-  - a retry's worktree does not contain the quarantined attempt's changed file;
-  - one `checkout_quarantined` event names node, attempt and path;
-  - an ok terminal rebuilt into `worker_blocked:` with a marker present still quarantines;
-  - a fake executor's cancelled task leaves the marker-bearing worktree in place, and it is never reused.
-- [ ] 1.2 Implement the marker checks in `Git.remove_worktree`, `Git.add_worktree`, `DagRuntime._fail` and `DagRuntime._attempt`, plus the event.
-- [ ] 1.3 Test that without a marker, the existing runtime tests pass unchanged (`tests/test_orch_runtime.py`).
+  - **a plain OK terminal with output and no blocked report, with the marker present, publishes nothing:** `commit_all` is never called, nothing is integrated, the attempt is charged as `containment_unverified`, and the worktree stays;
+  - a terminal rebuilt by the `worker_blocked` path gives the same result, because the decision is on disk;
+  - the cancellation path (`finally`) keeps the worktree.
+- [ ] 1.2 In `Git._remove_worktree_unlocked`, under the worktree lock, check the marker first and do nothing to a marked worktree. In `Git.add_worktree` check before `git worktree add -f -B` and raise `CheckoutQuarantined`. `Git.remove_worktree` returns without removing.
+- [ ] 1.3 In `DagRuntime._attempt`, right after the executor returns and before `if not terminal.ok or not output.strip()` and before `commit_all`, check the marker and turn the attempt into a `containment_unverified` failure whatever the terminal says. `DagRuntime._fail` takes no salvage from a marked worktree. Emit at most one `acp_worker_quarantined` event per `(node, attempt)` from a set held in the run, never retried under cancellation.
+- [ ] 1.4 Caller coverage: a test per caller that reaches a removal or an add (`_attempt`'s outer `finally`, its post-commit removal, `_fail`, `_integrate_node`, the scratch and gate-base worktrees) shows a marked path survives and the caller fails the attempt or node instead of continuing.
+- [ ] 1.5 Run `uv run python scripts/check_lint_gates.py --wip` and the slice's tests on Python 3.10 and 3.12. Put both outputs in the slice's pull request.
 
-## 2. Slice 2 (merge 2, part 1): the containment module
+## 2. Slice 2 (merge 2, part 1): the containment mechanism
 
-Files: `verdict/orchestration/acp_containment.py` (new), `tests/test_acp_containment.py` (new), and `verdict/orchestration/controller_operations.py` only if its absence check moves into the shared function. Verification: the tests below, each shown failing, on Python 3.10 and locally on 3.12.
+Files: `verdict/orchestration/acp_containment.py` (new), `tests/test_acp_containment.py` (new), `tests/test_acp_containment_ci.py` (new, the mandatory CI test). Verification: the tests below.
 
-- [ ] 2.1 Tests first, shown failing:
-  - `scope_argv` builds the unit name, `--collect`, `RuntimeMaxSec` and the gate argv;
-  - `check_scope` refuses a path whose last component is not the unit, the client's own cgroup, a missing or unwritable `cgroup.kill`, and a missing `cgroup.events`;
-  - `kill_and_wait` returns true for `populated 0` and for a removed directory, and false for a directory stuck at `populated 1`, an unwritable `cgroup.kill`, and a directory replaced by another `(st_dev, st_ino)` that is still populated;
-  - the gate execs only on `go\n` and exits 70 on end of file or other input;
-  - the module calls no process signal.
-- [ ] 2.2 Real-scope test, Linux with `systemd-run --user`, required on GitHub Actions and skipped elsewhere with its reason: a gate that receives `go` starts an agent whose `setsid` and double-forked helpers, each with a readiness file, are all gone after `kill_and_wait`.
-- [ ] 2.3 Implement `acp_containment.py`: stdlib only, no environment logging, no process signal.
-- [ ] 2.4 Run the tests on Python 3.10 and locally on 3.12 (`uv run --python 3.12 python -m pytest tests/test_acp_containment.py`). Put both outputs in the slice's pull request.
+- [ ] 2.1 Tests first for the argv builder: unit name `verdict-acp-<32 hex>.scope`, `--user --scope --quiet`, no `--collect`, the `env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS -u INVOCATION_ID --` wrapper, `--expand-environment=no` only when the `--help` text lists it, `RuntimeMaxSec`, `TimeoutStopSec` and `KillSignal=SIGKILL` present, and no inherited descriptor other than stdin, stdout and stderr.
+- [ ] 2.2 Tests first for verification with a fake `systemctl`: verified only when the launcher is reaped and two reads at least 200 ms apart show `not-found`, or `inactive` with `Result=success`; `active`, `deactivating`, `failed`, `Result=timeout`, a failed or timed-out `systemctl`, and an unreaped launcher are each unverified; **a same-named replacement unit that is `active` is never evidence** (the answer is taken from the client's own unit's reads); a `failed` unit gets `reset-failed`.
+- [ ] 2.3 Implement `acp_containment.py`: argv builder, `preflight`, `cleanup` (step 0 `Process.kill` of an unreaped launcher, `kill`, `stop --no-block`, reap, `show` repeated to the deadline), `verify`, all as asyncio subprocess calls under `asyncio.wait_for`, each killed and reaped on timeout, with no file I/O under `/sys` and no `to_thread`.
+- [ ] 2.4 **Mandatory unprivileged CI test** on the CI runner's systemd (259 at the time of writing): production argv builder, a real `systemd-run --user --scope`; it fails, not skips, when a scope cannot start. It checks the stdio round trip, that the launcher pid is the agent pid and `/proc/self/cgroup` ends in the unit name, that `$X` and `%h` arguments arrive literally, and the cleanup of 2.3 with a `setsid` helper and a double-forked helper.
+- [ ] 2.5 Preflight tests: exit 0 means a scope can start; a non-zero exit with the unit read absent after the reap is case B; a preflight unit left behind is stopped.
+- [ ] 2.6 Run `uv run python scripts/check_lint_gates.py --wip` and the tests on Python 3.10 and 3.12.
 
 ## 3. Slice 3 (merge 2, part 2): client and executor wiring
 
-Files: `verdict/orchestration/acp_client.py`, `verdict/orchestration/acp_executor.py`, `verdict/orchestration/recovery.py`, `tests/test_acp_client_containment.py` (new), `openspec/changes/acp-client/specs/orchestration-acp-client/spec.md` with `openspec/changes/acp-client/design.md` and `openspec/changes/acp-executor/specs/orchestration-acp-executor/spec.md` (text). Existing tests in `tests/test_acp_client.py` and `tests/test_acp_executor.py` change only where they pin the group kill. Verification: the tests below, each shown failing on main, on Python 3.10 and locally on 3.12.
+Files: `verdict/orchestration/acp_client.py`, `verdict/orchestration/acp_executor.py`, `verdict/orchestration/recovery.py`, `tests/test_acp_client_containment.py` (new), `openspec/changes/acp-client/specs/orchestration-acp-client/spec.md` with `openspec/changes/acp-client/design.md` and `openspec/changes/acp-executor/specs/orchestration-acp-executor/spec.md` (text). Existing tests in `tests/test_acp_client.py` and `tests/test_acp_executor.py` that assume a process-group kill are rewritten, not deleted. Verification: the tests below, shown failing on main.
 
-- [ ] 3.1 Expected-success tests, shown failing on main. Helper kinds {same group, `setsid`, double-fork}, each with a readiness file asserted before shutdown starts. All gone after `run_turn` returns, their second file never written, `containment` `verified`. Paths: normal end, deadline, repeated cancel, agent exited first, cancel during spawn. Cancellation's cleanup outcome is asserted separately from the propagated `CancelledError`.
+- [ ] 3.1 Expected-success tests, shown failing on main. Helper kinds {same group, `setsid`, double-fork}, each with a readiness file asserted before shutdown starts. After `run_turn` returns, no process of the attempt is alive (counted by `/proc/<pid>/stat` state other than `Z`, not by the disappearance of `/proc/<pid>`, and by the unit's absence), their second file is never written, and the result says contained. Paths: normal end, deadline, repeated cancel, agent exited first. The post-cleanup write check lets a helper append to a file at a fixed interval, then compares the file's size across a fixed window after cleanup; it does not rely on "starts within a second".
 - [ ] 3.2 Forced-failure tests, in their own class:
-  - **Refusal** (platform, `systemd-run` missing, a fake `systemd-run` that fails, a fake that runs the gate outside a scope): `containment_unavailable`, no agent readiness file, no marker left, node BLOCKED with no route cooldown and no quarantine.
-  - **Unverified** (a fake cgroup stuck at `populated 1`): `containment_unverified:`, the marker kept as `unverified`.
-  - **No signal by number:** `os.kill`, `os.killpg`, `signal.pidfd_send_signal`, `Process.kill` and `Process.terminate` called zero times on every path.
-  - **Bounded:** shutdown within the stated bound with a saturated default executor.
-- [ ] 3.3 Change `run_turn` and `_Run.shutdown` as in `design.md` section 2. Remove both `os.killpg` calls.
-- [ ] 3.4 Change `acp_executor.py` as in `design.md` section 3: marker before launch, deleted only on `verified` or `unavailable`, and the same rule on `CancelledError`. Add the two classifier entries in `recovery.py`.
-- [ ] 3.5 Correct the `acp-client` requirement "A turn is bounded and leaves no process behind", its design decision 7, and the `acp-executor` text "reap the whole process group on every path", so they promise only this. State the total shutdown bound for the default graces as a number.
-- [ ] 3.6 Test that the default executor is still OpenCode and that ACP is still opt-in.
-- [ ] 3.7 Run the tests on Python 3.10 and locally on 3.12 (`uv run --python 3.12 python -m pytest tests/test_acp_client_containment.py`). Put both outputs in the slice's pull request.
+  - **Case B** (non-Linux, `systemd-run` missing, `XDG_RUNTIME_DIR` unset, a fake `systemd-run` whose preflight exits non-zero): `containment_unavailable`, the agent's readiness file absent, no marker left, node BLOCKED with no route cooldown and no quarantine.
+  - **Case C** (a fake `systemctl` whose `show` always says `active`; a `show` that times out; a scope that ends `failed`): `containment_unverified:`, the marker kept.
+  - **Case A after a failing turn:** the agent crashes, cleanup is verified, the result is the agent's failure, `contained` is true, no marker, node not blocked.
+  - **No signal by number:** `os.kill`, `os.killpg` and `signal.pidfd_send_signal` are called zero times on every path; the only direct signal is `Process.kill` on an unreaped launcher.
+- [ ] 3.3 Cancellation tests, split in two: **before the spawn call** (nothing starts, no unit exists) and **after it** (cleanup by name, case A or C). Both with the cancellation record asserted by the three cases.
+- [ ] 3.4 A fake `systemctl` that never answers: a heartbeat task on the loop keeps ticking, the call is killed at the one deadline, the result is unverified. A saturated default executor does not change the outcome.
+- [ ] 3.5 A failure path (cleanup unverified) does not close the subprocess transport and sends no signal through it; the agent's pipes are closed one at a time. Repeat on Python 3.10 and 3.12.
+- [ ] 3.6 **Cancel while the spawn is pending:** a fake `systemd-run` that sleeps before the exec. Cleanup by name runs without a `Process`; the task's process, transport and pipes are closed by the client; the cleanup ends within the deadline as verified or unverified; an unresolved spawn at the deadline is unverified with the marker kept and the done-callback repeats the cleanup.
+- [ ] 3.7 Controller-death test: the client runs in a subprocess; after a helper reports readiness the client is killed with `SIGKILL`; assert the marker still exists; then observe the unit's absence within `RuntimeMaxSec + TimeoutStopSec` plus a stated margin. The test is host-dependent: on a miss it reports the elapsed time, and the guarantee stays "marker retained".
+- [ ] 3.8 The marker is a hard prerequisite: a failed marker write refuses the attempt as case B before the preflight and before any spawn. The executor deletes the marker only in case A or case B, and a cancellation, an exception or a killed controller leaves it.
+- [ ] 3.9 Classifier: `containment_unavailable:` maps to BLOCK with no route cooldown (as `harness_configuration:`); `containment_unverified:` gives no cooldown and charges the node's attempt budget in a new worktree. Update `recovery.py` and the acp-client and acp-executor spec text (the process-group promise replaced).
+- [ ] 3.10 Test that the default executor is still OpenCode and that ACP is still opt-in.
+- [ ] 3.11 Run the tests on Python 3.10 and locally on 3.12 (`uv run --python 3.12 python -m pytest tests/test_acp_client_containment.py`). Put both outputs in the slice's pull request.
 
 ## 4. Live check on merged main
 
 Verification: the live run's recorded output is the proof; fixture tests do not count for this group.
 
-- [ ] (post-merge) 4.1 On installed main, run one opt-in ACP attempt whose agent starts a `setsid` helper that outlives it. Record the command, the head SHA, `containment` `verified` in the turn result, and a process listing taken after the attempt that shows no helper left. Record also whether `verdict orchestrate` reached the user manager under the installed services.
+- [ ] (post-merge) 4.1 On installed main, run one opt-in ACP attempt whose agent starts a `setsid` helper that outlives it. Record the command, the head SHA, `contained` true in the turn result, the unit read absent by `systemctl --user show`, and a process listing taken after the attempt that shows no helper left. Record also whether `verdict orchestrate` reached the user manager under the installed services.
 - [ ] (post-merge) 4.2 Write the DoD evidence file for #1452 and run `scripts/check_dod.py` on it before archiving this change.
 
 ## 5. Follow-up, not in this change
