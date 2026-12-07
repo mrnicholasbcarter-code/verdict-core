@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -305,3 +306,13 @@ class TestEntriesReadOnly:
         assert _outside_tool_state({"deleted": refused[9:]}) == sorted(
             f"deleted: {path}" for path in refused[9:]
         )
+
+
+def test_the_spec_names_exactly_the_tolerated_tool_state_folders() -> None:
+    """The test's tolerance and the spec's accepted exception cannot drift apart."""
+    spec = (
+        Path(__file__).resolve().parents[1]
+        / "openspec/changes/dod-closeout-command/specs/dod-closeout/spec.md"
+    ).read_text(encoding="utf-8")
+    named = set(re.findall(r"`(\.(?:local/(?:state|share)|cache|config)/[a-z]+)`", spec))
+    assert named == set(TOOL_STATE_FOLDERS)
