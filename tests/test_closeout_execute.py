@@ -406,7 +406,7 @@ class TestScrub:
             cut=False,
             home=home,
         )
-        assert text == f"cfg ~/.config/x and /operator/.cache and {home}other"
+        assert text == "cfg ~/.config/x and /operator/.cache and ~other"
         # The default home is the process's own.
         monkeypatch.setenv("HOME", home)
         root = make_root(tmp_path)
@@ -809,3 +809,24 @@ class TestRepositoryRedirection:
         monkeypatch.setenv("GH_HOST", "decoy.example.invalid")
         result = execute.spawn("gh_pr_view", ["7"], root=root, timeout=20)
         assert json.loads(result.stdout) == {"GH_REPO": None, "GH_HOST": None}
+
+
+class TestEveryPathOccurrenceIsRewritten:
+    """D6: every occurrence of ``$HOME`` and of ``/home/<name>``, however it is embedded."""
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("foo/home/alice/x", "foo/operator/x"),
+            ("a:/home/alice/x:/home/bob/y", "a:/operator/x:/operator/y"),
+            ("xx/srv/h/y and /srv/h", "xx~/y and ~"),
+            ("file=/home/alice.b/c", "file=/operator/c"),
+        ],
+    )
+    def test_embedded_paths_are_rewritten(self, raw: str, expected: str) -> None:
+        assert execute.scrub_text(raw, "/srv/h") == expected
+
+    def test_rewritten_text_is_stable(self) -> None:
+        once = execute.scrub_text("foo/home/alice/x /srv/h/y", "/srv/h")
+        assert execute.scrub_text(once, "/srv/h") == once
+        assert "/home/" not in once

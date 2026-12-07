@@ -314,10 +314,14 @@ def spawn(
 
 
 def _rewrite_paths(text: str, home: str) -> str:
+    """Every occurrence of ``home`` becomes ``~``, then every ``/home/<name>`` becomes ``/operator``.
+
+    No word boundary is honoured: a path glued to other text (``foo/home/alice``) is still a path.
+    """
     home = home.rstrip("/")
     if home:
-        text = re.sub(r"(?<![\w.~-])" + re.escape(home) + r"(?![\w.-])", "~", text)
-    return re.sub(r"(?<![\w.~-])/home/[\w.-]+", "/operator", text)
+        text = text.replace(home, "~")
+    return re.sub(r"/home/[\w.-]+", "/operator", text)
 
 
 def scrub_text(text: str, home: str | None = None) -> str:

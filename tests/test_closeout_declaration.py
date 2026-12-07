@@ -316,8 +316,8 @@ class TestOneScrub:
     @pytest.mark.parametrize(
         "text",
         [
-            "see foo/home/x",  # not a path the run-time scrub rewrites
-            "xx/srv/operator-home/y",  # home glued to a word: not rewritten at run time
+            "see foo/home/x",  # embedded paths are rewritten at run time too
+            "xx/srv/operator-home/y",
             "/home/alice/.verdict",
             "/srv/operator-home/state",
             "plain words",
