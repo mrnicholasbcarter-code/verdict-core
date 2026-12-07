@@ -346,6 +346,63 @@ def test_transport_requires_exact_served_route_and_bounds_wire_bytes() -> None:
     assert seen[0]["model"] == "cc/other" and seen[0]["max_tokens"] == 1
 
 
+@pytest.mark.parametrize(
+    ("status", "marker", "shape", "expected"),
+    [
+        (200, {"X-OmniRoute-Cache": "HIT"}, "answer", "omniroute_cache_hit"),
+        (200, {"X-OmniRoute-Emergency-Fallback": "true"}, "answer", "omniroute_emergency_fallback"),
+        (401, {}, "error", "authentication"),
+        (402, {}, "error", "payment_required"),
+        (403, {}, "error", "permission"),
+        (429, {"Retry-After": "17"}, "error", "rate_limited"),
+        (200, {}, "length", "healthy"),
+        (200, {}, "refusal", "payment_required"),
+    ],
+)
+async def test_transport_classifies_bounded_replies(
+    status: int, marker: dict[str, str], shape: str, expected: str
+) -> None:
+    from tests.test_inband_credit_refusal import refusal_body
+
+    headers = dict(marker)
+    if status == 200:
+        headers.update({"X-OmniRoute-Provider": "cc", "X-OmniRoute-Model": "wanted"})
+    answer = {
+        "model": "cc/wanted",
+        "choices": [
+            {
+                "finish_reason": "length" if shape == "length" else "stop",
+                "message": {"role": "assistant", "content": "" if shape == "length" else "OK"},
+            }
+        ],
+    }
+    body = (
+        b"opaque upstream error"
+        if shape == "error"
+        else json.dumps(refusal_body() if shape == "refusal" else answer).encode()
+    )
+
+    async def handler(_: httpx.Request) -> httpx.Response:
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self) -> AsyncIterator[bytes]:
+                yield body
+
+        return httpx.Response(status, headers=headers, stream=Body())
+
+    probe = openai_reroute_probe(
+        "http://127.0.0.1:20128/v1", transport=httpx.MockTransport(handler)
+    )
+    observation = await probe("cc/wanted", 2.0, 4096, lambda: False)
+    assert observation.result is not None
+    assert observation.result.healthy is (expected == "healthy")
+    assert observation.result.category == expected
+    if status != 200:
+        assert observation.response_bytes == len(body)
+        assert not observation.result.error_message
+    if status == 429:
+        assert observation.result.retry_after_seconds == 17
+
+
 def test_transport_stops_on_cancel_and_does_not_retry_or_redirect() -> None:
     calls = 0
     cancelled = False
@@ -433,6 +490,150 @@ def test_ladder_continues_past_the_first_pass_cap_for_a_reroute(
     assert chosen is not None and chosen.route_id in routes
     assert batch.requests == 1 and batch.stop_reason == "selected"
     assert {v.route_id: v for v in verdicts}[chosen.route_id].reason == "selected"
+
+
+def _capped_ladder(tmp_path: Path, routes: list[str], probe: Any) -> Any:
+    """A one-probe-per-select ladder over ``routes`` so the second route defers."""
+    from tests.test_orch_eligibility import NOW, conn, row
+    from verdict.admission import RuntimeEvidence, admit
+    from verdict.orchestration.eligibility import EligibilityLadder
+
+    rows = [row(route, owned_by="cc") for route in routes]
+    connections = [conn("cc")]
+    return EligibilityLadder(
+        rows,
+        connections,
+        probe,
+        tmp_path / "state.json",
+        harness_visible=lambda _r: True,
+        admitted=admit(rows, connections, RuntimeEvidence(), now=NOW),
+        prefer_providers=("cc",),
+        max_probes_per_select=1,
+    )
+
+
+def test_reroute_rechecks_cooldown_before_sending_a_deferred_route(
+    tmp_path: Path, billing_overlay_subscription: Any
+) -> None:
+    """A cooldown recorded after the first pass blocks the deferred send."""
+    from tests.test_orch_eligibility import NOW, REQ
+    from verdict.orchestration.credential_pools import pool_of
+
+    billing_overlay_subscription([("cc", "oauth")])
+    routes = [f"cc/r{i}" for i in range(2)]
+    sent: list[str] = []
+
+    async def healthy(_client: Any, route: str, *_args: Any) -> ProbeObservation:
+        sent.append(route)
+        return ProbeObservation(HealthResult(True, "healthy"), 32)
+
+    ladder = _capped_ladder(tmp_path, routes, lambda _r: HealthResult(False, "rate_limited"))
+    real_state = ladder._state
+    batch = _batch(tmp_path, probe=healthy)
+    original = ladder._continue_deferred_confirmation
+
+    def cool_then_continue(*args: Any, **kwargs: Any) -> Any:
+        with ladder._persist_lock:
+            real_state["cooldowns"][f"pool:{pool_of(routes[1])}"] = {
+                "until": "2999-01-01T00:00:00Z",
+                "category": "rate_limited",
+            }
+            ladder._persist()
+        return original(*args, **kwargs)
+
+    ladder._continue_deferred_confirmation = cool_then_continue  # type: ignore[method-assign]
+    chosen, verdicts = ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert chosen is None
+    assert sent == [] and batch.requests == 0, "a cooled pool must not be sent to"
+    assert all(v.reason != "selected" for v in verdicts)
+
+
+def test_reroute_skips_a_deferred_route_that_became_metered(
+    tmp_path: Path, billing_overlay_subscription: Any
+) -> None:
+    """New billing evidence after the first pass keeps a now-metered route unsent."""
+    from tests.test_orch_eligibility import NOW, REQ
+    from verdict.orchestration.contracts import CapacityClass
+
+    billing_overlay_subscription([("cc", "oauth")])
+    routes = [f"cc/r{i}" for i in range(2)]
+    sent: list[str] = []
+
+    async def healthy(_client: Any, route: str, *_args: Any) -> ProbeObservation:
+        sent.append(route)
+        return ProbeObservation(HealthResult(True, "healthy"), 32)
+
+    ladder = _capped_ladder(tmp_path, routes, lambda _r: HealthResult(False, "rate_limited"))
+    batch = _batch(tmp_path, probe=healthy)
+    original_capacity = ladder._capacity_class
+    original_continue = ladder._continue_deferred_confirmation
+    state = {"after_first_pass": False}
+
+    def metered_once_deferred(*args: Any, **kwargs: Any) -> Any:
+        capacity, label, evidence = original_capacity(*args, **kwargs)
+        if (
+            state["after_first_pass"]
+            and kwargs.get("route_id", args[2] if len(args) > 2 else "") == routes[1]
+        ):
+            return CapacityClass.METERED, label, "billing_overlay_metered:new-evidence"
+        return capacity, label, evidence
+
+    def flip_then_continue(*args: Any, **kwargs: Any) -> Any:
+        state["after_first_pass"] = True
+        return original_continue(*args, **kwargs)
+
+    ladder._capacity_class = metered_once_deferred  # type: ignore[method-assign]
+    ladder._continue_deferred_confirmation = flip_then_continue  # type: ignore[method-assign]
+    chosen, _ = ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert chosen is None
+    assert sent == [] and batch.requests == 0, "a route that turned metered must not be probed"
+
+
+def test_reroute_counts_every_extra_send_in_select_stats(
+    tmp_path: Path, billing_overlay_subscription: Any
+) -> None:
+    """Failed extra sends count too, not just the one that finally succeeded."""
+    from tests.test_orch_eligibility import NOW, REQ
+
+    billing_overlay_subscription([("cc", "oauth")])
+    routes = [f"cc/r{i}" for i in range(4)]
+    sent: list[str] = []
+
+    async def flaky(_client: Any, route: str, *_args: Any) -> ProbeObservation:
+        sent.append(route)
+        healthy = len(sent) == 3
+        return ProbeObservation(HealthResult(healthy, "healthy" if healthy else "server_error"), 32)
+
+    ladder = _capped_ladder(tmp_path, routes, lambda _r: HealthResult(False, "server_error"))
+    batch = _batch(tmp_path, probe=flaky)
+    chosen, _ = ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
+    assert chosen is not None
+    assert batch.requests == 3, "two failures then a success are three sends"
+    assert ladder.last_select_stats["probed"] == 1 + batch.requests
+
+
+def test_fence_audit_does_not_wait_on_a_stalled_audit_writer(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    release = threading.Event()
+    entered = threading.Event()
+
+    def stalled_emit(*args: Any, **kwargs: Any) -> None:
+        entered.set()
+        release.wait(10)
+
+    batch = _batch(tmp_path, emit=stalled_emit)
+    writer = threading.Thread(target=lambda: batch.reserve(8, 11), daemon=True)
+    writer.start()
+    assert entered.wait(5), "the audit write must be in flight"
+    started = time.monotonic()
+    drained = batch.fence_audit()
+    assert time.monotonic() - started < 2.0, "fencing must not hang behind the writer"
+    assert drained is False, "an in-flight append is reported, not silently assumed drained"
+    release.set()
+    writer.join(5)
+    assert batch.fence_audit() is True, "once the writer finishes the fence reports drained"
 
 
 def test_exhausted_batch_records_the_real_reason_not_cancelled(tmp_path: Path) -> None:

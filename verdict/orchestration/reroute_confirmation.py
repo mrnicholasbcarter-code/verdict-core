@@ -10,21 +10,34 @@ import threading
 import time
 from collections.abc import Callable, Coroutine, Generator
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from verdict.http_safety import omniroute_evidence_headers
+from verdict.http_safety import (
+    omniroute_evidence_headers,
+    omniroute_response_anomalies,
+    untrusted_response_reason,
+)
 from verdict.orchestration.contracts import OrchestrationError
+from verdict.orchestration.provider_catalog import is_inband_billing_refusal
 from verdict.orchestration.receipt import EventLog
 from verdict.served_identity import check_served, served_identity_from_headers
-from verdict.subagent_selection import HealthResult, _has_inference_output
+from verdict.subagent_selection import (
+    HealthResult,
+    _empty_but_alive_flags,
+    _has_inference_output,
+    _retry_after_headers,
+    classify_probe_status,
+)
 
 _MAX_REQUESTS = 8
 _MAX_BYTES = 1_048_576
 _MAX_SECONDS = 120.0
 _PHASE = "reroute_confirmations"
+_FENCE_WAIT_SECONDS = 0.05
 _LOG = logging.getLogger(__name__)
 
 
@@ -67,7 +80,7 @@ class RerouteConfirmations:
         self._cancel_signal = threading.Event()
         self._lock = threading.Lock()
         self._audit_lock = threading.Lock()
-        self._audit_fenced = False
+        self._audit_fenced = threading.Event()
         self._reserved = False
         self._deadline = 0.0
         self._first_pass = 0
@@ -89,10 +102,22 @@ class RerouteConfirmations:
     def cancel(self) -> None:
         self._cancel_signal.set()
 
-    def fence_audit(self) -> None:
-        """Prevent a detached selector from appending to the terminal run log."""
-        with self._audit_lock:
-            self._audit_fenced = True
+    def fence_audit(self) -> bool:
+        """Stop further audit appends without waiting on a stalled writer.
+
+        ``_audit`` holds ``_audit_lock`` for the whole event write, so an
+        unbounded acquire here would hang the cancelling event loop behind a
+        stalled writer. The fence flag is set first and unconditionally, so no
+        new audit can start. A bounded acquire then tells the caller whether an
+        in-flight append was also drained: ``True`` means none can follow the
+        terminal event; ``False`` means one is still stalled and the caller must
+        record the cleanup as unknown.
+        """
+        self._audit_fenced.set()
+        if not self._audit_lock.acquire(timeout=_FENCE_WAIT_SECONDS):
+            return False
+        self._audit_lock.release()
+        return True
 
     def selection_active(self) -> bool:
         return not (self._cancel_signal.is_set() or self._cancelled()) and self._run_remaining() > 0
@@ -109,7 +134,7 @@ class RerouteConfirmations:
 
     def _audit(self, state: str, **fields: Any) -> None:
         with self._audit_lock:
-            if self._audit_fenced:
+            if self._audit_fenced.is_set():
                 raise OrchestrationError("reroute audit closed")
             self._emit("controller", self._node_id, phase=_PHASE, state=state, **fields)
 
@@ -320,12 +345,22 @@ def openai_reroute_probe(
                         return ProbeObservation(
                             HealthResult(False, "redirect_refused", response.status_code), used
                         )
-                    served = served_identity_from_headers(dict(response.headers))
-                    if check_served(route_id, served).status != "verified":
-                        return ProbeObservation(
-                            HealthResult(False, "served_identity_mismatch", response.status_code),
-                            used,
+                    if response.is_success:
+                        untrusted = untrusted_response_reason(
+                            omniroute_response_anomalies(response.headers)
                         )
+                        if untrusted is not None:
+                            return ProbeObservation(
+                                HealthResult(False, untrusted, response.status_code), used
+                            )
+                        served = served_identity_from_headers(dict(response.headers))
+                        if check_served(route_id, served).status != "verified":
+                            return ProbeObservation(
+                                HealthResult(
+                                    False, "served_identity_mismatch", response.status_code
+                                ),
+                                used,
+                            )
                     declared = response.headers.get("content-length", "").strip()
                     if declared.isdigit() and int(declared) > max_bytes:
                         return ProbeObservation(
@@ -351,19 +386,54 @@ def openai_reroute_probe(
                                 used,
                             )
                         chunks.extend(chunk)
+                    if not response.is_success:
+                        result = classify_probe_status(
+                            response.status_code,
+                            retry_after_seconds=_retry_after_headers(
+                                response.headers, now=datetime.now(timezone.utc)
+                            ),
+                            body=chunks.decode("utf-8", errors="replace"),
+                        )
+                        # Classify using the body, but never publish upstream error text.
+                        return ProbeObservation(
+                            HealthResult(
+                                False,
+                                result.category,
+                                result.status_code,
+                                result.retry_after_seconds,
+                            ),
+                            used,
+                        )
                     try:
                         answer = json.loads(chunks) if chunks else {}
                     except (TypeError, ValueError):
                         return ProbeObservation(
                             HealthResult(False, "malformed_response", response.status_code), used
                         )
-                    if not 200 <= response.status_code < 300:
+                    if is_inband_billing_refusal(answer):
                         return ProbeObservation(
-                            HealthResult(False, "unhealthy", response.status_code), used
+                            HealthResult(
+                                False,
+                                "payment_required",
+                                response.status_code,
+                                error_message="inband_refusal",
+                            ),
+                            used,
                         )
                     if not _has_inference_output(answer):
+                        flags = _empty_but_alive_flags(
+                            answer, requested=route_id, headers=response.headers
+                        )
+                        if flags is None:
+                            return ProbeObservation(
+                                HealthResult(False, "malformed_response", response.status_code),
+                                used,
+                            )
                         return ProbeObservation(
-                            HealthResult(False, "malformed_response", response.status_code), used
+                            HealthResult(
+                                True, "healthy", response.status_code, error_message=flags
+                            ),
+                            used,
                         )
                     return ProbeObservation(
                         HealthResult(True, "healthy", response.status_code), used

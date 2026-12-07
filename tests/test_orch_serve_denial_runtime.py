@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+import sys
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -322,6 +323,59 @@ def test_permanent_denial_excludes_the_route_for_every_node(repo: Path) -> None:
             "action": "excluded",
         }
     ]
+
+
+def test_a_retry_infra_round_does_not_reuse_an_unspent_batch(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The batch built for one REROUTE round is not spendable by a later RETRY_INFRA round."""
+    real_sleep = asyncio.sleep
+
+    async def instant(_seconds: float, *args: Any) -> None:
+        await real_sleep(0, *args)
+
+    monkeypatch.setattr(asyncio, "sleep", instant)  # RETRY_INFRA backs off up to 60s
+
+    class UnspendingSelector(RerouteSelector):
+        """Builds the batch but never reserves it, as a first reroute that needed no probe."""
+
+        def select_with_reroute(self, requirements: Any, *, now: Any, reroute: Any) -> Any:
+            self.continuation_calls += 1
+            return self.select(requirements, now=now)
+
+    seen: list[int] = []
+
+    class BusyThenWorking(RefusingExecutor):
+        busy_left = 1
+
+        async def run(
+            self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
+        ) -> WorkerTerminal:
+            if route_id == TWIN and prompt.startswith("a:"):
+                seen.append(selector.continuation_calls)
+            if route_id == TWIN and self.busy_left:
+                BusyThenWorking.busy_left -= 1
+                self.attempts.append((prompt.split(":", 1)[0], route_id))
+                return WorkerTerminal(
+                    ok=False,
+                    model=route_id,
+                    harness="opencode",
+                    status_code=503,
+                    error="chat_admission_busy: gateway admission queue is full",
+                )
+            return await super().run(
+                prompt, route_id=route_id, cwd=cwd, timeout_seconds=timeout_seconds
+            )
+
+    monkeypatch.setattr(sys.modules[__name__], "RefusingExecutor", BusyThenWorking)
+    selector = UnspendingSelector([REFUSED, TWIN], batch=None)  # type: ignore[arg-type]
+    selector.new_reroute_confirmation = lambda *a, **k: object()  # type: ignore[method-assign]
+    outcome, events, _ = _run(repo, _denial("provider_unhealthy"), selector, allow_reroute=True)
+    busy = [e for e in events.of("failure", "a") if e.get("action") == "RETRY_INFRA"]
+    assert busy, f"the harness must produce a RETRY_INFRA round: {events.of('failure', 'a')}"
+    assert len(seen) == 2, f"node a must be sent to the twin twice: {seen}"
+    assert seen[1] == seen[0], "the RETRY_INFRA round must not use the batch"
+    assert outcome is RunOutcome.COMPLETE
 
 
 def test_a_denial_persists_no_cooldown(repo: Path) -> None:

@@ -743,7 +743,12 @@ class EligibilityLadder:
         return capacity, fact
 
     def _capacity_class(
-        self, conn: Mapping[str, Any] | None, row: Mapping[str, Any], route_id: str = ""
+        self,
+        conn: Mapping[str, Any] | None,
+        row: Mapping[str, Any],
+        route_id: str = "",
+        *,
+        now: datetime | None = None,
     ) -> tuple[CapacityClass, str, str]:
         """Classify from specific account evidence; absent pricing is assumed free.
 
@@ -752,7 +757,8 @@ class EligibilityLadder:
         and the Anthropic API-key connection are specifically metered.
         """
         cache = getattr(self, "_health_cache", None)
-        now = getattr(self, "_current_now", None) or datetime.now(timezone.utc)
+        if now is None:
+            now = getattr(self, "_current_now", None) or datetime.now(timezone.utc)
         if cache is not None and billing_capacity_override(cache, route_id, now):
             return CapacityClass.METERED, "", "billing_402_metered"
         capacity, plan, fact = _classify_capacity(
@@ -889,7 +895,7 @@ class EligibilityLadder:
             conn = self._connection_for(raw_provider)
             if conn is not None:
                 provider = raw_provider
-        capacity, plan_label, capacity_evidence = self._capacity_class(conn, row, route_id=route_id)
+        capacity, plan_label, capacity_evidence = self._capacity_class(conn, row, route_id, now=now)
         pool = pool_of(route_id)
         a = _Assessment(
             route_id=route_id,
@@ -1788,12 +1794,14 @@ class EligibilityLadder:
             chosen, chosen_rank = a, rank_of[a.route_id]
             break
         if chosen is None and deferred and reroute is not None:
+            requests_before = reroute.requests
             chosen, chosen_rank = self._continue_deferred_confirmation(
-                deferred, now, rank_of, probes_used, blocked, reroute
+                deferred, requirements, now, rank_of, probes_used, blocked, reroute
             )
-            if chosen is not None:
-                probes_used += 1
-        deferred_remaining = len(deferred) if chosen is None and deferred else 0
+            probes_used += reroute.requests - requests_before
+        deferred_remaining = (
+            sum(a.reason == "probe_budget_exhausted" for a in deferred) if chosen is None else 0
+        )
         if reroute is not None:
             reroute.finish(
                 "selected" if chosen is not None else "exhausted",
@@ -1943,63 +1951,61 @@ class EligibilityLadder:
     def _continue_deferred_confirmation(
         self,
         deferred: list[_Assessment],
+        requirements: TaskRequirements,
         now: datetime,
         rank_of: dict[str, int],
         first_pass_probes: int,
         blocked: dict[str, str],
         reroute: RerouteConfirmation,
     ) -> tuple[_Assessment | None, int | None]:
-        """Confirm only first-pass cap deferrals, once each, inside the batch.
+        """Reassess only the exact cap deferrals, without reranking or refreshing."""
+        from verdict.orchestration.verified_refresh import _JobLock
 
-        Every candidate already passed the hard gates, so this rechecks only
-        state that can change between the passes (run exclusion, admission,
-        cooldown) before a send. A failed confirmation narrows admission through
-        ``_record_confirmation`` just like the first pass; exact-route proof is
-        still required before the route can be chosen.
-        """
-        eligible = [
-            a
-            for a in deferred
-            if a.failed_stage is None
-            and a.reason == "probe_budget_exhausted"
-            and a.provider not in blocked
-            and self._run_excluded.get(a.route_id) is None
-            and (self._admitted is None or a.route_id in self._admitted)
-            and not self._in_any_active_cooldown(a.route_id, a.provider, now)
-        ]
-        if not eligible or not reroute.reserve(first_pass_probes, len(eligible)):
-            return None, None
-        confirming = self._admitted is not None
-        # Snapshot the lease once; recheck per-send below since a refresh
-        # producer can acquire it between sends.
         health_cache = getattr(self, "_health_cache", None)
-        for a in eligible:
+        lease = (
+            _JobLock(health_cache.path.parent / "verified-refresh.lock")
+            if health_cache is not None
+            else None
+        )
+        reserved = False
+        for a in deferred:
+            if not reroute.selection_active():
+                break
+            if a.provider in blocked:
+                continue
+            checked_at = max(now, datetime.now(timezone.utc))
+            blocker = self.dispatch_blocker(a.route_id, now=checked_at)
+            current = self._assess(a.route_id, requirements, checked_at)
+            a.capacity = current.capacity
+            a.plan_label = current.plan_label
+            a.capacity_evidence = current.capacity_evidence
+            a.agentic_capability = current.agentic_capability
+            a.health = current.health
+            if current.failed_stage is not None:
+                a.failed_stage, a.reason = current.failed_stage, current.reason
+                a.cooldown_until, a.cooldown_scope = current.cooldown_until, current.cooldown_scope
+                continue
+            if blocker is not None:
+                a.failed_stage, a.reason = EligibilityStage.AVAILABLE, "cooldown"
+                a.cooldown_scope = blocker
+                continue
             if a.capacity not in (CapacityClass.FREE, CapacityClass.SUBSCRIPTION):
                 continue
-            # The filter above is stale the moment another node narrows the
-            # admitted set or cools a route mid-batch: recheck before every send.
-            if (
-                self._run_excluded.get(a.route_id) is not None
-                or (self._admitted is not None and a.route_id not in self._admitted)
-                or self._in_any_active_cooldown(a.route_id, a.provider, now)
-            ):
-                continue
-            # #1461 review: recheck load and lease immediately before each send.
             if self._load(a.route_id) >= self._max_per_route:
+                a.failed_stage, a.reason = EligibilityStage.SELECTED, "at_capacity"
                 continue
-            if health_cache is not None:
-                from verdict.orchestration.verified_refresh import _JobLock
-
-                _lock_path = health_cache.path.parent / "verified-refresh.lock"
-                if _JobLock(_lock_path).live():
-                    continue
-            result = reroute.confirm(a.route_id, a.provider)
+            if lease is not None and lease.live():
+                a.failed_stage, a.reason = EligibilityStage.AVAILABLE, "lease_held"
+                continue
+            if not reserved:
+                if not reroute.reserve(first_pass_probes, len(deferred)):
+                    break
+                reserved = True
+            result = reroute.confirm(a.route_id, current.provider)
             if result is None:
                 continue
-            self._record_health(a.route_id, result, now, provider=a.provider)
-            if confirming:
-                self._record_confirmation(a.route_id, result, now)
-            # #1461 review: preserve the newer_negative guard from the first pass.
+            self._record_health(a.route_id, result, checked_at, provider=current.provider)
+            self._record_confirmation(a.route_id, result, checked_at)
             if health_cache is not None:
                 health_cache.reload()
                 latest = health_cache.entry(a.route_id)
@@ -2007,7 +2013,7 @@ class EligibilityLadder:
                     result.healthy
                     and latest is not None
                     and not latest.healthy
-                    and latest.checked_at >= now
+                    and latest.checked_at >= checked_at
                 ):
                     a.failed_stage, a.reason = EligibilityStage.HEALTHY, "newer_negative"
                     continue
@@ -2021,20 +2027,6 @@ class EligibilityLadder:
                 self._admitted.require_launchable(a.route_id, surface="EligibilityLadder.reroute")
             return a, rank_of[a.route_id]
         return None, None
-
-    def _in_any_active_cooldown(self, route_id: str, provider: str, now: datetime) -> bool:
-        for key in (
-            f"route:{route_id}",
-            f"prefix:{route_id.split('/', 1)[0]}",
-            f"provider:{provider}",
-        ):
-            until = self._active_cooldown(key, now)
-            if until is not None and until > now:
-                return True
-            run_until = self._run_cooldowns.get(key)
-            if run_until is not None and run_until > now:
-                return True
-        return False
 
     def _probe_order(
         self, candidates: list[_Assessment], arena_role: str | None = None

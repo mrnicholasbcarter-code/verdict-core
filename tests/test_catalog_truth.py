@@ -1034,7 +1034,12 @@ class _OriginMainCapacityLadder(EligibilityLadder):
     """Same ladder, origin/main ``_capacity_class`` rules (no :free suffix)."""
 
     def _capacity_class(
-        self, conn: Mapping[str, Any] | None, row: Mapping[str, Any], route_id: str = ""
+        self,
+        conn: Mapping[str, Any] | None,
+        row: Mapping[str, Any],
+        route_id: str = "",
+        *,
+        now: datetime | None = None,
     ) -> tuple[CapacityClass, str, str]:
         if conn is None:
             return CapacityClass.UNKNOWN, "", "no_connection"

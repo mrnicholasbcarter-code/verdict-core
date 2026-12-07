@@ -502,6 +502,40 @@ async def test_permit_commit_reads_the_clock_at_commit_time(repo: Path, monkeypa
     assert _cache().permit_for_attempt(_id(repo.parent / "run1")) is None
 
 
+async def test_permit_denied_before_send_grants_no_reroute_authority(
+    repo: Path, monkeypatch: Any
+) -> None:
+    """``permit_denied`` is classed REROUTE but nothing was sent, so no batch is built."""
+    import dataclasses
+
+    from verdict.orchestration import runtime as runtime_module
+
+    clock = {"now": NOW}
+
+    class DelayedCache(HealthCache):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            clock["now"] = NOW + timedelta(seconds=400)
+            super().__init__(*args, **kwargs)
+
+    class BatchSpy(Selector):
+        factories = 0
+
+        def new_reroute_confirmation(self, *_args: Any, **_kwargs: Any) -> Any:
+            BatchSpy.factories += 1
+            raise AssertionError("a pre-send failure must not mint reroute authority")
+
+    monkeypatch.setattr(runtime_module, "HealthCache", DelayedCache)
+    ex = PermitSpy()
+    rt, ev = _make(repo, ex, ["cc/s", "cc/t"], _authority({"cc/s": _passport("cc/s")}))
+    rt.selector = BatchSpy(["cc/s", "cc/t"])
+    rt.policy = dataclasses.replace(rt.policy, allow_reroute_confirmations=True)
+    rt.now = lambda: clock["now"]
+    await rt.run()
+    assert ex.calls == [], "nothing was sent"
+    assert ev.of("failure", "a")[0]["category"] == "permit_denied"
+    assert BatchSpy.factories == 0
+
+
 # ------------------------------------------- dispatch origin: OpenCode serve (#1326)
 
 SERVE = "http://127.0.0.1:8000"

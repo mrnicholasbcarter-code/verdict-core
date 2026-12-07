@@ -330,6 +330,7 @@ class NodeRun:
     dispatch_proof: AdmissionProof | None = None
     # #1461: the node's single opt-in confirmation batch (None = not authorized).
     reroute_batch: Any | None = None
+    dispatched_attempt: int = 0
     # BOD-433: the permit the current attempt was sent under (None = no send yet).
     permit: DispatchPermit | None = None
     # Per-attempt chosen effort. Reset on every reselection so a replaced
@@ -749,10 +750,15 @@ class DagRuntime:
                     # A second cancellation cannot interrupt accounting or reset the bound.
                     continue
             if not selection.done():
-                batch.fence_audit()
+                # Bounded: a stalled audit writer must not hang cancellation.
+                drained = batch.fence_audit()
                 selection.cancel()
                 self.events.emit(
-                    "controller", node_id, phase="reroute_confirmations", state="CLEANUP_UNKNOWN"
+                    "controller",
+                    node_id,
+                    phase="reroute_confirmations",
+                    state="CLEANUP_UNKNOWN",
+                    audit_drained=drained,
                 )
             elif not selection.cancelled() and (exc := selection.exception()) is not None:
                 self.events.emit(
@@ -1223,11 +1229,18 @@ class DagRuntime:
                 # share the run's single non-renewable reservation. Only an
                 # ordinary replacement after a real REROUTE dispatch qualifies;
                 # initial selections and other nodes never get authority.
-                _is_reroute = run.attempt > 0 and failures and failures[-1].action == "REROUTE"
-                if _node_batch is None and _is_reroute and self.policy.allow_reroute_confirmations:
+                _is_reroute = (
+                    self.policy.allow_reroute_confirmations
+                    and _esc_ceiling is None
+                    and run.dispatched_attempt == run.attempt
+                    and run.dispatched_attempt > 0
+                    and bool(failures)
+                    and failures[-1].action == "REROUTE"
+                )
+                if _node_batch is None and _is_reroute:
                     _node_batch = self._new_reroute_batch(node_id)
                     run.reroute_batch = _node_batch
-                if _node_batch is None:
+                if not _is_reroute or _node_batch is None:
                     choice, considered, _post = await asyncio.to_thread(
                         self._select_with_stats, requirements, self.now()
                     )
@@ -2118,6 +2131,7 @@ class DagRuntime:
                     await self.git.remove_worktree(worktree)
                     return True  # nothing was sent; do not reselect or retry
                 origin_pinned = False  # the executor's run() takes over the pin
+                run.dispatched_attempt = run.attempt
                 terminal = await self._execute(
                     prompt,
                     run.route_id,
