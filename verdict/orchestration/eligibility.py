@@ -62,6 +62,9 @@ if TYPE_CHECKING:
     from verdict.admission import AdmittedSet
     from verdict.metadata.mapping import IdentityMap
     from verdict.metadata.store import MetadataSnapshot
+    from verdict.orchestration.reroute_confirmation import (
+        RerouteConfirmations as RerouteConfirmation,
+    )
     from verdict.orchestration.session_evidence import SessionLedger, SessionStats
 
 _LOG = logging.getLogger(__name__)
@@ -484,7 +487,12 @@ class EligibilityLadder:
         rankings_received_at: str | None = None,
         read_only: bool = False,
         arena_snapshot: Any = _DEFAULT_ARENA,
+        discovered_count: int | None = None,
     ) -> None:
+        self.discovered_count = (
+            len(inventory_rows) if discovered_count is None else discovered_count
+        )
+        self.reroute_probe: Any | None = None
         self._rows = {str(r.get("id", "")): r for r in inventory_rows if r.get("id")}
         self._connections = list(connections)
         self._probe = probe
@@ -735,7 +743,12 @@ class EligibilityLadder:
         return capacity, fact
 
     def _capacity_class(
-        self, conn: Mapping[str, Any] | None, row: Mapping[str, Any], route_id: str = ""
+        self,
+        conn: Mapping[str, Any] | None,
+        row: Mapping[str, Any],
+        route_id: str = "",
+        *,
+        now: datetime | None = None,
     ) -> tuple[CapacityClass, str, str]:
         """Classify from specific account evidence; absent pricing is assumed free.
 
@@ -744,7 +757,8 @@ class EligibilityLadder:
         and the Anthropic API-key connection are specifically metered.
         """
         cache = getattr(self, "_health_cache", None)
-        now = getattr(self, "_current_now", None) or datetime.now(timezone.utc)
+        if now is None:
+            now = getattr(self, "_current_now", None) or datetime.now(timezone.utc)
         if cache is not None and billing_capacity_override(cache, route_id, now):
             return CapacityClass.METERED, "", "billing_402_metered"
         capacity, plan, fact = _classify_capacity(
@@ -790,6 +804,11 @@ class EligibilityLadder:
         if entry.get("healthy"):
             return "healthy", ""
         return "unhealthy", str(entry.get("category", "unknown"))
+
+    @property
+    def confirmation_cap(self) -> int:
+        """Confirmations one select may send; 0 means confirmations are disabled."""
+        return self._max_probes
 
     def dispatch_blocker(self, route_id: str, *, now: datetime) -> str | None:
         """Launch-critical re-check immediately before dispatch (BOD-223).
@@ -881,7 +900,7 @@ class EligibilityLadder:
             conn = self._connection_for(raw_provider)
             if conn is not None:
                 provider = raw_provider
-        capacity, plan_label, capacity_evidence = self._capacity_class(conn, row, route_id=route_id)
+        capacity, plan_label, capacity_evidence = self._capacity_class(conn, row, route_id, now=now)
         pool = pool_of(route_id)
         a = _Assessment(
             route_id=route_id,
@@ -1610,6 +1629,23 @@ class EligibilityLadder:
         admission and cooldowns. Subscription fallback records its reason and
         queues free-route rescreen hints when probing is enabled.
         """
+        return self._select(requirements, now=now, reroute=None)
+
+    def select_with_reroute(
+        self, requirements: TaskRequirements, *, now: datetime, reroute: RerouteConfirmation
+    ) -> tuple[RouteVerdict | None, tuple[RouteVerdict, ...]]:
+        """``select`` plus one bounded batch for cap-deferred candidates.
+
+        Only an ordinary worker reroute passes ``reroute``; it never widens
+        admission, and without it behaviour is exactly ``select``.
+        """
+        return self._select(requirements, now=now, reroute=reroute)
+
+    def _select(
+        self, requirements: TaskRequirements, *, now: datetime, reroute: RerouteConfirmation | None
+    ) -> tuple[RouteVerdict | None, tuple[RouteVerdict, ...]]:
+        if reroute is not None and not reroute.selection_active():
+            return None, ()
         assessments, candidates = self._assess_all(requirements, now)
         # BOD-292 selection-before-dispatch: give the bounded refresh coordinator
         # the candidate ids so it can refresh needed non-fresh prepaid evidence
@@ -1620,6 +1656,8 @@ class EligibilityLadder:
         refresh_results: Mapping[str, str] | None = None
         if refresh_hook is not None and candidates:
             with contextlib.suppress(Exception):
+                if reroute is not None and not reroute.selection_active():
+                    return None, ()
                 refresh_results = refresh_hook([a.route_id for a in candidates], now)
         if isinstance(refresh_results, Mapping):
             for candidate in candidates:
@@ -1669,6 +1707,7 @@ class EligibilityLadder:
             _lock_path = health_cache.path.parent / "verified-refresh.lock"
             if _JobLock(_lock_path).live():
                 lease_held = True
+        deferred: list[_Assessment] = []
         for a in probe_order:
             if a.failed_stage is not None:
                 continue  # refresh reported failed/unavailable: never confirm
@@ -1712,7 +1751,10 @@ class EligibilityLadder:
                     continue
                 if probes_used >= self._max_probes:
                     a.reason = "probe_budget_exhausted"
+                    deferred.append(a)
                     continue
+                if reroute is not None and not reroute.selection_active():
+                    break
                 probes_used += 1
                 result = self._probe(a.route_id)
                 self._record_health(a.route_id, result, now, provider=a.provider)
@@ -1756,6 +1798,25 @@ class EligibilityLadder:
                 self._admitted.require_launchable(a.route_id, surface="EligibilityLadder.select")
             chosen, chosen_rank = a, rank_of[a.route_id]
             break
+        if chosen is None and deferred and reroute is not None:
+            requests_before = reroute.requests
+            try:
+                chosen, chosen_rank = self._continue_deferred_confirmation(
+                    deferred, requirements, now, rank_of, probes_used, blocked, reroute
+                )
+            except BaseException:
+                # A raise must not leave the claimed batch unfinished and stuck "running".
+                reroute.finish("error", deferred_remaining=0)
+                raise
+            probes_used += reroute.requests - requests_before
+        deferred_remaining = (
+            sum(a.reason == "probe_budget_exhausted" for a in deferred) if chosen is None else 0
+        )
+        if reroute is not None:
+            reroute.finish(
+                "selected" if chosen is not None else "exhausted",
+                deferred_remaining=deferred_remaining,
+            )
         for a in candidates:  # routes not reached before the break still inherit the block
             if a.provider in blocked and a.failed_stage is None and a is not chosen:
                 a.failed_stage, a.reason = EligibilityStage.AVAILABLE, "cooldown:provider"
@@ -1872,6 +1933,110 @@ class EligibilityLadder:
             "eligible_after_probe": eligible_after,
         }
         return selected, final_verdicts
+
+    def new_reroute_confirmation(
+        self,
+        run_dir: Path,
+        node_id: str,
+        emit: Callable[..., Any],
+        *,
+        remaining_seconds: Callable[[], float],
+        cancelled: Callable[[], bool],
+    ) -> RerouteConfirmation | None:
+        """Build one batch bound to this ladder's exact-route transport."""
+        probe = getattr(self, "reroute_probe", None)
+        if probe is None:
+            return None
+        from verdict.orchestration.reroute_confirmation import RerouteConfirmations
+
+        return RerouteConfirmations(
+            run_dir,
+            node_id,
+            emit,
+            remaining_seconds=remaining_seconds,
+            cancelled=cancelled,
+            probe=probe,
+        )
+
+    def _continue_deferred_confirmation(
+        self,
+        deferred: list[_Assessment],
+        requirements: TaskRequirements,
+        now: datetime,
+        rank_of: dict[str, int],
+        first_pass_probes: int,
+        blocked: dict[str, str],
+        reroute: RerouteConfirmation,
+    ) -> tuple[_Assessment | None, int | None]:
+        """Reassess only the exact cap deferrals, without reranking or refreshing."""
+        from verdict.orchestration.verified_refresh import _JobLock
+
+        health_cache = getattr(self, "_health_cache", None)
+        lease = (
+            _JobLock(health_cache.path.parent / "verified-refresh.lock")
+            if health_cache is not None
+            else None
+        )
+        reserved = False
+        for a in deferred:
+            if not reroute.selection_active():
+                break
+            if a.provider in blocked:
+                continue
+            checked_at = max(now, datetime.now(timezone.utc))
+            blocker = self.dispatch_blocker(a.route_id, now=checked_at)
+            current = self._assess(a.route_id, requirements, checked_at)
+            a.capacity = current.capacity
+            a.plan_label = current.plan_label
+            a.capacity_evidence = current.capacity_evidence
+            a.agentic_capability = current.agentic_capability
+            a.health = current.health
+            if current.failed_stage is not None:
+                a.failed_stage, a.reason = current.failed_stage, current.reason
+                a.cooldown_until, a.cooldown_scope = current.cooldown_until, current.cooldown_scope
+                continue
+            if blocker is not None:
+                a.failed_stage, a.reason = EligibilityStage.AVAILABLE, "cooldown"
+                a.cooldown_scope = blocker
+                continue
+            if a.capacity not in (CapacityClass.FREE, CapacityClass.SUBSCRIPTION):
+                continue
+            if self._load(a.route_id) >= self._max_per_route:
+                a.failed_stage, a.reason = EligibilityStage.SELECTED, "at_capacity"
+                continue
+            if lease is not None and lease.live():
+                a.failed_stage, a.reason = EligibilityStage.AVAILABLE, "lease_held"
+                continue
+            if not reserved:
+                if not reroute.reserve(first_pass_probes, len(deferred)):
+                    break
+                reserved = True
+            result = reroute.confirm(a.route_id, current.provider)
+            if result is None:
+                continue
+            self._record_health(a.route_id, result, checked_at, provider=current.provider)
+            self._record_confirmation(a.route_id, result, checked_at)
+            if health_cache is not None:
+                health_cache.reload()
+                latest = health_cache.entry(a.route_id)
+                if (
+                    result.healthy
+                    and latest is not None
+                    and not latest.healthy
+                    and latest.checked_at >= checked_at
+                ):
+                    a.failed_stage, a.reason = EligibilityStage.HEALTHY, "newer_negative"
+                    continue
+            if not result.healthy:
+                a.health, a.reason = "unhealthy", result.category
+                a.failed_stage = EligibilityStage.HEALTHY
+                continue
+            a.health, a.reason = "healthy", ""
+            if self._admitted is not None:
+                # Same precondition the first pass asserts after a confirmation.
+                self._admitted.require_launchable(a.route_id, surface="EligibilityLadder.reroute")
+            return a, rank_of[a.route_id]
+        return None, None
 
     def _probe_order(
         self, candidates: list[_Assessment], arena_role: str | None = None

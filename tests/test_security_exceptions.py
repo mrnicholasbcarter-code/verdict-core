@@ -78,7 +78,9 @@ def test_all_locked_dnspython_versions_are_fixed() -> None:
 FIXED_FLOORS = {
     "authlib": "1.9.1",  # GHSA-6v38-4h7w-rj9h, GHSA-c73q-w75p-j82v
     "dnspython": "2.9.0",  # GHSA-45c3-73f7-pv4m
-    "filelock": "4.2.1",  # GHSA-69hj-f68j-2879, GHSA-8mx5-7m5m-r77g
+    # 4.2.6 (the previous pin) carries 30 OSV advisories, e.g. GHSA-386w-3w6q-9c53 (fixed 4.2.12)
+    # and GHSA-22wc-j8c9-7gxg (fixed 4.3.0); osv-scan fails on them.
+    "filelock": "4.3.0",
     "joserfc": "1.7.6",  # GHSA-9pg5-8c7x-5hfx, GHSA-jpxq-7h8p-2q76
     "msgpack": "1.2.4",  # GHSA-j586-36cw-2gc2
 }

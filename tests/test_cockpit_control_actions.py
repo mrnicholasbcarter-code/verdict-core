@@ -14,7 +14,7 @@ from verdict.actions import run_action
 from verdict.commands.dispatch import dispatch
 from verdict.commands.parsers_models import register
 from verdict.orchestration import cockpit_controls as cockpit
-from verdict.orchestration import controls, recovery
+from verdict.orchestration import contracts, controls, recovery
 from verdict.orchestration.receipt import EventLog, write_run_receipt
 from verdict.orchestration.tui import RunView
 
@@ -411,3 +411,15 @@ async def test_runtime_retry_reuses_selector_admission_and_exclusions(
     choice, considered = selector.select(requirements, now=rt.now())
     assert choice is not None and choice.route_id == "b/new"
     assert any(v.route_id == "a/old" and v.reason == "excluded" for v in considered)
+
+
+@pytest.mark.parametrize("category", sorted(contracts.NO_ROUTE_CATEGORIES))
+def test_retry_refuses_a_node_that_only_failed_to_find_a_route(
+    tmp_path: Path, category: str
+) -> None:
+    """A no-route FAIL_CLOSED names no failed attempt, so it is no retry evidence."""
+    run_dir = _run_dir(tmp_path, node_state="TERMINAL_FAILURE", attempts=0)
+    log = EventLog(run_dir / "events.jsonl")
+    log.emit("failure", "parser", category=category, action="FAIL_CLOSED", route_id="", attempt=0)
+    with pytest.raises(controls.ControlError, match="no recoverable failure evidence"):
+        controls.RunControl(run_dir).submit("retry_node", node_id="parser")
