@@ -175,7 +175,7 @@ class TestCycle:
     ) -> None:
         other = StoryHarness(fake_installed_main, story="story-two")
         runtime = other.runtime()
-        results = cycle.run_all([h.decl, other.decl], runtime)
+        results = _run_all([h.decl, other.decl], runtime)
         assert [r.state for r in results] == ["waiting_window", "waiting_window"]
         path = ledger.closeout_home() / h.decl.story / "ledger.jsonl"
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -185,7 +185,7 @@ class TestCycle:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         other.clock.advance(minutes=61)
         before = len(other.log)
-        results = cycle.run_all([h.decl, other.decl], runtime)
+        results = _run_all([h.decl, other.decl], runtime)
         assert [r.state for r in results] == ["ledger_corrupt", "needs_draft"]
         assert results[0].seq == 2
         assert len(other.log) - before == 3  # only story-two spawned
@@ -215,14 +215,14 @@ class TestUnsafeLedgerIsIsolated:
             pytest.skip("root reads any file")
         other = StoryHarness(fake_installed_main, story="story-two")
         runtime = other.runtime()
-        assert [r.state for r in cycle.run_all([h.decl, other.decl], runtime)] == [
+        assert [r.state for r in _run_all([h.decl, other.decl], runtime)] == [
             "waiting_window",
             "waiting_window",
         ]
         self._break(h, how, tmp_path)
         other.clock.advance(minutes=61)
 
-        results = cycle.run_all([h.decl, other.decl], runtime)
+        results = _run_all([h.decl, other.decl], runtime)
 
         assert [r.state for r in results] == ["ledger_corrupt", "needs_draft"]
         assert results[0].exit_code == 1
@@ -316,7 +316,7 @@ class TestRetries:
 
 class TestNoClockOption:
     def test_no_option_changes_the_clock_or_the_window(self, tmp_path: Path) -> None:
-        for fn in (cycle.run_story, cycle.run_all, cycle.reset_story):
+        for fn in (cycle.run_story, cycle.reset_story):
             names = set(inspect.signature(fn).parameters)
             assert names <= {"decl", "decls", "runtime"}, (fn.__name__, names)
         assert set(inspect.signature(cycle.story_status).parameters) == {"decl", "clock"}
@@ -517,6 +517,10 @@ class TestFingerprintFunction:
         assert declaration.canonical_command(("doctor", "--json")) == "verdict doctor --json"
         swapped = dataclasses.replace(h.decl, acceptance=h.decl.acceptance[::-1])
         assert declaration.fingerprint(swapped) != declaration.fingerprint(h.decl)
+
+
+def _run_all(decls: Sequence[Any], runtime: cycle.Runtime) -> list[cycle.StoryResult]:
+    return [cycle.run_story(decl, runtime) for decl in decls]
 
 
 def _observed(h: StoryHarness) -> tuple[cycle.Runtime, list[tuple[str, tuple[str, ...]]]]:

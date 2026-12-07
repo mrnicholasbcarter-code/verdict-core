@@ -17,7 +17,6 @@ it is a whole number, so ``1`` and ``1.0`` cannot hash differently.
 
 from __future__ import annotations
 
-import copy
 import functools
 import hashlib
 import json
@@ -132,11 +131,6 @@ def _schema() -> Mapping[str, Any]:
     if not isinstance(loaded, dict):
         raise TypeError(f"{SCHEMA_PATH.name} must hold a JSON object")
     return loaded
-
-
-def load_schema() -> dict[str, Any]:
-    """Return a copy of ``proof/closeout.schema.json``."""
-    return copy.deepcopy(dict(_schema()))
 
 
 def _safe_name(value: object) -> str:

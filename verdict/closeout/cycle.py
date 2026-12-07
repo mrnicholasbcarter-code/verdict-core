@@ -34,7 +34,6 @@ __all__ = [
     "StoryResult",
     "production_runtime",
     "reset_story",
-    "run_all",
     "run_story",
     "story_status",
 ]
@@ -402,11 +401,6 @@ def _build_draft(decl: declaration.Declaration, runtime: Runtime) -> StoryResult
     except draft.DraftRefusedError as exc:
         return StoryResult(decl.story, NEEDS_DRAFT, f"draft_refused: {exc}", exit_code=1)
     return None
-
-
-def run_all(decls: Sequence[declaration.Declaration], runtime: Runtime) -> list[StoryResult]:
-    """Every story in turn; a story that cannot be read or run stops only itself."""
-    return [run_story(decl, runtime) for decl in decls]
 
 
 def reset_story(decl: declaration.Declaration, runtime: Runtime) -> StoryResult:

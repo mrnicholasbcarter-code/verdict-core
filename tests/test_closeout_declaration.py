@@ -323,7 +323,7 @@ class TestLoaderChecks:
         assert isinstance(decl.acceptance[0].argv, tuple)
 
     def test_schema_requires_the_same_fields_the_loader_builds(self) -> None:
-        schema = declaration.load_schema()
+        schema = dict(declaration._schema())
         assert schema["additionalProperties"] is False
         item = schema["properties"]["acceptance"]["items"]
         assert item["additionalProperties"] is False
