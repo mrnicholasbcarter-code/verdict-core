@@ -1,6 +1,6 @@
 # ADR-056: Contain an ACP attempt's processes: a systemd scope per attempt (recommended) or a subreaper supervisor
 
-**Status:** Proposed. The controller recommends it; the operator approves or changes it by reviewing the pull request that adds it. Nothing in it is built yet. Revision 7 (2026-12-07) answers the re-review of revision 6 (head `4e539b51`: R6-1 and L6-1 to L6-5). Revision 6 answered the re-review of revision 5 (head `c395a67b`: R5-1 to R5-3 and L5-1 to L5-8). Revision 5 answered the re-review of revision 4 (head `e4edf119`: 1 high, 6 medium, 1 low, and 9 low-severity notes L-A to L-I). Revision 4 answered the independent review of revision 3 (head `e8b6031a`: 1 high, 7 medium, 8 low). Revision 3 answered the 17 findings of the second review, revision 2 the 14 of the first. The ADR was numbered 055 in revisions 1 to 3; main took 055 for another ADR (`ADR-055-model-admission-blocks-all-review-routes.md`), so it is 056 from revision 4.
+**Status:** Accepted on 2026-12-07 by the operator, who chose the recommended answer to each of Q1 to Q5 (see Open questions). Nothing in it is built yet. Revision 7 (2026-12-07) answers the re-review of revision 6 (head `4e539b51`: R6-1 and L6-1 to L6-5). Revision 6 answered the re-review of revision 5 (head `c395a67b`: R5-1 to R5-3 and L5-1 to L5-8). Revision 5 answered the re-review of revision 4 (head `e4edf119`: 1 high, 6 medium, 1 low, and 9 low-severity notes L-A to L-I). Revision 4 answered the independent review of revision 3 (head `e8b6031a`: 1 high, 7 medium, 8 low). Revision 3 answered the 17 findings of the second review, revision 2 the 14 of the first. The ADR was numbered 055 in revisions 1 to 3; main took 055 for another ADR (`ADR-055-model-admission-blocks-all-review-routes.md`), so it is 056 from revision 4.
 **Date:** 2026-12-07
 **Deciders:** Operator (approval); controller (text)
 **Amends:** [ADR-054](ADR-054-acp-worker-executor.md) Decision 7, which says the executor "kills the attempt's process group by the marker the existing executor uses". For the ACP executor that step is replaced by this ADR, and the ACP client sends no process-group signal at all.
@@ -321,7 +321,14 @@ The reviewer confirmed that the R5-1 version rule and the L5-4 253 boundary are 
 
 ## Open questions
 
-None blocks the review of this design: each has a recommended default that the design already uses. They are listed here because each is a decision the operator may reasonably take differently, and each changes the guarantee or the dependency.
+**Decided by the operator on 2026-12-07:**
+- **Q1:** C, the systemd scope.
+- **Q2:** (a) plus the scheduled (b).
+- **Q3:** (a), with ACP attended-only and not the default executor.
+- **Q4:** (a), refuse.
+- **Q5:** (a), plus the test that `autodev`, `deliver` and `build-issue` cannot select ACP, plus (c). The exact ETHOS wording is shown to the operator before it is added.
+
+The options are kept below as the record of what was weighed.
 
 - **Q1. Mechanism: systemd scope (C, recommended) or subreaper supervisor (S).** C depends on a running systemd user manager and gives a kernel-defined process set and a record kept by systemd. S needs no systemd and no delegation but relies on our own `/proc` scan and wait discipline in Python, and cannot see a supervisor killed from outside (S8). Recommended: C. Cost of choosing S: the S1 to S10 requirements and more of the pid-tracking surface that failed on #1448.
 - **Q2. Controller death.** Options: (a) accept `RuntimeMaxSec` as a backstop and the marker as the protection; (b) add a host-side sweep. **Recommended, and the design: (a) plus a scheduled (b).** The sweep is a `verdict` user timer. **It acts only on units named in markers**, and only when the marker's `controller` is provably gone (above) or the marker's age exceeds `RuntimeMaxSec + TimeoutStopSec + MARGIN`; a unit with no marker is not ours to act on and is left alone (the "marker absent" criterion of revision 4 is dropped: absence of a marker does not show a unit is stale, and could hit a unit of a live controller whose marker write is racing). For such a unit it runs `stop`; it runs `reset-failed` only on a `failed` unit whose `ControlGroup` is empty; it reports a unit with a non-empty `ControlGroup` and never resets it (C5: `reset-failed` hides a populated scope); it leaves `verdict-acp-pre-*` units alone unless they are older than the preflight timeout; it never deletes a marker. It is task 3.13.
