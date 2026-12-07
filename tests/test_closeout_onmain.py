@@ -196,6 +196,21 @@ class TestOnMain:
         assert result.failed_cycles == 1 and result.state == "needs_first"
         assert h.steps()[:3] == ["item-1", "item-2", "doctor"]  # the other steps still ran
 
+    def test_a_marker_that_the_stored_text_does_not_hold_fails_the_cycle(
+        self, h: StoryHarness
+    ) -> None:
+        merge = h.main.merge
+        line = run_line(10, "ci-ok", head_sha=merge)
+        line["details_url"] = "https://github.example/runs/caf\u00e9"  # the raw text keeps \\u00e9
+        h.set_runs(line)
+
+        result = h.invoke()
+
+        entry = _on_main(h)
+        assert entry.fields["failed"] == "marker_missing"
+        assert result.failed_cycles == 1 and result.state == "needs_first"
+        assert len(ledger.replay(h.decl.story)) == len(h.entries())  # the ledger still replays
+
     @pytest.mark.parametrize(
         "conclusion",
         ["failure", "cancelled", "timed_out", "skipped", "neutral", "action_required", "stale"],

@@ -653,7 +653,7 @@ class TestRunAdapter:
             run("curl", ("curl", "x"), cwd=tmp_path, timeout=5)
         assert calls == []
 
-    def test_timeout_and_spawn_failure_are_reported_not_raised(self, tmp_path: Path) -> None:
+    def test_a_timeout_is_reported_and_a_spawn_failure_raises(self, tmp_path: Path) -> None:
         calls: list[tuple[str, list[str], Path, float]] = []
         timed = execute.SpawnResult(("x",), None, execute.TIMEOUT, b"", b"", True)
         run = execute.make_run(tmp_path, spawn=self._fake_spawn(calls, timed))

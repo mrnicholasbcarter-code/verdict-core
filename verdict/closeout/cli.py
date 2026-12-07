@@ -127,10 +127,7 @@ def run_command(ctx: Context, story: str | None = None) -> int:
                 code = EXIT_OTHER
                 continue
             before = _entry_count(loaded.declaration.story)
-            try:
-                result = cycle.run_story(loaded.declaration, runtime)
-            except (ledger.LedgerCorruptError, ledger.PathRefusedError, OSError) as exc:
-                result = cycle.contained(loaded.declaration.story, exc)
+            result = cycle.run_story(loaded.declaration, runtime)
             reason = result.reason or _new_skip_reasons(result.story, before)
             print(_line(result, reason), file=ctx.out)
             if result.exit_code != 0:

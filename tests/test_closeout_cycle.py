@@ -661,11 +661,12 @@ class TestStatusAfterASkip:
         cycle._record_skip(h.decl, h.runtime(), identity.Skip(reason="merge_commit_not_installed"))
         assert h.status().reason == "merge_commit_not_installed"
 
-        assert h.invoke().ran  # the check now passes: a fresh cycle runs
+        h.set_commands(doctor_exit=1)
+        assert h.invoke().failed_cycles == 1  # the check passes now, and the cycle that runs fails
 
         status = h.status()
+        assert status.state in ("needs_first", "needs_fresh") and status.failed_cycles == 1
         assert status.reason != "merge_commit_not_installed"
-        assert status.state != "waiting_install"
 
 
 class TestNeedsPersonSpawnsNothing:

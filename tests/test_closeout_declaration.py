@@ -365,10 +365,10 @@ class TestOneScrub:
     ) -> None:
         # Looked up on the module at call time, so a replacement is seen by the loader.
         monkeypatch.setattr(
-            execute, "scrub_text", lambda text, home=None: text.replace("MAGIC", "x")
+            execute, "scrub_text", lambda text, home=None: text.replace("MAGIC-marker", "x")
         )
         data = _valid()
-        data["acceptance"][0]["real_state_marker"] = "MAGIC"
+        data["acceptance"][0]["real_state_marker"] = "MAGIC-marker"
         result = _load(tmp_path, data)
         assert result.declaration is None
         assert _fields(result) == ["acceptance[0].real_state_marker"]
