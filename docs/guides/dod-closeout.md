@@ -56,7 +56,7 @@ The `VERDICT_HOME` directory stayed empty. `status` created nothing.
 For each story, `run` does these steps in this order:
 
 1. **Identity of installed main.** The running code must be the working directory of the
-   `verdict-serve` unit. `HEAD` must be a full 40-hex SHA, and `git status --porcelain
+   `verdict-acceptance.service` unit (its `WorkingDirectory=`). `HEAD` must be a full 40-hex SHA, and `git status --porcelain
    --untracked-files=all` must show nothing. Otherwise the whole command stops with exit 2 and
    writes nothing.
 2. **Merge commit.** `gh pr view <pr> --json state,mergeCommit` (30 seconds). The answer is cached as a
@@ -251,7 +251,7 @@ duplicate keys, and a refusal reason never quotes the value.
 | `kind` | `product`. |
 | `author` | At least 2 characters. Copied to the draft. A person other than the author confirms. |
 | `pr` | Integer, 1 or more. |
-| `freshness_window_hours` | Number, 1 or more. |
+| `freshness_window_hours` | Number, at least 1 and at most 8760. |
 | `stays_true_job` | At least 3 characters. |
 | `openspec` | `{change: <name>}`, or `{status: not_applicable, reason: <10+ characters>}`. |
 | `live` | `false`. |
