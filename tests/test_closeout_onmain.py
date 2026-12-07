@@ -284,6 +284,42 @@ def _push_filter_problems(name: str, workflow: dict[Any, Any]) -> list[str]:
     return problems
 
 
+_REQUIRED_JOBS = ("changes", "test", "test-shard", "shard-union", "lint", "security", "type-check")
+_SKIPPABLE_JOBS = ("install-smoke", "build", "typescript-contract-parity", "client-package-smoke")
+_CODE_ONLY = "needs.changes.outputs.code == 'true'"
+
+
+def _job_problems(workflow: dict[Any, Any]) -> list[str]:
+    """What would let ``ci-ok`` pass, or go missing, without the required jobs having run.
+
+    The 24-hour wait assumes a green ``ci-ok`` on main means the required jobs succeeded:
+    ``ci-ok`` must always run and need every job, the required jobs (``changes`` and
+    ``security`` included) must never be skipped by a job-level condition, and only the four
+    skippable jobs may be skipped, and only for a push that touched no code.
+    """
+    jobs = workflow.get("jobs") or {}
+    problems: list[str] = []
+    gate = jobs.get("ci-ok")
+    if not isinstance(gate, dict):
+        return ["no ci-ok job"]
+    if str(gate.get("if", "")).replace(" ", "") != "always()":
+        problems.append("ci-ok does not run with if: always()")
+    needs = gate.get("needs") or []
+    for name in (*_REQUIRED_JOBS, "coverage", *_SKIPPABLE_JOBS):
+        if name not in jobs:
+            problems.append(f"{name} job is missing")
+        elif name not in needs:
+            problems.append(f"ci-ok does not need {name}")
+    for name in _REQUIRED_JOBS:
+        if isinstance(jobs.get(name), dict) and "if" in jobs[name]:
+            problems.append(f"required job {name} has a job-level if")
+    for name in _SKIPPABLE_JOBS:
+        condition = jobs.get(name, {}).get("if") if isinstance(jobs.get(name), dict) else None
+        if condition is not None and condition != _CODE_ONLY:
+            problems.append(f"skippable job {name} has an unexpected if: {condition}")
+    return problems
+
+
 class TestWorkflowAssumption:
     def test_both_required_workflows_run_on_every_push_to_main(self) -> None:
         root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
@@ -297,3 +333,44 @@ class TestWorkflowAssumption:
         assert _push_filter_problems("x.yml", workflow) == [f"x.yml: push has {key}"]
         assert _push_filter_problems("x.yml", {True: {"push": {"branches": ["dev"]}}})
         assert _push_filter_problems("x.yml", {True: {"pull_request": None}})
+
+    def test_ci_gate_and_required_jobs_cannot_be_skipped(self) -> None:
+        root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        workflow = yaml.safe_load((root / "ci.yml").read_text(encoding="utf-8"))
+        assert _job_problems(workflow) == []
+
+    @staticmethod
+    def _real() -> dict[Any, Any]:
+        root = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+        loaded = yaml.safe_load((root / "ci.yml").read_text(encoding="utf-8"))
+        assert isinstance(loaded, dict)
+        return loaded
+
+    def test_ci_ok_losing_always_is_caught(self) -> None:
+        workflow = self._real()
+        del workflow["jobs"]["ci-ok"]["if"]
+        assert _job_problems(workflow) == ["ci-ok does not run with if: always()"]
+
+    @pytest.mark.parametrize("name", ["changes", "security", "lint"])
+    def test_a_condition_on_a_required_job_is_caught(self, name: str) -> None:
+        workflow = self._real()
+        workflow["jobs"][name]["if"] = _CODE_ONLY
+        assert _job_problems(workflow) == [f"required job {name} has a job-level if"]
+
+    @pytest.mark.parametrize("name", ["changes", "security", "build"])
+    def test_ci_ok_not_needing_a_job_is_caught(self, name: str) -> None:
+        workflow = self._real()
+        workflow["jobs"]["ci-ok"]["needs"].remove(name)
+        assert _job_problems(workflow) == [f"ci-ok does not need {name}"]
+
+    def test_a_skippable_job_with_another_condition_is_caught(self) -> None:
+        workflow = self._real()
+        workflow["jobs"]["build"]["if"] = "github.event_name == 'push'"
+        assert _job_problems(workflow) == [
+            "skippable job build has an unexpected if: github.event_name == 'push'"
+        ]
+
+    def test_a_missing_security_job_is_caught(self) -> None:
+        workflow = self._real()
+        del workflow["jobs"]["security"]
+        assert "security job is missing" in _job_problems(workflow)
