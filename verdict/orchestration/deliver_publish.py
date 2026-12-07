@@ -108,6 +108,7 @@ def _end_process_group(proc: subprocess.Popen[str]) -> None:
 class PublishReason(str, Enum):
     """Stable failure codes. Values are part of the delivery record contract."""
 
+    CREATION_UNCONFIRMED = "creation_unconfirmed"
     INVALID_REQUEST = "invalid_request"
     HEAD_IS_BASE = "head_is_base"
     GIT_MISSING = "git_missing"
@@ -424,6 +425,69 @@ def create_draft_pr(
     return match.group(0), None
 
 
+def _recover_create(
+    intent: Path, plan: DeliverPlan, runner: CommandRunner, cwd: Path | None
+) -> PublishResult | PublishError:
+    """Read only. A branch-name match alone cannot prove who created a PR."""
+    unresolved = PublishError(
+        PublishReason.CREATION_UNCONFIRMED,
+        "PR creation unconfirmed; no new create attempted. Reconcile the original PR.",
+    )
+    try:
+        token = intent.read_text(encoding="ascii")
+    except (OSError, UnicodeError):
+        return unresolved
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        return unresolved
+    lookup_limit = 100
+    result = runner(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--state",
+            "all",
+            "--head",
+            plan.head_branch.strip(),
+            "--base",
+            plan.base_branch.strip(),
+            "--limit",
+            str(lookup_limit),
+            "--json",
+            "url,state,isDraft,headRefOid,body",
+        ],
+        cwd,
+    )
+    if result.returncode:
+        return unresolved
+    try:
+        rows = json.loads(result.stdout)
+    except ValueError:
+        return unresolved
+    if not isinstance(rows, list) or len(rows) >= lookup_limit:
+        return unresolved  # Truncation could hide another matching PR.
+    marker = f"<!-- verdict-create:{token} -->"
+    matches = []
+    for candidate in rows:
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("body"), str):
+            return unresolved
+        if marker in candidate["body"].splitlines():
+            matches.append(candidate)
+    if len(matches) != 1:
+        return unresolved
+    row = matches[0]
+    url = row.get("url")
+    if (
+        row.get("state") != "OPEN"
+        or row.get("isDraft") is not True
+        or row.get("headRefOid") != plan.integration_commit
+        or not isinstance(url, str)
+        or not _PR_URL_RE.fullmatch(url)
+    ):
+        return unresolved
+    return PublishResult(pr_url=url, branch=plan.head_branch.strip(), created=False)
+
+
 def publish_branch_and_pr(
     plan: DeliverPlan,
     title: str,
@@ -432,6 +496,7 @@ def publish_branch_and_pr(
     runner: CommandRunner = run_command,
     push_runner: CommandRunner | None = None,
     cwd: Path | None = None,
+    intent: Path | None = None,
 ) -> PublishResult | PublishError:
     """Push the head branch and create or reuse the draft PR.
 
@@ -449,6 +514,8 @@ def publish_branch_and_pr(
         return unavailable
     if push_runner is None and runner is run_command:
         push_runner = functools.partial(run_command, timeout=DEFAULT_PUSH_TIMEOUT_S)
+    if intent is not None and os.path.lexists(intent):
+        return _recover_create(intent, plan, runner, cwd)
     pushed = push_branch(plan, runner, cwd, push_runner=push_runner)
     if pushed is not None:
         return pushed
@@ -458,8 +525,30 @@ def publish_branch_and_pr(
         return lookup_error
     if existing is not None:
         return PublishResult(pr_url=existing, branch=branch, created=False)
+    if intent is not None:
+        token = os.urandom(16).hex()
+        try:
+            with intent.open("x", encoding="ascii") as handle:
+                handle.write(token)
+                handle.flush()
+                os.fsync(handle.fileno())
+            directory = os.open(intent.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except FileExistsError:
+            return _recover_create(intent, plan, runner, cwd)
+        except OSError:
+            return PublishError(
+                PublishReason.CREATION_UNCONFIRMED,
+                "Cannot persist PR creation intent; stopping before create.",
+            )
+        body = f"{body}\n\n<!-- verdict-create:{token} -->\n"
     url, create_error = create_draft_pr(plan, title, body, runner, cwd)
     if create_error is not None:
+        if intent is not None:
+            return PublishError(PublishReason.CREATION_UNCONFIRMED, create_error.message)
         return create_error
     assert url is not None
     return PublishResult(pr_url=url, branch=branch, created=True)

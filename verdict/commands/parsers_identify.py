@@ -82,6 +82,18 @@ def register(subparsers: Any) -> None:
     )
     parser.add_argument("--provider", action="append", default=[], dest="providers")
     parser.add_argument(
+        "--provider-pause-seconds",
+        type=float,
+        default=12.0,
+        help="Pause between provider chunks during --screen to avoid rate limits (default 12; 0 disables)",
+    )
+    parser.add_argument(
+        "--max-wall-seconds",
+        type=float,
+        default=None,
+        help="Wall budget for a --screen run (default: the prober default 600)",
+    )
+    parser.add_argument(
         "--capacity", action="extend", type=_capacities, default=[], dest="capacities"
     )
     parser.add_argument(

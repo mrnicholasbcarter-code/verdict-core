@@ -187,6 +187,7 @@ OpenSpec change or move a ticket to Done before the evidence file passes.
 Build the evidence file outside the repository and commit it, with the
 archived change, only when `scripts/check_dod.py <file>` passes; CI runs
 `--all`, so an incomplete file in `docs/proof/dod/` fails every pull request.
+How the closeout command produces that evidence: [DoD closeout guide](docs/guides/dod-closeout.md).
 
 ## Safety rules
 

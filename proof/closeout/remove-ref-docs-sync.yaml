@@ -1,0 +1,25 @@
+# Pilot closeout declaration for the merged story remove-ref-docs-sync.
+# Issue #1253, PR #1255, merge commit 0e742147920f8529b307fc1d1e5ec0a460e34cdb
+# (an ancestor of origin/main). Its post-merge check is `verdict doctor --json`
+# (openspec/changes/remove-ref-docs-sync/tasks.md:56). No evidence file exists for it.
+#
+# expect: doctor --json prints pretty-printed JSON with sorted keys; a clean run carries
+#   "status": "ok" (a run with issues prints "status": "issues_found" and exits 1).
+# real_state_marker: this line is printed by `verdict doctor` only when systemd reports the
+#   verdict-serve unit active (verdict/setup_host.py), so only a run on the real host prints it.
+story: remove-ref-docs-sync
+kind: product
+author: verdict-builder
+pr: 1255
+freshness_window_hours: 24
+stays_true_job: verdict-acceptance
+openspec:
+  change: remove-ref-docs-sync
+live: false
+acceptance:
+  - criterion: doctor reports no issue on the real setup
+    argv: [doctor, --json]
+    expect: '"status": "ok"'
+    expect_exit_code: 0
+    real_state_marker: verdict-serve.service is active
+    timeout_seconds: 180

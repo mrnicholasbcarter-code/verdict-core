@@ -60,6 +60,17 @@ def _capacity_filter(raw: str) -> tuple[str, ...]:
 _ESCALATION_TIER0_BASE = frozenset({CapacityClass.SUBSCRIPTION, CapacityClass.FREE})
 
 
+def _attempts_for_pool(discovered_count: int, explicit: int | None) -> int:
+    """Size the dispatch attempt ceiling from discovery, not from admissible supply."""
+    if explicit is not None:
+        return explicit
+    if discovered_count >= 500:
+        return 12
+    if discovered_count >= 50:
+        return 8
+    return 4
+
+
 def _escalation_tier0_cap(capacity_filter: tuple[str, ...]) -> frozenset[CapacityClass]:
     """Derive the tier-0 escalation capacity class restriction from --capacity.
 
@@ -120,8 +131,22 @@ def add_parsers(subparsers: Any) -> None:
             "default: VERDICT_SERVE_URL, else http://127.0.0.1:8000"
         ),
     )
+    orch.add_argument(
+        "--allow-reroute-confirmations",
+        action="store_true",
+        help=(
+            "Consent to one bounded batch (8 one-token confirmations, 1 MiB, 120 s) "
+            "for worker routes deferred by the first-pass cap on a reroute; never "
+            "widens admission, metered or unknown-cost routes are excluded"
+        ),
+    )
     orch.add_argument("--max-parallel", type=int, default=3)
-    orch.add_argument("--max-attempts-per-node", type=_positive_int, default=4)
+    orch.add_argument(
+        "--max-attempts-per-node",
+        type=_positive_int,
+        default=None,
+        help="Per-node attempts before BLOCKED (default: scales with the discovered pool)",
+    )
     orch.add_argument(
         "--capacity",
         type=_capacity_filter,
@@ -986,11 +1011,14 @@ def _orchestrate(args: argparse.Namespace) -> int:
     )
     policy = RuntimePolicy(
         max_parallel=args.max_parallel,
-        max_attempts_per_node=getattr(args, "max_attempts_per_node", 4),
+        max_attempts_per_node=_attempts_for_pool(
+            getattr(selector, "discovered_count", 0), getattr(args, "max_attempts_per_node", None)
+        ),
         attempt_timeout_seconds=args.attempt_timeout,
         run_deadline_seconds=args.run_deadline,
         require_review=True,
         require_dispatch_permit=True,
+        allow_reroute_confirmations=bool(getattr(args, "allow_reroute_confirmations", False)),
         escalation_tier0_capacity_classes=_escalation_tier0_cap(getattr(args, "capacity", ())),
     )
     from verdict.admit_prove_confirm import passport_confirmation

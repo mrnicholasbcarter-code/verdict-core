@@ -1282,7 +1282,15 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             max_per_pool=args.max_per_pool,
             community_roster=args.community_roster,
             assume_unmetered_connections=args.assume_unmetered_connections,
+            provider_pause_seconds=args.provider_pause_seconds,
+            max_wall_seconds=(
+                args.max_wall_seconds if args.max_wall_seconds is not None else 600.0
+            ),
         )
+    elif args.command == "closeout":
+        from verdict.closeout.cli import main as closeout_main
+
+        raise SystemExit(closeout_main(args))
     elif args.command == "census":
         from verdict.census_passports import cmd_census
 

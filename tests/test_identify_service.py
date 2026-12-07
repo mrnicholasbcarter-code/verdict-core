@@ -28,6 +28,8 @@ def test_units_install_idempotently_and_uninstall(tmp_path):
         PASSIVE_INTERVAL_SECONDS,
         SCREEN_MAX_PER_PROVIDER,
         SCREEN_MAX_ROUTES,
+        SCREEN_MAX_WALL_SECONDS,
+        SCREEN_PROVIDER_PAUSE_SECONDS,
         SCREEN_SERVICE,
         SCREEN_TIMER,
         SERVICE,
@@ -58,10 +60,12 @@ def test_units_install_idempotently_and_uninstall(tmp_path):
     screen_lines = screen.splitlines()
     timer_lines = dry["files"][SCREEN_TIMER].splitlines()
     assert screen_lines[-2].endswith(
-        "--screen --allow-live-probe --capacity free,subscription "
-        "--max-per-provider 16 --max-routes 40 --json"
+        f"--screen --allow-live-probe --capacity free,subscription "
+        f"--max-per-provider {SCREEN_MAX_PER_PROVIDER} --max-routes {SCREEN_MAX_ROUTES} "
+        f"--provider-pause-seconds {SCREEN_PROVIDER_PAUSE_SECONDS} "
+        f"--max-wall-seconds {SCREEN_MAX_WALL_SECONDS} --json"
     )
-    assert "TimeoutStartSec=30min" in screen_lines
+    assert "TimeoutStartSec=55min" in screen_lines
     assert "OnCalendar=*-*-* 00/6:20:00" in timer_lines
     assert "prove-at-rest" not in str(dry) and "census" not in str(dry)
     first = manage_service(unit_dir=directory, run=commands.append)
@@ -279,8 +283,10 @@ def test_screen_unit_command_parses_with_the_approved_bounds(monkeypatch, capsys
     )
     monkeypatch.setattr("sys.argv", ["verdict", *argv[3:]])
     cli.main()
-    assert calls[0]["max_per_provider"] == 16
-    assert calls[0]["max_routes"] == 40
+    from verdict.identify_service import SCREEN_MAX_PER_PROVIDER, SCREEN_MAX_ROUTES
+
+    assert calls[0]["max_per_provider"] == SCREEN_MAX_PER_PROVIDER
+    assert calls[0]["max_routes"] == SCREEN_MAX_ROUTES
     assert calls[0]["capacities"] == ["free", "subscription"]
     assert calls[0]["allow_live_probe"]
 

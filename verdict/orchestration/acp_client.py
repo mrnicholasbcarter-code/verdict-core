@@ -31,14 +31,15 @@ import os
 import signal
 import subprocess  # only for the PIPE constants: asyncio starts the process
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
 from verdict import __version__
-from verdict.orchestration.receipt import REDACTED, scrub_secrets
+from verdict.orchestration.executor_opencode import _redact
+from verdict.orchestration.receipt import scrub_secrets
 
 PROTOCOL_VERSION = 1
 _RAW_LIMIT = 2000  # characters of a malformed line or stderr line kept in the recording
@@ -103,9 +104,19 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class PermissionRecord:
+    """One answered permission request.
+
+    ``allowed`` and ``option_id`` are the wire outcome. ``decision`` is the rule's own
+    answer, kept apart from it (#1443): ``True`` or ``False`` when the rule decided,
+    ``None`` when the client answered ``cancelled`` without asking it or before it
+    finished (after ``session/cancel``, or because the prompt result arrived first).
+    Only ``decision is False`` is a refusal by the rule.
+    """
+
     request: Mapping[str, Any]
     allowed: bool
     option_id: str | None  # None: answered "cancelled" (nothing suitable offered, or after cancel)
+    decision: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -139,15 +150,24 @@ class AcpTurn:
         )
 
 
+def scrub_text(text: str, secrets: Iterable[str]) -> str:
+    """The one scrubber for ACP text (#1443 review).
+
+    The recording, failure messages, and the executor's terminal output and diagnostics
+    all go through it. First the attempt's literal secrets, longest first so a secret that
+    contains another goes whole, and an ``Authorization: Bearer`` value of any length
+    (``_redact``); then every credential pattern ``scrub_secrets`` knows: provider keys,
+    bearer tokens, ``api_key=`` and ``access_token=`` values.
+    """
+    return scrub_secrets(_redact(text, secrets))
+
+
 def _scrub(value: Any, secrets: Sequence[str], depth: int = 0) -> Any:
     """``value`` with the caller's literals and credential patterns removed from every string.
 
     Nesting past ``_MAX_DEPTH`` is replaced by a marker, so hostile depth cannot raise."""
     if isinstance(value, str):
-        for secret in secrets:
-            if secret:
-                value = value.replace(secret, REDACTED)
-        return scrub_secrets(value)
+        return scrub_text(value, secrets)
     if isinstance(value, list | dict) and depth >= _MAX_DEPTH:
         return "[nested too deeply to record]"
     if isinstance(value, list):
@@ -283,6 +303,9 @@ class _Run:
         self.timeout_originated = False
         # Last time we got any inbound message from the agent; None until we hear something.
         self.last_message_at: float | None = None
+        # The idle bound covers the turn only: setup has its own timeout, and a
+        # session/cancel before session/prompt has no session to cancel.
+        self.turn_started = False
 
     async def _watch_exit(self) -> int:
         # Not Process.wait(): on Python 3.11 and 3.12 that does not return while a helper
@@ -336,6 +359,10 @@ class _Run:
         self._send(body)
 
     def _begin_cancel(self, reason: str) -> None:
+        # Cancel once. A second call must not move the deadline: an agent that
+        # ignores session/cancel would otherwise hold the turn open for ever.
+        if self.cancel_sent:
+            return
         self.cancel_sent, self.cancel_reason = True, reason
         self.cancel_deadline = time.monotonic() + self.cancel_grace
         self.timeout_originated = reason == "timeout"
@@ -343,20 +370,31 @@ class _Run:
         self._send({"jsonrpc": "2.0", "method": "session/cancel", "params": params})
         # The protocol requires every pending permission request to be answered cancelled.
         # The rule is told to stop but never awaited: a rule that ignores that cannot hold us.
+        self._stop_pending_rules()
+
+    def _stop_pending_rules(self) -> None:
+        """Answer every pending permission request ``cancelled`` and stop its rule.
+
+        The wire answer is ``cancelled`` even when the rule has already returned (a
+        caller cancel revokes a decided allow), but a rule that returned keeps its
+        decision in the record (#1443): stopping it does not erase what it decided.
+        Only a rule still running is cancelled.
+        """
         for task, (request_id, request, offered) in list(self.pending.items()):
-            task.cancel()
-            self._answer(request_id, request, offered, None)
+            decision: bool | None = None
+            if task.done() and not task.cancelled() and task.exception() is None:
+                decision = bool(task.result())
+            else:
+                task.cancel()
+            self._answer(request_id, request, offered, None, decision=decision)
         self.pending.clear()
 
     def _cancel_pending_permissions(self) -> None:
         """Answer every still-pending permission request cancelled, so we never return success
         with an unanswered request (ADR-054 decision 6: Verdict's own record wins).
         Also cancel the rule tasks: leaving them running can answer after we have already
-        stopped caring."""
-        for task, (request_id, request, offered) in list(self.pending.items()):
-            task.cancel()
-            self._answer(request_id, request, offered, None)
-        self.pending.clear()
+        stopped caring. A rule that already returned keeps its decision in the record."""
+        self._stop_pending_rules()
 
     def _teardown_is_timeout(self) -> bool:
         """True while our own cancel (timeout origin) is in its grace period: any failure now is
@@ -376,6 +414,7 @@ class _Run:
         # we have heard from the agent: silence past idle_output_seconds ends as stalled.
         if (
             self.idle_output_seconds is not None
+            and self.turn_started
             and self.last_message_at is not None
             and not self.cancel_sent
         ):
@@ -394,7 +433,8 @@ class _Run:
             self.cancel_task = None
             return "cancel", b""
         if done & set(self.pending):
-            self.last_message_at = time.monotonic()
+            # A rule of ours finishing is not a message from the agent: the idle bound
+            # measures the agent's silence and keeps running (#1443 review).
             return "rule", b""
         if self.read_task in done:
             task, self.read_task = self.read_task, None
@@ -499,6 +539,8 @@ class _Run:
                 raise await self._early_exit("closed its output" if kind == "eof" else "exited")
             elif (
                 kind == "idle"
+                and turn
+                and not self.cancel_sent
                 and self.idle_output_seconds is not None
                 and self.last_message_at is not None
                 and time.monotonic() - self.last_message_at >= self.idle_output_seconds
@@ -531,6 +573,11 @@ class _Run:
         if message.get("error") is not None:
             raise _TurnError(self._rpc_failure(message["error"]))
         result = message.get("result")
+        if not isinstance(result, dict) and self.cancel_reason == "timeout":
+            # Verdict's deadline came first (#1443 review): after its cancel, a reply of any
+            # shape (null, a scalar, an array) ends the turn, and drive() reports the
+            # deadline, not a protocol failure. The raw reply stays in the recording.
+            return {}
         if not isinstance(result, dict):
             raise _fail(
                 FailureKind.PROTOCOL, self.stage, f"{self.stage} answered without a result object"
@@ -600,12 +647,21 @@ class _Run:
         except Exception as exc:
             message = f"permission rule raised {type(exc).__name__}"
             raise _fail(FailureKind.CALLBACK_ERROR, self.stage, message) from exc
-        self._answer(request_id, request, offered, allowed)
+        self._answer(request_id, request, offered, allowed, decision=allowed)
 
     def _answer(
-        self, request_id: Any, request: Mapping[str, Any], offered: list[Any], allowed: bool | None
+        self,
+        request_id: Any,
+        request: Mapping[str, Any],
+        offered: list[Any],
+        allowed: bool | None,
+        *,
+        decision: bool | None = None,
     ) -> None:
-        """Answer a permission request: allow_once or reject_once by kind; None is cancelled."""
+        """Answer a permission request: allow_once or reject_once by kind; None is cancelled.
+
+        ``decision`` is what the rule decided, recorded apart from the wire answer.
+        """
         kind = None if allowed is None else "allow_once" if allowed else "reject_once"
         chosen = next(
             (_text(o.get("optionId")) for o in offered if kind and o.get("kind") == kind), None
@@ -613,7 +669,9 @@ class _Run:
         outcome = (
             {"outcome": "selected", "optionId": chosen} if chosen else {"outcome": "cancelled"}
         )
-        self.permissions.append(PermissionRecord(request, bool(allowed and chosen), chosen))
+        self.permissions.append(
+            PermissionRecord(request, bool(allowed and chosen), chosen, decision=decision)
+        )
         self._reply(request_id, {"outcome": outcome})
 
     # --- the turn ----------------------------------------------------------------------
@@ -665,23 +723,27 @@ class _Run:
         params = {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]}
         # Seed idle tracking from the moment the prompt is sent: a silent agent
         # that never speaks again must be cut at the idle bound, not the turn timeout.
+        self.turn_started = True
         if self.idle_output_seconds is not None:
             self.last_message_at = time.monotonic()
         result = await self._request("session/prompt", params, turn_timeout, turn=True)
         for task in [t for t in self.pending if t.done()]:  # a rule that failed before the response
             self._finish_rule(task)
         stop = _text(result.get("stopReason"))
+        if stop is not None:
+            self.stop_reason = stop
+            self.usage = _usage(result.get("usage"))
+        # Verdict's own deadline comes first (#1443 review): after a deadline cancel, the
+        # cause is the deadline whatever the agent answered, even without a stopReason.
+        if self.cancel_reason == "timeout":
+            message = f"no stop reason within {turn_timeout:g}s; cancelled, and the agent answered {stop!r}"
+            raise _fail(FailureKind.TIMEOUT, "session/prompt", message)
         if stop is None:
             raise _fail(
                 FailureKind.PROTOCOL,
                 "session/prompt",
                 "session/prompt answered without a stopReason",
             )
-        self.stop_reason = stop
-        self.usage = _usage(result.get("usage"))
-        if self.cancel_reason == "timeout":
-            message = f"no stop reason within {turn_timeout:g}s; cancelled, and the agent answered {stop!r}"
-            raise _fail(FailureKind.TIMEOUT, "session/prompt", message)
 
     async def shutdown(self, *, polite: bool) -> None:
         """End the process and its whole group on every path, cancellation included."""

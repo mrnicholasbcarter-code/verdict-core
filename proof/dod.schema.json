@@ -270,7 +270,7 @@
     },
     "on_main": {
       "$ref": "#/$defs/run",
-      "description": "`gh pr checks <pr> --required` on the merged head: exit 0 means every required check passed."
+      "description": "The required checks of `merged_sha` itself (the check runs of that commit). `gh pr checks <pr> --required` reports the pull request head and is not it."
     }
   }
 }

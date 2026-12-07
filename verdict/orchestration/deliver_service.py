@@ -462,6 +462,7 @@ def deliver_run(
         runner=runner or run_command,
         push_runner=push_runner,
         cwd=Path(repo_dir) if repo_dir is not None else None,
+        intent=run_dir / "pr-create.intent",
     )
     if isinstance(result, PublishError):
         return _outcome(

@@ -351,6 +351,22 @@ def _roster_report(
     }
 
 
+def _passport_stale_for_screen(route_id: str, now: datetime) -> bool:
+    """True when a route's admission passport is missing, expired or not eligible.
+
+    The screen must skip a route as ``skipped_fresh`` only while the passport
+    that ``choose`` and dispatch actually read is still valid. The health cache
+    keeps agentic proof for 24h, the passport dies at 6h (ADR-055): without this
+    check the screen never re-probes a route whose passport lapsed, so the route
+    is permanently ``passport_expired`` at selection.
+    """
+    from verdict.admit_prove_confirm import passport_is_fresh
+    from verdict.prove_at_rest_legacy import load_healthy_passports
+
+    passport = load_healthy_passports(None).get(route_id)
+    return passport is None or not passport_is_fresh(passport, now=now)
+
+
 def screen_models(
     evidence: OmniRouteEvidence,
     *,
@@ -372,6 +388,9 @@ def screen_models(
     max_per_pool: int | None = None,
     roster: Sequence[DiscoveryRow] | None = None,
     assume_unmetered_connections: bool = False,
+    provider_pause_seconds: float = 0.0,
+    sleep: Callable[[float], None] = time.sleep,
+    max_wall_seconds: float = DEFAULT_MAX_WALL_SECONDS,
 ) -> dict[str, Any]:
     """Screen strongest task rating first; capacity class is a filter, not an order.
 
@@ -521,12 +540,13 @@ def screen_models(
         clock=clock,
         monotonic=monotonic,
     )
-    deadline = monotonic() + DEFAULT_MAX_WALL_SECONDS
+    deadline = monotonic() + max_wall_seconds
     counts: Counter[str] = Counter()
     stopped_providers: set[str] = set()
     families: dict[tuple[str, str], str] = {}
     rows = []
     checked = passed = requests = 0
+    last_provider: str | None = None
 
     # BOD-297: identify screening is a coordinator consumer. Acquire the
     # shared lease before sending; another producer's in-flight job wins and
@@ -598,7 +618,7 @@ def screen_models(
         so every pool gets its Nth probe before any pool gets its N+1th.
         Without ``max_per_pool`` nothing is ever deferred.
         """
-        nonlocal checked, passed, requests
+        nonlocal checked, passed, requests, last_provider
         now = clock()
         cache.reload()
         lookup = cache.lookup(route_id, now)
@@ -618,9 +638,18 @@ def screen_models(
             row["result"] = "skipped_billing_refusal"
         elif lookup.state == STATE_NEGATIVE:
             row["result"] = "skipped_negative"
-        elif route_id not in requested and any(
-            agentic_capability(cache.entry(r), now)["qualified"] for r in [route_id, *siblings]
+        elif (
+            route_id not in requested
+            and any(
+                agentic_capability(cache.entry(r), now)["qualified"] for r in [route_id, *siblings]
+            )
+            and not _passport_stale_for_screen(route_id, now)
         ):
+            # Fresh means fresh for the store that actually admits: the health
+            # cache lives 24h but the passport that choose/dispatch reads dies at
+            # 6h. Without the passport check the screen says "fresh, skip" for 18
+            # hours while choose says passport_expired, and the route never gets
+            # re-probed (render half of the admission defect, ADR-055).
             row["result"] = "skipped_fresh"
         elif not record.probe_allowed(record_provider, now):
             # A provider with a week of counted results and no pass: one probe a day.
@@ -653,6 +682,12 @@ def screen_models(
                     deadline=deadline,
                 )
             )
+            # Pause between provider chunks so a burst does not trip the
+            # provider's per-minute window (ADR-055; measured 429 storms).
+            if provider != last_provider:
+                last_provider = provider
+                if provider_pause_seconds > 0 and monotonic() + provider_pause_seconds < deadline:
+                    sleep(provider_pause_seconds)
             if row["turns_sent"]:
                 if route_id in requested:
                     cache.complete_rescreen(route_id)
@@ -891,6 +926,8 @@ def identify_report(
     max_per_pool: int | None = None,
     community_roster: bool = False,
     assume_unmetered_connections: bool = False,
+    provider_pause_seconds: float = 0.0,
+    max_wall_seconds: float = DEFAULT_MAX_WALL_SECONDS,
 ) -> dict[str, Any]:
     """Read the seven passive OmniRoute sources and local metadata into one report.
 
@@ -967,6 +1004,8 @@ def identify_report(
             max_per_pool=max_per_pool,
             roster=roster,
             assume_unmetered_connections=assume_unmetered_connections,
+            provider_pause_seconds=provider_pause_seconds,
+            max_wall_seconds=max_wall_seconds,
         )
     else:
         try:
@@ -1059,6 +1098,8 @@ def cmd_identify(
     max_per_pool: int | None = None,
     community_roster: bool = False,
     assume_unmetered_connections: bool = False,
+    provider_pause_seconds: float = 0.0,
+    max_wall_seconds: float = DEFAULT_MAX_WALL_SECONDS,
 ) -> None:
     try:
         if assume_unmetered_connections and not (screen and community_roster):
@@ -1080,6 +1121,8 @@ def cmd_identify(
                 max_per_pool=max_per_pool,
                 community_roster=community_roster,
                 assume_unmetered_connections=assume_unmetered_connections,
+                provider_pause_seconds=provider_pause_seconds,
+                max_wall_seconds=max_wall_seconds,
             )
             if screen
             else identify_report(

@@ -171,6 +171,34 @@ LAUNCH: dict[str, LaunchSpec] = {
         entry="verdict.orchestration.deliver_service:deliver_run",
         section="Orchestration",
     ),
+    "closeout.run": LaunchSpec(
+        reason=(
+            "run_command (cycle.run_story): takes the closeout lock, then runs each declared "
+            "story's next step by spawning the installed verdict doctor, gh reads and the "
+            "declared commands, appending to the ledger; external-effect post-merge run, "
+            "exits non-zero when a story is refused or fails"
+        ),
+        entry="verdict.closeout.cli:run_command",
+        section="Health",
+    ),
+    "closeout.status": LaunchSpec(
+        reason=(
+            "status_command (cycle.story_status): derives every declared story's state from "
+            "its ledger and declaration, starting no process and writing nothing; read-only "
+            "report that sits beside run and reset in one command family"
+        ),
+        entry="verdict.closeout.cli:status_command",
+        section="Health",
+    ),
+    "closeout.reset": LaunchSpec(
+        reason=(
+            "reset_command (cycle.reset_story): takes the closeout lock and appends a reset "
+            "entry to the ledger so a story that needs a person restarts; operator-confirmed "
+            "ledger write, refused unless the story is in needs_person"
+        ),
+        entry="verdict.closeout.cli:reset_command",
+        section="Health",
+    ),
     "improve": LaunchSpec(
         reason=(
             "_improve (run_with_supervisor): runs bounded supervised orchestrate "

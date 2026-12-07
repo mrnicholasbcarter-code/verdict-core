@@ -113,6 +113,23 @@ each handler: `doctor [--json]` (exit 0 iff no issue remains, [main] `cmd_doctor
 proved per entry: the entry runs as a child against a temporary home and the tree is diffed; the test is
 parametrised over the table, so a new entry brings its own case.
 
+Record of task 1.2 (read from code; the exit codes and the home writes were also observed by running each entry
+against a temporary home). Handlers: `doctor` is `cmd_doctor` (`verdict/cli.py:2395`), reached from
+`verdict/commands/dispatch.py:1084`; `--json` runs the `doctor` action (`verdict/cli.py:2412`). `eligibility` is
+`_eligibility` (`verdict/orchestration/cli.py:1626`), reached through `orchestration_cli.dispatch`
+(`verdict/commands/dispatch.py:822-826`); with `--verified` the dispatcher calls `cmd_verified_completion_view`
+(`verdict/cli.py:3624`) instead, which hands refused flag combinations to `_eligibility_verified`
+(`verdict/orchestration/cli.py:1552`, called at `verdict/cli.py:3646`). Green is exit 0: `doctor` exits 1 while any
+issue remains (`verdict/cli.py:2417`, `2448-2449`); `eligibility` returns 0 (`verdict/orchestration/cli.py:1654`,
+`1656`) or `result.exit_code or 1` (`:1651`), and `--verified` returns 2 for refused flag combinations (`:1569`,
+`:1573`). Gateway: the two differ, so the tests pin both. `doctor` reads `OMNIROUTE_BASE_URL`
+(`verdict/doctor_diagnostics.py:1170`; `resolve_gateway_binding`, `verdict/credentials_store.py:286`); `eligibility`
+takes `--gateway`, defaulting to `VERDICT_GATEWAY` (`verdict/orchestration/cli.py:331-333`). Two findings from the
+read: `--verified` with `--frontier` or `--reasoning` is refused with exit 2 (`verdict/orchestration/cli.py:1559-1562`,
+`1568-1569`), so the full flag list never reaches the gateway and the test also runs each optional flag alone; and
+`doctor` spawns `gh` and `opencode` from `PATH`, which write into `HOME` themselves (`~/.local/state/gh`,
+`~/.local/share/opencode`), so the test runs it with an empty `PATH`.
+
 Live commands (decision 1, second half) are refused, not designed: `live: true`, or an `argv` naming
 `orchestrate`, `autodev`, `bench` or `--allow-live*`, is refused by name.
 
@@ -183,8 +200,12 @@ fake installed main (a temporary git repository with a stub `.venv/bin/python`, 
 has no changed file and an identical index. The draft check is the repository's real `scripts/check_dod.py`, run by the
 test interpreter with `--root` the fake main, so ancestry and hashes are really checked. (b) The helper is tested with
 each bad path. (c) The shared home guard of #1311 [U] (an autouse audit hook) refuses writes to the real roots; one
-test aims the home at its stand-in for the real home and the write fails by name. The guard sees only this process, so
-none of these covers the child commands' own writes (Risks).
+test aims the home at its stand-in for the real home, the `fake_real_home` fixture
+(`tests/test_home_isolation.py:204`), which the guard is told to protect (the guard's own list of real homes is
+`home_guard.REAL_HOMES`, `tests/helpers/home_guard.py:905`), and the write fails by name. The snapshot and diff
+helpers are `home_snapshot.snapshot(root)` (`tests/helpers/home_snapshot.py:111`) and `home_snapshot.diff(before,
+after)` (`:134`), which returns a `Diff` (`:65`) with `created`, `modified` and `deleted`. The guard sees only this
+process, so none of these covers the child commands' own writes (Risks).
 
 ## Risks / Trade-offs
 
@@ -197,6 +218,12 @@ none of these covers the child commands' own writes (Risks).
   skip per invocation.
 - **A red `doctor` row blocks every product closeout** (DoD part 3). **The protection read needs admin rights** (this
   host's `gh` has them [host]); without them `on_main` fails `required_checks_unknown` and a person is needed.
+- **`doctor` starts `gh` and `opencode`, which write their own state** into five folders of the real home on every
+  cycle: `.local/state/gh`, `.local/share/opencode`, `.local/state/opencode`, `.cache/opencode` and
+  `.config/opencode`. Accepted by the operator on 2026-12-07. The per-entry test tolerates changes under those five
+  folders (and the parent directories they need) only when it runs with the real `PATH`; everything else, `.verdict/`
+  and `.config/gh` included, still fails. A second run with an empty `PATH` allows no change at all and proves
+  Verdict's own code writes nothing.
 
 ## Open points
 

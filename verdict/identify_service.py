@@ -30,8 +30,14 @@ PASSIVE_INTERVAL_SECONDS = 3 * 60 * 60
 # Twenty past, not on the hour: the hourly acceptance run starts on the hour and a
 # screen holding verified-refresh.lock made its route and choose checks report lease_held.
 SCREEN_CALENDAR = "*-*-* 00/6:20:00"
-SCREEN_MAX_PER_PROVIDER = 16
-SCREEN_MAX_ROUTES = 40
+# Cover the whole live inventory, not a small slice, so a route's 6h passport is
+# refreshed before it lapses. The wall budget bounds a run; unprobed routes fall
+# to the next run as skipped_deadline, and least-recently-probed ordering makes
+# successive runs advance instead of replaying the same head (ADR-055).
+SCREEN_MAX_PER_PROVIDER = 512
+SCREEN_MAX_ROUTES = 4096
+SCREEN_PROVIDER_PAUSE_SECONDS = 12
+SCREEN_MAX_WALL_SECONDS = 3000
 SCREEN_CAPACITY = "free,subscription"
 
 
@@ -192,7 +198,7 @@ def manage_service(
         + f"ExecStart={prefix} --passive --json --save-report --refresh-health-cache\nTimeoutStartSec=2min\n",
         SCREEN_SERVICE: "[Unit]\nDescription=Verdict bounded missing-proof screening\nAfter=network-online.target\n"
         + common
-        + f"ExecStart={prefix} --screen --allow-live-probe --capacity {SCREEN_CAPACITY} --max-per-provider {SCREEN_MAX_PER_PROVIDER} --max-routes {SCREEN_MAX_ROUTES} --json\nTimeoutStartSec=30min\n",
+        + f"ExecStart={prefix} --screen --allow-live-probe --capacity {SCREEN_CAPACITY} --max-per-provider {SCREEN_MAX_PER_PROVIDER} --max-routes {SCREEN_MAX_ROUTES} --provider-pause-seconds {SCREEN_PROVIDER_PAUSE_SECONDS} --max-wall-seconds {SCREEN_MAX_WALL_SECONDS} --json\nTimeoutStartSec=55min\n",
         TIMER: "[Unit]\nDescription=Verdict passive identification timer\n[Timer]\nOnBootSec=2min\n"
         + f"OnUnitActiveSec={PASSIVE_INTERVAL_SECONDS}\nUnit={SERVICE}\n[Install]\nWantedBy=timers.target\n",
         SCREEN_TIMER: "[Unit]\nDescription=Verdict six-hourly bounded screening timer\n[Timer]\n"

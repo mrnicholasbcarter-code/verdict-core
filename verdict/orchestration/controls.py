@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.contracts import WorkGraph
+from verdict.orchestration.contracts import NO_ROUTE_CATEGORIES, WorkGraph
 
 CONTROLS_FILE = "controls.jsonl"
 
@@ -216,7 +216,7 @@ class RunControl:
                     evidence=str(e.data.get("evidence", "")),
                 )
                 for e in node_events
-                if e.type == "failure" and e.data.get("category") != "pool_exhausted"
+                if e.type == "failure" and e.data.get("category") not in NO_ROUTE_CATEGORIES
             ]
             attempts = max(
                 (

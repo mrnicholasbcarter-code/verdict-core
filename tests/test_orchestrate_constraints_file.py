@@ -31,6 +31,7 @@ def captured(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
 
     async def fake_run(goal: str, **kwargs: Any) -> Any:
         seen["constraints"] = kwargs.get("constraints")
+        seen["policy"] = kwargs.get("policy")
         receipt = tmp_path / "receipt.json"
         receipt.write_text("{}")
         return run.GoldenRunResult(tmp_path, "BLOCKED", "fixture", receipt)
@@ -257,3 +258,14 @@ def test_capacity_free_subscription_via_args_gives_both(tmp_path: Path) -> None:
     assert cap_set == frozenset({CapacityClass.SUBSCRIPTION, CapacityClass.FREE}), (
         f"--capacity free,subscription must yield {{SUB, FREE}}, got {cap_set!r}"
     )
+
+
+@pytest.mark.parametrize(
+    ("flags", "allowed"), [((), False), (("--allow-reroute-confirmations",), True)]
+)
+def test_reroute_confirmation_consent_flag_reaches_the_runtime_policy(
+    tmp_path: Path, captured: dict[str, Any], flags: tuple[str, ...], allowed: bool
+) -> None:
+    """Only the operator's explicit flag may let a worker failure spend a confirmation batch."""
+    cli._orchestrate(_args(tmp_path, *flags))
+    assert captured["policy"].allow_reroute_confirmations is allowed

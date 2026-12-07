@@ -54,6 +54,7 @@ from verdict.orchestration.controller_operations import (
     owned_worker_command,
 )
 from verdict.orchestration.eligibility import _OPAQUE_PREFIXES
+from verdict.orchestration.health_cache import default_cache_path
 from verdict.orchestration.provider_catalog import aliased_pools_for
 
 __all__ = [
@@ -504,6 +505,7 @@ class OpenCodeReviewer:
         self._api_key_env = api_key_env
         self._effort = effort
         self._timeout_seconds = float(timeout_seconds)
+        self._cache = default_cache_path()
         if token_budget is not None:
             budget_int = int(token_budget)
             if budget_int < 1:
@@ -905,6 +907,29 @@ class OpenCodeReviewer:
             detail = f"findings_lost: {lost} code_comment call(s) dropped by the review tool"
         else:
             status, detail = "PASS", ""
+        # A real review pass is itself proof: the route executed a tool-using
+        # review and passed verification. Mint session evidence so review proof
+        # is not a bootstrap paradox — no route can ever get its first review
+        # proof without already having one.
+        try:
+            from verdict.orchestration.health_cache import HealthCache, default_cache_path
+
+            cache = HealthCache(default_cache_path())
+            cache.merge_and_save(
+                lambda c: (
+                    c.record_agentic_evidence(
+                        route_id,
+                        passed=True,
+                        at=datetime.now(timezone.utc),
+                        source="review_pass",
+                        child_id=raw_path.name,
+                    ),
+                    None,
+                )[1]
+            )
+        except Exception:
+            # Never fail a clean review because proof recording failed.
+            pass
         return ReviewResult(
             status=status,
             reviewer=reviewer,

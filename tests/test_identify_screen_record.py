@@ -38,6 +38,7 @@ from verdict.screen_record import (
     THIRD_GROUP_PROBE_SHARE,
     ScreenRecord,
     result_kind,
+    split_by_record,
 )
 from verdict.subagent_selection import HealthResult
 
@@ -952,3 +953,26 @@ def test_saving_drops_what_left_the_window_and_round_trips(tmp_path):
     assert (summary.probes, summary.passes, summary.counted) == (1, 0, 1)
     mode = (tmp_path / RECORD_FILE).stat().st_mode & 0o777
     assert mode == 0o600
+
+
+def test_split_by_record_orders_never_probed_then_least_recently_probed(tmp_path):
+    """Successive runs must advance through the inventory, not replay the head.
+
+    Within a group a never-probed route comes first, then least-recently-probed,
+    so a run that stops on its wall budget leaves the already-tried routes behind
+    for the next run (ADR-055; measured 429 storms from re-probing the head).
+    """
+    record = ScreenRecord.load(tmp_path / RECORD_FILE)
+    # p/fresh was probed a minute ago; p/old an hour ago; p/never has no entry.
+    record.add("p", "p/fresh", "pass", T0 - timedelta(minutes=1))
+    record.add("p", "p/old", "pass", T0 - timedelta(hours=1))
+    order = ["p/fresh", "p/old", "p/never"]  # the caller's rating order
+    first, _third = split_by_record(
+        order,
+        route_id_of=lambda r: r,
+        admitted=frozenset(),
+        provider_of=lambda r: "p",
+        record=record,
+        now=T0,
+    )
+    assert first == ["p/never", "p/old", "p/fresh"]
