@@ -316,7 +316,8 @@ def spawn(
 def _rewrite_paths(text: str, home: str) -> str:
     """Every occurrence of ``home`` becomes ``~``, then every ``/home/<name>`` becomes ``/operator``.
 
-    No word boundary is honoured: a path glued to other text (``foo/home/alice``) is still a path.
+    No word boundary is honoured: a path glued to other text is still a path. The wheel test
+    rejects any literal home path in shipped files, so this docstring gives no example name.
     """
     home = home.rstrip("/")
     if home:
