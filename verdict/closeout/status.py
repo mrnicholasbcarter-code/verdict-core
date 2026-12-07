@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
-from verdict.closeout import declaration, draft, identity, ledger
+from verdict.closeout import declaration, draft_report, identity, ledger
 
 MAX_FAILED_CYCLES = 3
 ON_MAIN_WAIT = timedelta(hours=24)
@@ -164,7 +164,7 @@ def derive(
 ) -> StoryResult:
     """The story's state, and ``draft: stale`` when an offered draft no longer matches."""
     state = _derive_state(decl, entries, now)
-    if draft.is_stale(entries, declaration.fingerprint(decl)):
+    if draft_report.is_stale(entries, declaration.fingerprint(decl)):
         return dataclasses.replace(state, draft="stale")
     return state
 
@@ -210,9 +210,9 @@ def _derive_state(
         return make(NEEDS_FIRST, exit_code=_cycle_exit(latest))
     later = [c for c in cycles if c.number > first.number]
     if later and later[-1].status == "passed":
-        if draft.is_live(entries, fp):
+        if draft_report.is_live(entries, fp):
             return make(AWAITING_CONFIRMATION)
-        if draft.rejection(entries, fp) is not None:
+        if draft_report.rejection(entries, fp) is not None:
             return make(DRAFT_INVALID, exit_code=1)
         return make(NEEDS_DRAFT)
     if failed >= MAX_FAILED_CYCLES:

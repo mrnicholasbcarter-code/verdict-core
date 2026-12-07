@@ -26,15 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from verdict.closeout import declaration, execute, ledger
-from verdict.closeout.draft_report import (
-    REJECTED_REASON,
-    is_live,
-    is_stale,
-    is_step,
-    offered,
-    rejection,
-    write_report,
-)
+from verdict.closeout.draft_report import REJECTED_REASON, is_step, offered, rejection, write_report
 
 __all__ = [
     "CHECK_TIMEOUT_SECONDS",
@@ -45,8 +37,6 @@ __all__ = [
     "CheckRunner",
     "DraftRefusedError",
     "build_draft",
-    "is_live",
-    "is_stale",
     "local_checker",
     "offered",
     "rejection",

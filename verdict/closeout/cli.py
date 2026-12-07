@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TextIO
 
-from verdict.closeout import cycle, declaration, execute, identity, ledger
+from verdict.closeout import cycle, declaration, execute, identity, ledger, status
 
 EXIT_OK = 0
 EXIT_OTHER = 1
@@ -165,7 +165,7 @@ def status_command(ctx: Context, *, as_json: bool = False) -> int:
             row.update(state="refused", reason=None, until=None, failed_cycles=0, seq=None)
             row["refusals"] = [{"field": r.field, "reason": r.reason} for r in loaded.refusals]
         else:
-            result = cycle.story_status(loaded.declaration, ctx.clock)
+            result = status.story_status(loaded.declaration, ctx.clock)
             row.update(
                 loaded=True,
                 state=result.state,
