@@ -39,6 +39,7 @@ _RESERVED = frozenset({"seq", "prev", "kind", "sha256", "output", "output_sha256
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _LOCK_NAME = ".lock"
 _LEDGER_NAME = "ledger.jsonl"
+_DRAFT_EVIDENCE_DIR = "docs/proof/dod"  # draft.py builds the evidence file here
 
 
 class EntryError(ValueError):
@@ -364,6 +365,8 @@ def _verify_line(story: str, seq: int, chunk: bytes, prev: str) -> Entry:
     if not isinstance(claimed, str) or claimed != _digest(body):
         raise bad("sha256 does not match the entry")
     _verify_output(story, seq, body, bad)
+    _verify_required_output(story, seq, body, bad)
+    _verify_draft_evidence(story, seq, body, bad)
     return _entry(body, claimed)
 
 
@@ -386,6 +389,61 @@ def _verify_output(
         raise bad(f"output file {cited} is not readable safely ({exc})") from exc
     if hashlib.sha256(data).hexdigest() != body.get("output_sha256"):
         raise bad(f"output file {cited} does not match its digest")
+
+
+def _digest_of(story: str, rels: list[str]) -> str | None:
+    """The sha256 of the first of ``rels`` (under ``story``) that exists; None when none does."""
+    for rel in rels:
+        try:
+            return hashlib.sha256(read_file(f"{story}/{rel}")).hexdigest()
+        except FileNotFoundError:
+            continue
+    return None
+
+
+def _verify_required_output(
+    story: str, seq: int, body: dict[str, Any], bad: Callable[[str], LedgerCorruptError]
+) -> None:
+    """An ``on_main`` entry's ``required_output`` is the file at its fixed path, intact."""
+    cited = body.get("required_output")
+    if cited is None:
+        return
+    expected = f"runs/{seq}-on_main-required.txt"
+    if (
+        not isinstance(cited, dict)
+        or cited.get("path") != expected
+        or not isinstance(cited.get("sha256"), str)
+    ):
+        raise bad(f"required_output must cite {expected} with a sha256")
+    try:
+        actual = _digest_of(story, [expected])
+    except (PathRefusedError, OSError) as exc:
+        raise bad(f"required_output file {expected} is not readable safely ({exc})") from exc
+    if actual is None:
+        raise bad(f"required_output file {expected} is missing")
+    if actual != cited["sha256"]:
+        raise bad(f"required_output file {expected} does not match its digest")
+
+
+def _verify_draft_evidence(
+    story: str, seq: int, body: dict[str, Any], bad: Callable[[str], LedgerCorruptError]
+) -> None:
+    """A ``draft`` entry's evidence is intact where the draft is, or where its withdrawal put it."""
+    if body.get("kind") != "draft":
+        return
+    cited = body.get("evidence")
+    expected = f"draft/{_DRAFT_EVIDENCE_DIR}/{story}.json"
+    if cited != expected or not isinstance(body.get("evidence_sha256"), str):
+        raise bad(f"draft evidence must cite {expected} with an evidence_sha256")
+    moved = f"withdrawn/{seq}/{expected.removeprefix('draft/')}"
+    try:
+        actual = _digest_of(story, [expected, moved])
+    except (PathRefusedError, OSError) as exc:
+        raise bad(f"draft evidence is not readable safely ({exc})") from exc
+    if actual is None:
+        raise bad(f"draft evidence {expected} is missing")
+    if actual != body["evidence_sha256"]:
+        raise bad(f"draft evidence {expected} does not match its evidence_sha256")
 
 
 def read_file(rel: str | Path) -> bytes:

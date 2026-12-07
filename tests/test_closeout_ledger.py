@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -186,8 +187,14 @@ class TestLedger:
             ledger.append(story, "skip", _fields("on_main"))
 
     def test_every_kind_is_accepted(self, home: Path) -> None:
+        evidence = b"{}\n"
+        ledger.write_file(f"{STORY}/draft/docs/proof/dod/{STORY}.json", evidence)
+        cited = {
+            "evidence": f"draft/docs/proof/dod/{STORY}.json",
+            "evidence_sha256": hashlib.sha256(evidence).hexdigest(),
+        }
         for kind in ("merge", "first", "fresh", "skip", "reset", "draft", "withdraw"):
-            ledger.append(STORY, kind, {"step": "s"})
+            ledger.append(STORY, kind, {"step": "s", **(cited if kind == "draft" else {})})
 
         assert [e.kind for e in ledger.replay(STORY)] == [
             "merge",
@@ -430,3 +437,121 @@ class TestUnsafeLedgerIsCorrupt:
             ledger.replay(STORY)
 
         assert excinfo.value.seq == 1
+
+
+class TestCitedArtifactsAreVerified:
+    """Replay checks every artifact an entry cites by digest, not only ``output``."""
+
+    @staticmethod
+    def _sha(data: bytes) -> str:
+        import hashlib
+
+        return hashlib.sha256(data).hexdigest()
+
+    def _on_main(self, home: Path, data: bytes = b"ci-ok\n") -> None:
+        rel = "runs/1-on_main-required.txt"
+        ledger.write_file(f"{STORY}/{rel}", data)
+        ledger.append(
+            STORY,
+            "first",
+            {**_fields("on_main"), "required_output": {"path": rel, "sha256": self._sha(data)}},
+        )
+
+    def test_intact_required_output_replays(self, home: Path) -> None:
+        self._on_main(home)
+
+        assert [e.seq for e in ledger.replay(STORY)] == [1]
+
+    @pytest.mark.parametrize("damage", ["edit", "delete", "symlink", "directory"])
+    def test_damaged_required_output_is_corrupt(
+        self, home: Path, tmp_path: Path, damage: str
+    ) -> None:
+        self._on_main(home)
+        path = home / STORY / "runs" / "1-on_main-required.txt"
+        if damage == "edit":
+            path.write_bytes(b"edited\n")
+        elif damage == "delete":
+            path.unlink()
+        elif damage == "symlink":
+            other = tmp_path / "other.txt"
+            other.write_bytes(b"ci-ok\n")
+            path.unlink()
+            os.symlink(other, path)
+        else:
+            path.unlink()
+            path.mkdir()
+
+        with pytest.raises(ledger.LedgerCorruptError) as excinfo:
+            ledger.replay(STORY)
+
+        assert excinfo.value.seq == 1
+        assert "required_output" in excinfo.value.reason
+
+    def test_required_output_citing_another_path_is_corrupt(self, home: Path) -> None:
+        ledger.write_file(f"{STORY}/other.txt", b"x")
+        ledger.append(
+            STORY,
+            "first",
+            {
+                **_fields("on_main"),
+                "required_output": {"path": "other.txt", "sha256": self._sha(b"x")},
+            },
+        )
+
+        with pytest.raises(ledger.LedgerCorruptError) as excinfo:
+            ledger.replay(STORY)
+
+        assert "required_output" in excinfo.value.reason
+
+    def _draft(self, home: Path, data: bytes = b"{}\n") -> None:
+        ledger.write_file(f"{STORY}/draft/docs/proof/dod/{STORY}.json", data)
+        ledger.append(
+            STORY,
+            "draft",
+            {
+                "fingerprint": "f" * 8,
+                "evidence": f"draft/docs/proof/dod/{STORY}.json",
+                "evidence_sha256": self._sha(data),
+            },
+        )
+
+    def test_intact_draft_evidence_replays_live_or_withdrawn(self, home: Path) -> None:
+        self._draft(home)
+        assert [e.kind for e in ledger.replay(STORY)] == ["draft"]
+
+        ledger.move_dir(f"{STORY}/draft", f"{STORY}/withdrawn/1")
+
+        assert [e.kind for e in ledger.replay(STORY)] == ["draft"]
+
+    @pytest.mark.parametrize("where", ["draft", "withdrawn/1"])
+    def test_edited_draft_evidence_is_corrupt(self, home: Path, where: str) -> None:
+        self._draft(home)
+        if where != "draft":
+            ledger.move_dir(f"{STORY}/draft", f"{STORY}/{where}")
+        (home / STORY / where / "docs" / "proof" / "dod" / f"{STORY}.json").write_bytes(b"{1}\n")
+
+        with pytest.raises(ledger.LedgerCorruptError) as excinfo:
+            ledger.replay(STORY)
+
+        assert excinfo.value.seq == 1
+        assert "evidence" in excinfo.value.reason
+
+    def test_missing_draft_evidence_is_corrupt(self, home: Path) -> None:
+        self._draft(home)
+        (home / STORY / "draft" / "docs" / "proof" / "dod" / f"{STORY}.json").unlink()
+
+        with pytest.raises(ledger.LedgerCorruptError) as excinfo:
+            ledger.replay(STORY)
+
+        assert "evidence" in excinfo.value.reason
+
+    def test_draft_citing_a_path_outside_draft_is_corrupt(self, home: Path) -> None:
+        ledger.write_file(f"{STORY}/x.json", b"{}\n")
+        ledger.append(
+            STORY,
+            "draft",
+            {"fingerprint": "f" * 8, "evidence": "x.json", "evidence_sha256": self._sha(b"{}\n")},
+        )
+
+        with pytest.raises(ledger.LedgerCorruptError):
+            ledger.replay(STORY)
