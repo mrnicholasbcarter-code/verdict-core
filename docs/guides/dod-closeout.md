@@ -59,12 +59,14 @@ For each story, `run` does these steps in this order:
    `verdict-acceptance.service` unit (its `WorkingDirectory=`). `HEAD` must be a full 40-hex SHA, and `git status --porcelain
    --untracked-files=all` must show nothing. Otherwise the whole command stops with exit 2 and
    writes nothing.
-2. **Merge commit.** `gh pr view <pr> --json state,mergeCommit` (30 seconds). The answer is cached as a
-   `merge` ledger entry only when the PR is `MERGED` and the commit is a 40-hex SHA. The merge commit
-   must be an ancestor of installed `HEAD`.
-3. **Withdraw a stale draft.** If the declaration changed since the offered draft was built, the draft
-   moves to `withdrawn/` before any story command starts.
-4. **One cycle**, only if the story is in `needs_first`, `needs_fresh` or `waiting_checks`. The cycle
+2. **Withdraw a stale draft.** If the declaration changed since the offered draft was built, the draft
+   moves to `withdrawn/<seq>/` before the merge lookup and before any story command starts.
+3. **Merge commit.** `gh pr view <pr> --json state,mergeCommit` (30 seconds), unless a `merge` ledger
+   entry for this PR already holds it. The answer is cached as a `merge` ledger entry only when the PR
+   is `MERGED` and the commit is a 40-hex SHA.
+4. **One cycle**, only if the story is in `needs_first`, `needs_fresh` or `waiting_checks`. Just before
+   it, and only then, the merge commit must be an ancestor of installed `HEAD`
+   (`merge_commit_not_installed` or `merge_commit_not_ancestor` skips the cycle). The cycle
    runs, in this order:
    1. each acceptance **item**, in declaration order (`item-1`, `item-2`, ...);
    2. **`doctor`**, which is `verdict doctor --json` (180 seconds). It fails with `doctor_not_green` on
@@ -80,8 +82,15 @@ Every step of a cycle runs even when an earlier one fails. A step that cannot st
 | Reason | State | Exit |
 | --- | --- | --- |
 | `pr_not_merged`, `merge_commit_not_installed` | `waiting_install` | 0 |
-| `lookup_timeout`, `lookup_failed` | `waiting_install` | 1 |
+| `lookup_timeout`, `lookup_failed`, `lookup_malformed` | `waiting_install` | 1 |
 | `merge_check_failed`, `merge_commit_not_ancestor` | `refused` | 1 |
+
+`status` reports the newest of these skips for the declared `pr` while no cycle has run since, so it
+agrees with what `run` last said. A skip of another `pr` is ignored.
+
+An error in one story's ledger or files does not stop the others. `run` names it and goes on to the next
+story, and the exit code is 1: `ledger_corrupt` with the `seq` of the bad entry, or `refused` with
+`path_refused` (the write helper refused the path) or `io_error` (the operating system failed).
 
 ### `on_main`
 
@@ -112,7 +121,9 @@ appears.
 
 The closeout home is `$VERDICT_HOME/closeout`, which is `~/.verdict/closeout` when `VERDICT_HOME` is
 unset. Directories are mode 0700 and files 0600. Every write goes through one helper that refuses an
-absolute path, `..`, and anything that resolves outside the closeout home.
+absolute path, `..`, anything that resolves outside the closeout home, a symlink at any point on the
+path, a file with other hard links, and anything that is not a regular file (a FIFO or a device, for
+example).
 
 ```text
 closeout/

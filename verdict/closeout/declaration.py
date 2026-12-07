@@ -266,7 +266,8 @@ def _parse(path: Path) -> tuple[Mapping[str, Any] | None, Refusal | None]:
     except (OSError, UnicodeDecodeError):
         return None, Refusal("file", "cannot be read as UTF-8 text")
     try:
-        data = yaml.load(text, Loader=_Loader)  # nosec B506: _Loader subclasses yaml.SafeLoader
+        # B506 is suppressed: _Loader subclasses yaml.SafeLoader and only adds a duplicate-key test.
+        data = yaml.load(text, Loader=_Loader)  # nosec B506
     except _DuplicateKeyError as exc:
         return None, Refusal(exc.key, "is given more than once")
     except yaml.YAMLError as exc:
