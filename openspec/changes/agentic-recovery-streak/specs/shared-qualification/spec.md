@@ -147,7 +147,7 @@ An entry read from a file that lacks the recovery field SHALL be classified once
 
 ### Requirement: A failed acceptance independent check records a recovery failure
 
-When every attempt of the acceptance independent check on a listed route fails on a real model reply, acceptance SHALL record a counted agentic failure for that exact route, with source `acceptance_independent_check` and the start time of the final failing attempt, in addition to the rescreen request. A model-behaviour failure is a timeout, a missing tool call or wrong tool output. Acceptance SHALL NOT record a cache hit or fallback reply, an HTTP 400 or 422 or other request error, a 404, a 5xx, a connection error or an account-level outcome. It SHALL NOT change `agentic_ok`, `agentic_checked_at`, session fields or health state, and SHALL NOT make a provider call. If more than `max(2, 25%)` of the measured sampled listed routes fail in one run, whatever the class of each failure, acceptance SHALL record none and report `recording_suppressed: "gateway_suspect"`. The write SHALL save through `merge_and_save`, in its own error handling, separate from the rescreen request. A cache error SHALL NOT fail the run, and the detail SHALL name the routes recorded or the error type. A stale failure time SHALL be ignored.
+When every attempt of the acceptance independent check on a listed route fails on a real model reply, acceptance SHALL record a counted agentic failure for that exact route, with source `acceptance_independent_check` and the start time of the final failing attempt, in addition to the rescreen request. A model-behaviour failure is a timeout, a missing tool call or wrong tool output. Acceptance SHALL NOT record a cache hit or fallback reply, an HTTP 400 or 422 or other request error, a 404, a 5xx, a connection error or an account-level outcome. It SHALL NOT change `agentic_ok`, `agentic_checked_at`, session fields or health state, and SHALL NOT make a provider call. If more than `max(2, 25%)` of the measured sampled listed routes fail in one run, whatever the class of each failure, acceptance SHALL record none. The write SHALL save through `merge_and_save`, in its own error handling, separate from the rescreen request. A cache error SHALL NOT fail the run. The acceptance detail fields are specified in `acceptance-independent-check`. A stale failure time SHALL be ignored.
 
 #### Scenario: All-fail listed route enters recovery
 
@@ -207,7 +207,7 @@ When every attempt of the acceptance independent check on a listed route fails o
 
 ### Requirement: Health entries keep unknown keys on a round trip
 
-`HealthEntry` SHALL keep any key it does not know when it is loaded and write it back when it is saved. An older field set SHALL NOT be lost when a newer writer's fields pass through. The kept keys SHALL be held in a form that a frozen entry can carry (an immutable mapping or a tuple of pairs).
+`HealthEntry` SHALL keep any key it does not know when it is loaded and write it back when it is saved. An older field set SHALL NOT be lost when a newer writer's fields pass through. The kept keys SHALL be held in a form that a frozen entry can carry and hash: a tuple of key and value pairs.
 
 #### Scenario: Unknown key survives a save
 
