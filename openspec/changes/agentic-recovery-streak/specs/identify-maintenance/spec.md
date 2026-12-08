@@ -7,7 +7,7 @@ The passive report SHALL include `task_pools` for `research`, `specification`,
 `implementation`, `review` and `integration`. Hard admission SHALL come before ordering: a
 route SHALL NOT be opaque (`auto/*`, `combo/*`), SHALL be in the catalog, live reachable, on a provider with a usable connection, not
 cooling down, and without a latest traffic status of 401, 403 or 404. An admitted route with
-fresh tool proof for itself or an alias of the same backend model SHALL be `eligible`, unless the route is recovering from an agentic failure; a recovering route SHALL be `fallback` with the reason `agentic_recovering`. An
+fresh tool proof for itself or an alias of the same backend model SHALL be `eligible`, unless the route is a FREE or UNKNOWN route recovering from an agentic failure; such a route SHALL be `fallback` with the reason `agentic_recovering`. An
 admitted route without fresh tool proof SHALL be `fallback`, which is probation that needs
 bounded qualification and SHALL never be dispatch-authorized. Other routes SHALL be counted by
 blocking reason only. Eligible and fallback rows SHALL be ordered by task rating

@@ -4,7 +4,7 @@
 
 ### Requirement: A counted agentic failure starts a recovery streak
 
-The health cache SHALL record a recovery state on an exact-route entry. A counted failure SHALL set the route recovering with a pass streak of 0, the failure time and the failure source. Every agentic-probe failure SHALL count, including `agentic_fail`, `timeout`, `upstream`, `http_error`, `malformed_response`, an answered failure with category `ok`, and any category not on the ignore list. The ignore list is `rate_limited`, `authentication`, `payment_required`, `permission`, `not_found`, `gone`, `catalog_stale` and `model_mismatch`, and a billing revocation. A result on the ignore list SHALL neither count nor reset the streak. A timeout on the first turn SHALL count, even when the existing rule keeps the older proof and its timestamp. The failure time SHALL be the start of the probe.
+The health cache SHALL record a recovery state on an exact-route entry. A counted failure SHALL set the route recovering with a pass streak of 0, the failure time and the failure source. Every agentic-probe failure SHALL count, including `agentic_fail`, `timeout`, `upstream`, `http_error`, `malformed_response`, an answered failure with category `ok`, and any category not on the ignore list. The ignore list is `rate_limited`, `authentication`, `payment_required`, `permission`, `not_found`, `gone`, `catalog_stale` and `model_mismatch`, and a billing revocation. A result on the ignore list SHALL neither count nor reset the streak. A timeout on the first turn SHALL count, even when the existing rule keeps the older proof and its timestamp. The failure time SHALL be the start of the probe. The failure time SHALL only move forward: a later failure sets it to the later of the stored and the new time. The source of the latest failure SHALL replace the stored source, and on equal times the stored source SHALL be kept.
 
 #### Scenario: Turn-1 timeout keeps the proof and starts recovery
 
@@ -37,6 +37,19 @@ The health cache SHALL record a recovery state on an exact-route entry. A counte
 - **GIVEN** a route that is recovering with a streak of 1
 - **WHEN** an agentic probe records `rate_limited`, `authentication`, `payment_required`, `permission`, `not_found`, `gone`, `catalog_stale` or `model_mismatch`
 - **THEN** the streak stays 1 and the failure time does not change
+
+#### Scenario: Later failure from another source replaces the source
+
+- **GIVEN** a route recovering from an acceptance failure at 10:00
+- **WHEN** an agentic probe that started at 11:00 records a counted failure
+- **THEN** the failure time is 11:00 and the source is `agentic_probe`
+- **AND** a failure recorded with an earlier time leaves the failure time and source unchanged
+
+#### Scenario: Session failure on a route with no entry does not start recovery
+
+- **GIVEN** a route with no health entry
+- **WHEN** a session failure is recorded for it and the cache is saved and reloaded
+- **THEN** the route is not recovering
 
 #### Scenario: Ignored category on a healthy route does not start recovery
 
@@ -94,7 +107,7 @@ A passing agentic probe result SHALL raise the streak of a recovering route by o
 
 ### Requirement: Entries written before recovery state are classified once
 
-An entry with no recovery field SHALL be classified once, when it is loaded, from its stored category. With `agentic_ok` true it is not recovering. With `agentic_ok` false, `agentic_checked_at` set and a counted category it is recovering with a streak of 0, a failure time equal to `agentic_checked_at` and the source `legacy_agentic_failure`. With `agentic_ok` false and an ignored category it is not recovering. With no `agentic_checked_at` it is not recovering. The result SHALL be stored explicitly on the next save, and no other writer SHALL change it afterwards except by the rules of this capability. Loading, saving and merging such an entry SHALL NOT fail or change its listing at install.
+An entry read from a file that lacks the recovery field SHALL be classified once, when it is loaded, from its stored category. An entry built in memory SHALL be explicitly not recovering until a counted failure sets it. The classification MAY store the flag on an entry of any capacity; it SHALL act only on FREE and UNKNOWN routes. With `agentic_ok` true it is not recovering. With `agentic_ok` false, `agentic_checked_at` set and a counted category it is recovering with a streak of 0, a failure time equal to `agentic_checked_at` and the source `legacy_agentic_failure`. With `agentic_ok` false and an ignored category it is not recovering. With no `agentic_checked_at` it is not recovering. The result SHALL be stored explicitly on the next save, and no other writer SHALL change it afterwards except by the rules of this capability. Loading, saving and merging such an entry SHALL NOT fail or change its listing at install.
 
 #### Scenario: Qualified legacy entry stays listed
 
@@ -120,6 +133,12 @@ An entry with no recovery field SHALL be classified once, when it is loaded, fro
 - **WHEN** it is loaded
 - **THEN** the route is not recovering
 
+#### Scenario: New entry is explicitly not recovering
+
+- **GIVEN** a probe pass on a route with no entry
+- **WHEN** the cache is saved and reloaded
+- **THEN** the stored field is `false`, not absent, and the route is not classified again
+
 #### Scenario: Classification is stable across later writes
 
 - **GIVEN** a legacy failed entry classified as recovering
@@ -128,7 +147,7 @@ An entry with no recovery field SHALL be classified once, when it is loaded, fro
 
 ### Requirement: A failed acceptance independent check records a recovery failure
 
-When every attempt of the acceptance independent check on a listed route fails on a real model reply, acceptance SHALL record a counted agentic failure for that exact route, with source `acceptance_independent_check` and the start time of the final failing attempt, in addition to the rescreen request. A model-behaviour failure is a timeout, a missing tool call or wrong tool output. Acceptance SHALL NOT record a cache hit, a fallback reply, a 404, a connection error, a gateway error or an account-level outcome. It SHALL NOT change `agentic_ok`, `agentic_checked_at`, session fields or health state, and SHALL NOT make a provider call. If more than `max(2, 25%)` of the sampled listed routes fail in one run, acceptance SHALL record none and report `recording_suppressed: "gateway_suspect"`. The write SHALL save through `merge_and_save`, in its own error handling, separate from the rescreen request. A cache error SHALL NOT fail the run, and the detail SHALL name the routes recorded or the error type. A stale failure time SHALL be ignored.
+When every attempt of the acceptance independent check on a listed route fails on a real model reply, acceptance SHALL record a counted agentic failure for that exact route, with source `acceptance_independent_check` and the start time of the final failing attempt, in addition to the rescreen request. A model-behaviour failure is a timeout, a missing tool call or wrong tool output. Acceptance SHALL NOT record a cache hit or fallback reply, an HTTP 400 or 422 or other request error, a 404, a 5xx, a connection error or an account-level outcome. It SHALL NOT change `agentic_ok`, `agentic_checked_at`, session fields or health state, and SHALL NOT make a provider call. If more than `max(2, 25%)` of the measured sampled listed routes fail in one run, whatever the class of each failure, acceptance SHALL record none and report `recording_suppressed: "gateway_suspect"`. The write SHALL save through `merge_and_save`, in its own error handling, separate from the rescreen request. A cache error SHALL NOT fail the run, and the detail SHALL name the routes recorded or the error type. A stale failure time SHALL be ignored.
 
 #### Scenario: All-fail listed route enters recovery
 
@@ -145,18 +164,24 @@ When every attempt of the acceptance independent check on a listed route fails o
 - **WHEN** `eligibility_check` completes
 - **THEN** the route has no recovery state
 
-#### Scenario: Cache hit, 404 and gateway error record nothing
+#### Scenario: Cache hit, request error and gateway error record nothing
 
-- **GIVEN** a listed route whose tool check fails with a cache hit, a 404 or a connection error
+- **GIVEN** a listed route whose tool check fails with a cache hit, an HTTP 400, 404 or 422, a 5xx or a connection error
 - **WHEN** `eligibility_check` completes
 - **THEN** the route has no recovery state
 - **AND** its rescreen hint is still queued
 
 #### Scenario: Mass failure is suppressed
 
-- **GIVEN** a run that sampled 12 listed routes and 4 of them fail every attempt
+- **GIVEN** a run that measured 8 sampled listed routes and 3 of them fail every attempt, one on a model reply and two with a 502
 - **WHEN** `eligibility_check` completes
 - **THEN** no route gets a recovery state
+
+#### Scenario: Two failures in eight are recorded
+
+- **GIVEN** a run that measured 8 sampled listed routes and 2 of them fail every attempt on a model reply
+- **WHEN** `eligibility_check` completes
+- **THEN** both routes are recovering
 - **AND** `quality["recording_suppressed"]` is `"gateway_suspect"`
 
 #### Scenario: Cache error does not fail the run
@@ -167,11 +192,12 @@ When every attempt of the acceptance independent check on a listed route fails o
 - **AND** `quality["agentic_failure_recorded_error"]` names the error type
 - **AND** the rescreen hint is still queued
 
-#### Scenario: Stale failure time is ignored
+#### Scenario: Stale failure time is ignored, an equal time is recorded
 
-- **GIVEN** a route whose entry already has a later failure time or a later `agentic_checked_at`
-- **WHEN** acceptance records a failure with an earlier time
+- **GIVEN** a route whose entry has a failure time or `agentic_checked_at` of 10:00
+- **WHEN** acceptance records a failure at 09:59
 - **THEN** the entry is unchanged
+- **AND** a failure recorded at 10:00 is applied
 
 #### Scenario: Minimal entry cannot supersede a probe
 
@@ -189,3 +215,9 @@ When every attempt of the acceptance independent check on a listed route fails o
 - **GIVEN** a stored entry with a key that no field names
 - **WHEN** the cache is loaded and saved
 - **THEN** the key and its value are still in the file
+
+#### Scenario: Unknown key survives every writer that rebuilds the entry
+
+- **GIVEN** a stored entry with a key that no field names
+- **WHEN** a probe result, a liveness result, passive traffic, a passive failure, agentic evidence and an acceptance failure are each recorded for it, and `merge_and_save` merges it
+- **THEN** the key and its value are still on the entry after each write

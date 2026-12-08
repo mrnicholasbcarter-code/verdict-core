@@ -44,11 +44,11 @@ A FREE or UNKNOWN route under the agentic gate that is recovering SHALL NOT be q
 
 ### Requirement: Eligibility output shows the recovery streak
 
-`verdict eligibility --json` SHALL show, for a recovering route, the reason `agentic_recovering` and an `agentic_capability` object with `recovering` true, `pass_streak`, `passes_needed`, `failure_at` and `failure_source`. A route that is not recovering SHALL keep today's `agentic_capability` keys. Acceptance detail SHALL list the routes whose failure it recorded and SHALL report `caught_by_acceptance`, the listed routes whose probe proof was still qualified at sampling and that acceptance failed. Precision SHALL stay computed on the listing as sampled, before any recovery write.
+`verdict eligibility --json` SHALL show, for a recovering FREE or UNKNOWN route, the reason `agentic_recovering` and an `agentic_capability` object with `recovering` true, `pass_streak`, `passes_needed`, `failure_at` and `failure_source`. A route that is not recovering SHALL keep today's `agentic_capability` keys.
 
 #### Scenario: Recovering route is visible
 
-- **GIVEN** a recovering route with a streak of 1
+- **GIVEN** a recovering FREE route with a streak of 1
 - **WHEN** `verdict eligibility --json` runs
 - **THEN** `agentic_capability.recovering` is true with `pass_streak` 1 and `passes_needed` 2
 
@@ -58,22 +58,26 @@ A FREE or UNKNOWN route under the agentic gate that is recovering SHALL NOT be q
 - **WHEN** `agentic_capability()` is evaluated
 - **THEN** its keys are exactly the keys it had before this change
 
-#### Scenario: Acceptance detail lists what it recorded
+### Requirement: Recovery acts only on FREE and UNKNOWN routes
 
-- **GIVEN** an acceptance run that recorded a failure for one route
-- **WHEN** its detail is read
-- **THEN** `agentic_failure_recorded` lists that route
+One helper SHALL decide whether recovery acts on a route: it is true only when the entry is recovering and the route's capacity class is FREE or UNKNOWN. The gate, the screen, the verified-model list, the identify pools, the passive report, the discovery funnel, the prove-at-rest stats and warm pool, and the harness compat view SHALL all use it. A SUBSCRIPTION or METERED route SHALL never be re-screened, shown as recovering or refused, and SHALL spend no quota, because of recovery. The stored flag MAY exist on its entry.
 
-#### Scenario: Precision is not improved by the run's own writes
+#### Scenario: SUBSCRIPTION route with a stored flag is unaffected
 
-- **GIVEN** a listed route that acceptance fails and records
-- **WHEN** the run reports precision
-- **THEN** the route counts as a failure in that run's precision
-- **AND** `caught_by_acceptance` counts it when its probe proof was still qualified
+- **GIVEN** a SUBSCRIPTION route whose entry has the recovery flag set and a fresh pass
+- **WHEN** the gate, the screen, the verified-model list and the other readers evaluate it
+- **THEN** none shows it as recovering or refuses it
+- **AND** the screen skips it as `skipped_fresh` as it would without the flag
+
+#### Scenario: METERED route with a stored flag is unaffected
+
+- **GIVEN** a METERED route whose entry has the recovery flag set
+- **WHEN** the gate and the readers evaluate it
+- **THEN** its result is the result it had before this change
 
 ### Requirement: Readers show a recovering route as not proven
 
-Every reader of agentic proof SHALL show a recovering route as not proven and not eligible, with the reason `agentic_recovering`. The readers are the discovery funnel, the verified-model list, the identify pools, the prove-at-rest stats and warm pool, and the harness compat view.
+Every reader of agentic proof SHALL show a recovering FREE or UNKNOWN route as not proven and not eligible, with the reason `agentic_recovering`, through the helper above. The readers are the discovery funnel, the verified-model list, the identify pools, the prove-at-rest stats and warm pool, and the harness compat view.
 
 #### Scenario: Funnel names the recovering reason
 
