@@ -107,7 +107,7 @@ A passing agentic probe result SHALL raise the streak of a recovering route by o
 
 ### Requirement: Entries written before recovery state are classified once
 
-An entry read from a file that lacks the recovery field SHALL be classified once, when it is loaded, from its stored category. An entry built in memory SHALL be explicitly not recovering until a counted failure sets it. The classification MAY store the flag on an entry of any capacity; it SHALL act only on FREE and UNKNOWN routes. With `agentic_ok` true it is not recovering. With `agentic_ok` false, `agentic_checked_at` set and a counted category it is recovering with a streak of 0, a failure time equal to `agentic_checked_at` and the source `legacy_agentic_failure`. With `agentic_ok` false and an ignored category it is not recovering. With no `agentic_checked_at` it is not recovering. The result SHALL be stored explicitly on the next save, and no other writer SHALL change it afterwards except by the rules of this capability. Loading, saving and merging such an entry SHALL NOT fail or change its listing at install.
+An entry read from a file that lacks the recovery field SHALL be classified once, when it is loaded, from its stored category. An entry built in memory SHALL be explicitly not recovering until a counted failure sets it. The classification MAY store the flag on an entry of any capacity; it SHALL act only on FREE and UNKNOWN routes, through `agentic_recovery_applies`. With `agentic_ok` true it is not recovering. With `agentic_ok` false, `agentic_checked_at` set and a counted category it is recovering with a streak of 0, a failure time equal to `agentic_checked_at` and the source `legacy_agentic_failure`. With `agentic_ok` false and an ignored category it is not recovering. With no `agentic_checked_at` it is not recovering. The result SHALL be stored explicitly on the next save, and no other writer SHALL change it afterwards except by the rules of this capability. Loading, saving and merging such an entry SHALL NOT fail or change its listing at install.
 
 #### Scenario: Qualified legacy entry stays listed
 
@@ -156,7 +156,6 @@ When every attempt of the acceptance independent check on a listed route fails o
 - **THEN** the route is recovering with source `acceptance_independent_check`
 - **AND** its rescreen hint is queued
 - **AND** its `agentic_ok` and `agentic_checked_at` are unchanged
-- **AND** `quality["agentic_failure_recorded"]` equals that route list
 
 #### Scenario: Account-level outcome records nothing
 
@@ -176,20 +175,20 @@ When every attempt of the acceptance independent check on a listed route fails o
 - **GIVEN** a run that measured 8 sampled listed routes and 3 of them fail every attempt, one on a model reply and two with a 502
 - **WHEN** `eligibility_check` completes
 - **THEN** no route gets a recovery state
+- **AND** its rescreen hints are still queued
 
 #### Scenario: Two failures in eight are recorded
 
 - **GIVEN** a run that measured 8 sampled listed routes and 2 of them fail every attempt on a model reply
 - **WHEN** `eligibility_check` completes
 - **THEN** both routes are recovering
-- **AND** `quality["recording_suppressed"]` is `"gateway_suspect"`
+- **AND** nothing is suppressed
 
 #### Scenario: Cache error does not fail the run
 
 - **GIVEN** a failing listed route and a cache that raises on save
 - **WHEN** `eligibility_check` completes
 - **THEN** the run does not fail
-- **AND** `quality["agentic_failure_recorded_error"]` names the error type
 - **AND** the rescreen hint is still queued
 
 #### Scenario: Stale failure time is ignored, an equal time is recorded
@@ -208,7 +207,7 @@ When every attempt of the acceptance independent check on a listed route fails o
 
 ### Requirement: Health entries keep unknown keys on a round trip
 
-`HealthEntry` SHALL keep any key it does not know when it is loaded and write it back when it is saved. An older field set SHALL NOT be lost when a newer writer's fields pass through.
+`HealthEntry` SHALL keep any key it does not know when it is loaded and write it back when it is saved. An older field set SHALL NOT be lost when a newer writer's fields pass through. The kept keys SHALL be held in a form that a frozen entry can carry (an immutable mapping or a tuple of pairs).
 
 #### Scenario: Unknown key survives a save
 

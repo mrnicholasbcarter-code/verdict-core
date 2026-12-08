@@ -60,13 +60,14 @@ A FREE or UNKNOWN route under the agentic gate that is recovering SHALL NOT be q
 
 ### Requirement: Recovery acts only on FREE and UNKNOWN routes
 
-One helper SHALL decide whether recovery acts on a route: it is true only when the entry is recovering and the route's capacity class is FREE or UNKNOWN. The gate, the screen, the verified-model list, the identify pools, the passive report, the discovery funnel, the prove-at-rest stats and warm pool, and the harness compat view SHALL all use it. A SUBSCRIPTION or METERED route SHALL never be re-screened, shown as recovering or refused, and SHALL spend no quota, because of recovery. The stored flag MAY exist on its entry.
+`agentic_capability()` SHALL take the route's capacity class. One helper, `agentic_recovery_applies`, SHALL decide whether recovery acts on a route: it is true only when the entry is recovering and the route's capacity class is FREE or UNKNOWN. Recovery SHALL change `qualified`, the screen, the eligibility output and every reader only through that helper. For a SUBSCRIPTION or METERED route, `agentic_capability()` SHALL return the same `qualified` and the same keys as before this change, with no `recovering` key. The gate, the screen, the verified-model list, the identify pools, the passive report, the discovery funnel, the prove-at-rest stats and warm pool, and the harness compat view SHALL all use it. A SUBSCRIPTION or METERED route SHALL never be re-screened, shown as recovering or refused, and SHALL spend no quota, because of recovery. The stored flag MAY exist on its entry.
 
 #### Scenario: SUBSCRIPTION route with a stored flag is unaffected
 
 - **GIVEN** a SUBSCRIPTION route whose entry has the recovery flag set and a fresh pass
 - **WHEN** the gate, the screen, the verified-model list and the other readers evaluate it
 - **THEN** none shows it as recovering or refuses it
+- **AND** `agentic_capability()` returns `qualified` true with no `recovering` key
 - **AND** the screen skips it as `skipped_fresh` as it would without the flag
 
 #### Scenario: METERED route with a stored flag is unaffected
@@ -74,6 +75,7 @@ One helper SHALL decide whether recovery acts on a route: it is true only when t
 - **GIVEN** a METERED route whose entry has the recovery flag set
 - **WHEN** the gate and the readers evaluate it
 - **THEN** its result is the result it had before this change
+- **AND** `agentic_capability()` has no `recovering` key
 
 ### Requirement: Readers show a recovering route as not proven
 

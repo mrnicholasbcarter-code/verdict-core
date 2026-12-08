@@ -106,7 +106,7 @@ Non-goals:
 
 Add four optional fields to `HealthEntry`: `agentic_recovering: bool | None`, `agentic_pass_streak: int`, `agentic_failure_at: datetime | None` and `agentic_failure_source: str | None`. Add the constant `AGENTIC_RECOVERY_PASSES = 2`. `False` serialises as an explicit `false`. `None` exists only at the file boundary (controller's call): `from_dict` reads an absent key as legacy and runs the D8 rule once. In memory the field is a `bool` that defaults to `False`, so an entry a writer builds is explicitly not recovering until a counted failure sets it. A session failure on a route with no entry therefore builds a not-recovering entry, and a save and reload leaves it that way.
 
-`agentic_capability()` sets `qualified` false for a recovering entry and adds `recovering: true`, `pass_streak`, `passes_needed`, `failure_at` and `failure_source`. When not recovering the dict keeps today's keys exactly.
+`agentic_capability(entry, now, capacity_class)` takes the route's capacity class as a required argument (controller's call). It calls `agentic_recovery_applies(entry, capacity_class)`. When that is true it sets `qualified` false and adds `recovering: true`, `pass_streak`, `passes_needed`, `failure_at` and `failure_source`. When it is false the dict keeps today's keys exactly, with no `recovering` key. So a recovering SUBSCRIPTION or METERED entry returns the same `qualified` and the same output as before this change. Every caller passes a capacity: the gate, `eligibility.py:917` (the assessment copy), the screen, `identify_pools`, `discovery_funnel`, the prove-at-rest stats and warm pool, `verified_models` and `harness_prime_compat`.
 
 Rejected: check the streak only inside the gate. Other readers of `qualified` would then disagree with the gate (D4 lists them). One function keeps them consistent.
 
@@ -145,7 +145,7 @@ The streak spans runs with no time bound. Pass 2 is a fresh pass, so the 24-hour
 
 ### D4. One helper, the gate reason and every reader (controller's call)
 
-Recovery is stored data. One helper in `health_cache.py` decides whether it acts: `agentic_recovery_applies(entry, capacity_class)` is true only when the entry is recovering and the route's capacity class is FREE or UNKNOWN (the agentic gate's own scope). `agentic_capability()` stays capacity-blind and returns the recovery keys. Every consumer asks the helper with the capacity it already holds. No consumer tests `recovering` directly. A SUBSCRIPTION or METERED route never changes because of recovery, even when the flag is stored on its entry.
+Recovery is stored data. One helper in `health_cache.py` decides whether it acts: `agentic_recovery_applies(entry, capacity_class)` is true only when the entry is recovering and the route's capacity class is FREE or UNKNOWN (the agentic gate's own scope). `agentic_capability()` calls it (D1), so `qualified`, the eligibility output and the readers that use `agentic_capability()` follow it. A reader that does not call `agentic_capability()` calls the helper itself. No consumer tests `recovering` directly. A SUBSCRIPTION or METERED route never changes because of recovery, even when the flag is stored on its entry.
 
 In `eligibility.py`, the first statement in the not-qualified branch is `if proof.get("recovering"): return "agentic_recovering"`. It runs before the fresh-failure check and the registry fallback, so the registry cannot list a recovering route. `explain.py` keeps `_MISSING_PROOF_REASONS` as it is, because a recovering route is not missing proof.
 
@@ -163,11 +163,13 @@ Rejected: reuse `no_agentic_probe`. Operators could not tell a waiting route fro
 
 ### D5. Screen candidates and time to relist
 
-In `identify.py decide()`, the recovering test reads the route's own entry (`cache.entry(route_id)`) and its capacity from `evidence.route_capacities`, through the D4 helper. It does not read a precomputed candidate set. A recovering FREE route is treated like a route in `requested` in the alias skip and in `skipped_fresh`, and a sibling's proof does not count for it.
+In `identify.py decide()`, the recovering test reads the route's own entry (`cache.entry(route_id)`) and its capacity from `evidence.route_capacities`, through the D4 helper. A sibling's `agentic_capability()` call is made with the sibling's own capacity. It does not read a precomputed candidate set. A recovering FREE route is treated like a route in `requested` in the alias skip and in `skipped_fresh`, and a sibling's proof does not count for it.
 
 Unchanged for a recovering route: `skipped_negative`, provider backoff, stopped providers, cooldowns, route, provider and pool caps, the shared lease, `skipped_no_tools` and consent. A route that no longer declares tools cannot be made usable by a probe.
 
 SUBSCRIPTION routes (controller's call): the installed unit screens them (`--capacity free,subscription`). The helper is false for them, so a subscription alias is skipped as today and spends no extra quota, even when a counted failure left the flag on its entry.
+
+A SUBSCRIPTION route whose only fresh sibling is a recovering FREE alias loses that cover (controller's call). The sibling's `qualified` is now false, so `skipped_fresh` no longer applies through it, and the SUBSCRIPTION route may be probed. This is correct: the FREE alias's tool test has failed, and the cover the subscription route took from it was the same backend model's pass. Its own proof, or a probe of its own, now decides. It is a probe on a route the screen already screens (`--capacity free,subscription`), within the existing caps.
 
 UNKNOWN routes (controller's call): the screen's `--capacity free,subscription` filter drops them before `decide()`. A recovering UNKNOWN route is not re-screened. It stays out exactly as a failed UNKNOWN route stays out today. Fixing that is outside this change. It gets a risk entry.
 
@@ -224,7 +226,7 @@ Live effect (12-08). I joined the cache with `verdict eligibility --json` (`capa
 
 The 76 failed entries last written by a single-call probe have a category that may not come from the tool test. Controller's call: classify them by category as well, because the stored data cannot tell them apart and failing closed matches D2.
 
-Unknown-key forward compatibility (controller's call): `HealthEntry` keeps keys it does not know on a round trip (`from_dict` stores them, `to_dict` writes them back). The key survives every writer that rebuilds an entry, not only load and save: `record`, `record_liveness`, `record_passive_traffic`, `record_passive_failure`, `record_agentic_evidence`, `record_agentic_failure` and `merge_and_save`. Today an older writer would drop the four new fields on its next save.
+Unknown-key forward compatibility (controller's call): `HealthEntry` keeps keys it does not know on a round trip (`from_dict` stores them, `to_dict` writes them back). `HealthEntry` is frozen, so the kept keys are stored as a `MappingProxyType` (or a tuple of pairs), not a plain dict, and `replace()` carries them. The key survives every writer that rebuilds an entry, not only load and save: `record`, `record_liveness`, `record_passive_traffic`, `record_passive_failure`, `record_agentic_evidence`, `record_agentic_failure` and `merge_and_save`. Today an older writer would drop the four new fields on its next save.
 
 The acceptance detail requirements live in a new capability, `acceptance-independent-check` (controller's call). Evidence: `grep` finds no archived spec that owns acceptance, and the only spec for the retry (`acceptance-listed-route-retry`) belongs to an unarchived change with open post-merge tasks, so a delta against it could collide when that change archives. `route-selection` keeps only the eligibility-output requirements.
 
@@ -234,7 +236,7 @@ The operator chose that acceptance failures count toward recovery. That makes ac
 
 - Precision stays computed on the listing as sampled, before any write.
 - `caught_by_acceptance` is the number of listed routes, in this run's sample, that acceptance failed while their probe proof was still qualified and not recovering at sampling time. It shows how often acceptance finds a miss the prober made, inside the 8-route sample. It does not show the prober's miss rate: acceptance samples at most 8 routes per run, and a route that is already held is not sampled again.
-- `held_by_acceptance` is the number of routes currently out of the listing only because of an acceptance-recorded failure: reason `agentic_recovering`, `failure_source` `acceptance_independent_check`, and a probe pass newer than `failure_at`. These are routes the prober alone would list. It shows how much of the listing's recall acceptance is removing. A trend of both is kept next to the existing acceptance trend. The prober-only view of precision counts held routes as listed failures.
+- `held_by_acceptance` is computed from the health cache: the recovering FREE and UNKNOWN routes whose `agentic_failure_source` is `acceptance_independent_check` and that have no later probe failure. The latest failure's source wins (D3), so a later probe failure moves the route to `agentic_probe` and out of this count. These are routes held by acceptance's failure. They may have a probe pass newer than the failure and be one pass short, so the prober alone would list them only if it counted one pass. It shows how much of the listing's recall acceptance is removing. A trend of both is kept next to the existing acceptance trend. The prober-only view of precision counts held routes as listed failures.
 - Read together, a rising `caught_by_acceptance` with a steady `held_by_acceptance` means the prober is missing routes. A rising `held_by_acceptance` alone means acceptance is hiding them.
 
 Rejected: leave acceptance failures out of recovery. That discards the one signal that catches a route the prober passed and the model then failed.
