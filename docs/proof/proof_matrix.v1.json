@@ -534,6 +534,21 @@
           "kind": "test"
         },
         {
+          "path": "tests/test_orch_supervisor.py",
+          "locator": "test_stall_kills_and_restarts",
+          "kind": "test"
+        },
+        {
+          "path": "tests/test_orch_resume.py",
+          "locator": "test_new_controller_generation_resumes_without_repeating_validated_work",
+          "kind": "test"
+        },
+        {
+          "path": "tests/test_orch_supervisor.py",
+          "locator": "test_cli_parser_builds_resume_command",
+          "kind": "test"
+        },
+        {
           "path": "docs/proof/dogfood-bod-225-live-2026-09-29/README.md",
           "locator": "live worker failover and controller resume narrative",
           "kind": "documentation"
@@ -544,17 +559,12 @@
           "kind": "evidence"
         },
         {
-          "path": "tests/test_orch_supervisor.py",
-          "locator": "test_stall_kills_and_restarts",
-          "kind": "test"
-        },
-        {
           "path": "docs/proof/dogfood-bod-225-live-2026-09-29/receipt.json",
           "locator": "COMPLETE receipt with integrity digest after resume",
           "kind": "evidence"
         }
       ],
-      "verification": "pytest -q tests/test_assignment_failover_e2e.py tests/test_orch_recovery.py tests/test_orch_supervisor.py",
+      "verification": "pytest -q tests/test_assignment_failover_e2e.py tests/test_orch_recovery.py tests/test_orch_supervisor.py tests/test_orch_resume.py",
       "public_wording": "Supervisor-driven recovery detects controller-progress stalls, preserves validated nodes and retries unfinished work.",
       "gap": "Stall-injection proof uses a two-node graph; the BOD-225 three-node live run separately records resume and reuse of one then three validated nodes. Recorded reviewer PASS does not by itself prove semantic review coverage."
     },
@@ -720,7 +730,7 @@
         },
         {
           "path": "tests/test_mixed_executor.py",
-          "locator": "offline mixed-executor scenario (23 tests)",
+          "locator": "offline mixed-executor scenario",
           "kind": "test"
         },
         {
