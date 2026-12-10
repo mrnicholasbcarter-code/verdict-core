@@ -1453,7 +1453,7 @@ class Prober:
             self._save()
         running: dict[
             Future[tuple[list[ProbeExchange], AgenticFakeFile, bool]],
-            tuple[AdmittedRoute, BucketReservation | None],
+            tuple[AdmittedRoute, BucketReservation | None, datetime],
         ] = {}
         busy: Counter[str] = Counter()
         with ThreadPoolExecutor(max_workers=self.agentic_concurrency) as pool:
@@ -1511,9 +1511,13 @@ class Prober:
                         continue
                     pending.remove(route)
                     busy[route_pool] += 1
+                    # The start time, not the finish time, is what recovery compares
+                    # with a failure (#1466 D3): a probe that began before a failure
+                    # cannot prove the route recovered from it.
                     running[pool.submit(self._converse, route.route_id, deadline)] = (
                         route,
                         reservation,
+                        self.clock(),
                     )
                 if not running:
                     if not pending or stats.agentic_stopped_reason:
@@ -1541,7 +1545,7 @@ class Prober:
                         break
                 done, _ = wait(running, return_when=FIRST_COMPLETED)
                 for future in done:
-                    route, reservation = running.pop(future)
+                    route, reservation, started_at = running.pop(future)
                     busy[_pool_of(route)] -= 1
                     exchanges, fake_file, finished = future.result()
                     stats.requests += len(exchanges)
@@ -1557,7 +1561,7 @@ class Prober:
                                 sleep=self.sleep,
                             )
                         continue
-                    self._record_agentic(route, exchanges, fake_file, stats)
+                    self._record_agentic(route, exchanges, fake_file, stats, observed_at=started_at)
                     if stats.auth_outage:
                         stats.agentic_stopped_reason = "auth_outage"
                         pending = []

@@ -10,12 +10,18 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from verdict.capacity import capacity_of
 from verdict.orchestration.contracts import CapacityClass
 from verdict.orchestration.health_cache import (
+    AGENTIC_FAILURE_SOURCE_ACCEPTANCE,
+    AGENTIC_FAILURE_SOURCE_LEGACY,
+    AGENTIC_FAILURE_SOURCE_PROBE,
+    AGENTIC_RECOVERY_IGNORED_CATEGORIES,
+    AGENTIC_RECOVERY_PASSES,
     CATEGORY_AUTH,
     CATEGORY_CATALOG_STALE,
     CATEGORY_GONE,
@@ -38,7 +44,9 @@ from verdict.orchestration.health_cache import (
     TRANSIENT_CAP_SECONDS,
     USABLE_SECONDS,
     HealthCache,
+    HealthEntry,
     ProbeResult,
+    agentic_capability,
     classify_state,
     negative_seconds,
     next_backoff_seconds,
@@ -1603,3 +1611,601 @@ def test_merge_availability_failure_preserves_capability_and_other_route(tmp_pat
     assert entry.until == _at(10 + TRANSIENT_BASE_SECONDS)
     assert entry.consecutive_failures == 1
     assert reopened.entry("free/sibling") == sibling
+
+
+# ---------------------------------------------------------------------------
+# #1466: agentic recovery state on the health entry (D1, D2, D3, D8)
+# ---------------------------------------------------------------------------
+
+_RECOVERY_KEYS = (
+    "agentic_recovering",
+    "agentic_pass_streak",
+    "agentic_failure_at",
+    "agentic_failure_source",
+)
+_IGNORED_CATEGORIES = (
+    CATEGORY_RATE_LIMITED,
+    CATEGORY_AUTH,
+    CATEGORY_PAYMENT,
+    CATEGORY_PERMISSION,
+    CATEGORY_NOT_FOUND,
+    CATEGORY_GONE,
+    CATEGORY_CATALOG_STALE,
+    CATEGORY_MODEL_MISMATCH,
+)
+_T0 = datetime(2026, 12, 8, 10, 0, tzinfo=timezone.utc)
+_LATE = _T0 + timedelta(days=3)  # past the seeded entry's proof lifetime
+
+
+def _t(minutes: float) -> datetime:
+    return _T0 + timedelta(minutes=minutes)
+
+
+def _agentic_pass() -> ProbeResult:
+    return ProbeResult(
+        category=CATEGORY_OK, chat_ok=True, tool_ok=True, probe_class="agentic", agentic_ok=True
+    )
+
+
+def _agentic_failure(category: str = "agentic_fail", *, chat_ok: bool = True) -> ProbeResult:
+    return ProbeResult(
+        category=category, chat_ok=chat_ok, tool_ok=False, probe_class="agentic", agentic_ok=False
+    )
+
+
+def _recovery(entry: HealthEntry | None) -> tuple[Any, ...]:
+    assert entry is not None
+    return (
+        entry.agentic_recovering,
+        entry.agentic_pass_streak,
+        entry.agentic_failure_at,
+        entry.agentic_failure_source,
+    )
+
+
+_NOT_RECOVERING = (False, 0, None, None)
+
+
+def _cache(tmp_path: Path) -> HealthCache:
+    return HealthCache(tmp_path / "health-cache.json")
+
+
+def _recovering_cache(tmp_path: Path, *, failure_minute: float = 0, passes: int = 0) -> HealthCache:
+    """A cache whose route ``free/m`` failed at ``failure_minute`` and has ``passes`` counted."""
+    cache = _cache(tmp_path)
+    cache.record("free/m", _agentic_pass(), _t(failure_minute - 60))
+    cache.record("free/m", _agentic_failure(), _t(failure_minute))
+    for index in range(passes):
+        cache.record("free/m", _agentic_pass(), _t(failure_minute + 10 * (index + 1)))
+    return cache
+
+
+def _write_stored_entry(path: Path, **overrides: Any) -> None:
+    """Write a cache file whose single route has none of the four recovery keys."""
+    seeded = HealthCache(path)
+    seeded.record("free/m", _agentic_pass(), _t(-60))
+    seeded.save()
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    stored = payload["routes"]["free/m"]
+    for key in _RECOVERY_KEYS:
+        stored.pop(key, None)
+    stored.update(overrides)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_recovery_constants_and_defaults() -> None:
+    assert AGENTIC_RECOVERY_PASSES == 2
+    assert isinstance(AGENTIC_RECOVERY_IGNORED_CATEGORIES, frozenset)
+    assert frozenset(_IGNORED_CATEGORIES) == AGENTIC_RECOVERY_IGNORED_CATEGORIES
+    assert AGENTIC_FAILURE_SOURCE_PROBE == "agentic_probe"
+    assert AGENTIC_FAILURE_SOURCE_ACCEPTANCE == "acceptance_independent_check"
+    assert AGENTIC_FAILURE_SOURCE_LEGACY == "legacy_agentic_failure"
+    entry = HealthEntry(
+        route_id="free/m",
+        category=CATEGORY_OK,
+        checked_at=_T0,
+        until=_T0,
+        consecutive_failures=0,
+        chat_ok=True,
+        tool_ok=True,
+    )
+    assert _recovery(entry) == _NOT_RECOVERING
+    assert entry.to_dict()["agentic_recovering"] is False
+
+
+def test_turn_one_timeout_after_a_pass_keeps_proof_and_starts_recovery(tmp_path: Path) -> None:
+    cache = _cache(tmp_path)
+    cache.record("free/m", _agentic_pass(), _t(0))
+    cache.record("free/m", _agentic_failure(CATEGORY_TIMEOUT, chat_ok=False), _t(30))
+    entry = cache.entry("free/m")
+    assert entry is not None
+    assert entry.agentic_ok is True
+    assert entry.agentic_checked_at == _t(0)
+    assert _recovery(entry) == (True, 0, _t(30), AGENTIC_FAILURE_SOURCE_PROBE)
+
+
+def test_later_turn_timeout_revokes_the_proof_and_starts_recovery(tmp_path: Path) -> None:
+    cache = _cache(tmp_path)
+    cache.record("free/m", _agentic_pass(), _t(0))
+    cache.record("free/m", _agentic_failure(CATEGORY_TIMEOUT, chat_ok=True), _t(30))
+    entry = cache.entry("free/m")
+    assert entry is not None
+    assert entry.agentic_ok is False
+    assert _recovery(entry) == (True, 0, _t(30), AGENTIC_FAILURE_SOURCE_PROBE)
+
+
+@pytest.mark.parametrize(
+    "category",
+    [
+        "agentic_fail",
+        CATEGORY_OK,
+        CATEGORY_UPSTREAM,
+        "http_error",
+        "malformed_response",
+        "brand_new",
+    ],
+)
+def test_every_counted_agentic_failure_starts_recovery(tmp_path: Path, category: str) -> None:
+    cache = _cache(tmp_path)
+    cache.record("free/m", _agentic_pass(), _t(0))
+    cache.record("free/m", _agentic_failure(category), _t(30))
+    assert _recovery(cache.entry("free/m")) == (True, 0, _t(30), AGENTIC_FAILURE_SOURCE_PROBE)
+
+
+@pytest.mark.parametrize("category", _IGNORED_CATEGORIES)
+def test_ignored_categories_neither_start_nor_reset_recovery(tmp_path: Path, category: str) -> None:
+    healthy = _cache(tmp_path)
+    healthy.record("free/m", _agentic_pass(), _t(0))
+    healthy.record("free/m", _agentic_failure(category, chat_ok=False), _t(30))
+    assert _recovery(healthy.entry("free/m")) == _NOT_RECOVERING
+
+    recovering = _recovering_cache(tmp_path / "r", failure_minute=0, passes=1)
+    before = _recovery(recovering.entry("free/m"))
+    assert before == (True, 1, _t(0), AGENTIC_FAILURE_SOURCE_PROBE)
+    recovering.record("free/m", _agentic_failure(category, chat_ok=False), _t(60))
+    assert _recovery(recovering.entry("free/m")) == before
+
+
+def test_a_billing_revocation_neither_starts_nor_resets_recovery(tmp_path: Path) -> None:
+    revocation = ProbeResult(
+        category=CATEGORY_PAYMENT,
+        chat_ok=False,
+        tool_ok=False,
+        failure_scope="route",
+        capacity_evidence="billing_402_metered",
+    )
+    healthy = _cache(tmp_path)
+    healthy.record("free/m", _agentic_pass(), _t(0))
+    healthy.record("free/m", revocation, _t(30))
+    assert _recovery(healthy.entry("free/m")) == _NOT_RECOVERING
+
+    recovering = _recovering_cache(tmp_path / "r", passes=1)
+    before = _recovery(recovering.entry("free/m"))
+    recovering.record("free/m", revocation, _t(60))
+    assert _recovery(recovering.entry("free/m")) == before
+
+
+def test_two_passes_after_the_failure_end_recovery_and_clear_the_state(tmp_path: Path) -> None:
+    cache = _recovering_cache(tmp_path, failure_minute=0)
+    cache.record("free/m", _agentic_pass(), _t(10))
+    assert _recovery(cache.entry("free/m")) == (True, 1, _t(0), AGENTIC_FAILURE_SOURCE_PROBE)
+    cache.record("free/m", _agentic_pass(), _t(20))
+    assert _recovery(cache.entry("free/m")) == _NOT_RECOVERING
+    stored = cache.entry("free/m")
+    assert stored is not None and stored.to_dict()["agentic_recovering"] is False
+    assert "agentic_failure_at" not in stored.to_dict()
+    assert "agentic_failure_source" not in stored.to_dict()
+
+
+def test_a_pass_that_started_at_or_before_the_failure_does_not_count(tmp_path: Path) -> None:
+    # Ties go to the failure.
+    tie = _recovering_cache(tmp_path / "tie", failure_minute=0)
+    tie.record("free/m", _agentic_pass(), _t(0))
+    assert _recovery(tie.entry("free/m")) == (True, 0, _t(0), AGENTIC_FAILURE_SOURCE_PROBE)
+    # A probe that started at 10:00 and finished at 10:05, with a failure at 10:03.
+    overlap = _recovering_cache(tmp_path / "overlap", failure_minute=3)
+    overlap.record("free/m", _agentic_pass(), _T0)
+    assert _recovery(overlap.entry("free/m")) == (True, 0, _t(3), AGENTIC_FAILURE_SOURCE_PROBE)
+    # One pass counts; a second one that started before the failure does not.
+    partial = _recovering_cache(tmp_path / "partial", failure_minute=3, passes=1)
+    partial.record("free/m", _agentic_pass(), _T0)
+    assert _recovery(partial.entry("free/m")) == (True, 1, _t(3), AGENTIC_FAILURE_SOURCE_PROBE)
+
+
+def test_a_counted_failure_after_one_pass_resets_the_streak(tmp_path: Path) -> None:
+    cache = _recovering_cache(tmp_path, failure_minute=0, passes=1)
+    cache.record("free/m", _agentic_failure("upstream", chat_ok=False), _t(40))
+    assert _recovery(cache.entry("free/m")) == (True, 0, _t(40), AGENTIC_FAILURE_SOURCE_PROBE)
+
+
+def test_only_an_agentic_result_changes_the_recovery_state(tmp_path: Path) -> None:
+    for passes in (0, 1):
+        cache = _recovering_cache(tmp_path / f"p{passes}", failure_minute=0, passes=passes)
+        before = _recovery(cache.entry("free/m"))
+        later = _t(120)
+        cache.record_liveness("free/m", latency_ms=5.0, pool="p", capacity_evidence=None, now=later)
+        assert _recovery(cache.entry("free/m")) == before
+        assert (
+            cache.record_passive_traffic(
+                "free/m", observed_at=_t(125), now=_t(125), source="omniroute_traffic"
+            )
+            == "recorded"
+        )
+        assert _recovery(cache.entry("free/m")) == before
+        assert (
+            cache.record_passive_failure(
+                "free/m",
+                observed_at=_t(130),
+                now=_t(130),
+                http_status=500,
+                category=CATEGORY_UPSTREAM,
+                source="omniroute_traffic",
+            )
+            == "recorded"
+        )
+        assert _recovery(cache.entry("free/m")) == before
+        # A single-call pass never counts and never clears.
+        cache.record(
+            "free/m", ProbeResult(category=CATEGORY_OK, chat_ok=True, tool_ok=True), _t(140)
+        )
+        assert _recovery(cache.entry("free/m")) == before
+        # A single-call failure never sets or resets.
+        cache.record(
+            "free/m", ProbeResult(category="agentic_fail", chat_ok=True, tool_ok=False), _t(150)
+        )
+        assert _recovery(cache.entry("free/m")) == before
+        cache.record_agentic_evidence(
+            "free/m", passed=True, at=_t(160), source="review", child_id="c1"
+        )
+        assert _recovery(cache.entry("free/m")) == before
+        cache.record_agentic_evidence(
+            "free/m", passed=False, at=_t(170), source="review", child_id="c2"
+        )
+        assert _recovery(cache.entry("free/m")) == before
+
+
+def test_single_call_and_session_writers_never_set_recovery(tmp_path: Path) -> None:
+    cache = _cache(tmp_path)
+    cache.record("free/m", _agentic_pass(), _t(0))
+    cache.record(
+        "free/m", ProbeResult(category="agentic_fail", chat_ok=True, tool_ok=False), _t(10)
+    )
+    cache.record(
+        "free/m", ProbeResult(category=CATEGORY_UPSTREAM, chat_ok=False, tool_ok=False), _t(20)
+    )
+    cache.record_agentic_evidence("free/m", passed=False, at=_t(30), source="review")
+    assert _recovery(cache.entry("free/m")) == _NOT_RECOVERING
+
+
+def test_the_recovery_fields_survive_save_reload_and_merge_and_save(tmp_path: Path) -> None:
+    cache = _recovering_cache(tmp_path, failure_minute=0, passes=1)
+    cache.save()
+    reloaded = HealthCache(cache.path)
+    assert _recovery(reloaded.entry("free/m")) == (True, 1, _t(0), AGENTIC_FAILURE_SOURCE_PROBE)
+    reloaded.merge_and_save(
+        lambda locked: locked.record(
+            "other/m", ProbeResult(category=CATEGORY_OK, chat_ok=True, tool_ok=True), _t(200)
+        )
+    )
+    again = HealthCache(cache.path)
+    assert _recovery(again.entry("free/m")) == (True, 1, _t(0), AGENTIC_FAILURE_SOURCE_PROBE)
+    stored = json.loads(cache.path.read_text(encoding="utf-8"))["routes"]["free/m"]
+    assert stored["agentic_recovering"] is True
+    assert stored["agentic_pass_streak"] == 1
+    assert stored["agentic_failure_at"] == "2026-12-08T10:00:00Z"
+    assert stored["agentic_failure_source"] == AGENTIC_FAILURE_SOURCE_PROBE
+
+
+def test_a_later_failure_moves_failure_at_forward_only_and_keeps_ties(tmp_path: Path) -> None:
+    path = tmp_path / "health-cache.json"
+    _write_stored_entry(
+        path,
+        agentic_recovering=True,
+        agentic_pass_streak=1,
+        agentic_failure_at="2026-12-08T10:30:00Z",
+        agentic_failure_source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE,
+    )
+    cache = HealthCache(path)
+    # Earlier failure: time and source stay, the streak resets.
+    cache.record("free/m", _agentic_failure(), _t(10))
+    assert _recovery(cache.entry("free/m")) == (True, 0, _t(30), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+    # Equal time: the stored source is kept.
+    cache.record("free/m", _agentic_failure(), _t(30))
+    assert _recovery(cache.entry("free/m")) == (True, 0, _t(30), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+    # Later failure: the later failure's source wins.
+    cache.record("free/m", _agentic_failure(), _t(45))
+    assert _recovery(cache.entry("free/m")) == (True, 0, _t(45), AGENTIC_FAILURE_SOURCE_PROBE)
+
+
+def test_a_session_failure_on_a_route_with_no_entry_is_not_recovering(tmp_path: Path) -> None:
+    cache = _cache(tmp_path)
+    cache.record_agentic_evidence("new/m", passed=False, at=_t(0), source="review")
+    cache.save()
+    assert _recovery(HealthCache(cache.path).entry("new/m")) == _NOT_RECOVERING
+    stored = json.loads(cache.path.read_text(encoding="utf-8"))["routes"]["new/m"]
+    assert stored["agentic_recovering"] is False
+
+
+def test_a_probe_pass_on_a_route_with_no_entry_stores_false(tmp_path: Path) -> None:
+    cache = _cache(tmp_path)
+    cache.record("new/m", _agentic_pass(), _t(0))
+    cache.save()
+    stored = json.loads(cache.path.read_text(encoding="utf-8"))["routes"]["new/m"]
+    assert stored["agentic_recovering"] is False
+    assert _recovery(HealthCache(cache.path).entry("new/m")) == _NOT_RECOVERING
+
+
+# -- unknown keys (forward compatibility) ------------------------------------
+
+
+def _stored_with_unknown_keys(path: Path) -> None:
+    _write_stored_entry(
+        path, future_scalar="x", future_list=[1, {"a": [2, 3]}], future_map={"k": {"n": None}}
+    )
+
+
+def _unknown_of(path: Path) -> dict[str, Any]:
+    stored = json.loads(path.read_text(encoding="utf-8"))["routes"]["free/m"]
+    return {key: stored.get(key) for key in ("future_scalar", "future_list", "future_map")}
+
+
+_UNKNOWN = {
+    "future_scalar": "x",
+    "future_list": [1, {"a": [2, 3]}],
+    "future_map": {"k": {"n": None}},
+}
+
+
+def test_an_entry_with_unknown_keys_is_still_hashable(tmp_path: Path) -> None:
+    path = tmp_path / "health-cache.json"
+    _stored_with_unknown_keys(path)
+    entry = HealthCache(path).entry("free/m")
+    assert entry is not None
+    assert isinstance(hash(entry), int)
+    assert entry == HealthEntry.from_dict(entry.to_dict())
+    assert hash(entry) == hash(HealthEntry.from_dict(entry.to_dict()))
+
+
+def test_unknown_keys_survive_load_and_save(tmp_path: Path) -> None:
+    path = tmp_path / "health-cache.json"
+    _stored_with_unknown_keys(path)
+    cache = HealthCache(path)
+    cache.save()
+    assert _unknown_of(path) == _UNKNOWN
+
+
+def test_unknown_keys_survive_every_writer_that_rebuilds_an_entry(tmp_path: Path) -> None:
+    def fresh(name: str) -> HealthCache:
+        path = tmp_path / name / "health-cache.json"
+        path.parent.mkdir()
+        _stored_with_unknown_keys(path)
+        return HealthCache(path)
+
+    def unknown(cache: HealthCache) -> dict[str, Any]:
+        entry = cache.entry("free/m")
+        assert entry is not None
+        payload = entry.to_dict()
+        return {key: payload.get(key) for key in _UNKNOWN}
+
+    cache = fresh("record_ok")
+    cache.record("free/m", _agentic_pass(), _t(0))
+    assert unknown(cache) == _UNKNOWN
+
+    cache = fresh("record_failure")
+    cache.record("free/m", _agentic_failure(), _t(0))
+    assert unknown(cache) == _UNKNOWN
+
+    cache = fresh("record_liveness")
+    cache.record_liveness("free/m", latency_ms=1.0, pool="p", capacity_evidence=None, now=_t(0))
+    assert unknown(cache) == _UNKNOWN
+
+    cache = fresh("passive_traffic")
+    assert (
+        cache.record_passive_traffic(
+            "free/m", observed_at=_LATE, now=_LATE, source="omniroute_traffic"
+        )
+        == "recorded"
+    )
+    assert unknown(cache) == _UNKNOWN
+
+    cache = fresh("passive_failure")
+    assert (
+        cache.record_passive_failure(
+            "free/m",
+            observed_at=_t(0),
+            now=_t(0),
+            http_status=500,
+            category=CATEGORY_UPSTREAM,
+            source="omniroute_traffic",
+        )
+        == "recorded"
+    )
+    assert unknown(cache) == _UNKNOWN
+
+    cache = fresh("evidence")
+    assert cache.record_agentic_evidence("free/m", passed=True, at=_t(0), source="review")
+    assert unknown(cache) == _UNKNOWN
+
+    cache = fresh("merge_and_save")
+    cache.merge_and_save(lambda locked: locked.record("free/m", _agentic_pass(), _t(0)))
+    assert _unknown_of(cache.path) == _UNKNOWN
+    cache.merge_and_save(
+        lambda locked: locked.record_agentic_evidence(
+            "free/m", passed=False, at=_t(10), source="review"
+        )
+    )
+    assert _unknown_of(cache.path) == _UNKNOWN
+
+
+# -- entries stored before this change (D8) ----------------------------------
+
+
+def _legacy(tmp_path: Path, **stored: Any) -> HealthEntry:
+    path = tmp_path / "health-cache.json"
+    _write_stored_entry(path, **stored)
+    entry = HealthCache(path).entry("free/m")
+    assert entry is not None
+    return entry
+
+
+def test_legacy_entry_with_a_passing_agentic_probe_is_not_recovering(tmp_path: Path) -> None:
+    entry = _legacy(tmp_path)
+    assert entry.agentic_ok is True
+    assert _recovery(entry) == _NOT_RECOVERING
+
+
+@pytest.mark.parametrize(
+    "category", [CATEGORY_TIMEOUT, "agentic_fail", CATEGORY_UPSTREAM, "http_error", CATEGORY_OK]
+)
+def test_legacy_failed_agentic_entry_with_a_counted_category_is_recovering(
+    tmp_path: Path, category: str
+) -> None:
+    entry = _legacy(
+        tmp_path,
+        agentic_ok=False,
+        healthy=False,
+        category=category,
+        agentic_checked_at="2026-12-08T09:15:00Z",
+    )
+    assert _recovery(entry) == (True, 0, _t(-45), AGENTIC_FAILURE_SOURCE_LEGACY)
+
+
+@pytest.mark.parametrize("category", _IGNORED_CATEGORIES)
+def test_legacy_failed_agentic_entry_with_an_ignored_category_is_not_recovering(
+    tmp_path: Path, category: str
+) -> None:
+    entry = _legacy(
+        tmp_path,
+        agentic_ok=False,
+        healthy=False,
+        category=category,
+        agentic_checked_at="2026-12-08T09:15:00Z",
+    )
+    assert _recovery(entry) == _NOT_RECOVERING
+
+
+def test_legacy_failed_entry_without_an_agentic_time_is_not_recovering(tmp_path: Path) -> None:
+    path = tmp_path / "health-cache.json"
+    _write_stored_entry(path, agentic_ok=False, healthy=False, category=CATEGORY_TIMEOUT)
+    # ``_write_stored_entry`` seeds a checked time; remove it.
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    del payload["routes"]["free/m"]["agentic_checked_at"]
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    entry = HealthCache(path).entry("free/m")
+    assert entry is not None and entry.agentic_checked_at is None
+    assert _recovery(entry) == _NOT_RECOVERING
+
+
+def test_a_classified_legacy_entry_is_not_reclassified_by_a_later_write(tmp_path: Path) -> None:
+    path = tmp_path / "health-cache.json"
+    _write_stored_entry(
+        path,
+        agentic_ok=False,
+        healthy=False,
+        category=CATEGORY_TIMEOUT,
+        agentic_checked_at="2026-12-08T09:15:00Z",
+    )
+    cache = HealthCache(path)
+    assert _recovery(cache.entry("free/m")) == (True, 0, _t(-45), AGENTIC_FAILURE_SOURCE_LEGACY)
+    cache.record(
+        "free/m", ProbeResult(category=CATEGORY_CATALOG_STALE, chat_ok=False, tool_ok=False), _t(0)
+    )
+    cache.save()
+    reloaded = HealthCache(path)
+    assert _recovery(reloaded.entry("free/m")) == (True, 0, _t(-45), AGENTIC_FAILURE_SOURCE_LEGACY)
+
+    # And the other way: a classified not-recovering entry stays so.
+    other = tmp_path / "other.json"
+    _write_stored_entry(
+        other,
+        agentic_ok=False,
+        healthy=False,
+        category=CATEGORY_CATALOG_STALE,
+        agentic_checked_at="2026-12-08T09:15:00Z",
+    )
+    cache = HealthCache(other)
+    assert _recovery(cache.entry("free/m")) == _NOT_RECOVERING
+    cache.record(
+        "free/m", ProbeResult(category=CATEGORY_TIMEOUT, chat_ok=False, tool_ok=False), _t(0)
+    )
+    cache.save()
+    assert _recovery(HealthCache(other).entry("free/m")) == _NOT_RECOVERING
+
+
+def test_agentic_capability_for_a_not_recovering_entry_has_todays_keys(tmp_path: Path) -> None:
+    entry = _legacy(tmp_path)
+    capability = agentic_capability(entry, _t(0))
+    assert set(capability) == {
+        "source",
+        "child_id",
+        "checked_at",
+        "qualified",
+        "ttl_seconds",
+        "ledger",
+    }
+    assert capability["qualified"] is True
+
+
+# -- wrongly typed or oddly formatted stored values --------------------------
+
+_MALFORMED = [
+    {"agentic_pass_streak": "x"},
+    {"agentic_recovering": "yes"},
+    {"agentic_recovering": True, "agentic_failure_at": "not-a-time", "agentic_pass_streak": 1},
+    {"agentic_recovering": True, "agentic_pass_streak": 1},
+    {"agentic_recovering": False, "agentic_pass_streak": True},
+    {"agentic_recovering": False, "agentic_failure_source": 7},
+]
+
+
+@pytest.mark.parametrize("stored", _MALFORMED)
+def test_wrongly_typed_recovery_fields_are_read_as_if_absent(
+    tmp_path: Path, stored: dict[str, Any]
+) -> None:
+    # Passing proof: classified not recovering, never raises.
+    ok_path = tmp_path / "ok.json"
+    _write_stored_entry(ok_path, **stored)
+    entry = HealthCache(ok_path).entry("free/m")
+    assert entry is not None
+    assert _recovery(entry) == _NOT_RECOVERING
+    # Failed proof with a counted category: the D8 rule starts recovery.
+    bad_path = tmp_path / "bad.json"
+    _write_stored_entry(
+        bad_path,
+        agentic_ok=False,
+        healthy=False,
+        category=CATEGORY_TIMEOUT,
+        agentic_checked_at="2026-12-08T09:15:00Z",
+        **stored,
+    )
+    entry = HealthCache(bad_path).entry("free/m")
+    assert entry is not None
+    assert _recovery(entry) == (True, 0, _t(-45), AGENTIC_FAILURE_SOURCE_LEGACY)
+
+
+@pytest.mark.parametrize("suffix", ["Z", "+00:00"])
+def test_failure_at_with_z_or_offset_suffix_is_aware_utc_and_compares(
+    tmp_path: Path, suffix: str
+) -> None:
+    path = tmp_path / "health-cache.json"
+    _write_stored_entry(
+        path,
+        agentic_recovering=True,
+        agentic_pass_streak=0,
+        agentic_failure_at=f"2026-12-08T10:03:00{suffix}",
+        agentic_failure_source=AGENTIC_FAILURE_SOURCE_PROBE,
+    )
+    cache = HealthCache(path)
+    entry = cache.entry("free/m")
+    assert entry is not None
+    assert entry.agentic_failure_at == _t(3)
+    assert entry.agentic_failure_at is not None
+    assert entry.agentic_failure_at.utcoffset() == timedelta(0)
+    # A probe that started at 10:00 does not count; one at 10:04 does.
+    cache.record("free/m", _agentic_pass(), _T0)
+    assert _recovery(cache.entry("free/m")) == (True, 0, _t(3), AGENTIC_FAILURE_SOURCE_PROBE)
+    cache.record("free/m", _agentic_pass(), _t(4))
+    assert _recovery(cache.entry("free/m")) == (True, 1, _t(3), AGENTIC_FAILURE_SOURCE_PROBE)
+    cache.save()
+    stored = json.loads(path.read_text(encoding="utf-8"))["routes"]["free/m"]
+    assert stored["agentic_failure_at"] == "2026-12-08T10:03:00Z"

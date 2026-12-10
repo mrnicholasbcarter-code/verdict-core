@@ -966,3 +966,26 @@ def test_reprobe_budget_is_reserved_before_chat_phase(
     )
     assert stats.requests <= 7, f"total must not exceed max_requests; got {stats.requests}"
     assert not prober._auth_fail_buffer
+
+
+def test_agentic_probe_is_recorded_at_its_start_time_not_its_finish(tmp_path: Path) -> None:
+    """#1466 D3: recovery compares a pass's start with the failure, so the phase records the start."""
+    route = _free("p0/m")
+    cache = HealthCache(tmp_path / "cache.json", bucket_capacity=100)
+    clock_now = [NOW]
+
+    def transport(rid: str, payload: dict[str, Any], timeout: float) -> ProbeExchange:
+        # The probe takes ten minutes: it finishes long after it started.
+        clock_now[0] = NOW + timedelta(minutes=10)
+        return _turn(rid, payload)
+
+    prober = Prober(
+        cache, lambda: [route], _dead_chat, agentic_transport=transport, clock=lambda: clock_now[0]
+    )
+    stats = CycleStats()
+    prober.run_agentic_probes(stats, routes=[route])
+    assert stats.agentic_passed == 1
+    entry = cache.entry(route.route_id)
+    assert entry is not None
+    assert entry.agentic_ok is True
+    assert entry.agentic_checked_at == NOW
