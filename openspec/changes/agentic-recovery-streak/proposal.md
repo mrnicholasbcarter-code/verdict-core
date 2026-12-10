@@ -66,7 +66,7 @@ The acceptance check also writes only a rescreen hint when a listed route fails 
 
 The numbers above come from #1466 and from a read-only look at `~/.verdict/health-cache.json` and `screen-record.json`. This change adds no provider call, probe kind or consent. The two-pass count and the ignore list are a judgement from that sample. The live checks in `tasks.md` confirm them on installed main.
 
-The choice that acceptance failures count toward recovery is the operator's. It is pending operator confirmation, because it makes acceptance's precision partly self-fulfilling (design D9). `caught_by_acceptance` shows how many listed routes acceptance failed that the prober had passed, inside its 8-route sample. `held_by_acceptance` shows how many routes are out of the listing only because of an acceptance failure. Neither is the prober's miss rate.
+The choice that acceptance failures count toward recovery is the operator's, confirmed on 2026-12-08. It is a named trade-off, because it makes acceptance's precision partly self-fulfilling (design D9). `caught_by_acceptance` shows how many listed routes acceptance failed that the prober had passed, inside its 8-route sample. `held_by_acceptance` shows how many routes are out of the listing only because of an acceptance failure. Neither is the prober's miss rate.
 
 ## Acceptance criteria
 

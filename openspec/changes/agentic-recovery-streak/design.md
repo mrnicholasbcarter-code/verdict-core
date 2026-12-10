@@ -230,9 +230,9 @@ Unknown-key forward compatibility (controller's call): `HealthEntry` keeps keys 
 
 The acceptance detail requirements live in a new capability, `acceptance-independent-check` (controller's call). Evidence: `grep` finds no archived spec that owns acceptance, and the only spec for the retry (`acceptance-listed-route-retry`) belongs to an unarchived change with open post-merge tasks, so a delta against it could collide when that change archives. `route-selection` keeps only the eligibility-output requirements.
 
-### D9. Acceptance bias is a named trade-off (pending operator confirmation)
+### D9. Acceptance bias is a named trade-off (operator confirmed 2026-12-08)
 
-The operator chose that acceptance failures count toward recovery. That makes acceptance's precision partly self-fulfilling: a route that fails the check leaves the listing, so the next hour's precision improves without the prober getting better. Controller's call, to keep the measure honest:
+The operator chose that acceptance failures count toward recovery, and confirmed it on 2026-12-08 with the guard and the two counts below. That makes acceptance's precision partly self-fulfilling: a route that fails the check leaves the listing, so the next hour's precision improves without the prober getting better. Controller's call, to keep the measure honest:
 
 - Precision stays computed on the listing as sampled, before any write.
 - `caught_by_acceptance` is the number of listed routes, in this run's sample, that acceptance failed while their probe proof was still qualified and not recovering at sampling time. It shows how often acceptance finds a miss the prober made, inside the 8-route sample. It does not show the prober's miss rate: acceptance samples at most 8 routes per run, and a route that is already held is not sampled again.
@@ -274,3 +274,7 @@ Rollback is a revert. After the unknown-key rule ships, a rollback to a version 
 ## ADR impact
 
 Applies [ADR-014](../../../docs/adr/ADR-014-tool-and-structured-output-qualification.md) (tool qualification needs a verified effect) and [ADR-012](../../../docs/adr/ADR-012-consented-budgeted-probes.md) (probes stay consented and budgeted: no new probe). No new ADR is required. The governing route-selection contract is unchanged except for the added reason.
+
+## Approval
+
+The operator approved this design on 2026-12-08 (PR #1469), including D6 and D9: acceptance failures count toward recovery, with the mass-failure guard and the `caught_by_acceptance` and `held_by_acceptance` counts.
