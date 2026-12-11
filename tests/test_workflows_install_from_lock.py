@@ -153,12 +153,66 @@ def test_matrix_jobs_sync_the_matrix_python() -> None:
         assert "--python ${{ matrix.python-version }}" in sync, f"{name}:{job_id}: {sync}"
 
 
+def lock_check_precedes_sync(lines: list[str]) -> bool:
+    check = next(
+        (i for i, ln in enumerate(lines) if re.search(r"\buv\s+lock\s+--check\b", ln)), None
+    )
+    sync = next((i for i, ln in enumerate(lines) if LOCKED_SYNC.search(ln)), None)
+    return check is not None and sync is not None and check < sync
+
+
 def test_lint_job_checks_the_lock_matches_pyproject_before_syncing() -> None:
     """`uv sync --frozen` trusts uv.lock; a stale lock must fail lint, not slip through."""
-    lines = _job_lines(_load("ci.yml")["lint"])
-    check = next(i for i, ln in enumerate(lines) if re.search(r"\buv\s+lock\s+--check\b", ln))
-    sync = next(i for i, ln in enumerate(lines) if LOCKED_SYNC.search(ln))
-    assert check != sync
+    assert lock_check_precedes_sync(_job_lines(_load("ci.yml")["lint"]))
+
+
+def test_a_lock_check_after_the_sync_does_not_count() -> None:
+    assert lock_check_precedes_sync(["uv lock --check", _SYNC])
+    assert not lock_check_precedes_sync([_SYNC, "uv lock --check"])
+    assert not lock_check_precedes_sync([_SYNC])
+
+
+EXACT_VERSION = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def unpinned_setup_uv_steps(jobs: dict[str, Any]) -> list[str]:
+    """setup-uv steps whose `with: version:` is missing or not an exact x.y.z."""
+    found = []
+    for job_id, job in jobs.items():
+        for step in job.get("steps", []):
+            if not str(step.get("uses", "")).startswith("astral-sh/setup-uv@"):
+                continue
+            version = str((step.get("with") or {}).get("version", ""))
+            if not EXACT_VERSION.match(version):
+                found.append(f"{job_id}: version={version!r}")
+    return found
+
+
+@pytest.mark.parametrize("name", _workflow_files())
+def test_every_setup_uv_step_pins_an_exact_uv_version(name: str) -> None:
+    """An unpinned setup-uv installs the newest uv, which then reads uv.lock."""
+    assert unpinned_setup_uv_steps(_load(name)) == []
+
+
+@pytest.mark.parametrize("version", ["", "latest", "0.13", ">=0.13.0", "0.13.x"])
+def test_setup_uv_version_must_be_exact(version: str) -> None:
+    step = (
+        {"uses": "astral-sh/setup-uv@" + "a" * 40, "with": {"version": version}}
+        if version
+        else {"uses": "astral-sh/setup-uv@v7"}
+    )
+    assert unpinned_setup_uv_steps({"j": {"steps": [step]}})
+
+
+def test_the_pinned_uv_version_is_the_same_in_every_workflow() -> None:
+    versions = {
+        str(step["with"]["version"])
+        for name in _workflow_files()
+        for job in _load(name).values()
+        for step in job.get("steps", [])
+        if str(step.get("uses", "")).startswith("astral-sh/setup-uv@")
+    }
+    assert len(versions) == 1, versions
 
 
 def test_lint_job_prints_the_ruff_version_before_it_runs_ruff() -> None:

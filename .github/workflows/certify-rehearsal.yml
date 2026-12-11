@@ -34,6 +34,8 @@ jobs:
         with:
           python-version: '3.13'
       - uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.13"
       - name: Sync locked dependencies
         run: uv sync --frozen --extra dev --extra server
       # verdict/ocr_release.py is the only copy of the pin; tests/test_ocr_release.py runs this step.
