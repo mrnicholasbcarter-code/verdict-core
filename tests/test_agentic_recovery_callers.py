@@ -147,8 +147,8 @@ def test_eligibility_gate_and_assessment_judge_each_route_by_its_own_capacity(
     assert sub.agentic_capability["qualified"] is True
     assert "recovering" not in sub.agentic_capability
     # The gate: a recovering FREE route is not an implementation worker; a SUBSCRIPTION one is.
-    # (The reason text is today's "agentic_probe_stale"; naming recovery is a later task.)
     assert free.failed_stage is EligibilityStage.TASK_ELIGIBLE
+    assert free.reason == "agentic_recovering"
     assert not sub.reason.startswith(("no_agentic_probe", "agentic_probe"))
 
 
@@ -331,3 +331,57 @@ def test_identify_route_capacities_skips_an_item_without_a_valid_capacity() -> N
         "p/c": "subscription",
         "p/d": "metered",
     }
+
+
+# -- 2.4: the warm pool and the census, one route per capacity class (#1466 D4) ---------------
+
+ALL_CAPACITIES = {
+    "pf/free-model": "free",
+    "pu/unknown-model": "unknown",
+    "ps/sub-model": "subscription",
+    "pm/metered-model": "metered",
+}
+RECOVERS = {"free", "unknown"}
+
+
+def test_order_cycle_warm_pools_cover_all_four_capacities() -> None:
+    cache = HealthCache(Path("/nonexistent/never-written.json"))
+    age = timedelta(hours=6, minutes=10)
+    routes = []
+    for route, capacity in ALL_CAPACITIES.items():
+        pool = f"pool-{capacity}"
+        cache._routes[route] = replace(recovering(route, age=age), pool=pool)
+        routes.append(AdmittedRoute(route, route.split("/")[0], capacity, pool=pool))
+    ordered = [r.route_id for r, _kind in order_cycle(routes, cache, NOW, epsilon=0)]
+    assert set(ordered) == set(ALL_CAPACITIES)
+    # Only the SUBSCRIPTION and METERED proofs still warm their pools; FREE and UNKNOWN
+    # are recovering, so their proof warms nothing.
+    warm = {r for r in ordered[:2]}
+    assert warm == {"ps/sub-model", "pm/metered-model"}
+
+
+def test_census_counts_agentic_proof_by_capacity_and_names_recovery() -> None:
+    from verdict.prove_at_rest import census_report
+
+    cache = HealthCache(Path("/nonexistent/never-written.json"))
+    routes = []
+    for route, capacity in ALL_CAPACITIES.items():
+        cache._routes[route] = replace(recovering(route, age=timedelta(minutes=5)), pool=capacity)
+        routes.append(AdmittedRoute(route, route.split("/")[0], capacity, pool=capacity))
+    pools = census_report(routes, cache, now=NOW)["pools"]
+    for capacity in ALL_CAPACITIES.values():
+        bucket = pools[capacity]
+        if capacity in RECOVERS:
+            assert (bucket["agentic_ok"], bucket["agentic_recovering"]) == (0, 1)
+        else:
+            assert (bucket["agentic_ok"], bucket["agentic_recovering"]) == (1, 0)
+
+
+def test_census_counts_a_never_failed_free_route_as_agentic_ok() -> None:
+    from verdict.prove_at_rest import census_report
+
+    cache = HealthCache(Path("/nonexistent/never-written.json"))
+    cache._routes[FREE_ROUTE] = replace(proof(FREE_ROUTE, age=timedelta(minutes=5)), pool="p")
+    routes = [AdmittedRoute(FREE_ROUTE, "pf", "free", pool="p")]
+    bucket = census_report(routes, cache, now=NOW)["pools"]["p"]
+    assert (bucket["agentic_ok"], bucket["agentic_recovering"]) == (1, 0)

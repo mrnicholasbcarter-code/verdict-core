@@ -40,6 +40,7 @@ from verdict.orchestration.health_cache import (
     HealthCache,
     HealthCacheError,
     agentic_capability,
+    agentic_recovery_applies,
     default_cache_path,
 )
 from verdict.orchestration.verified_refresh import DEFAULT_MAX_ROUTES as VERIFIED_REFRESH_MAX_ROUTES
@@ -387,21 +388,20 @@ def build_funnel(
                 continue
             # A route the identify report did not list is FREE when the health cache's
             # own evidence says so, else UNKNOWN (the gate treats both alike).
-            cap = agentic_capability(
-                hce,
-                now,
-                route_capacity.get(
-                    route_id,
-                    CapacityClass.FREE.value
-                    if hc_free is not None and route_id in hc_free
-                    else CapacityClass.UNKNOWN.value,
-                ),
+            route_class = route_capacity.get(
+                route_id,
+                CapacityClass.FREE.value
+                if hc_free is not None and route_id in hc_free
+                else CapacityClass.UNKNOWN.value,
             )
+            cap = agentic_capability(hce, now, route_class)
             if cap["qualified"]:
                 tool_ok_routes.add(route_id)
             else:
                 # Classify why the route failed the tool check.
-                if not hce.agentic_ok and (
+                if agentic_recovery_applies(hce, route_class):
+                    tool_drop_reasons["agentic_recovering"] += 1
+                elif not hce.agentic_ok and (
                     hce.session_agentic_ok is None or not hce.session_agentic_ok
                 ):
                     tool_drop_reasons["tool_call_failed_or_absent"] += 1

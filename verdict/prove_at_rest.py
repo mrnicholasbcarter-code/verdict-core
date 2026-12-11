@@ -102,6 +102,7 @@ from verdict.orchestration.health_cache import (
     HealthEntry,
     ProbeResult,
     agentic_capability,
+    agentic_recovery_applies,
     default_cache_path,
 )
 from verdict.orchestration.provider_catalog import is_catalog_stale_error, is_inband_billing_refusal
@@ -3207,6 +3208,7 @@ def census_report(
                 "canonical_probed": 0,
                 "usable": 0,
                 "agentic_ok": 0,
+                "agentic_recovering": 0,
                 "unusable": {},
                 "unknown_unprobed": 0,
                 "inherited_from_alias": 0,
@@ -3229,8 +3231,13 @@ def census_report(
         else:
             bucket["unknown_unprobed"] += 1
         entry = cache.entry(route.route_id)
-        if entry is not None and entry.agentic_ok:
-            bucket["agentic_ok"] += 1
+        if entry is not None:
+            # Judged by the route's own capacity (#1466): a recovering FREE or UNKNOWN route
+            # is counted as recovering, never as agentic-proven.
+            if agentic_capability(entry, current, route.capacity)["qualified"]:
+                bucket["agentic_ok"] += 1
+            elif agentic_recovery_applies(entry, route.capacity):
+                bucket["agentic_recovering"] += 1
 
     return {
         "schema_version": "1",

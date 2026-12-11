@@ -486,6 +486,7 @@ def test_malformed_untrusted_metadata_fail_closed(tmp_path: Path) -> None:
     [
         ("chat_only_not_coding_verified", "chat verified; tools unverified"),
         ("agentic_not_fresh", "agentic proof not fresh"),
+        ("agentic_recovering", "agentic proof recovering"),
         ("pool_binding_ambiguous", "pool binding ambiguous"),
         ("account_binding_ambiguous", "account binding ambiguous"),
     ],

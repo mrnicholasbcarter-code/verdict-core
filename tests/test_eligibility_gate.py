@@ -590,3 +590,191 @@ def test_unset_omniroute_url_still_builds_no_cache(monkeypatch: Any) -> None:
     monkeypatch.delenv("OMNIROUTE_BASE_URL", raising=False)
     monkeypatch.delenv("LLMGATE_UPSTREAM_BASE_URL", raising=False)
     assert api._build_availability_cache() is None
+
+
+# -- #1466 2.1: the agentic gate refuses a FREE or UNKNOWN route that is recovering ---------------
+
+
+def _recovery_ladder(tmp_path: Path, monkeypatch: Any, *, stage: str, kind: str):  # type: ignore[no-untyped-def]
+    """One route of ``kind`` (free, unknown, subscription, metered) in a recovery ``stage``.
+
+    ``stage``: ``one_pass`` is a failure then one fresh agentic pass; ``never_failed`` is one
+    fresh pass; ``failed`` is a failure with no proof; ``session`` adds a fresh session pass.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    from tests.test_free_first_order import NOW, _conn, _make, _row
+    from verdict.orchestration.health_cache import HealthCache, ProbeResult
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route, row, conn = {
+        "free": (
+            "free/m",
+            _row("free/m", owned_by="free", pricing={"input": 0, "output": 0}),
+            _conn("free", auth="apikey", plan="free", free_only=True),
+        ),
+        "unknown": (
+            "unk/m",
+            {k: v for k, v in _row("unk/m", owned_by="unk").items() if k != "pricing"},
+            _conn("unk", auth="apikey", plan=""),
+        ),
+        "subscription": ("cc/m", _row("cc/m", owned_by="claude"), _conn("claude")),
+        "metered": (
+            "op/m",
+            _row("op/m", owned_by="openrouter"),
+            _conn("openrouter", auth="apikey", plan="payg"),
+        ),
+    }[kind]
+    cache = HealthCache(tmp_path / "health-cache.json")
+    assert isinstance(NOW, datetime) and NOW.tzinfo is timezone.utc
+    if stage != "never_failed":
+        cache.record_agentic_failure([route], at=NOW - timedelta(hours=2), source="agentic_probe")
+    if stage == "failed":
+        # Live (a single-call pass) but with no agentic proof: the registry could admit it.
+        cache.record(route, ProbeResult("ok", True, True), NOW - timedelta(minutes=5))
+    if stage in {"one_pass", "never_failed", "session"}:
+        cache.record(
+            route,
+            ProbeResult("ok", True, True, probe_class="agentic", agentic_ok=True),
+            NOW - timedelta(minutes=5),
+        )
+    if stage == "session":
+        cache.record_agentic_evidence(
+            route, passed=True, at=NOW - timedelta(minutes=1), source="session_evidence"
+        )
+    cache.save()
+    ladder, _ = _make(tmp_path, [row], [conn], health_cache=cache, allow_unknown=True)
+    return ladder, route
+
+
+def _reason(ladder: Any, route: str) -> str:
+    from tests.test_free_first_order import NOW, WORKER_REQ
+
+    return {v.route_id: v for v in ladder.evaluate(WORKER_REQ, now=NOW)}[route].reason
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("kind", ["free", "unknown"])
+@pytest.mark.parametrize("stage", ["one_pass", "session"])
+def test_recovering_free_or_unknown_route_returns_agentic_recovering(
+    tmp_path: Path, monkeypatch: Any, kind: str, stage: str
+) -> None:
+    ladder, route = _recovery_ladder(tmp_path, monkeypatch, stage=stage, kind=kind)
+    assert _reason(ladder, route) == "agentic_recovering"
+
+
+def test_recovering_free_route_with_fresh_registry_proof_is_still_recovering(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import datetime as dt
+
+    from tests.test_s3b_registry_admission import _entry, _registry, _write_registry
+
+    # No proof of its own (the failure left it unproven), so the registry would admit it today.
+    ladder, route = _recovery_ladder(tmp_path, monkeypatch, stage="failed", kind="free")
+    fresh = dt.datetime(2026, 9, 29, 11, tzinfo=dt.timezone.utc)
+    _write_registry(tmp_path, _registry([_entry(route, checked_at=fresh)]))
+    assert _reason(ladder, route) == "agentic_recovering"
+
+
+def test_never_failed_route_with_one_fresh_pass_qualifies(tmp_path: Path, monkeypatch: Any) -> None:
+    from tests.test_free_first_order import NOW, WORKER_REQ
+
+    ladder, route = _recovery_ladder(tmp_path, monkeypatch, stage="never_failed", kind="free")
+    verdict = {v.route_id: v for v in ladder.evaluate(WORKER_REQ, now=NOW)}[route]
+    assert verdict.reason == "ranked" and verdict.rank is not None
+
+
+@pytest.mark.parametrize("kind", ["subscription", "metered"])
+def test_recovering_flag_on_subscription_or_metered_route_changes_nothing(
+    tmp_path: Path, monkeypatch: Any, kind: str
+) -> None:
+    from tests.test_free_first_order import NOW, WORKER_REQ
+
+    ladder, route = _recovery_ladder(tmp_path, monkeypatch, stage="one_pass", kind=kind)
+    assert ladder._health_cache.entry(route).agentic_recovering is True
+    verdict = {v.route_id: v for v in ladder.evaluate(WORKER_REQ, now=NOW)}[route]
+    assert verdict.reason == "ranked" and verdict.rank is not None
+
+
+def test_recovering_route_in_liveness_backoff_keeps_its_liveness_reason(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from datetime import timedelta
+
+    from tests.test_free_first_order import NOW
+    from verdict.orchestration.health_cache import ProbeResult
+
+    ladder, route = _recovery_ladder(tmp_path, monkeypatch, stage="one_pass", kind="free")
+    ladder._health_cache.record(
+        route, ProbeResult("timeout", False, False), NOW - timedelta(seconds=30)
+    )
+    assert ladder._health_cache.entry(route).agentic_recovering is True
+    assert _reason(ladder, route) == "timeout"
+
+
+# -- #1466 2.3: `verdict eligibility --json` carries the recovery keys --------------------------
+
+
+def test_eligibility_json_carries_recovery_keys_only_for_free_and_unknown_routes(
+    tmp_path: Path, monkeypatch: Any, capsys: Any
+) -> None:
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from tests.test_free_first_order import _conn, _make, _row
+    from tests.test_orchestration_eligibility_output import _args
+    from verdict.orchestration import cli as orch_cli
+    from verdict.orchestration import eligibility_report
+    from verdict.orchestration.health_cache import HealthCache, ProbeResult
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    now = datetime.now(timezone.utc)
+    rows = [
+        _row("free/m", owned_by="free", pricing={"input": 0, "output": 0}),
+        {k: v for k, v in _row("unk/m", owned_by="unk").items() if k != "pricing"},
+        _row("cc/m", owned_by="claude"),
+        _row("op/m", owned_by="openrouter"),
+    ]
+    conns = [
+        _conn("free", auth="apikey", plan="free", free_only=True),
+        _conn("unk", auth="apikey", plan=""),
+        _conn("claude"),
+        _conn("openrouter", auth="apikey", plan="payg"),
+    ]
+    cache = HealthCache(tmp_path / "health-cache.json")
+    routes = ["free/m", "unk/m", "cc/m", "op/m"]
+    # The failure writer saves through merge_and_save (reloads from disk), so it goes first.
+    cache.record_agentic_failure(routes, at=now - timedelta(hours=2), source="agentic_probe")
+    for route in routes:
+        cache.record(
+            route,
+            ProbeResult("ok", True, True, probe_class="agentic", agentic_ok=True),
+            now - timedelta(minutes=5),
+        )
+    cache.save()
+    ladder, _ = _make(tmp_path, rows, conns, health_cache=cache, allow_unknown=True)
+    monkeypatch.setattr(eligibility_report, "build_selector", lambda *a, **kw: ladder)
+    assert orch_cli.dispatch(_args(json=True, probe=False)) == 0
+    payload = json.loads(capsys.readouterr().out)
+    caps = {v["route_id"]: v["agentic_capability"] for v in payload["verdicts"]}
+    failed_at = (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    for route in ("free/m", "unk/m"):
+        cap = caps[route]
+        assert cap["qualified"] is False and cap["recovering"] is True
+        assert cap["pass_streak"] == 1 and cap["passes_needed"] == 2
+        assert cap["failure_source"] == "agentic_probe"
+        assert cap["failure_at"] is not None
+        assert cap["failure_at"].startswith(failed_at[:16])
+    for route in ("cc/m", "op/m"):
+        assert caps[route]["qualified"] is True
+        assert set(caps[route]) == {
+            "source",
+            "child_id",
+            "checked_at",
+            "qualified",
+            "ttl_seconds",
+            "ledger",
+        }

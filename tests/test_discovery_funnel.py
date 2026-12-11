@@ -515,3 +515,35 @@ class TestToolOkJudgesEachRouteByItsOwnCapacity:
     def test_unknown_route_does_not_count(self, tmp_path: Path) -> None:
         funnel = self._funnel(tmp_path, pool_capacity="unknown", evidence="unclassified")
         assert funnel["stages"]["tool_ok"]["count"] == 0
+
+    @pytest.mark.parametrize(
+        ("capacity", "evidence", "recovers"),
+        [
+            ("free", "plan_free", True),
+            ("unknown", "", True),
+            ("subscription", "plan_max", False),
+            ("metered", "plan_payg", False),
+        ],
+    )
+    def test_drop_reason_names_recovery_for_free_and_unknown_only(
+        self, tmp_path: Path, capacity: str, evidence: str, recovers: bool
+    ) -> None:
+        funnel = self._funnel(tmp_path, pool_capacity=capacity, evidence=evidence)
+        stage = funnel["stages"]["tool_ok"]
+        if recovers:
+            assert stage["count"] == 0
+            assert stage["drops"] == {"agentic_recovering": 1}
+        else:
+            assert stage["count"] == 1
+            assert stage["drops"] == {}
+
+    def test_a_route_the_report_does_not_list_is_unknown_never_subscription(
+        self, tmp_path: Path
+    ) -> None:
+        # Its cache evidence says subscription (plan_max), but the identify report has no
+        # pool row for it: the funnel cannot know its class, so it reads UNKNOWN and a
+        # recovering proof is refused with the recovery reason, not labelled stale.
+        funnel = self._funnel(tmp_path, pool_capacity=None, evidence="plan_max")
+        stage = funnel["stages"]["tool_ok"]
+        assert stage["count"] == 0
+        assert stage["drops"] == {"agentic_recovering": 1}

@@ -1144,6 +1144,10 @@ class EligibilityLadder:
             lookup = cache.lookup(route_id, gate_now)
             proof = agentic_capability(lookup.entry, gate_now, capacity)
             if not proof["qualified"]:
+                if proof.get("recovering"):
+                    # D4: a recovering FREE or UNKNOWN route is refused before the
+                    # fresh-failure check and the registry fallback, so neither lists it.
+                    return "agentic_recovering"
                 # A fresh measured agentic FAILURE (agentic_checked_at within
                 # AGENTIC_PROBE_TTL_SECONDS and agentic_ok=False) is stronger
                 # negative evidence than any registry entry.  It must not be

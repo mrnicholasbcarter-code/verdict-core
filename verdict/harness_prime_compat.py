@@ -324,6 +324,7 @@ def prime_selection_rows(
             reasons.append("active_cooldown")
         informational = {
             "agentic_not_fresh": "agentic proof not fresh",
+            "agentic_recovering": "agentic proof recovering; passes still needed",
             "chat_only_not_coding_verified": "chat verified; tools unverified",
             "pool_binding_ambiguous": "pool binding ambiguous; runtime rechecks required",
             "account_binding_ambiguous": "account binding ambiguous; runtime rechecks required",
