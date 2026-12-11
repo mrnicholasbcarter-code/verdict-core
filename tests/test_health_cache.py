@@ -2153,8 +2153,6 @@ def test_agentic_capability_for_a_not_recovering_entry_has_todays_keys(tmp_path:
 _MALFORMED = [
     {"agentic_pass_streak": "x"},
     {"agentic_recovering": "yes"},
-    {"agentic_recovering": True, "agentic_failure_at": "not-a-time", "agentic_pass_streak": 1},
-    {"agentic_recovering": True, "agentic_pass_streak": 1},
     {"agentic_recovering": False, "agentic_pass_streak": True},
     {"agentic_recovering": False, "agentic_failure_source": 7},
 ]
@@ -2183,6 +2181,52 @@ def test_wrongly_typed_recovery_fields_are_read_as_if_absent(
     entry = HealthCache(bad_path).entry("free/m")
     assert entry is not None
     assert _recovery(entry) == (True, 0, _t(-45), AGENTIC_FAILURE_SOURCE_LEGACY)
+
+
+# A stored ``agentic_recovering: true`` is a valid claim of a failure; a malformed sibling field
+# must not erase it (final review R2: fail closed, never reclassify by category).
+_RECOVERING_TRUE_MALFORMED = [
+    {"agentic_failure_at": "not-a-time", "agentic_pass_streak": 1},
+    {"agentic_pass_streak": 1},
+    {"agentic_failure_at": "2026-12-08T10:03:00Z", "agentic_pass_streak": "x"},
+    {"agentic_failure_at": "2026-12-08T10:03:00Z", "agentic_failure_source": 7},
+]
+
+
+@pytest.mark.parametrize("stored", _RECOVERING_TRUE_MALFORMED)
+def test_a_stored_recovering_true_with_a_malformed_sibling_stays_recovering(
+    tmp_path: Path, stored: dict[str, Any]
+) -> None:
+    path = tmp_path / "ok.json"
+    # A passing proof, which category classification would call not recovering.
+    _write_stored_entry(path, agentic_ok=True, agentic_recovering=True, **stored)
+    entry = HealthCache(path).entry("free/m")
+    assert entry is not None
+    assert entry.agentic_ok is True
+    # Streak 0, failure at the proof's own time, the legacy source.
+    assert _recovery(entry) == (True, 0, entry.agentic_checked_at, AGENTIC_FAILURE_SOURCE_LEGACY)
+    assert entry.agentic_checked_at is not None
+
+
+def test_a_stored_recovering_true_with_no_proof_time_falls_back_to_the_epoch(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "epoch.json"
+    _write_stored_entry(
+        path,
+        agentic_ok=True,
+        agentic_recovering=True,
+        agentic_failure_at="bad",
+        agentic_checked_at=None,
+    )
+    entry = HealthCache(path).entry("free/m")
+    assert entry is not None
+    assert _recovery(entry) == (
+        True,
+        0,
+        datetime(1970, 1, 1, tzinfo=timezone.utc),
+        AGENTIC_FAILURE_SOURCE_LEGACY,
+    )
 
 
 @pytest.mark.parametrize("suffix", ["Z", "+00:00"])

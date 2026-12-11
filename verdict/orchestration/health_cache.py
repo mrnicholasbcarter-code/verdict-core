@@ -393,31 +393,45 @@ _HEALTH_ENTRY_KEYS = frozenset(
 
 
 def _stored_recovery(
-    value: Mapping[str, Any],
+    value: Mapping[str, Any], agentic_checked_at: datetime | None = None
 ) -> tuple[bool, int, datetime | None, str | None] | None:
     """The stored recovery fields, or ``None`` when absent or not trustworthy.
 
-    A wrongly typed field or an unparseable time is read as if the key were
-    absent, so the caller classifies the entry from its category (D8). Never raises.
+    A wrongly typed ``agentic_recovering`` is read as if the key were absent, so the
+    caller classifies the entry from its category (D8). A valid stored ``true`` with a
+    malformed sibling field fails CLOSED: the entry stays recovering with streak 0, its
+    failure at the proof's own time (the epoch when there is none) and the legacy source.
+    It is never reclassified by category. Never raises.
     """
     recovering = value.get("agentic_recovering")
     if not isinstance(recovering, bool):
         return None
+
+    def untrusted() -> tuple[bool, int, datetime | None, str | None] | None:
+        if not recovering:
+            return None
+        return (
+            True,
+            0,
+            agentic_checked_at or datetime(1970, 1, 1, tzinfo=timezone.utc),
+            AGENTIC_FAILURE_SOURCE_LEGACY,
+        )
+
     streak = value.get("agentic_pass_streak", 0)
     if isinstance(streak, bool) or not isinstance(streak, int) or streak < 0:
-        return None
+        return untrusted()
     failure_at: datetime | None = None
     raw_at = value.get("agentic_failure_at")
     if raw_at is not None:
         try:
             failure_at = parse_datetime(raw_at, "agentic_failure_at")
         except HealthCacheError:
-            return None
+            return untrusted()
     source = value.get("agentic_failure_source")
     if source is not None and not isinstance(source, str):
-        return None
+        return untrusted()
     if recovering and failure_at is None:
-        return None
+        return untrusted()
     return recovering, streak, failure_at, source
 
 
@@ -619,7 +633,7 @@ class HealthEntry:
             if value.get("agentic_checked_at")
             else None
         )
-        recovery = _stored_recovery(value) or _classify_legacy_recovery(
+        recovery = _stored_recovery(value, agentic_checked_at) or _classify_legacy_recovery(
             agentic_ok=agentic_ok,
             agentic_checked_at=agentic_checked_at,
             category=str(value.get("category") or ""),
