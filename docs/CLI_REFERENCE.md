@@ -805,7 +805,8 @@ JSON as `--json`, to PATH. The parent directory is created, and the file is
 replaced whole so a reader never sees a half-written report. If PATH cannot be
 written the screen prints `warning: could not write screen report to ...` on
 stderr and its exit status does not change. It is an error without `--screen` or
-with an `install-service` subcommand. The installed screen service passes
+with any service subcommand (`install-service`, `uninstall-service` or
+`register-webhook`). The installed screen service passes
 `--report-file ~/.verdict/screen-report.json`; each run overwrites it.
 
 Each report row has `recovering`: true when the route's agentic check failed and
@@ -813,8 +814,9 @@ it has not yet passed twice (FREE and unknown-capacity routes only; see
 [Agentic recovery after a failure](CONFIGURATION.md#agentic-recovery-after-a-failure)).
 A recovering route is probed even when its last pass is fresh. The report count
 `recovering_not_reached` is the number of recovering routes that got no probe
-this run: skipped for a cap, a back-off, a rate limit or the wall budget, or
-left out by a lock timeout. A recovering route that was probed and failed again
+this run, for any reason it was skipped: a negative entry, no tool support, a
+billing refusal, an empty bucket, a stopped provider, a cap, a back-off, a rate
+limit, the wall budget, or a lock timeout. A recovering route that was probed and failed again
 is not counted.
 
 The screen also learns from its own results (`evidence-driven-screening`,

@@ -470,7 +470,7 @@ class AtRestHealth:
     last_success_at: datetime | None = None
     pool: str | None = None
     # The same stored entry as the health cache's own reader sees it (recovery fields
-    # included), so agentic proof is judged through ``agentic_capability`` (#1466).
+    # included), so ``agentic_recovery_applies`` can judge recovery on it (#1466).
     # ``None`` when that reader cannot load it: no agentic proof is then trusted.
     health: HealthEntry | None = field(default=None, compare=False)
 
