@@ -951,6 +951,10 @@ class Prober:
     # this screen/cycle. Half-open is never granted or retained for these.
     _screen_failed_pools: set[str] = field(default_factory=set, init=False, repr=False)
     _gateway_auth_result: ProbeExchange | None = field(default=None, init=False, repr=False)
+    # The public OpenRouter free set, loaded at most once per cycle and always outside the
+    # cache lock (a missing or expired cache means a network fetch with a 30 s timeout).
+    _openrouter_free_set: OpenRouterFreeSet | None = field(default=None, init=False, repr=False)
+    _openrouter_free_set_loaded: bool = field(default=False, init=False, repr=False)
     _cycle_pools: set[str] = field(default_factory=set, init=False, repr=False)
     _cycle_started: float = field(default=0.0, init=False, repr=False)
     # Request cap of the running phase, for the gateway-auth confirmation.
@@ -1004,6 +1008,8 @@ class Prober:
         self._auth_fail_pools = []  # fresh auth-outage window per cycle
         self._auth_fail_buffer = []
         self._gateway_auth_result = None
+        self._openrouter_free_set = None
+        self._openrouter_free_set_loaded = False
         self._cycle_started = started
         self._request_cap = self.max_requests
         routes = list(self.routes_loader())
@@ -1272,6 +1278,21 @@ class Prober:
                 self._revoke_half_open_for_pool(buffered_result.pool or pool_of(buffered_id))
         self._auth_fail_buffer = []
         self._auth_fail_pools = []
+
+    def _load_free_set_for(self, route: AdmittedRoute, exchanges: Sequence[ProbeExchange]) -> None:
+        """Load the OpenRouter free set once per cycle, before the cache lock is taken.
+
+        Only a 402/403 on an ``openrouter/`` route needs it (the key-limit scoping rule),
+        so a passing probe or any other route never causes a fetch.
+        """
+        if self._openrouter_free_set_loaded or not exchanges:
+            return
+        if exchanges[-1].http_status not in (402, 403):
+            return
+        if route.route_id.split("/", 1)[0].lower() != "openrouter":
+            return
+        self._openrouter_free_set = load_openrouter_free_set_for_prober()
+        self._openrouter_free_set_loaded = True
 
     def _confirm_gateway_auth(self, stats: CycleStats) -> None:
         """Run the one-per-cycle gateway auth confirmation. It is a live HTTP call.
@@ -1584,6 +1605,7 @@ class Prober:
                         403,
                     ):
                         self._confirm_gateway_auth(stats)
+                    self._load_free_set_for(route, exchanges)
                     # Record and save under the cache lock, on the freshly loaded file, so a
                     # failure acceptance wrote meanwhile is kept and the D3 transition sees it
                     # (#1466). The callback runs once; it never retries.
@@ -1916,6 +1938,7 @@ class Prober:
                 route, exchanges, fake_file, stats, observed_at=observed, buffer_auth=False
             )
 
+        self._load_free_set_for(route, exchanges)
         self.cache.merge_and_save(record, monotonic=self.monotonic)
         if category_for(exchanges[-1]) == CATEGORY_RATE_LIMITED:
             outcome["result"] = "rate_limited"
@@ -1947,6 +1970,12 @@ class Prober:
         observed_at: datetime | None = None,
         buffer_auth: bool = True,
     ) -> None:
+        """Score one agentic conversation and record it in the cache.
+
+        Runs inside a ``merge_and_save`` callback, under the cache lock. The caller must
+        have run ``_confirm_gateway_auth`` and ``_load_free_set_for`` first: nothing here
+        may make a network call.
+        """
         if _untrusted_turn(exchanges) is not None:
             # Decided before any cache mutation (BOD-219): a cached or other-model
             # turn proves nothing about this route, so nothing is written.
@@ -1973,7 +2002,12 @@ class Prober:
             category = CATEGORY_MODEL_MISMATCH
         latencies = [ex.latency_ms for ex in exchanges if ex.latency_ms is not None]
         model_scoped = not passed and _detail_is_model_scoped(
-            category, last.http_status, last.detail, route.route_id
+            category,
+            last.http_status,
+            last.detail,
+            route.route_id,
+            openrouter_free_set=self._openrouter_free_set,
+            allow_fetch=False,
         )
         result = ProbeResult(
             category=category,
@@ -2569,19 +2603,23 @@ def _detail_is_model_scoped(
     route_id: str = "",
     *,
     openrouter_free_set: OpenRouterFreeSet | None = None,
+    allow_fetch: bool = True,
 ) -> bool:
     """Only a named route/model without account-wide markers is route-scoped.
 
     BOD-418: a Key-limit 403/402 on an OpenRouter route that is *not* in the
     public 0/0 free set is route-scoped so it cannot cool the FREE pool.
     The same error on a confirmed-free route stays account/provider scoped.
+
+    With ``allow_fetch=False`` a missing free set is never loaded here (it can be a
+    network fetch); callers under the cache lock pass the set they loaded earlier.
     """
     if _is_inband_refusal(category, http_status):
         # The refusal is about this route's price: free community routes on the
         # same key still answer, so it must not stop the provider or its pool.
         return True
     free_set = openrouter_free_set
-    if free_set is None and route_id.split("/", 1)[0].lower() == "openrouter":
+    if allow_fetch and free_set is None and route_id.split("/", 1)[0].lower() == "openrouter":
         free_set = load_openrouter_free_set_for_prober()
     if key_limit_on_non_free_is_route_scoped(
         route_id=route_id, http_status=http_status, detail=detail, free_set=free_set

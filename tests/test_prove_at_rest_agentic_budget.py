@@ -1256,3 +1256,74 @@ def test_the_gateway_auth_check_runs_outside_the_cache_lock(tmp_path: Path) -> N
     entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
     assert entry is not None
     assert entry.agentic_ok is False
+
+# -- #1466 final review I1: the OpenRouter free set is never fetched under the cache lock ---------
+
+
+def _lock_held(path: Path) -> bool:
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return False
+
+
+def _key_limit_403(rid: str, payload: dict[str, Any], timeout: float) -> ProbeExchange:
+    return ProbeExchange(
+        http_status=403, ok=False, detail="Key limit exceeded (total limit)", latency_ms=5.0
+    )
+
+
+def test_the_openrouter_free_set_is_never_loaded_under_the_lock_in_the_agentic_phase(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "cache.json"
+    route = _free("openrouter/vendor/model:free")
+    calls: list[bool] = []
+
+    def loader(*args: Any, **kwargs: Any) -> None:
+        calls.append(_lock_held(path))
+
+    monkeypatch.setattr("verdict.prove_at_rest.load_openrouter_free_set_for_prober", loader)
+    prober = Prober(
+        HealthCache(path, bucket_capacity=100),
+        lambda: [route],
+        _dead_chat,
+        agentic_transport=_key_limit_403,
+        gateway_auth_check=lambda timeout: ProbeExchange(http_status=200, ok=True),
+        clock=lambda: NOW,
+    )
+    prober.run_agentic_probes(CycleStats(), routes=[route])
+    # It was needed to classify the 403, it ran once, and never while the lock was held.
+    assert calls == [False]
+    entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert entry is not None
+    assert entry.agentic_ok is False
+
+
+def test_the_openrouter_free_set_is_never_loaded_under_the_lock_when_screening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "cache.json"
+    route = _free("openrouter/vendor/model:free")
+    calls: list[bool] = []
+
+    def loader(*args: Any, **kwargs: Any) -> None:
+        calls.append(_lock_held(path))
+
+    monkeypatch.setattr("verdict.prove_at_rest.load_openrouter_free_set_for_prober", loader)
+    prober = Prober(
+        HealthCache(path, bucket_capacity=100),
+        lambda: [],
+        _dead_chat,
+        agentic_transport=_key_limit_403,
+        clock=lambda: NOW,
+    )
+    prober.screen_route(route, deadline=1e12)
+    assert calls == [False]
+    entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert entry is not None
+    assert entry.agentic_ok is False
