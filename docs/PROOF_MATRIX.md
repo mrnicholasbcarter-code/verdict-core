@@ -72,12 +72,15 @@
 | | | | `tests/security/test_launch_gate_evidence.py` | memory-plane boundary, PII redaction, evidence-schema parity, supply-chain evidence tests | test | | |
 | | | | `tests/privacy/test_retention_erasure.py` | retention/erasure and telemetry consent tests | test | | |
 | | | | `specs/277-security-privacy-gate/quickstart.md` | end-to-end verification steps for the launch gate | test | | |
-| PM-016 | bounded failover | Supervisor-driven recovery detects controller-progress stalls, preserves validated nodes and retries unfinished work. | `verdict/orchestration/recovery.py` | FailureIntelligence.classify and cooldown logic | implementation | `pytest -q tests/test_assignment_failover_e2e.py tests/test_orch_recovery.py` | verified |
+| PM-016 | bounded failover | Supervisor-driven recovery detects controller-progress stalls, preserves validated nodes and retries unfinished work. | `verdict/orchestration/recovery.py` | FailureIntelligence.classify and cooldown logic | implementation | `pytest -q tests/test_assignment_failover_e2e.py tests/test_orch_recovery.py tests/test_orch_supervisor.py tests/test_orch_resume.py` | verified |
 | | | | `verdict/orchestration/supervisor.py` | Supervisor controller-progress stall detection and restart | implementation | | |
 | | | | `docs/proof/live-controller-run/README.md` | live failover narrative | documentation | | |
 | | | | `docs/proof/live-controller-run/events.jsonl` | STALLED and RESUMED events | evidence | | |
 | | | | `docs/proof/live-controller-run/receipt.json` | completion receipt with digest | evidence | | |
 | | | | `tests/test_assignment_failover_e2e.py` | test_provider_quota_failover_to_independent_review | test | | |
+| | | | `tests/test_orch_supervisor.py` | test_stall_kills_and_restarts | test | | |
+| | | | `tests/test_orch_resume.py` | test_new_controller_generation_resumes_without_repeating_validated_work | test | | |
+| | | | `tests/test_orch_supervisor.py` | test_cli_parser_builds_resume_command | test | | |
 | | | | `docs/proof/dogfood-bod-225-live-2026-09-29/README.md` | live worker failover and controller resume narrative | documentation | | |
 | | | | `docs/proof/dogfood-bod-225-live-2026-09-29/events.jsonl` | injected and real worker faults, cooldowns, reassignments, RESUMED | evidence | | |
 | | | | `docs/proof/dogfood-bod-225-live-2026-09-29/receipt.json` | COMPLETE receipt with integrity digest after resume | evidence | | |
@@ -103,5 +106,5 @@
 | | | | `tests/test_failover_matrix_e2e.py` | test_pool_exhaustion_fails_closed_without_using_the_controller | test | | |
 | | | | `docs/proof/dogfood-bod-225-live-2026-09-29/events.jsonl` | recorded live reassignments after injected quota and real timeout/no-final-answer | evidence | | |
 | PM-021 | harness independence | One live Verdict run supervised two worker harnesses (Prime Agent headless and the direct gateway) in the same cockpit, with the harness recorded per attempt. | `verdict/orchestration/executors.py` | MixedExecutor (per-node harness routing; preserves each delegate's harness) | implementation | `verdict run-receipt --runs-dir docs/proof/mixed-harness-live-2026-09-30 run` | verified |
-| | | | `tests/test_mixed_executor.py` | offline mixed-executor scenario (18 tests) | test | | |
+| | | | `tests/test_mixed_executor.py` | offline mixed-executor scenario | test | | |
 | | | | `docs/proof/mixed-harness-live-2026-09-30/README.md` | live run 20260930T222758Z: node-1 prime-headless, node-2 direct-gateway, review PASS on cx/gpt-5.5, receipt COMPLETE integrity OK | evidence | | |
