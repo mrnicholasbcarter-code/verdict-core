@@ -235,9 +235,12 @@ def test_status_action_reads_metered_from_the_report_and_never_recovers_it(tmp_p
 def test_status_action_without_an_identify_report_treats_every_route_as_unknown(
     tmp_path, monkeypatch
 ):  # type: ignore[no-untyped-def]
+    # With no report no route has a class from the source, so none gets the recovery overlay
+    # (final review I2): today's keys and values, counted under ``recovery_unclassified``.
     data = _status_action(tmp_path, monkeypatch, None)
-    assert all(not row["qualified"] for row in data["agentic_capability_evidence"].values())
-    assert all(row["recovering"] for row in data["agentic_capability_evidence"].values())
+    assert all(row["qualified"] for row in data["agentic_capability_evidence"].values())
+    assert all("recovering" not in row for row in data["agentic_capability_evidence"].values())
+    assert data["recovery_unclassified"] == 2
 
 
 def test_status_action_treats_a_route_missing_from_the_report_as_unknown(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
@@ -247,7 +250,13 @@ def test_status_action_treats_a_route_missing_from_the_report_as_unknown(tmp_pat
         {"implementation": {"eligible": [_pool_item(SUB_ROUTE, "subscription")], "fallback": []}},
     )
     assert data["agentic_capability_evidence"][SUB_ROUTE]["qualified"] is True
-    assert data["agentic_capability_evidence"][FREE_ROUTE]["recovering"] is True
+    absent = data["agentic_capability_evidence"][FREE_ROUTE]
+    # Absent from the report: no class, so no overlay and today's qualified, but counted.
+    assert "recovering" not in absent
+    assert absent["qualified"] is True
+    assert data["recovery_unclassified"] == 1
+    assert data["agentic_qualified_by_capacity_class"]["unknown"] == 1
+    assert data["agentic_qualified_by_capacity_class"]["subscription"] == 1
 
 
 def test_status_action_reports_the_capacity_source(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
@@ -281,11 +290,13 @@ def test_status_action_survives_a_corrupt_or_unreadable_report(tmp_path, monkeyp
         data, _ = _status_with_report_text(tmp_path / name, monkeypatch, write)
         assert data["status"] == "ok", name
         assert data["capacity_source"] == "unavailable", name
-        assert all(not row["qualified"] for row in data["agentic_capability_evidence"].values())
+        assert all(row["qualified"] for row in data["agentic_capability_evidence"].values())
+        assert all("recovering" not in row for row in data["agentic_capability_evidence"].values())
+        assert data["recovery_unclassified"] == 2, name
 
 
 def test_status_action_drops_an_invalid_capacity_value_instead_of_failing(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
-    """One bad value in a well-formed report must not break the command (it reads UNKNOWN)."""
+    """One bad value in a well-formed report must not break the command (it has no class)."""
     data = _status_action(
         tmp_path,
         monkeypatch,
@@ -297,8 +308,10 @@ def test_status_action_drops_an_invalid_capacity_value_instead_of_failing(tmp_pa
         },
     )
     assert data["status"] == "ok"
-    # SUB_ROUTE had an invalid capacity, so it is absent and recovers as UNKNOWN does.
-    assert data["agentic_capability_evidence"][SUB_ROUTE]["recovering"] is True
+    # SUB_ROUTE had an invalid capacity, so it is absent: no overlay, counted unclassified.
+    assert "recovering" not in data["agentic_capability_evidence"][SUB_ROUTE]
+    assert data["agentic_capability_evidence"][SUB_ROUTE]["qualified"] is True
+    assert data["recovery_unclassified"] == 1
     assert data["agentic_capability_evidence"][FREE_ROUTE]["recovering"] is True
 
 

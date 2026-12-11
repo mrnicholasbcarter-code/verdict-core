@@ -1257,6 +1257,7 @@ def test_the_gateway_auth_check_runs_outside_the_cache_lock(tmp_path: Path) -> N
     assert entry is not None
     assert entry.agentic_ok is False
 
+
 # -- #1466 final review I1: the OpenRouter free set is never fetched under the cache lock ---------
 
 

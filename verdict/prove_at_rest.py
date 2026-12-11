@@ -3121,20 +3121,44 @@ def status_report(
     cache: HealthCache,
     *,
     now: datetime | None = None,
-    capacity_class: Callable[[str], str] | None = None,
+    capacity_class: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Counts by state and class, top healthy coding workers, cold providers."""
+    """Counts by state and class, top healthy coding workers, cold providers.
+
+    ``capacity_class`` answers a route's class, or ``None`` when its source does not list
+    the route. Recovery acts only where the source supplied a class: an unlisted route keeps
+    today's keys and ``qualified`` (no ``recovering`` key) and is counted under
+    ``recovery_unclassified`` when its stored proof is recovering (#1466). With no callable at
+    all every route reads UNKNOWN, as before.
+    """
     current = now or _now()
     by_state = {STATE_FRESH: 0, STATE_STALE: 0, STATE_NEGATIVE: 0, STATE_UNPROBED: 0}
     by_class: dict[str, int] = {}
     agentic_by_class = dict.fromkeys(("free", "subscription", "metered", "unknown"), 0)
 
-    def _capacity_of(route_id: str) -> CapacityClass:
-        # No callable means no class (UNKNOWN); a callable's answer must be a real class,
-        # so a misspelling raises ValueError instead of reading as UNKNOWN (#1466).
+    def _capacity_of(route_id: str) -> CapacityClass | None:
+        # No callable means UNKNOWN; a callable's answer must be a real class, so a
+        # misspelling raises ValueError instead of reading as UNKNOWN (#1466). ``None`` is the
+        # source's "not listed": no class, so the recovery overlay does not act.
         if capacity_class is None:
             return CapacityClass.UNKNOWN
-        return CapacityClass(capacity_class(route_id))
+        answer = capacity_class(route_id)
+        return None if answer is None else CapacityClass(answer)
+
+    unclassified_recovering = 0
+
+    capability_evidence: dict[str, dict[str, Any]] = {}
+
+    def _capability_of(entry: HealthEntry, route_capacity: CapacityClass | None) -> dict[str, Any]:
+        nonlocal unclassified_recovering
+        if route_capacity is not None:
+            return agentic_capability(entry, current, route_capacity)
+        if entry.agentic_recovering:
+            unclassified_recovering += 1
+        # Today's keys and values: the same entry read as not recovering.
+        return agentic_capability(
+            replace(entry, agentic_recovering=False), current, CapacityClass.UNKNOWN
+        )
 
     workers: list[HealthEntry] = []
     providers: dict[str, set[str]] = {}
@@ -3145,13 +3169,14 @@ def status_report(
         # The route's capacity class, or UNKNOWN when the caller has none or names no
         # class. Never the ``capacity_evidence`` reason string: not a class (#1466).
         route_capacity = _capacity_of(entry.route_id)
-        proof = agentic_capability(entry, current, route_capacity)
+        proof = _capability_of(entry, route_capacity)
+        if entry.session_agentic_at is not None or entry.agentic_checked_at is not None:
+            capability_evidence[entry.route_id] = proof
         if proof["qualified"]:
-            capacity = (
-                route_capacity.value
-                if capacity_class is not None
-                else (entry.capacity_evidence or "unknown").lower()
-            )
+            if capacity_class is None:
+                capacity = (entry.capacity_evidence or "unknown").lower()
+            else:
+                capacity = "unknown" if route_capacity is None else route_capacity.value
             agentic_by_class[capacity if capacity in agentic_by_class else "unknown"] += 1
 
         if state in {STATE_FRESH, STATE_STALE}:
@@ -3174,11 +3199,8 @@ def status_report(
         "route_count": len(cache.routes()),
         "counts_by_state": by_state,
         "agentic_qualified_by_capacity_class": agentic_by_class,
-        "agentic_capability_evidence": {
-            entry.route_id: agentic_capability(entry, current, _capacity_of(entry.route_id))
-            for entry in cache.routes().values()
-            if entry.session_agentic_at is not None or entry.agentic_checked_at is not None
-        },
+        "agentic_capability_evidence": capability_evidence,
+        "recovery_unclassified": unclassified_recovering,
         "healthy_by_capacity_evidence": by_class,
         "top_healthy_coding_workers": [
             {

@@ -541,9 +541,10 @@ class TestToolOkJudgesEachRouteByItsOwnCapacity:
         self, tmp_path: Path
     ) -> None:
         # Its cache evidence says subscription (plan_max), but the identify report has no
-        # pool row for it: the funnel cannot know its class, so it reads UNKNOWN and a
-        # recovering proof is refused with the recovery reason, not labelled stale.
+        # pool row for it: the capacity source gave no class, so the recovery overlay does not
+        # act (today's count and drops) and the route is counted as unclassified (#1466).
         funnel = self._funnel(tmp_path, pool_capacity=None, evidence="plan_max")
         stage = funnel["stages"]["tool_ok"]
-        assert stage["count"] == 0
-        assert stage["drops"] == {"agentic_recovering": 1}
+        assert stage["count"] == 1
+        assert stage["drops"] == {}
+        assert stage["recovery_unclassified"] == 1
