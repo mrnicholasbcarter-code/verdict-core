@@ -348,17 +348,17 @@ Conventions for every task:
 
 Each task below is its own verification: the output it names is the proof, recorded in the PR.
 
-- [ ] (post-merge) 12.1 After installed main is reinstalled at or past the merge (by hand until story 2),
+- [x] (post-merge) 12.1 After installed main is reinstalled at or past the merge (by hand until story 2),
       from installed main run `verdict closeout status`: the pilot is listed `not_started`. Record the raw
       output in the PR.
-- [ ] (post-merge) 12.2 Run `verdict closeout run` from installed main: the identity check passes (exit not 2),
+- [x] (post-merge) 12.2 Run `verdict closeout run` from installed main: the identity check passes (exit not 2),
       the `first` entries of the items and `doctor` hold a `sha` equal to `git -C <installed main> rev-parse
       HEAD` and the `on_main` entry holds the merge commit and a command naming it (compare
       `gh pr view <N> --json headRefOid,mergeCommit`: the pull request head differs, and the run URL in the output
       is a run of the merge commit),
       `grep -r /home/` over the story's directory finds nothing, and a second `run` inside the window spawns
       nothing.
-- [ ] (post-merge) 12.3 After one window, `verdict closeout run` records the fresh run and a draft;
+- [x] (post-merge) 12.3 After one window, `verdict closeout run` records the fresh run and a draft;
       `check_dod.py --draft` exits 0 on it, and the plain `check_dod.py` fails only on the missing
       confirmation and the archive. Record the output; a person or separate agent then confirms, and the
       story's own DoD evidence follows.
