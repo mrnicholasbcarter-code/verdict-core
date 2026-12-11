@@ -34,11 +34,14 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-          cache: pip
-      - name: Install dependencies
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.13"
+      - name: Install dependencies (from uv.lock)
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[dev,server,dashboard]"
+          uv sync --frozen --python "3.13" --extra dev --extra server --extra dashboard
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Create the evidence directory
         run: rm -rf evidence evidence_bundle && mkdir -p evidence

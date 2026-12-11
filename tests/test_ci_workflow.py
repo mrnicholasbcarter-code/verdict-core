@@ -292,13 +292,14 @@ def _split_runs(wf: Workflow, job_id: str) -> list[str]:
 
 
 def _install_run(wf: Workflow, job_id: str) -> str:
-    runs = [
-        str(s["run"])
-        for s in _job(wf, job_id)["steps"]
-        if "pip install -e" in str(s.get("run", ""))
-    ]
+    """The job's install, from uv.lock, with the Python it syncs for left out.
+
+    The shard jobs sync for 3.13 and the union job for its matrix Python; what must
+    match between them is the locked extras they install.
+    """
+    runs = [str(s["run"]) for s in _job(wf, job_id)["steps"] if "uv sync" in str(s.get("run", ""))]
     assert len(runs) == 1, f"{job_id} must install the project in exactly one step"
-    return runs[0]
+    return re.sub(r"--python (?:\$\{\{[^}]*\}\}|\S+) ", "", runs[0])
 
 
 def check_union_step(wf: Workflow) -> None:
@@ -1241,8 +1242,8 @@ def test_a_union_job_that_ignores_the_python_of_its_leg_fails_the_pin() -> None:
 def test_a_union_job_that_installs_something_else_fails_the_pin() -> None:
     wf = _mutated()
     for step in _job(wf, UNION_JOB)["steps"]:
-        if "pip install -e" in str(step.get("run", "")):
-            step["run"] = step["run"].replace(",dashboard", "")
+        if "uv sync" in str(step.get("run", "")):
+            step["run"] = step["run"].replace(" --extra dashboard", "")
     with pytest.raises(AssertionError, match=f"{UNION_JOB} must install what"):
         check_union_wiring(wf)
 
