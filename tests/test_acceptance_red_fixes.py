@@ -907,18 +907,6 @@ def test_held_by_acceptance_counts_the_failure_this_run_recorded(
     assert check.detail["independent_check"]["held_by_acceptance"] == 1
 
 
-def test_a_misspelled_capacity_in_the_verdicts_fails_loudly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
-    now = datetime.now(timezone.utc)
-    _seed_proof("odd/held", now - timedelta(hours=3))
-    _hold("odd/held", at=now - timedelta(hours=2), source="acceptance_independent_check")
-
-    with pytest.raises(ValueError):
-        _held_run(monkeypatch, {}, {"odd/held": "fre"})
-
-
 def test_acceptance_trend_pairs_this_run_with_the_previous_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1009,3 +997,126 @@ def test_acceptance_failing_one_attempt_then_passing_does_not_produce_rescreen_h
     from verdict.orchestration.health_cache import HealthCache, default_cache_path
 
     assert route not in HealthCache(default_cache_path()).rescreen_requests()
+
+
+def _scripted_post(script: dict[str, list[Any]]) -> Any:
+    """Per route, the n-th request gets the n-th entry: ``model``, a status, or an exception."""
+    sent: dict[str, int] = {}
+
+    def post(path: str, body: dict[str, Any]) -> tuple[int, Any]:
+        route = body["model"]
+        if any(m.get("role") == "tool" for m in body.get("messages", [])):
+            return _tool_reply(body)
+        index = sent[route] = sent.get(route, -1) + 1
+        what = script[route][min(index, len(script[route]) - 1)]
+        if isinstance(what, BaseException):
+            raise what
+        if what == "model":
+            return 200, {"choices": [{"message": {"content": "no tool for you"}}]}
+        return what, None
+
+    return post
+
+
+@pytest.mark.parametrize(
+    "first",
+    [UntrustedReplyError("omniroute_cache_hit"), 502, 404],
+    ids=["cache-then-model", "502-then-model", "404-then-model"],
+)
+def test_a_non_model_first_attempt_records_nothing_and_does_not_count_as_caught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: Any
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    _seed_proof(route, datetime.now(timezone.utc) - timedelta(hours=1))
+
+    check = _acceptance_run(monkeypatch, [route], _scripted_post({route: [first, "model"]}))
+
+    quality = check.detail["independent_check"]
+    assert quality["agentic_failure_recorded"] == []
+    assert quality["rescreen_requested"] == [route]
+    assert quality["caught_by_acceptance"] == 0
+    entry = _entry(route)
+    assert entry is not None and entry.agentic_recovering is False
+
+
+def test_model_then_model_is_recorded_and_caught(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    _seed_proof(route, datetime.now(timezone.utc) - timedelta(hours=1))
+
+    check = _acceptance_run(monkeypatch, [route], _scripted_post({route: ["model", "model"]}))
+
+    quality = check.detail["independent_check"]
+    assert quality["agentic_failure_recorded"] == [route]
+    assert quality["caught_by_acceptance"] == 1
+
+
+def test_no_model_failure_to_record_opens_no_cache_for_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A run that has nothing to record makes no write call, so a bad cache cannot be named."""
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+
+    def broken(self: HealthCache, routes: Any, *, at: datetime, source: str) -> list[str]:
+        raise AssertionError("record_agentic_failure must not run with nothing to record")
+
+    monkeypatch.setattr(HealthCache, "record_agentic_failure", broken)
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: 502}))
+
+    quality = check.detail["independent_check"]
+    assert quality["agentic_failure_recorded"] == []
+    assert "agentic_failure_recorded_error" not in quality
+
+
+def test_a_health_cache_that_cannot_be_read_gives_null_counts_and_names_the_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    default_cache_path().parent.mkdir(parents=True, exist_ok=True)
+    default_cache_path().write_text("{not json")
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: "model"}))
+
+    quality = check.detail["independent_check"]
+    assert quality["recovery_read_error"]
+    assert quality["caught_by_acceptance"] is None
+    assert quality["held_by_acceptance"] is None
+    assert check.detail["recovery_trend"]["caught_by_acceptance"]["current"] is None
+
+
+def test_a_bad_capacity_class_does_not_fail_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review item 7: a malformed capacity_class is reported, never raised out of acceptance."""
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    now = datetime.now(timezone.utc)
+    _seed_proof("odd/held", now - timedelta(hours=3))
+    _hold("odd/held", at=now - timedelta(hours=2), source="acceptance_independent_check")
+
+    quality = _held_run(monkeypatch, {}, {"odd/held": "fre"})
+
+    assert quality["recovery_report_error"] == "ValueError"
+    assert quality["caught_by_acceptance"] is None
+    assert quality["held_by_acceptance"] is None
+    assert "precision" in quality
+
+
+def test_a_corrupt_cache_is_not_named_as_a_write_error_when_nothing_was_to_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    default_cache_path().parent.mkdir(parents=True, exist_ok=True)
+    default_cache_path().write_text("{not json")
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: 502}))
+
+    quality = check.detail["independent_check"]
+    assert quality["agentic_failure_recorded"] == []
+    assert "agentic_failure_recorded_error" not in quality

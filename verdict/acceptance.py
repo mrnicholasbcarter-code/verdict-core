@@ -572,6 +572,8 @@ def _record_agentic_failures(quality: dict[str, Any]) -> None:
     recordable = [
         row for row in failures if row["failure_class"] == "model" and row["started_at"] is not None
     ]
+    if not recordable:
+        return
     recorded: list[str] = []
     try:
         cache = HealthCache(default_cache_path())
@@ -591,13 +593,16 @@ def _caught_by_acceptance(
     proof_before: Any,
     capacities: Mapping[str, Any],
     sampling_time: datetime,
-) -> int:
-    """Sampled listed routes that failed on a model reply while their proof was qualified."""
+) -> int | None:
+    """Sampled listed routes that failed on a model reply while their proof was qualified.
+
+    ``None`` when the health cache could not be read (the proof state is unknown, not zero).
+    """
     from verdict.orchestration.contracts import CapacityClass
     from verdict.orchestration.health_cache import agentic_capability
 
     if proof_before is None:
-        return 0
+        return None
     caught = 0
     for row in quality.get("listed_failures", []):
         if row["failure_class"] != "model":
@@ -655,10 +660,15 @@ def _report_recovery(
     """Set ``caught_by_acceptance``, ``held_by_acceptance`` and their trend. No provider call."""
     if read_error is not None:
         quality["recovery_read_error"] = read_error
-    quality["caught_by_acceptance"] = _caught_by_acceptance(
-        quality, proof_before, capacities, sampling_time
-    )
-    quality["held_by_acceptance"] = _held_by_acceptance(capacities)
+    try:
+        quality["caught_by_acceptance"] = _caught_by_acceptance(
+            quality, proof_before, capacities, sampling_time
+        )
+        quality["held_by_acceptance"] = _held_by_acceptance(capacities)
+    except ValueError as exc:  # an unrecognised capacity_class: report it, never fail the run
+        quality["recovery_report_error"] = type(exc).__name__
+        quality["caught_by_acceptance"] = None
+        quality["held_by_acceptance"] = None
     previous = _previous_recovery_counts()
     check.detail["recovery_trend"] = {
         key: {"previous": previous[key], "current": quality[key]} for key in previous

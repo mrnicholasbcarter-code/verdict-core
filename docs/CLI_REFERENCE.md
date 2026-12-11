@@ -588,7 +588,8 @@ does not make network requests. Its output has a `capacity_source` key that says
 where each route's capacity class came from: `identify_report` when the latest
 identify report was read, `unavailable` when it was not. With `unavailable`, or
 for a route the report does not list, the class reads as unknown. Reading it
-never fails the command. The cache is not the selection ladder's state
+never fails the command. When there is no health cache file, the command
+returns `status: "empty"` without the key, because nothing is read. The cache is not the selection ladder's state
 file; selection order is unchanged. See
 [health-cache.md](guides/health-cache.md).
 

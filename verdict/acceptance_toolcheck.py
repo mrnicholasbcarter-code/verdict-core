@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -26,6 +26,7 @@ from verdict.http_safety import (
     open_no_redirect,
     untrusted_response_reason,
 )
+from verdict.orchestration.provider_catalog import is_inband_billing_refusal
 
 #: Replies that say the account or pool is blocked, not that the route is wrong.
 ACCOUNT_LEVEL_STATUS = frozenset({401, 402, 403, 429})
@@ -106,9 +107,9 @@ def _status_failure_class(status: int) -> str:
 
 
 def _exception_failure_class(exc: BaseException) -> str:
-    """A timeout is the model not answering; every other transport or decode error is the gateway."""
-    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    if isinstance(cause, TimeoutError):
+    """A read timeout is the model not answering; every other transport or decode error,
+    including any ``URLError`` (a connect-time failure), is the gateway."""
+    if isinstance(exc, TimeoutError):
         return FAILURE_MODEL
     return FAILURE_GATEWAY
 
@@ -186,6 +187,11 @@ def check_route(
                 return fail(f"turn{turn}: {exc.reason}", FAILURE_CACHE)
             if status in ACCOUNT_LEVEL_STATUS:
                 return ToolCheck(route, "account", f"turn{turn}: HTTP {status}", None, started_at)
+            if status == 200 and is_inband_billing_refusal(reply):
+                # A provider's credit refusal inside a 200 is the account's, not the model's.
+                return ToolCheck(
+                    route, "account", f"turn{turn}: in-band credit refusal", None, started_at
+                )
             if status != 200:
                 return fail(f"turn{turn}: HTTP {status}", _status_failure_class(status))
             found = _tool_call(reply)
@@ -367,6 +373,16 @@ def measure(
             second = check_route(route, post)
             entries.append(_log_entry(second, listed=listed, attempt=2))
             final = second
+            if second.outcome == "fail":
+                # Only a route that failed on the model's reply both times is the model's
+                # fault; otherwise the first non-model class stands (never recorded).
+                classes = [c.failure_class for c in (first, second)]
+                final = replace(
+                    second,
+                    failure_class=FAILURE_MODEL
+                    if set(classes) == {FAILURE_MODEL}
+                    else next(c for c in classes if c != FAILURE_MODEL),
+                )
         checks.extend(entries)
         return final
 

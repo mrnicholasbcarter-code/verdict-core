@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from tests.test_inband_credit_refusal import refusal_body
 from verdict import acceptance_toolcheck
 from verdict.acceptance_toolcheck import UntrustedReplyError, check_route
 
@@ -75,10 +76,6 @@ def test_account_outcome_has_no_failure_class(status: int) -> None:
     [
         pytest.param(_turn_one(_raise(TimeoutError("read timed out"))), id="timeout"),
         pytest.param(
-            _turn_one(_raise(urllib.error.URLError(TimeoutError("timed out")))),
-            id="urlerror-timeout",
-        ),
-        pytest.param(
             _turn_one(lambda: (200, {"choices": [{"message": {"content": "hi"}}]})),
             id="no-call-turn1",
         ),
@@ -132,6 +129,7 @@ def test_5xx_is_class_gateway(status: int) -> None:
 @pytest.mark.parametrize(
     "exc",
     [
+        urllib.error.URLError(TimeoutError("connect timed out")),
         ConnectionRefusedError("refused"),
         ConnectionResetError("reset"),
         urllib.error.URLError(ConnectionRefusedError("refused")),
@@ -214,3 +212,78 @@ def test_measure_reports_the_final_failing_attempts_start(monkeypatch: pytest.Mo
     json.dumps(quality)
     assert attempts[1]["started_at"] == (T0 + timedelta(minutes=1)).isoformat()
     assert attempts[1]["failure_class"] == "model"
+
+
+def test_inband_credit_refusal_is_an_account_outcome() -> None:
+    """A 200 whose body is a provider credit refusal is a payment problem, not the model's."""
+    result = check_route("p/m", _turn_one(lambda: (200, refusal_body("p/m"))))
+    assert result.outcome == "account"
+    assert result.failure_class is None
+    assert result.detail == "turn1: in-band credit refusal"
+
+
+def test_inband_credit_refusal_on_turn_two_is_an_account_outcome() -> None:
+    result = check_route("p/m", _turn_two(lambda: (200, refusal_body("p/m"))))
+    assert result.outcome == "account"
+    assert result.failure_class is None
+
+
+def _listed(route: str) -> list[dict[str, Any]]:
+    return [
+        {
+            "route_id": route,
+            "provider": "p",
+            "capacity_class": "free",
+            "reached": "TASK_ELIGIBLE",
+            "supports_tools": True,
+        }
+    ]
+
+
+def _measure_listed(*replies: Callable[[], tuple[int, Any]]) -> dict[str, Any]:
+    """Attempt N of the single listed route gets ``replies[N-1]`` on turn 1."""
+    sent = iter(replies)
+
+    def post(path: str, body: dict[str, Any]) -> tuple[int, Any]:
+        return next(sent)()
+
+    listed = _listed("p/a")
+    return acceptance_toolcheck.measure(
+        listed, listed, synced={"p": [{"id": "a"}]}, cooling=set(), post=post, seed="s"
+    )
+
+
+def _model() -> tuple[int, Any]:
+    return 200, {"choices": [{"message": {"content": "no tool for you"}}]}
+
+
+def _fail_class(quality: dict[str, Any]) -> str | None:
+    (row,) = quality["listed_failures"]
+    return row["failure_class"]
+
+
+def test_model_then_model_is_recorded_as_model() -> None:
+    assert _fail_class(_measure_listed(_model, _model)) == "model"
+
+
+@pytest.mark.parametrize(
+    ("first", "expected"),
+    [
+        pytest.param(_raise(UntrustedReplyError("omniroute_cache_hit")), "cache", id="cache"),
+        pytest.param(lambda: (502, None), "gateway", id="502"),
+        pytest.param(lambda: (404, None), "request", id="404"),
+    ],
+)
+def test_a_non_model_first_attempt_keeps_the_final_class_off_model(
+    first: Callable[[], tuple[int, Any]], expected: str
+) -> None:
+    """Every failing attempt must be a model failure for the route to be recorded."""
+    assert _fail_class(_measure_listed(first, _model)) == expected
+
+
+def test_model_then_non_model_is_not_model() -> None:
+    assert _fail_class(_measure_listed(_model, lambda: (502, None))) == "gateway"
+
+
+def test_first_non_model_class_wins_when_both_attempts_fail_differently() -> None:
+    assert _fail_class(_measure_listed(lambda: (404, None), lambda: (502, None))) == "request"
