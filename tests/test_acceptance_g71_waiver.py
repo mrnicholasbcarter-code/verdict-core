@@ -206,12 +206,13 @@ def _last_result(log: str) -> str:
     return [line for line in log.splitlines() if line.startswith("RESULT:")][-1]
 
 
+def _g71_gate() -> generator.Gate:
+    return next(gate for gate in generator.GATES if gate.gate_id == "G7.1")
+
+
 def _g71_status(tmp_path: Path) -> str:
-    gate = generator.Gate(
-        "G7.1", "The quickstart runs end to end", artifacts=("quickstart_test.log",)
-    )
     return generator._resolve_artifacts(
-        gate, tmp_path / "evidence", waivable=generator.waiver_active("G7.1")
+        _g71_gate(), tmp_path / "evidence", waivable=generator.waiver_active("G7.1")
     ).status
 
 
@@ -315,3 +316,52 @@ def test_steps_after_the_quickstart_are_not_skipped_and_the_verifier_is_uncondit
     assert "if" not in verify and "continue-on-error" not in verify
     assert "scripts/verify_gates.py" in verify["run"] and "|| true" not in verify["run"]
     assert names.index("Generate the gate report") < names.index("Verify the acceptance gates")
+
+
+# A quickstart that dies mid-line leaves its output without a trailing newline. The
+# recorded RESULT line must still start its own line, or an earlier RESULT: PASS wins.
+UNTERMINATED_FAILURE = (
+    'import sys\nsys.stdout.write("RESULT: PASS\\nprobing")\nsys.stdout.flush()\n'
+    "raise SystemExit(1)\n"
+)
+UNTERMINATED_SIGKILL = (
+    "import os, signal, sys\n"
+    'sys.stdout.write("RESULT: PASS\\nprobing")\nsys.stdout.flush()\n'
+    "os.kill(os.getpid(), signal.SIGKILL)\n"
+)
+
+
+@pytest.mark.parametrize("stub", [UNTERMINATED_FAILURE, UNTERMINATED_SIGKILL])
+@pytest.mark.parametrize(
+    ("waive", "expected"), [(None, "FAIL"), ("true", "WAIVED")], ids=["unwaived", "waived"]
+)
+def test_unterminated_quickstart_output_never_hides_the_recorded_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stub: str, waive: str | None, expected: str
+) -> None:
+    if waive is None:
+        monkeypatch.delenv(WAIVER_ENV, raising=False)
+    else:
+        monkeypatch.setenv(WAIVER_ENV, waive)
+    done = _run_quickstart_step(tmp_path, stub, waive=waive)
+
+    assert done.returncode == 0, done.stderr
+    assert _last_result(_log(tmp_path)).startswith(f"RESULT: {expected}")
+    assert _g71_status(tmp_path) == expected
+
+
+def test_report_step_records_g71_fail_for_unterminated_output_and_the_verifier_rejects_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The job's report step then verify step, on the evidence the quickstart step wrote."""
+
+    monkeypatch.delenv(WAIVER_ENV, raising=False)
+    assert _run_quickstart_step(tmp_path, UNTERMINATED_FAILURE, waive=None).returncode == 0
+    evidence = tmp_path / "evidence"
+
+    generator.main(["--evidence-dir", str(evidence), "--repo-root", str(REPO_ROOT)])
+    report = json.loads((evidence / REPORT_NAME).read_text(encoding="utf-8"))
+    statuses = {gate["id"]: gate["status"] for gate in report["gates"]}
+    capsys.readouterr()
+
+    assert statuses["G7.1"] == "FAIL"
+    assert verify_gates.main(["--evidence-dir", str(evidence), "--json"]) == 1
