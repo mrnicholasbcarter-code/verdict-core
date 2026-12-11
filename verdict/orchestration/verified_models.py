@@ -34,6 +34,7 @@ from verdict.openrouter_free_set import OpenRouterFreeSet, load_openrouter_free_
 from verdict.orchestration.contracts import CapacityClass
 from verdict.orchestration.eligibility import _classify_capacity, _marginal_price
 from verdict.orchestration.health_cache import (
+    AGENTIC_PROBE_TTL_SECONDS,
     CATEGORY_AUTH,
     CATEGORY_CATALOG_STALE,
     CATEGORY_GONE,
@@ -49,7 +50,6 @@ from verdict.orchestration.health_cache import (
     USABLE_SECONDS,
     HealthCacheError,
     HealthEntry,
-    agentic_capability,
     agentic_recovery_applies,
 )
 from verdict.orchestration.provider_catalog import resolve_provider
@@ -824,7 +824,7 @@ def _parse_at_rest_entry(key: str, entry: Any, *, now: datetime) -> AtRestHealth
 def _health_entry_or_none(entry: Mapping[str, Any]) -> HealthEntry | None:
     try:
         return HealthEntry.from_dict(entry)
-    except HealthCacheError:
+    except (HealthCacheError, ValueError, TypeError):
         return None
 
 
@@ -1592,14 +1592,16 @@ def _classify_row(
         coding_ok = at_rest.tool_ok and tools is not False
         if not coding_ok:
             restrictions.append("chat_only_not_coding_verified")
-        # Judged by the route's own capacity through the shared helper: a recovering
-        # FREE or UNKNOWN route is not proven however fresh its last pass (#1466).
+        # A recovering FREE or UNKNOWN route is not proven however fresh its last pass
+        # (#1466); every other route keeps the original freshness rule.
+        agentic_fresh = (
+            at_rest.agentic_ok
+            and at_rest.agentic_checked_at is not None
+            and (now - at_rest.agentic_checked_at).total_seconds() < AGENTIC_PROBE_TTL_SECONDS
+        )
         if agentic_recovery_applies(at_rest.health, capacity):
             restrictions.append("agentic_recovering")
-        elif (
-            at_rest.health is None
-            or not agentic_capability(at_rest.health, now, capacity)["qualified"]
-        ):
+        elif not agentic_fresh:
             restrictions.append("agentic_not_fresh")
         if age < EVIDENCE_FRESH_SECONDS:
             status = VerifiedStatus.VERIFIED

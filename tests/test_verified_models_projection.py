@@ -2980,3 +2980,77 @@ def test_legacy_at_rest_entry_without_recovery_fields_reads_as_before() -> None:
     inv = [row("omniroute/fr/m", owned_by="fr", pricing={"input": 0, "output": 0})]
     r = only_row(project_one(inv, [conn("fr", auth="apikey", plan="free")], snaps))
     assert "agentic_recovering" in r.restrictions
+
+
+def _restrictions_for(kind_index: int, **entry_fields: Any) -> list[str]:
+    _kind, inventory_row, connection, _capacity, _recovers = _RECOVERY_CASES[kind_index]
+    route_id = inventory_row["id"].removeprefix("omniroute/")
+    snaps = snapshots_from_documents(
+        health_cache_doc=health_cache(
+            at_rest_entry(route_id, checked_at=NOW - timedelta(minutes=5), **entry_fields)
+        ),
+        now=NOW,
+    )
+    return list(only_row(project_one([inventory_row], [connection], snaps)).restrictions)
+
+
+_NON_RECOVERING = [2, 3]  # subscription, metered
+
+
+@pytest.mark.parametrize("index", _NON_RECOVERING, ids=["subscription", "metered"])
+def test_a_fresh_probe_pass_beats_an_old_session_failure(index: int) -> None:
+    # The pre-#1466 rule judged the probe pass alone: a session failure does not undo it.
+    restrictions = _restrictions_for(
+        index,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+        session_agentic_ok=False,
+        session_agentic_at=iso(NOW - timedelta(hours=1)),
+    )
+    assert "agentic_not_fresh" not in restrictions
+
+
+@pytest.mark.parametrize("index", _NON_RECOVERING, ids=["subscription", "metered"])
+def test_a_stale_probe_pass_is_not_rescued_by_an_old_session_pass(index: int) -> None:
+    restrictions = _restrictions_for(
+        index,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(hours=30)),
+        session_agentic_ok=True,
+        session_agentic_at=iso(NOW - timedelta(days=3)),
+    )
+    assert "agentic_not_fresh" in restrictions
+
+
+def test_recovering_free_route_is_restricted_by_recovery_not_by_the_session_rule() -> None:
+    restrictions = _restrictions_for(
+        0,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+        agentic_recovering=True,
+        agentic_pass_streak=1,
+        agentic_failure_at=iso(NOW - timedelta(hours=3)),
+        agentic_failure_source="agentic_probe",
+    )
+    assert "agentic_recovering" in restrictions
+
+
+@pytest.mark.parametrize("bad", ["abc", [1]], ids=["str", "list"])
+def test_an_unreadable_write_revision_does_not_change_the_projection(bad: Any) -> None:
+    good = _restrictions_for(
+        2,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+    )
+    broken = _restrictions_for(
+        2,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+        write_revision=bad,
+    )
+    assert broken == good

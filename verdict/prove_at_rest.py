@@ -3232,12 +3232,12 @@ def census_report(
             bucket["unknown_unprobed"] += 1
         entry = cache.entry(route.route_id)
         if entry is not None:
-            # Judged by the route's own capacity (#1466): a recovering FREE or UNKNOWN route
-            # is counted as recovering, never as agentic-proven.
-            if agentic_capability(entry, current, route.capacity)["qualified"]:
-                bucket["agentic_ok"] += 1
-            elif agentic_recovery_applies(entry, route.capacity):
+            # A recovering FREE or UNKNOWN route is counted as recovering, never as
+            # agentic-proven (#1466); every other route keeps the raw ``agentic_ok`` count.
+            if agentic_recovery_applies(entry, route.capacity):
                 bucket["agentic_recovering"] += 1
+            elif entry.agentic_ok:
+                bucket["agentic_ok"] += 1
 
     return {
         "schema_version": "1",

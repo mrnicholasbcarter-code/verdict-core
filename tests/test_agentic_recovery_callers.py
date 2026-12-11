@@ -385,3 +385,18 @@ def test_census_counts_a_never_failed_free_route_as_agentic_ok() -> None:
     routes = [AdmittedRoute(FREE_ROUTE, "pf", "free", pool="p")]
     bucket = census_report(routes, cache, now=NOW)["pools"]["p"]
     assert (bucket["agentic_ok"], bucket["agentic_recovering"]) == (1, 0)
+
+
+def test_census_agentic_ok_keeps_its_raw_meaning_for_non_recovering_routes() -> None:
+    from verdict.prove_at_rest import census_report
+
+    # A pass 30 hours old is past the 24h agentic TTL but still counted as agentic_ok by the
+    # census, for every capacity class, exactly as before #1466.
+    cache = HealthCache(Path("/nonexistent/never-written.json"))
+    routes = []
+    for route, capacity in ALL_CAPACITIES.items():
+        cache._routes[route] = replace(proof(route, age=timedelta(hours=30)), pool=capacity)
+        routes.append(AdmittedRoute(route, route.split("/")[0], capacity, pool=capacity))
+    pools = census_report(routes, cache, now=NOW)["pools"]
+    for capacity in ALL_CAPACITIES.values():
+        assert (pools[capacity]["agentic_ok"], pools[capacity]["agentic_recovering"]) == (1, 0)
