@@ -625,14 +625,19 @@ before the registry fallback, so neither can list it. The route's
 `agentic_capability` in `verdict eligibility --json` carries the progress:
 `recovering`, `pass_streak`, `passes_needed` (2), `failure_at` and
 `failure_source` (`agentic_probe`, `acceptance_independent_check` or
-`legacy_agentic_failure`). `verdict prove-at-rest status --json` counts the
+`legacy_agentic_failure`). `verdict prove-at-rest status --json` shows the same keys per route under
+`agentic_capability_evidence`, for routes that have an agentic check time. A
+route that acceptance recorded before any probe has none, so it appears only in
+`verdict eligibility --json`. `verdict prove-at-rest census --json` counts the
 recovering routes in each pool's `agentic_recovering`. A stored entry that
 has a failed agentic check and no recovery fields is read once, at load, as
 recovering with source `legacy_agentic_failure`, unless its failure category is
 on the ignore list.
 
-**Reading acceptance.** If the health cache cannot be read, the counts below are
-null and `recovery_read_error` names why. A malformed `capacity_class` in the
+**Reading acceptance.** Acceptance reads the health cache twice: before the
+sample, for `caught_by_acceptance`, and after it, for `held_by_acceptance`. If a
+read fails, the count that needs it is null and `recovery_read_error` names why;
+if both fail, both reasons are named, separated by a comma. A malformed `capacity_class` in the
 eligibility verdicts nulls them and reports `recovery_report_error`. The
 eligibility check's `independent_check` reports
 `caught_by_acceptance`: the sampled listed routes that failed on a model reply
@@ -649,19 +654,23 @@ The screen re-probes a recovering route even when its last pass is fresh, so a
 sibling's pass does not stand in for it. Both passes must start after the
 failure, so a route reached by every run is relisted after two runs: between
 six and twelve hours after the failure, which already includes the wait for the
-first run. The
-screen's usual bounds still apply to a recovering route. One that is skipped
-for a cap, a back-off, a rate limit or the wall budget waits for the next run.
-The screen report counts those as `recovering_not_reached`. Passes from
-`verdict prove-at-rest once --allow-live-probe` count the same way.
+first run. The screen's usual bounds still apply to a recovering route. One that
+is skipped for a cap, a back-off, a rate limit or the wall budget waits for the
+next run. The screen report counts those as `recovering_not_reached`.
+
+A pass from `verdict prove-at-rest once --allow-live-probe` counts toward the
+streak the same way, but that command only re-probes a FREE route once its last
+agentic check is older than the agentic interval (24 hours by default). In
+practice the screen is what moves the streak.
 
 **Unknown-capacity routes are not relisted by the installed screen.** The
 installed screen runs with `--capacity free,subscription`, so it never probes a
 route whose capacity class is unknown. Such a route that is recovering stays
-unlisted until a probe from another source passes it twice (for example
-`verdict identify --screen --allow-live-probe` without a capacity filter, or
-`verdict prove-at-rest once --allow-live-probe`). The screen report does not
-count it in `recovering_not_reached`.
+unlisted until a screen run without a capacity filter
+(`verdict identify --screen --allow-live-probe`) passes it twice.
+`verdict prove-at-rest once` cannot: it probes agentic routes only for FREE
+capacity. The installed screen's report does not count such a route in
+`recovering_not_reached`.
 
 ## Environment variable overrides
 

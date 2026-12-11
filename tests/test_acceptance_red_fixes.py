@@ -1120,3 +1120,42 @@ def test_a_corrupt_cache_is_not_named_as_a_write_error_when_nothing_was_to_recor
     quality = check.detail["independent_check"]
     assert quality["agentic_failure_recorded"] == []
     assert "agentic_failure_recorded_error" not in quality
+
+
+def test_a_read_failure_after_the_write_is_named_and_keeps_the_first_read_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """First read fine, the read that counts held routes fails: null and named, not silent."""
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    _seed_proof(route, datetime.now(timezone.utc) - timedelta(hours=1))
+    reads = {"count": 0}
+    real = acceptance._read_health_cache
+
+    def second_read_fails(*args: Any, **kwargs: Any) -> Any:
+        reads["count"] += 1
+        return real(*args, **kwargs) if reads["count"] == 1 else (None, "OSError")
+
+    monkeypatch.setattr(acceptance, "_read_health_cache", second_read_fails)
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: "model"}))
+
+    quality = check.detail["independent_check"]
+    assert quality["caught_by_acceptance"] == 1  # the first read worked
+    assert quality["held_by_acceptance"] is None
+    assert "OSError" in quality["recovery_read_error"]
+    assert check.detail["recovery_trend"]["held_by_acceptance"]["current"] is None
+
+
+def test_both_read_failures_are_named_when_neither_read_works(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    monkeypatch.setattr(acceptance, "_read_health_cache", lambda: (None, "OSError"))
+
+    check = _acceptance_run(monkeypatch, ["fakeprov/r0"], _behaving_post({}))
+
+    quality = check.detail["independent_check"]
+    assert quality["caught_by_acceptance"] is None
+    assert quality["held_by_acceptance"] is None
+    assert quality["recovery_read_error"] == "OSError"

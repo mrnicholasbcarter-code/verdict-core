@@ -614,23 +614,28 @@ def _caught_by_acceptance(
     return caught
 
 
-def _held_by_acceptance(capacities: Mapping[str, Any]) -> int | None:
-    """Recovering FREE and UNKNOWN routes whose latest failure came from acceptance."""
+def _held_by_acceptance(capacities: Mapping[str, Any]) -> tuple[int | None, str | None]:
+    """Recovering FREE and UNKNOWN routes whose latest failure came from acceptance.
+
+    Returns the count and, when the health cache could not be read, why (the count is then
+    ``None``: unknown, not zero).
+    """
     from verdict.orchestration.contracts import CapacityClass
     from verdict.orchestration.health_cache import (
         AGENTIC_FAILURE_SOURCE_ACCEPTANCE,
         agentic_recovery_applies,
     )
 
-    cache, _error = _read_health_cache()
+    cache, error = _read_health_cache()
     if cache is None:
-        return None
-    return sum(
+        return None, error
+    held = sum(
         agentic_recovery_applies(entry, capacities.get(route) or CapacityClass.UNKNOWN)
         for route, entry in cache.routes().items()
         if entry.agentic_recovering
         and entry.agentic_failure_source == AGENTIC_FAILURE_SOURCE_ACCEPTANCE
     )
+    return held, None
 
 
 def _previous_recovery_counts() -> dict[str, int | None]:
@@ -658,17 +663,20 @@ def _report_recovery(
     sampling_time: datetime,
 ) -> None:
     """Set ``caught_by_acceptance``, ``held_by_acceptance`` and their trend. No provider call."""
-    if read_error is not None:
-        quality["recovery_read_error"] = read_error
+    read_errors = [read_error] if read_error is not None else []
     try:
         quality["caught_by_acceptance"] = _caught_by_acceptance(
             quality, proof_before, capacities, sampling_time
         )
-        quality["held_by_acceptance"] = _held_by_acceptance(capacities)
+        quality["held_by_acceptance"], held_error = _held_by_acceptance(capacities)
+        if held_error is not None and held_error not in read_errors:
+            read_errors.append(held_error)  # the read after the write; the first is kept too
     except ValueError as exc:  # an unrecognised capacity_class: report it, never fail the run
         quality["recovery_report_error"] = type(exc).__name__
         quality["caught_by_acceptance"] = None
         quality["held_by_acceptance"] = None
+    if read_errors:
+        quality["recovery_read_error"] = ",".join(read_errors)
     previous = _previous_recovery_counts()
     check.detail["recovery_trend"] = {
         key: {"previous": previous[key], "current": quality[key]} for key in previous
