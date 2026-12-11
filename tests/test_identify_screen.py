@@ -1525,3 +1525,90 @@ def test_screen_inventory_id_marker_still_excludes_when_the_row_says_chat(tmp_pa
     assert marked not in rows, f"id-marked route was screened: {report['routes']}"
     assert marked not in probed(calls)
     assert control in rows and control in probed(calls)
+
+
+def _agentic_pass(route_cache: HealthCache, route: str) -> None:
+    route_cache.record(
+        route,
+        ProbeResult(
+            category="ok",
+            chat_ok=True,
+            tool_ok=True,
+            probe_class="agentic",
+            agentic_ok=True,
+            identity="verified",
+        ),
+        NOW - timedelta(hours=1),
+    )
+    route_cache.save()
+    # The failure lands after the pass: the route is recovering with its proof in hand (#1466).
+    route_cache.record_agentic_failure(
+        [route], at=NOW - timedelta(minutes=30), source="agentic_probe"
+    )
+
+
+def test_recovering_subscription_route_is_still_skipped_fresh(tmp_path, monkeypatch):
+    """The screen judges a SUBSCRIPTION route by its own class: recovery does not apply."""
+    _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong"])
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "alias/strong")
+    calls = []
+    report = screen(tmp_path, calls, cache=HealthCache(cache.path))
+    assert report["routes"][0]["route_id"] == "alias/strong"
+    assert report["routes"][0]["result"] == "skipped_fresh"
+
+
+def test_recovering_free_route_is_not_skipped_fresh(tmp_path, monkeypatch):
+    """A recovering FREE route's fresh proof does not excuse it from the screen."""
+    _seed_fresh_passports(tmp_path, monkeypatch, ["p/weak"])
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    calls = []
+    report = screen(tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",))
+    assert report["routes"][0]["route_id"] == "p/weak"
+    assert report["routes"][0]["result"] != "skipped_fresh"
+    assert {r[0] for r in calls} == {"p/weak"}
+
+
+def test_roster_proof_facts_use_each_routes_own_capacity():
+    from verdict.discovery.sources.community import parse_fcm
+
+    roster = parse_fcm(
+        'export const p = [["weak", "Weak"]];\nexport const q = [["model", "Model"]];'
+    )
+    free_route, sub_route = "p/weak", "q/model"
+    evidence = replace(
+        snapshot(),
+        usable_providers=frozenset({"p", "q"}),
+        proven_by_traffic={},
+        inventory_route_ids=frozenset({free_route, sub_route}),
+        inventory_rows={free_route: {"owned_by": "p"}, sub_route: {"owned_by": "q"}},
+        route_identities={},
+        route_capacities={free_route: "free", sub_route: "subscription"},
+    )
+    cache = {}
+    for route in (free_route, sub_route):
+        entry = HealthCache(Path("/nonexistent/never-written.json"))
+        entry.record(
+            route,
+            ProbeResult(
+                category="ok", chat_ok=True, tool_ok=True, probe_class="agentic", agentic_ok=True
+            ),
+            NOW - timedelta(hours=1),
+        )
+        cache[route] = replace(
+            entry.entry(route),
+            agentic_recovering=True,
+            agentic_failure_at=NOW - timedelta(minutes=30),
+            agentic_failure_source="agentic_probe",
+        )
+    report = identify._roster_report(
+        identify._roster_routes(roster, evidence), [], evidence, tool_proof=cache, observed_at=NOW
+    )
+    facts = {
+        route: proof["fresh_tool_proof"]
+        for row in report["roster"]
+        for route, proof in row["route_evidence"].items()
+    }
+    assert facts[free_route] is False
+    assert facts[sub_route] is True

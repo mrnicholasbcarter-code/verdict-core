@@ -701,6 +701,8 @@ def order_cycle(
     ]
     candidate_ids = {route.route_id for route in candidates}
     # Evidence is advisory: prefer warm pools within each existing ordering pass.
+    # A cached route this cycle does not list has no capacity here: UNKNOWN (#1466).
+    capacity_by_route = {route.route_id: route.capacity for route in routes}
     warm = {
         entry.pool or pool_of(entry.route_id)
         for entry in cache.routes().values()
@@ -708,7 +710,9 @@ def order_cycle(
             entry.last_success_at is not None
             and timedelta(0) <= now - entry.last_success_at <= timedelta(hours=24)
         )
-        or agentic_capability(entry, now)["qualified"]
+        or agentic_capability(
+            entry, now, capacity_by_route.get(entry.route_id, CapacityClass.UNKNOWN)
+        )["qualified"]
     }
     # Gateway-served ids first, then warm pools. Both only reorder admitted routes.
     candidates.sort(key=lambda route: (_live_rank(route), _pool_of(route) not in warm))
@@ -3051,16 +3055,24 @@ def status_report(
     by_state = {STATE_FRESH: 0, STATE_STALE: 0, STATE_NEGATIVE: 0, STATE_UNPROBED: 0}
     by_class: dict[str, int] = {}
     agentic_by_class = dict.fromkeys(("free", "subscription", "metered", "unknown"), 0)
+
+    def _capacity_of(route_id: str) -> CapacityClass:
+        given = capacity_class(route_id) if capacity_class is not None else None
+        return CapacityClass(given) if given in agentic_by_class else CapacityClass.UNKNOWN
+
     workers: list[HealthEntry] = []
     providers: dict[str, set[str]] = {}
     for entry in cache.routes().values():
         state = entry.state_at(current)
         by_state[state] = by_state.get(state, 0) + 1
         evidence = entry.capacity_evidence or "unknown"
-        proof = agentic_capability(entry, current)
+        # The route's capacity class, or UNKNOWN when the caller has none or names no
+        # class. Never the ``capacity_evidence`` reason string: not a class (#1466).
+        route_capacity = _capacity_of(entry.route_id)
+        proof = agentic_capability(entry, current, route_capacity)
         if proof["qualified"]:
             capacity = (
-                capacity_class(entry.route_id)
+                route_capacity.value
                 if capacity_class is not None
                 else (entry.capacity_evidence or "unknown").lower()
             )
@@ -3087,7 +3099,7 @@ def status_report(
         "counts_by_state": by_state,
         "agentic_qualified_by_capacity_class": agentic_by_class,
         "agentic_capability_evidence": {
-            entry.route_id: agentic_capability(entry, current)
+            entry.route_id: agentic_capability(entry, current, _capacity_of(entry.route_id))
             for entry in cache.routes().values()
             if entry.session_agentic_at is not None or entry.agentic_checked_at is not None
         },

@@ -322,7 +322,11 @@ def _roster_report(
                     entry and entry.healthy and entry.chat_ok and entry.state_at(now) == STATE_FRESH
                 ),
                 "fresh_tool_proof": bool(
-                    entry and entry.healthy and agentic_capability(entry, now)["qualified"]
+                    entry
+                    and entry.healthy
+                    and agentic_capability(
+                        entry, now, evidence.route_capacities.get(route, "unknown")
+                    )["qualified"]
                 ),
             }
         report.append(
@@ -641,7 +645,13 @@ def screen_models(
         elif (
             route_id not in requested
             and any(
-                agentic_capability(cache.entry(r), now)["qualified"] for r in [route_id, *siblings]
+                # Each route is judged by its own capacity class: a sibling can differ.
+                agentic_capability(
+                    cache.entry(r),
+                    now,
+                    capacity if r == route_id else evidence.route_capacities.get(r, "unknown"),
+                )["qualified"]
+                for r in [route_id, *siblings]
             )
             and not _passport_stale_for_screen(route_id, now)
         ):

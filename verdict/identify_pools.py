@@ -65,7 +65,10 @@ def _free_by_type(evidence: OmniRouteEvidence, routes: list[str]) -> dict[str, i
 
 
 def _proof_routes(
-    routes: list[str], cache_routes: Mapping[str, HealthEntry] | None, now: datetime
+    evidence: OmniRouteEvidence,
+    routes: list[str],
+    cache_routes: Mapping[str, HealthEntry] | None,
+    now: datetime,
 ) -> dict[str, str]:
     """Route -> the route whose fresh agentic proof covers it (itself first).
 
@@ -78,7 +81,7 @@ def _proof_routes(
     fresh = sorted(
         route
         for route, entry in (cache_routes or {}).items()
-        if agentic_capability(entry, now)["qualified"]
+        if agentic_capability(entry, now, _capacity(evidence, route))["qualified"]
     )
     by_model: dict[str, str] = {}
     for route in fresh:
@@ -189,7 +192,7 @@ def build_task_pools(
             admitted.append(route)
         else:
             blocked[reason] += 1
-    proof = _proof_routes(admitted, cache_routes, now)
+    proof = _proof_routes(evidence, admitted, cache_routes, now)
     report: dict[str, Any] = {}
     for name, task_family in TASK_FAMILIES.items():
         rows = [
@@ -239,7 +242,7 @@ def build_supply(
 ) -> dict[str, Any]:
     """Configured supply per provider with every gap named; complete only with none."""
     candidates = evidence.live_candidates
-    tool_proven = set(_proof_routes(list(candidates), cache_routes, now))
+    tool_proven = set(_proof_routes(evidence, list(candidates), cache_routes, now))
     providers = (
         {c.provider for c in evidence.connections}
         | {c.provider for c in candidates.values()}

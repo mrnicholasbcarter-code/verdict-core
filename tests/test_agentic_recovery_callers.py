@@ -1,0 +1,165 @@
+"""#1466 task 1.5: every caller of agentic_capability() passes the route's own capacity.
+
+Each test gives a FREE and a SUBSCRIPTION route the same fresh agentic proof and marks
+both recovering. A caller that passes no capacity, UNKNOWN for everything, or the wrong
+class gets one of the two wrong: the FREE route must read as unqualified and the
+SUBSCRIPTION route must stay qualified.
+"""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from tests.test_identify_pools import conn, evidence, live, pools, proof
+from verdict.orchestration.contracts import EligibilityStage
+from verdict.orchestration.health_cache import HealthCache, HealthEntry
+from verdict.prove_at_rest import AdmittedRoute, order_cycle, status_report
+
+NOW = datetime(2026, 10, 21, 12, tzinfo=timezone.utc)
+FREE_ROUTE = "pf/free-model"
+SUB_ROUTE = "ps/sub-model"
+CAPACITIES = {FREE_ROUTE: "free", SUB_ROUTE: "subscription"}
+
+
+def recovering(route: str, *, age: timedelta = timedelta(hours=1)) -> HealthEntry:
+    """A passing agentic proof inside its lifetime, on a route recovering from a failure."""
+    return replace(
+        proof(route, age=age),
+        agentic_recovering=True,
+        agentic_pass_streak=0,
+        agentic_failure_at=NOW - age - timedelta(minutes=30),
+        agentic_failure_source="agentic_probe",
+    )
+
+
+def recovering_cache() -> dict[str, HealthEntry]:
+    return {route: recovering(route) for route in CAPACITIES}
+
+
+def test_task_pools_judge_each_route_by_its_own_capacity() -> None:
+    candidates = [live(FREE_ROUTE, provider="pf"), live(SUB_ROUTE, provider="ps")]
+    ev = evidence(
+        candidates, capacities=CAPACITIES, connections=(conn("c1", "pf"), conn("c2", "ps"))
+    )
+    report = pools(ev, cache=recovering_cache())["implementation"]
+    eligible = {row["route_id"] for row in report["eligible"]}
+    fallback = {row["route_id"] for row in report["fallback"]}
+    assert eligible == {SUB_ROUTE}
+    assert fallback == {FREE_ROUTE}
+
+
+def test_supply_counts_only_routes_whose_proof_counts_for_their_capacity() -> None:
+    from verdict.identify_pools import build_supply
+
+    ev = evidence(
+        [live(FREE_ROUTE, provider="pf"), live(SUB_ROUTE, provider="ps")],
+        capacities=CAPACITIES,
+        connections=(conn("c1", "pf"), conn("c2", "ps")),
+    )
+    supply = build_supply(ev, recovering_cache(), NOW)
+    assert supply["totals"]["tool_proven"] == 1
+
+
+def test_status_report_judges_each_route_by_the_capacity_the_caller_names() -> None:
+    cache = HealthCache(Path("/nonexistent/never-written.json"))
+    cache._routes.update(recovering_cache())
+    report = status_report(cache, now=NOW, capacity_class=CAPACITIES.__getitem__)
+    assert report["agentic_qualified_by_capacity_class"] == {
+        "free": 0,
+        "subscription": 1,
+        "metered": 0,
+        "unknown": 0,
+    }
+    evidence_by_route = report["agentic_capability_evidence"]
+    assert evidence_by_route[FREE_ROUTE]["qualified"] is False
+    assert evidence_by_route[FREE_ROUTE]["recovering"] is True
+    assert evidence_by_route[SUB_ROUTE]["qualified"] is True
+    assert "recovering" not in evidence_by_route[SUB_ROUTE]
+
+
+def test_status_report_without_a_capacity_class_treats_every_route_as_unknown() -> None:
+    cache = HealthCache(Path("/nonexistent/never-written.json"))
+    cache._routes.update(recovering_cache())
+    report = status_report(cache, now=NOW)
+    # UNKNOWN is gated like FREE: both recovering routes read as unqualified.
+    assert report["agentic_qualified_by_capacity_class"]["subscription"] == 0
+    assert sum(report["agentic_qualified_by_capacity_class"].values()) == 0
+    assert all(not row["qualified"] for row in report["agentic_capability_evidence"].values())
+
+
+def test_status_report_ignores_the_capacity_evidence_reason_string() -> None:
+    """``capacity_evidence`` is a reason such as ``plan_free``, never a capacity class."""
+    cache = HealthCache(Path("/nonexistent/never-written.json"))
+    entry = replace(recovering(SUB_ROUTE), capacity_evidence="subscription")
+    cache._routes[SUB_ROUTE] = entry
+    report = status_report(cache, now=NOW)
+    assert report["agentic_capability_evidence"][SUB_ROUTE]["qualified"] is False
+
+
+def test_order_cycle_warm_pools_use_each_cached_routes_capacity() -> None:
+    cache = HealthCache(Path("/nonexistent/never-written.json"))
+    # Stale (so order_cycle lists them: past 6h fresh, inside the grace) with a live proof.
+    age = timedelta(hours=6, minutes=10)
+    free_entry = replace(recovering(FREE_ROUTE, age=age), pool="pool-free")
+    sub_entry = replace(recovering(SUB_ROUTE, age=age), pool="pool-sub")
+    cache._routes.update({FREE_ROUTE: free_entry, SUB_ROUTE: sub_entry})
+    routes = [
+        AdmittedRoute(FREE_ROUTE, "pf", "free", pool="pool-free"),
+        AdmittedRoute(SUB_ROUTE, "ps", "subscription", pool="pool-sub"),
+    ]
+    for listed in (routes, routes[::-1]):
+        ordered = [r.route_id for r, _kind in order_cycle(listed, cache, NOW, epsilon=0)]
+        assert set(ordered) == set(CAPACITIES)
+        # Only the SUBSCRIPTION route's proof still warms its pool, so it goes first.
+        assert ordered == [SUB_ROUTE, FREE_ROUTE]
+
+
+# -- eligibility: the assessment copy and the agentic gate --------------------------------------
+
+
+def _ladder_with_recovery(tmp_path: Path):  # type: ignore[no-untyped-def]
+    from tests.test_orch_eligibility import REQ, conn, make_ladder, row
+    from verdict.orchestration.health_cache import CATEGORY_OK, ProbeResult
+
+    cache = HealthCache(tmp_path / "health-cache.json")
+    free_route, sub_route = "gl/glm-5", "cc/claude-sonnet-5"
+    for route in (free_route, sub_route):
+        cache.record(
+            route, ProbeResult(CATEGORY_OK, True, True, probe_class="agentic", agentic_ok=True), NOW
+        )
+    cache.save()
+    # The failure lands after the pass: both routes are recovering, with proof in hand.
+    cache.record_agentic_failure(
+        [free_route, sub_route], at=NOW + timedelta(seconds=1), source="agentic_probe"
+    )
+    ladder, _ = make_ladder(
+        tmp_path,
+        [
+            row(free_route, owned_by="glm", pricing={"input": 0.0, "output": 0.0}),
+            row(sub_route, owned_by="claude"),
+        ],
+        [conn("glm", auth="apikey", plan="free", free_only=True), conn("claude", plan="max")],
+        health_cache=HealthCache(cache.path),
+    )
+    return ladder, free_route, sub_route, REQ
+
+
+def test_eligibility_gate_and_assessment_judge_each_route_by_its_own_capacity(
+    tmp_path: Path,
+) -> None:
+    ladder, free_route, sub_route, req = _ladder_with_recovery(tmp_path)
+    verdicts = {v.route_id: v for v in ladder.evaluate(req, now=NOW + timedelta(seconds=2))}
+    free, sub = verdicts[free_route], verdicts[sub_route]
+    # Assessment copy: the FREE route's proof carries its recovery, the SUBSCRIPTION's does not.
+    assert free.agentic_capability is not None and sub.agentic_capability is not None
+    assert free.agentic_capability["qualified"] is False
+    assert free.agentic_capability["recovering"] is True
+    assert sub.agentic_capability["qualified"] is True
+    assert "recovering" not in sub.agentic_capability
+    # The gate: a recovering FREE route is not an implementation worker; a SUBSCRIPTION one is.
+    # (The reason text is today's "agentic_probe_stale"; naming recovery is a later task.)
+    assert free.failed_stage is EligibilityStage.TASK_ELIGIBLE
+    assert not sub.reason.startswith(("no_agentic_probe", "agentic_probe"))
+
+
+# -- screen (identify): skipped_fresh and the per-route proof facts -----------------------------

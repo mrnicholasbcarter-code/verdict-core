@@ -8,6 +8,7 @@ only, with host paths removed.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ from verdict.orchestration.health_cache import (
     HealthEntry,
     ProbeResult,
     agentic_capability,
+    agentic_recovery_applies,
     classify_state,
     negative_seconds,
     next_backoff_seconds,
@@ -1604,7 +1606,7 @@ def test_merge_availability_failure_preserves_capability_and_other_route(tmp_pat
     reopened = HealthCache(path)
     entry = reopened.entry("free/model")
     assert entry is not None
-    assert agentic_capability(entry, _at(10))["qualified"]
+    assert agentic_capability(entry, _at(10), CapacityClass.FREE)["qualified"]
     assert entry.agentic_checked_at == NOW
     assert not reopened.lookup("free/model", _at(10)).healthy
     assert entry.last_failure_at == _at(10)
@@ -2134,7 +2136,7 @@ def test_a_classified_legacy_entry_is_not_reclassified_by_a_later_write(tmp_path
 
 def test_agentic_capability_for_a_not_recovering_entry_has_todays_keys(tmp_path: Path) -> None:
     entry = _legacy(tmp_path)
-    capability = agentic_capability(entry, _t(0))
+    capability = agentic_capability(entry, _t(0), CapacityClass.FREE)
     assert set(capability) == {
         "source",
         "child_id",
@@ -2209,3 +2211,396 @@ def test_failure_at_with_z_or_offset_suffix_is_aware_utc_and_compares(
     cache.save()
     stored = json.loads(path.read_text(encoding="utf-8"))["routes"]["free/m"]
     assert stored["agentic_failure_at"] == "2026-12-08T10:03:00Z"
+
+
+# ---------------------------------------------------------------------------
+# #1466 task 1.5: the recovery helper, the capacity argument, acceptance's writer
+# ---------------------------------------------------------------------------
+
+_TODAYS_KEYS = {"source", "child_id", "checked_at", "qualified", "ttl_seconds", "ledger"}
+_RECOVERY_CAPABILITY_KEYS = {
+    "recovering",
+    "pass_streak",
+    "passes_needed",
+    "failure_at",
+    "failure_source",
+}
+_APPLIES = (CapacityClass.FREE, CapacityClass.UNKNOWN)
+_DOES_NOT_APPLY = (CapacityClass.SUBSCRIPTION, CapacityClass.METERED)
+
+
+def _recovering_entry(tmp_path: Path, *, passes: int = 0) -> HealthEntry:
+    entry = _recovering_cache(tmp_path, passes=passes).entry("free/m")
+    assert entry is not None
+    assert entry.agentic_recovering
+    return entry
+
+
+@pytest.mark.parametrize("capacity", _APPLIES)
+def test_recovery_applies_to_a_recovering_free_or_unknown_route(
+    tmp_path: Path, capacity: CapacityClass
+) -> None:
+    entry = _recovering_entry(tmp_path)
+    assert agentic_recovery_applies(entry, capacity) is True
+    assert agentic_recovery_applies(entry, capacity.value) is True
+
+
+@pytest.mark.parametrize("capacity", _DOES_NOT_APPLY)
+def test_recovery_never_applies_to_subscription_or_metered(
+    tmp_path: Path, capacity: CapacityClass
+) -> None:
+    entry = _recovering_entry(tmp_path)
+    assert agentic_recovery_applies(entry, capacity) is False
+    assert agentic_recovery_applies(entry, capacity.value) is False
+
+
+@pytest.mark.parametrize("capacity", list(CapacityClass))
+def test_recovery_does_not_apply_without_a_recovering_entry(
+    tmp_path: Path, capacity: CapacityClass
+) -> None:
+    healthy = _cache(tmp_path)
+    healthy.record("free/m", _agentic_pass(), _t(0))
+    assert agentic_recovery_applies(healthy.entry("free/m"), capacity) is False
+    assert agentic_recovery_applies(None, capacity) is False
+    assert agentic_recovery_applies(None, capacity.value) is False
+
+
+@pytest.mark.parametrize("bad", ["", "FREE", "freee", "paid", "capacity_evidence"])
+def test_recovery_helper_rejects_an_unrecognised_capacity_string(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(ValueError):
+        agentic_recovery_applies(_recovering_entry(tmp_path), bad)
+    with pytest.raises(ValueError):
+        agentic_recovery_applies(None, bad)
+
+
+@pytest.mark.parametrize("capacity", _APPLIES)
+@pytest.mark.parametrize("passes", [0, 1])
+def test_capability_of_a_recovering_free_or_unknown_entry_is_unqualified_and_visible(
+    tmp_path: Path, capacity: CapacityClass, passes: int
+) -> None:
+    now = _t(passes * 10 + 1)
+    # Give the entry a fresh passing proof so the proof alone would qualify.
+    entry = replace(
+        _recovering_entry(tmp_path, passes=passes), agentic_ok=True, agentic_checked_at=_t(0.5)
+    )
+    assert agentic_capability(replace(entry, agentic_recovering=False), now, capacity)["qualified"]
+    capability = agentic_capability(entry, now, capacity)
+    assert capability["qualified"] is False
+    assert set(capability) == _TODAYS_KEYS | _RECOVERY_CAPABILITY_KEYS
+    assert capability["recovering"] is True
+    assert capability["pass_streak"] == passes
+    assert capability["passes_needed"] == AGENTIC_RECOVERY_PASSES
+    assert capability["failure_at"] == "2026-12-08T10:00:00Z"
+    assert capability["failure_source"] == AGENTIC_FAILURE_SOURCE_PROBE
+
+
+@pytest.mark.parametrize("capacity", _APPLIES)
+def test_capability_failure_at_is_none_when_the_entry_has_no_failure_time(
+    tmp_path: Path, capacity: CapacityClass
+) -> None:
+    entry = replace(
+        _recovering_entry(tmp_path), agentic_failure_at=None, agentic_failure_source=None
+    )
+    capability = agentic_capability(entry, _t(1), capacity)
+    assert capability["failure_at"] is None
+    assert capability["failure_source"] is None
+
+
+@pytest.mark.parametrize("capacity", _DOES_NOT_APPLY)
+def test_capability_of_a_recovering_subscription_or_metered_entry_is_unchanged(
+    tmp_path: Path, capacity: CapacityClass
+) -> None:
+    entry = replace(_recovering_entry(tmp_path), agentic_ok=True, agentic_checked_at=_t(0.5))
+    plain = replace(entry, agentic_recovering=False)
+    for given in (capacity, capacity.value):
+        assert agentic_capability(entry, _t(1), given) == agentic_capability(plain, _t(1), given)
+        assert set(agentic_capability(entry, _t(1), given)) == _TODAYS_KEYS
+        assert "recovering" not in agentic_capability(entry, _t(1), given)
+    assert agentic_capability(entry, _t(1), capacity)["qualified"] is True
+
+
+@pytest.mark.parametrize("capacity", list(CapacityClass))
+def test_capability_of_a_not_recovering_entry_has_todays_keys_for_every_capacity(
+    tmp_path: Path, capacity: CapacityClass
+) -> None:
+    cache = _cache(tmp_path)
+    cache.record("free/m", _agentic_pass(), _t(0))
+    capability = agentic_capability(cache.entry("free/m"), _t(1), capacity)
+    assert set(capability) == _TODAYS_KEYS
+    assert capability["qualified"] is True
+    assert set(agentic_capability(None, _t(1), capacity)) == _TODAYS_KEYS
+
+
+def test_capability_requires_a_capacity_class(tmp_path: Path) -> None:
+    entry = _recovering_entry(tmp_path)
+    with pytest.raises(TypeError):
+        agentic_capability(entry, _t(1))  # type: ignore[call-arg]
+    with pytest.raises(ValueError):
+        agentic_capability(entry, _t(1), "capacity_evidence")
+
+
+# -- acceptance's writer: record_agentic_failure (D6) --------------------------
+
+
+def _save_and_reload(cache: HealthCache) -> HealthCache:
+    return HealthCache(cache.path)
+
+
+def test_record_agentic_failure_starts_recovery_and_touches_nothing_else(tmp_path: Path) -> None:
+    cache = _cache(tmp_path)
+    cache.record("free/m", _agentic_pass(), _t(0))
+    cache.save()
+    before = cache.entry("free/m")
+    assert before is not None
+    recorded = cache.record_agentic_failure(
+        ["free/m"], at=_t(5), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    )
+    assert recorded == ["free/m"]
+    after = _save_and_reload(cache).entry("free/m")
+    assert after is not None
+    assert _recovery(after) == (True, 0, _t(5), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+    # Only the recovery fields and the write revision move.
+    assert replace(after, write_revision=before.write_revision, **_unrecovered(before)) == before
+    assert after.agentic_ok is True
+    assert after.agentic_checked_at == before.agentic_checked_at
+    assert after.session_agentic_ok == before.session_agentic_ok
+    assert after.session_agentic_at == before.session_agentic_at
+    assert after.last_failure_at == before.last_failure_at
+    assert after.healthy and after.category == CATEGORY_OK
+    assert after.state_at(_t(1)) == before.state_at(_t(1))
+
+
+def _unrecovered(entry: HealthEntry) -> dict[str, Any]:
+    return {
+        "agentic_recovering": entry.agentic_recovering,
+        "agentic_pass_streak": entry.agentic_pass_streak,
+        "agentic_failure_at": entry.agentic_failure_at,
+        "agentic_failure_source": entry.agentic_failure_source,
+    }
+
+
+def test_record_agentic_failure_restarts_a_streak_and_replaces_the_source(tmp_path: Path) -> None:
+    cache = _recovering_cache(tmp_path, passes=1)
+    cache.save()
+    assert _recovery(cache.entry("free/m"))[:2] == (True, 1)
+    recorded = cache.record_agentic_failure(
+        ["free/m"], at=_t(30), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    )
+    assert recorded == ["free/m"]
+    assert _recovery(cache.entry("free/m")) == (True, 0, _t(30), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+
+
+def test_record_agentic_failure_records_several_routes_and_returns_them_in_order(
+    tmp_path: Path,
+) -> None:
+    cache = _cache(tmp_path)
+    cache.record("free/a", _agentic_pass(), _t(0))
+    cache.save()
+    recorded = cache.record_agentic_failure(
+        iter(["free/a", "free/b"]), at=_t(5), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    )
+    assert recorded == ["free/a", "free/b"]
+    reloaded = HealthCache(cache.path)
+    assert _recovery(reloaded.entry("free/a"))[0] is True
+    assert _recovery(reloaded.entry("free/b")) == (
+        True,
+        0,
+        _t(5),
+        AGENTIC_FAILURE_SOURCE_ACCEPTANCE,
+    )
+
+
+@pytest.mark.parametrize(
+    ("at_minute", "expected"), [(-1, False), (-0.001, False), (0, True), (1, True)]
+)
+def test_record_agentic_failure_ignores_a_time_older_than_the_last_failure(
+    tmp_path: Path, at_minute: float, expected: bool
+) -> None:
+    cache = _recovering_cache(tmp_path, failure_minute=0)
+    cache.save()
+    # agentic_checked_at is the failing probe's own time (minute 0): equal times go to the failure.
+    recorded = cache.record_agentic_failure(
+        ["free/m"], at=_t(at_minute), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    )
+    assert recorded == (["free/m"] if expected else [])
+    stored = _recovery(HealthCache(cache.path).entry("free/m")) if expected else None
+    if expected:
+        assert stored == (True, 0, _t(at_minute), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+    else:
+        assert _recovery(cache.entry("free/m")) == (True, 0, _t(0), AGENTIC_FAILURE_SOURCE_PROBE)
+
+
+def test_record_agentic_failure_ignores_a_time_older_than_the_last_agentic_probe(
+    tmp_path: Path,
+) -> None:
+    cache = _cache(tmp_path)
+    cache.record("free/m", _agentic_pass(), _t(10))
+    cache.save()
+    assert (
+        cache.record_agentic_failure(["free/m"], at=_t(9), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+        == []
+    )
+    assert _recovery(cache.entry("free/m")) == _NOT_RECOVERING
+    # An equal time is recorded: the failure wins the tie.
+    assert cache.record_agentic_failure(
+        ["free/m"], at=_t(10), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    ) == ["free/m"]
+    assert _recovery(cache.entry("free/m")) == (True, 0, _t(10), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+
+
+def test_record_agentic_failure_uses_the_later_of_failure_time_and_probe_time(
+    tmp_path: Path,
+) -> None:
+    cache = _recovering_cache(tmp_path, failure_minute=0, passes=1)  # pass probe at minute 10
+    cache.save()
+    assert (
+        cache.record_agentic_failure(["free/m"], at=_t(5), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+        == []
+    )
+    assert _recovery(cache.entry("free/m"))[:2] == (True, 1)
+
+
+def test_record_agentic_failure_on_a_route_with_no_entry_builds_the_minimal_entry(
+    tmp_path: Path,
+) -> None:
+    cache = _cache(tmp_path)
+    recorded = cache.record_agentic_failure(
+        ["free/new"], at=_t(5), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    )
+    assert recorded == ["free/new"]
+    entry = HealthCache(cache.path).entry("free/new")
+    assert entry is not None
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    assert entry.category == CATEGORY_OK
+    assert entry.checked_at == epoch
+    assert not entry.healthy
+    assert entry.state_at(_t(5)) == STATE_UNPROBED
+    assert HealthCache(cache.path).lookup("free/new", _t(5)).state == STATE_UNPROBED
+    assert _recovery(entry) == (True, 0, _t(5), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+    # No proof: not agentic, never probed, no session evidence, no failure time.
+    assert entry.agentic_ok is False
+    assert entry.agentic_checked_at is None
+    assert entry.session_agentic_at is None
+    assert entry.last_failure_at is None
+    assert entry.extra_fields == ()
+
+
+def test_the_minimal_entry_cannot_supersede_an_in_flight_probe(tmp_path: Path) -> None:
+    cache = _cache(tmp_path)
+    cache.record_agentic_failure(["free/new"], at=_t(5), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+    entry = cache.entry("free/new")
+    assert entry is not None
+    assert entry.checked_at < _t(-10_000)
+
+
+def test_record_agentic_failure_with_no_routes_changes_nothing(tmp_path: Path) -> None:
+    cache = _cache(tmp_path)
+    assert (
+        cache.record_agentic_failure([], at=_t(5), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE) == []
+    )
+    assert cache.routes() == {}
+
+
+def test_record_agentic_failure_keeps_unknown_stored_keys(tmp_path: Path) -> None:
+    path = tmp_path / "health-cache.json"
+    _write_stored_entry(path)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["routes"]["free/m"]["from_the_future"] = {"nested": [1, 2]}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    cache = HealthCache(path)
+    assert cache.record_agentic_failure(
+        ["free/m"], at=_t(5), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    ) == ["free/m"]
+    stored = json.loads(path.read_text(encoding="utf-8"))["routes"]["free/m"]
+    assert stored["from_the_future"] == {"nested": [1, 2]}
+    assert stored["agentic_recovering"] is True
+    assert stored["agentic_failure_source"] == AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+
+
+def test_record_agentic_failure_saves_through_merge_and_save(tmp_path: Path) -> None:
+    cache = _cache(tmp_path)
+    seen: list[str] = []
+    original = HealthCache.merge_and_save
+
+    def spy(self: HealthCache, mutate: Any, **kwargs: Any) -> None:
+        seen.append("merge_and_save")
+        original(self, mutate, **kwargs)
+
+    HealthCache.merge_and_save = spy  # type: ignore[method-assign]
+    try:
+        cache.record_agentic_failure(["free/m"], at=_t(5), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+    finally:
+        HealthCache.merge_and_save = original  # type: ignore[method-assign]
+    assert seen == ["merge_and_save"]
+    assert _recovery(HealthCache(cache.path).entry("free/m"))[0] is True
+
+
+def test_record_agentic_failure_does_not_overwrite_a_concurrent_writer(tmp_path: Path) -> None:
+    path = tmp_path / "health-cache.json"
+    acceptance = HealthCache(path)  # loaded before the screen writes
+    screen = HealthCache(path)
+    screen.merge_and_save(lambda c: c.record("free/other", _agentic_pass(), _t(0)))
+    assert acceptance.record_agentic_failure(
+        ["free/m"], at=_t(5), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    ) == ["free/m"]
+    reloaded = HealthCache(path)
+    assert reloaded.entry("free/other") is not None
+    assert _recovery(reloaded.entry("free/m"))[0] is True
+
+
+# -- review focus: acceptance and the screen write the same route from two instances ------------
+
+
+def test_acceptance_failure_then_screen_probe_keep_both_writes_and_count_the_pass(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "health-cache.json"
+    seed = HealthCache(path)
+    seed.merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _t(-60)))
+    acceptance = HealthCache(path)
+    screen = HealthCache(path)  # both loaded before either writes
+    acceptance.record_agentic_failure(
+        ["free/m"], at=_t(0), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    )
+    # The screen's probe started at minute 5, after the failure.
+    screen.merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _t(5)))
+    entry = HealthCache(path).entry("free/m")
+    assert entry is not None
+    assert entry.agentic_ok is True
+    assert entry.agentic_checked_at == _t(5)
+    assert entry.checked_at == _t(5)
+    assert entry.healthy
+    assert _recovery(entry) == (True, 1, _t(0), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+
+
+def test_screen_probe_then_acceptance_failure_keep_both_writes(tmp_path: Path) -> None:
+    path = tmp_path / "health-cache.json"
+    seed = HealthCache(path)
+    seed.merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _t(-60)))
+    acceptance = HealthCache(path)
+    screen = HealthCache(path)
+    screen.merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _t(5)))
+    acceptance.record_agentic_failure(
+        ["free/m"], at=_t(6), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    )
+    entry = HealthCache(path).entry("free/m")
+    assert entry is not None
+    assert entry.agentic_checked_at == _t(5)
+    assert entry.checked_at == _t(5)
+    assert _recovery(entry) == (True, 0, _t(6), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+
+
+def test_a_probe_that_started_before_the_acceptance_failure_does_not_count(tmp_path: Path) -> None:
+    path = tmp_path / "health-cache.json"
+    seed = HealthCache(path)
+    seed.merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _t(-60)))
+    acceptance = HealthCache(path)
+    screen = HealthCache(path)
+    acceptance.record_agentic_failure(
+        ["free/m"], at=_t(10), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    )
+    # Started at minute 5, saved after the failure landed: it began before the failure.
+    screen.merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _t(5)))
+    entry = HealthCache(path).entry("free/m")
+    assert entry is not None
+    assert _recovery(entry) == (True, 0, _t(10), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)

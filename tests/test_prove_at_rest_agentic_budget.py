@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from tests.test_inband_credit_refusal import _Response, refusal_body
+from verdict.orchestration.contracts import CapacityClass
 from verdict.orchestration.health_cache import (
     AGENTIC_PROBE_TTL_SECONDS,
     HealthCache,
@@ -659,9 +660,11 @@ def test_agentic_ttl_equals_the_reprobe_interval(tmp_path: Path) -> None:
     passed = ProbeResult("ok", True, True, probe_class="agentic", agentic_ok=True)
     cache.record("p/m", passed, NOW)
     later = NOW + timedelta(seconds=AGENTIC_PROBE_TTL_SECONDS - 1)
-    assert agentic_capability(cache.entry("p/m"), later)["qualified"]
+    assert agentic_capability(cache.entry("p/m"), later, CapacityClass.FREE)["qualified"]
     assert not agentic_capability(
-        cache.entry("p/m"), NOW + timedelta(seconds=AGENTIC_PROBE_TTL_SECONDS + 1)
+        cache.entry("p/m"),
+        NOW + timedelta(seconds=AGENTIC_PROBE_TTL_SECONDS + 1),
+        CapacityClass.FREE,
     )["qualified"]
     prober = Prober(cache, lambda: [], _dead_chat)
     assert not prober._needs_agentic(_free("p/m"), later)

@@ -186,6 +186,9 @@ def build_funnel(
     # Pull capacity facts from the health cache (each entry stores
     # capacity_evidence recorded during the screen probe).
     hc_free: set[str] | None = None
+    # Route -> capacity class, from the identify report's pool items (every class, not
+    # just free), so the agentic gate below judges each route by its own class (#1466).
+    route_capacity: dict[str, str] = {}
     _free_from_pools: set[str] | None = None  # sentinel: pool_free was the source
     if health_cache is not None:
         hc_routes = health_cache.routes()
@@ -227,6 +230,8 @@ def build_funnel(
                         continue
                     seen.add(r_id)
                     cap = item.get("capacity", "")
+                    if isinstance(cap, str) and cap:
+                        route_capacity[r_id] = cap
                     ce = item.get("capacity_evidence", "")
                     if cap == CapacityClass.FREE.value or cap == "free":
                         pool_free.add(r_id)
@@ -239,6 +244,8 @@ def build_funnel(
                         continue
                     seen.add(r_id)
                     cap = item.get("capacity", "")
+                    if isinstance(cap, str) and cap:
+                        route_capacity[r_id] = cap
                     ce = item.get("capacity_evidence", "")
                     if cap == CapacityClass.FREE.value or cap == "free":
                         pool_free.add(r_id)
@@ -341,7 +348,18 @@ def build_funnel(
         for route_id in answered_routes:
             if (hce := hc_routes.get(route_id)) is None:
                 continue
-            cap = agentic_capability(hce, now)
+            # A route the identify report did not list is FREE when the health cache's
+            # own evidence says so, else UNKNOWN (the gate treats both alike).
+            cap = agentic_capability(
+                hce,
+                now,
+                route_capacity.get(
+                    route_id,
+                    CapacityClass.FREE.value
+                    if hc_free is not None and route_id in hc_free
+                    else CapacityClass.UNKNOWN.value,
+                ),
+            )
             if cap["qualified"]:
                 tool_ok_routes.add(route_id)
             else:
