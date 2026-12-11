@@ -2411,21 +2411,27 @@ def test_record_agentic_failure_records_several_routes_and_returns_them_in_order
 
 
 @pytest.mark.parametrize(
-    ("at_minute", "expected"), [(-1, False), (-0.001, False), (0, True), (1, True)]
+    ("at_minute", "expected", "source"),
+    [
+        (-1, False, AGENTIC_FAILURE_SOURCE_PROBE),
+        (-0.001, False, AGENTIC_FAILURE_SOURCE_PROBE),
+        # A tie on failure time is recorded, but the stored source is kept (D3).
+        (0, True, AGENTIC_FAILURE_SOURCE_PROBE),
+        (1, True, AGENTIC_FAILURE_SOURCE_ACCEPTANCE),
+    ],
 )
 def test_record_agentic_failure_ignores_a_time_older_than_the_last_failure(
-    tmp_path: Path, at_minute: float, expected: bool
+    tmp_path: Path, at_minute: float, expected: bool, source: str
 ) -> None:
     cache = _recovering_cache(tmp_path, failure_minute=0)
     cache.save()
-    # agentic_checked_at is the failing probe's own time (minute 0): equal times go to the failure.
     recorded = cache.record_agentic_failure(
         ["free/m"], at=_t(at_minute), source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE
     )
     assert recorded == (["free/m"] if expected else [])
-    stored = _recovery(HealthCache(cache.path).entry("free/m")) if expected else None
     if expected:
-        assert stored == (True, 0, _t(at_minute), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+        stored = _recovery(HealthCache(cache.path).entry("free/m"))
+        assert stored == (True, 0, _t(at_minute), source)
     else:
         assert _recovery(cache.entry("free/m")) == (True, 0, _t(0), AGENTIC_FAILURE_SOURCE_PROBE)
 

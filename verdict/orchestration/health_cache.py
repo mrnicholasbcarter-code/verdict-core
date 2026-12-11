@@ -1825,7 +1825,12 @@ class HealthCache:
                     agentic_recovering=True,
                     agentic_pass_streak=0,
                     agentic_failure_at=failed_at,
-                    agentic_failure_source=source,
+                    # The latest failure's source wins; on an equal time the stored one stays.
+                    agentic_failure_source=(
+                        base.agentic_failure_source
+                        if previous is not None and base.agentic_failure_at == failed_at
+                        else source
+                    ),
                 )
                 recorded.append(route)
 

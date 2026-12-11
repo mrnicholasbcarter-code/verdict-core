@@ -163,3 +163,12 @@ def test_eligibility_gate_and_assessment_judge_each_route_by_its_own_capacity(
 
 
 # -- screen (identify): skipped_fresh and the per-route proof facts -----------------------------
+
+
+def test_status_report_rejects_a_capacity_callable_that_returns_a_misspelling() -> None:
+    import pytest
+
+    cache = HealthCache(Path("/nonexistent/never-written.json"))
+    cache._routes.update(recovering_cache())
+    with pytest.raises(ValueError):
+        status_report(cache, now=NOW, capacity_class=lambda _route: "subscripton")

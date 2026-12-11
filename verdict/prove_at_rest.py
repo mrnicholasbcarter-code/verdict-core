@@ -3057,8 +3057,11 @@ def status_report(
     agentic_by_class = dict.fromkeys(("free", "subscription", "metered", "unknown"), 0)
 
     def _capacity_of(route_id: str) -> CapacityClass:
-        given = capacity_class(route_id) if capacity_class is not None else None
-        return CapacityClass(given) if given in agentic_by_class else CapacityClass.UNKNOWN
+        # No callable means no class (UNKNOWN); a callable's answer must be a real class,
+        # so a misspelling raises ValueError instead of reading as UNKNOWN (#1466).
+        if capacity_class is None:
+            return CapacityClass.UNKNOWN
+        return CapacityClass(capacity_class(route_id))
 
     workers: list[HealthEntry] = []
     providers: dict[str, set[str]] = {}
