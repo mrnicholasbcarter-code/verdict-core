@@ -85,7 +85,7 @@ def _load_identify_report(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         return payload if isinstance(payload, dict) else None
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
         return None
 
 
@@ -112,9 +112,14 @@ def identify_route_capacities(report: Mapping[str, Any] | None) -> dict[str, str
     return capacities
 
 
-def load_identify_route_capacities(home: Path) -> dict[str, str]:
-    """Route capacities from ``<home>/identify-latest.json``; empty when it is absent."""
-    return identify_route_capacities(_load_identify_report(home / "identify-latest.json"))
+def load_identify_route_capacities(home: Path) -> dict[str, str] | None:
+    """Route capacities from ``<home>/identify-latest.json``; ``None`` when it is unusable.
+
+    ``None`` means the report is missing, unreadable or not a JSON object, so a caller can
+    tell "no report" from "a report that lists no routes".
+    """
+    report = _load_identify_report(home / "identify-latest.json")
+    return None if report is None else identify_route_capacities(report)
 
 
 def _load_admission(path: Path) -> dict[str, Any] | None:

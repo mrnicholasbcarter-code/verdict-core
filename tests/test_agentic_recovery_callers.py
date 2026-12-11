@@ -173,7 +173,7 @@ def _status_action(tmp_path: Path, monkeypatch, pools_payload) -> dict:  # type:
     from verdict.actions.extra import _action_prove_at_rest_status
 
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("VERDICT_HOME", str(home))
     cache = HealthCache(tmp_path / "health.json")
     # The action reads the real clock, so the fixture proof is relative to it.
@@ -248,3 +248,37 @@ def test_status_action_treats_a_route_missing_from_the_report_as_unknown(tmp_pat
     )
     assert data["agentic_capability_evidence"][SUB_ROUTE]["qualified"] is True
     assert data["agentic_capability_evidence"][FREE_ROUTE]["recovering"] is True
+
+
+def test_status_action_reports_the_capacity_source(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    read = _status_action(
+        tmp_path / "a",
+        monkeypatch,
+        {"implementation": {"eligible": [_pool_item(SUB_ROUTE, "subscription")], "fallback": []}},
+    )
+    assert read["capacity_source"] == "identify_report"
+    assert read["status"] == "ok"
+    missing = _status_action(tmp_path / "b", monkeypatch, None)
+    assert missing["capacity_source"] == "unavailable"
+    assert missing["status"] == "ok"
+
+
+def _status_with_report_text(tmp_path, monkeypatch, write):  # type: ignore[no-untyped-def]
+    data = _status_action(tmp_path, monkeypatch, None)  # builds the cache; home exists, no report
+    write(tmp_path / "home" / "identify-latest.json")
+    from verdict.actions.extra import _action_prove_at_rest_status
+
+    return _action_prove_at_rest_status(state_path=str(tmp_path / "health.json")).data, data
+
+
+def test_status_action_survives_a_corrupt_or_unreadable_report(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    for name, write in {
+        "corrupt": lambda p: p.write_text("{not json", encoding="utf-8"),
+        "not_an_object": lambda p: p.write_text("[1, 2]", encoding="utf-8"),
+        "binary": lambda p: p.write_bytes(b"\xff\xfe\x00\x80"),
+        "directory": lambda p: p.mkdir(),
+    }.items():
+        data, _ = _status_with_report_text(tmp_path / name, monkeypatch, write)
+        assert data["status"] == "ok", name
+        assert data["capacity_source"] == "unavailable", name
+        assert all(not row["qualified"] for row in data["agentic_capability_evidence"].values())

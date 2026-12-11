@@ -841,13 +841,16 @@ def _action_prove_at_rest_status(**kwargs: Any) -> ActionResult:
             }
         )
     cache = HealthCache(resolved)
-    # The identify report is the capacity source; a route it does not list is UNKNOWN (#1466).
-    capacities = load_identify_route_capacities(verdict_home())
+    # The identify report is the capacity source; a route it does not list, or a missing or
+    # unusable report, reads UNKNOWN and never fails the command (#1466).
+    report_capacities = load_identify_route_capacities(verdict_home())
+    capacities = report_capacities or {}
     data = status_report(
         cache,
         now=datetime.now(timezone.utc),
         capacity_class=lambda route_id: capacities.get(route_id, "unknown"),
     )
+    data["capacity_source"] = "identify_report" if report_capacities is not None else "unavailable"
     data["state_path"] = str(resolved)
     data["status"] = "ok"
     return ActionResult(data=data)
