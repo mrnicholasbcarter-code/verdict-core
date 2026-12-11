@@ -3193,14 +3193,13 @@ def status_report(
     )
     # Providers that appear only as negatives, plus providers we were told
     # about through buckets but have no fresh route.
-    return {
+    report: dict[str, Any] = {
         "cache_path": str(cache.path),
         "schema_version": "1",
         "route_count": len(cache.routes()),
         "counts_by_state": by_state,
         "agentic_qualified_by_capacity_class": agentic_by_class,
         "agentic_capability_evidence": capability_evidence,
-        "recovery_unclassified": unclassified_recovering,
         "healthy_by_capacity_evidence": by_class,
         "top_healthy_coding_workers": [
             {
@@ -3218,6 +3217,10 @@ def status_report(
         "cold_providers": cold,
         "legacy_state": "ignored",
     }
+    if unclassified_recovering:
+        # Only when it is non-zero, so a status report with none keeps today's keys.
+        report["recovery_unclassified"] = unclassified_recovering
+    return report
 
 
 # ---------------------------------------------------------------------------
