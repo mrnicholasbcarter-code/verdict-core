@@ -1263,6 +1263,8 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             raise SystemExit("--save-report requires --passive")
         if args.refresh_health_cache and not args.passive:
             raise SystemExit("--refresh-health-cache requires --passive")
+        if args.report_file is not None and not args.screen:
+            raise SystemExit("--report-file requires --screen")
         from verdict.identify import cmd_identify
 
         cmd_identify(
@@ -1286,6 +1288,7 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             max_wall_seconds=(
                 args.max_wall_seconds if args.max_wall_seconds is not None else 600.0
             ),
+            report_file=args.report_file,
         )
     elif args.command == "closeout":
         from verdict.closeout.cli import main as closeout_main

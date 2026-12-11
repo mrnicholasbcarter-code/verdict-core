@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
+import tempfile
 import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 from verdict.admission import is_opaque
@@ -34,6 +38,7 @@ from verdict.orchestration.health_cache import (
     HealthCacheLockTimeoutError,
     HealthEntry,
     agentic_capability,
+    agentic_recovery_applies,
     default_cache_path,
 )
 from verdict.orchestration.provider_catalog import backend_pool
@@ -371,6 +376,16 @@ def _passport_stale_for_screen(route_id: str, now: datetime) -> bool:
     return passport is None or not passport_is_fresh(passport, now=now)
 
 
+def _recovering_not_reached(rows: Sequence[Mapping[str, Any]]) -> int:
+    """Recovering routes the screen considered and did not pass this run (D5).
+
+    ``rows`` holds only routes inside the capacity filter, which the screen never
+    considers otherwise. Any result but a passing probe counts: a skip, a stop, a
+    cap, the wall budget, or a probe that did not pass (the route stays recovering).
+    """
+    return sum(1 for row in rows if row.get("recovering") and row.get("result") != "pass")
+
+
 def screen_models(
     evidence: OmniRouteEvidence,
     *,
@@ -571,6 +586,9 @@ def screen_models(
                     "capacity_evidence": evidence.route_capacity_evidence.get(route_id),
                     "turns_sent": 0,
                     "rescreen_requested": route_id in requested,
+                    "recovering": agentic_recovery_applies(
+                        cache.entry(route_id), evidence.route_capacities.get(route_id, "unknown")
+                    ),
                     "latency_ms": None,
                     "result": "skipped_locked",
                     "rating_unknown_reason": (
@@ -585,6 +603,7 @@ def screen_models(
             "routes": rows,
             "routes_checked": 0,
             "passed": 0,
+            "recovering_not_reached": _recovering_not_reached(rows),
             "model_calls": 0,
             "model_requests_sent": 0,
             "stopped_reason": stopped_reason,
@@ -626,11 +645,18 @@ def screen_models(
         now = clock()
         cache.reload()
         lookup = cache.lookup(route_id, now)
+        # The route's own entry and own capacity, through the one helper (D5). A
+        # recovering route is re-tested like a rescreen request: it is neither
+        # skipped as fresh nor as an alias, and a sibling's proof does not count.
+        # The hint is still consumed only by ``requested`` below, never by this.
+        recovering = agentic_recovery_applies(cache.entry(route_id), capacity)
+        row["recovering"] = recovering
+        retest = recovering or route_id in requested
         if pool_round == 1:
             # A pending rescreen request names this exact route, and only a probe
             # consumes it. The request no longer moves the route ahead, so an alias
             # of the same model may have been handled first; it must not starve it.
-            if family in families and route_id not in requested:
+            if family in families and not retest:
                 row.update(result="skipped_alias", alias_of=families[family])
                 return True
             families.setdefault(family, route_id)
@@ -643,7 +669,7 @@ def screen_models(
         elif lookup.state == STATE_NEGATIVE:
             row["result"] = "skipped_negative"
         elif (
-            route_id not in requested
+            not retest
             and any(
                 # Each route is judged by its own capacity class: a sibling can differ.
                 agentic_capability(
@@ -783,6 +809,7 @@ def screen_models(
                 "context_window": context_window,
                 "turns_sent": 0,
                 "rescreen_requested": route_id in requested,
+                "recovering": agentic_recovery_applies(cache.entry(route_id), capacity),
                 "latency_ms": None,
             }
             if max_per_pool is not None:
@@ -867,6 +894,7 @@ def screen_models(
         "routes": rows,
         "routes_checked": checked,
         "passed": passed,
+        "recovering_not_reached": _recovering_not_reached(rows),
         "model_calls": requests,
         "model_requests_sent": requests,
         "stopped_reason": stopped_reason,
@@ -1090,6 +1118,33 @@ def identify_report(
     return report
 
 
+def _write_report_file(report: Mapping[str, Any], path: Path) -> None:
+    """Write the screen report to ``path`` atomically; warn, never raise, on OSError.
+
+    The parent directory is created. The report goes to a temporary file in the
+    same directory and is renamed over ``path``, so a reader sees the old report
+    or the new one. The probes have already run and been recorded, so a write
+    failure is a warning on stderr and leaves the screen's exit status alone.
+    """
+    temporary: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", dir=path.parent, prefix=f".{path.name}-", delete=False
+        ) as pending:
+            temporary = Path(pending.name)
+            json.dump(report, pending, sort_keys=True, allow_nan=False)
+            pending.flush()
+            os.fsync(pending.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    except OSError as exc:
+        print(f"warning: could not write screen report to {path}: {exc}", file=sys.stderr)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def cmd_identify(
     *,
     save_report: bool = False,
@@ -1110,6 +1165,7 @@ def cmd_identify(
     assume_unmetered_connections: bool = False,
     provider_pause_seconds: float = 0.0,
     max_wall_seconds: float = DEFAULT_MAX_WALL_SECONDS,
+    report_file: Path | None = None,
 ) -> None:
     try:
         if assume_unmetered_connections and not (screen and community_roster):
@@ -1155,6 +1211,10 @@ def cmd_identify(
         from verdict.identify_service import save_report as persist_report
 
         persist_report(report)
+    if report_file is not None:
+        # After the probes ran and were recorded: a failed write must not turn
+        # a finished screen into a failed one.
+        _write_report_file(report, report_file)
     if output_json:
         print(json.dumps(report, sort_keys=True, allow_nan=False))
     elif screen:

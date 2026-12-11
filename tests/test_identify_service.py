@@ -63,7 +63,8 @@ def test_units_install_idempotently_and_uninstall(tmp_path):
         f"--screen --allow-live-probe --capacity free,subscription "
         f"--max-per-provider {SCREEN_MAX_PER_PROVIDER} --max-routes {SCREEN_MAX_ROUTES} "
         f"--provider-pause-seconds {SCREEN_PROVIDER_PAUSE_SECONDS} "
-        f"--max-wall-seconds {SCREEN_MAX_WALL_SECONDS} --json"
+        f"--max-wall-seconds {SCREEN_MAX_WALL_SECONDS} "
+        "--report-file %h/.verdict/screen-report.json --json"
     )
     assert "TimeoutStartSec=55min" in screen_lines
     assert "OnCalendar=*-*-* 00/6:20:00" in timer_lines
@@ -277,6 +278,8 @@ def test_screen_unit_command_parses_with_the_approved_bounds(monkeypatch, capsys
     argv = shlex.split(
         next(line.split("=", 1)[1] for line in unit.splitlines() if line.startswith("ExecStart="))
     )
+    # systemd expands %h; do the same so the parsed command writes under the test's home.
+    argv = [part.replace("%h", str(Path.home())) for part in argv]
     calls = []
     monkeypatch.setattr(
         identify, "identify_report", lambda **kwargs: calls.append(kwargs) or {"mode": "screen"}
@@ -289,6 +292,7 @@ def test_screen_unit_command_parses_with_the_approved_bounds(monkeypatch, capsys
     assert calls[0]["max_routes"] == SCREEN_MAX_ROUTES
     assert calls[0]["capacities"] == ["free", "subscription"]
     assert calls[0]["allow_live_probe"]
+    assert (Path.home() / ".verdict" / "screen-report.json").is_file()
 
 
 def test_doctor_never_recommends_retired_installers():
@@ -460,3 +464,89 @@ def test_doctor_report_row_with_source_errors_stays_failed_with_pools():
     row = report_row(now=NOW)
     assert row["status"] == "failed"
     assert "pool" not in row["detail"]
+
+
+def _screen_argv(*extra):
+    return [
+        "verdict",
+        "identify",
+        "--screen",
+        "--allow-live-probe",
+        "--max-per-provider",
+        "1",
+        "--max-routes",
+        "8",
+        *extra,
+    ]
+
+
+def test_screen_unit_names_the_report_file_with_the_systemd_home_specifier():
+    from verdict.identify_service import SCREEN_SERVICE, manage_service
+
+    unit = manage_service(dry_run=True)["files"][SCREEN_SERVICE]
+    exec_start = next(line for line in unit.splitlines() if line.startswith("ExecStart="))
+    assert "--report-file %h/.verdict/screen-report.json" in exec_start
+    assert "~" not in exec_start
+
+
+def test_report_file_holds_the_screen_report_and_creates_the_parent(tmp_path, monkeypatch, capsys):
+    report = {"mode": "screen", "routes": [{"route_id": "p/a", "recovering": True}]}
+    monkeypatch.setattr(identify, "identify_report", lambda **kwargs: report)
+    target = tmp_path / "missing" / "deeper" / "screen-report.json"
+    monkeypatch.setattr("sys.argv", _screen_argv("--report-file", str(target), "--json"))
+    cli.main()
+    assert json.loads(target.read_text()) == report
+    assert json.loads(capsys.readouterr().out) == report
+    assert [p.name for p in target.parent.iterdir()] == ["screen-report.json"]
+
+
+def test_report_file_is_overwritten_by_the_next_run(tmp_path, monkeypatch):
+    target = tmp_path / "screen-report.json"
+    target.write_text('{"mode": "old"}')
+    monkeypatch.setattr(identify, "identify_report", lambda **kwargs: {"mode": "screen"})
+    monkeypatch.setattr("sys.argv", _screen_argv("--report-file", str(target), "--json"))
+    cli.main()
+    assert json.loads(target.read_text()) == {"mode": "screen"}
+
+
+def test_unwritable_report_file_warns_and_keeps_the_screens_exit_status(
+    tmp_path, monkeypatch, capsys
+):
+    report = {"mode": "screen", "routes_checked": 3}
+    monkeypatch.setattr(identify, "identify_report", lambda **kwargs: report)
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file where the directory should be")
+    monkeypatch.setattr(
+        "sys.argv", _screen_argv("--report-file", str(blocker / "screen-report.json"), "--json")
+    )
+    cli.main()  # raises SystemExit on a changed exit status
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == report
+    assert "screen-report.json" in captured.err
+    assert "warning" in captured.err.lower()
+
+
+def test_report_file_write_is_atomic_and_leaves_no_temporary_file_on_failure(
+    tmp_path, monkeypatch, capsys
+):
+    import os
+
+    target = tmp_path / "screen-report.json"
+    target.write_text('{"mode": "previous"}')
+    monkeypatch.setattr(identify, "identify_report", lambda **kwargs: {"mode": "screen"})
+
+    def refuse(src, dst):
+        raise OSError("rename refused")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    monkeypatch.setattr("sys.argv", _screen_argv("--report-file", str(target), "--json"))
+    cli.main()
+    assert json.loads(target.read_text()) == {"mode": "previous"}
+    assert [p.name for p in tmp_path.iterdir()] == ["screen-report.json"]
+    assert "rename refused" in capsys.readouterr().err
+
+
+def test_report_file_requires_screen(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["verdict", "identify", "--passive", "--report-file", "x"])
+    with pytest.raises(SystemExit):
+        cli.main()
