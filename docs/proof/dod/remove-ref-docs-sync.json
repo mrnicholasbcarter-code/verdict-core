@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "story": "remove-ref-docs-sync",
+  "kind": "product",
+  "author": "verdict-builder",
+  "merged_sha": "0e742147920f8529b307fc1d1e5ec0a460e34cdb",
+  "pr": 1255,
+  "on_main": {
+    "at": "2026-12-07T14:27:13.013637+00:00",
+    "sha": "0e742147920f8529b307fc1d1e5ec0a460e34cdb",
+    "environment": "operator-host",
+    "command": "gh api --paginate 'repos/{owner}/{repo}/commits/0e742147920f8529b307fc1d1e5ec0a460e34cdb/check-runs?per_page=100' --jq '.check_runs[] | {id: .id, name: .name, status: .status, conclusion: .conclusion, head_sha: .head_sha, details_url: .details_url, app_id: .app.id}'",
+    "real_state_marker": "https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/44928274823/job/136919067869",
+    "exit_code": 0,
+    "raw_output": {
+      "path": "docs/proof/dod/remove-ref-docs-sync/4-on_main.txt",
+      "sha256": "941b17c5e64a16e73cb5227089c88bd595eb1c6d5e0d3d75a0521c3efacc77ff"
+    }
+  },
+  "acceptance": [
+    {
+      "criterion": "doctor reports no issue on the real setup",
+      "expect": "\"status\": \"ok\"",
+      "expect_exit_code": 0,
+      "first_run": {
+        "at": "2026-12-07T14:27:01.890650+00:00",
+        "sha": "dba6a382b9d29a7b9a1f2f7a6f30f32562baebac",
+        "environment": "operator-host",
+        "command": "verdict doctor --json",
+        "real_state_marker": "verdict-serve.service is active",
+        "exit_code": 0,
+        "raw_output": {
+          "path": "docs/proof/dod/remove-ref-docs-sync/2-item-1.txt",
+          "sha256": "c2d66e61ddbb2f6bb26021eb332080bca12cda853fc012006a7b319b7d9aa00e"
+        }
+      },
+      "fresh_run": {
+        "at": "2026-12-11T16:50:03.485347+00:00",
+        "sha": "dba6a382b9d29a7b9a1f2f7a6f30f32562baebac",
+        "environment": "operator-host",
+        "command": "verdict doctor --json",
+        "real_state_marker": "verdict-serve.service is active",
+        "exit_code": 0,
+        "raw_output": {
+          "path": "docs/proof/dod/remove-ref-docs-sync/5-item-1.txt",
+          "sha256": "dc5a3e62e14d2d7657a2bb94e47874bf1b1d956d03b3ddb1e0e654d5cd5976d8"
+        }
+      }
+    }
+  ],
+  "freshness_window_hours": 24,
+  "stays_true_job": "verdict-acceptance",
+  "setup_doctor": {
+    "status": "green",
+    "command": "verdict doctor --json",
+    "at": "2026-12-11T16:50:09.435394+00:00",
+    "raw_output": {
+      "path": "docs/proof/dod/remove-ref-docs-sync/6-doctor.txt",
+      "sha256": "0f592f0a6ee53c96290b4ccd3ef570d432723d108d252d1878659ca6c35fc2ae"
+    }
+  },
+  "openspec": {
+    "change": "remove-ref-docs-sync"
+  },
+  "parent_confirmation": {
+    "by": "DoD confirmation agent (Claude Code, a separate agent acting for the operator), not the builder of PR #1255",
+    "at": "2026-12-11T18:18:47.958835+00:00",
+    "command": "verdict doctor --json",
+    "raw_output": {
+      "path": "docs/proof/dod/remove-ref-docs-sync/parent_confirmation.txt",
+      "sha256": "e22eb06b59b00212ac76d33afd17003ab1bb8e5ec38b27e02e1f2b9237be8ce8"
+    }
+  }
+}
