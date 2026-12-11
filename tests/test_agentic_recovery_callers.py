@@ -282,3 +282,47 @@ def test_status_action_survives_a_corrupt_or_unreadable_report(tmp_path, monkeyp
         assert data["status"] == "ok", name
         assert data["capacity_source"] == "unavailable", name
         assert all(not row["qualified"] for row in data["agentic_capability_evidence"].values())
+
+
+def test_status_action_drops_an_invalid_capacity_value_instead_of_failing(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    """One bad value in a well-formed report must not break the command (it reads UNKNOWN)."""
+    data = _status_action(
+        tmp_path,
+        monkeypatch,
+        {
+            "implementation": {
+                "eligible": [_pool_item(SUB_ROUTE, "paid")],
+                "fallback": [_pool_item(FREE_ROUTE, "free")],
+            }
+        },
+    )
+    assert data["status"] == "ok"
+    # SUB_ROUTE had an invalid capacity, so it is absent and recovers as UNKNOWN does.
+    assert data["agentic_capability_evidence"][SUB_ROUTE]["recovering"] is True
+    assert data["agentic_capability_evidence"][FREE_ROUTE]["recovering"] is True
+
+
+def test_identify_route_capacities_skips_an_item_without_a_valid_capacity() -> None:
+    from verdict.discovery_funnel import identify_route_capacities
+
+    report = {
+        "task_pools": {
+            "implementation": {
+                "eligible": [
+                    {"route_id": "p/a"},
+                    {"route_id": "p/b", "capacity": "paid"},
+                    {"route_id": "p/c", "capacity": "subscription"},
+                ],
+                "fallback": [
+                    {"route_id": "p/a", "capacity": "metered"},
+                    {"route_id": "p/b", "capacity": "free"},
+                ],
+            }
+        }
+    }
+    # The first item that has a valid capacity wins; invalid ones never mask a later valid one.
+    assert identify_route_capacities(report) == {
+        "p/a": "metered",
+        "p/b": "free",
+        "p/c": "subscription",
+    }

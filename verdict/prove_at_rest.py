@@ -48,7 +48,6 @@ One bucket per provider/pool, shared with real calls through
 
 from __future__ import annotations
 
-import copy
 import http.client
 import json
 import re
@@ -1273,6 +1272,27 @@ class Prober:
         self._auth_fail_buffer = []
         self._auth_fail_pools = []
 
+    def _confirm_gateway_auth(self, stats: CycleStats) -> None:
+        """Run the one-per-cycle gateway auth confirmation. It is a live HTTP call.
+
+        Callers must not hold the cache lock. The result is kept in
+        ``_gateway_auth_result``; it stays ``None`` when the budget forbids the call.
+        """
+        if self.gateway_auth_check is None or self._gateway_auth_result is not None:
+            return
+        remaining = self.max_wall_seconds - (self.monotonic() - self._cycle_started)
+        if stats.requests >= self._request_cap or remaining <= 0:
+            stats.stopped_reason = "request_cap" if remaining > 0 else "wall_cap"
+            return
+        stats.requests += 1
+        try:
+            self._gateway_auth_result = self.gateway_auth_check(
+                min(self.probe_timeout_seconds, remaining)
+            )
+        except (TimeoutError, OSError, http.client.HTTPException):
+            # Transport or protocol errors never prove an auth outage.
+            self._gateway_auth_result = ProbeExchange(http_status=None, ok=False)
+
     def _buffer_auth_failure(
         self, route: AdmittedRoute, result: ProbeResult, now: datetime, stats: CycleStats
     ) -> bool:
@@ -1285,19 +1305,9 @@ class Prober:
         self._auth_fail_pools.append(_pool_of(route))
         if self.gateway_auth_check is not None:
             if self._gateway_auth_result is None:
-                remaining = self.max_wall_seconds - (self.monotonic() - self._cycle_started)
-                if stats.requests >= self._request_cap or remaining <= 0:
-                    # Confirmation cannot run within budget. Keep the buffer unwritten.
-                    stats.stopped_reason = "request_cap" if remaining > 0 else "wall_cap"
-                    return True
-                stats.requests += 1
-                try:
-                    self._gateway_auth_result = self.gateway_auth_check(
-                        min(self.probe_timeout_seconds, remaining)
-                    )
-                except (TimeoutError, OSError, http.client.HTTPException):
-                    # Transport or protocol errors never prove an auth outage.
-                    self._gateway_auth_result = ProbeExchange(http_status=None, ok=False)
+                # The confirmation could not run within budget (``_confirm_gateway_auth``
+                # recorded why). Keep the buffer unwritten.
+                return True
             outage = self._gateway_auth_result.http_status in (401, 403)
             if not outage:
                 self._flush_auth_fail_buffer(stats)
@@ -1566,10 +1576,16 @@ class Prober:
                                 sleep=self.sleep,
                             )
                         continue
+                    # The gateway confirmation is a live HTTP call: it runs before, and never
+                    # inside, the cache lock that every other writer waits on.
+                    if _untrusted_turn(exchanges) is None and exchanges[-1].http_status in (
+                        401,
+                        403,
+                    ):
+                        self._confirm_gateway_auth(stats)
                     # Record and save under the cache lock, on the freshly loaded file, so a
                     # failure acceptance wrote meanwhile is kept and the D3 transition sees it
-                    # (#1466). ``stats`` is bumped per attempt, so it is restored on a retry.
-                    before = copy.copy(stats)
+                    # (#1466). The callback runs once; it never retries.
 
                     def record(
                         _cache: HealthCache,
@@ -1577,9 +1593,7 @@ class Prober:
                         exchanges: Sequence[ProbeExchange] = exchanges,
                         fake_file: AgenticFakeFile = fake_file,
                         started_at: datetime = started_at,
-                        before: CycleStats = before,
                     ) -> None:
-                        stats.__dict__.update(copy.copy(before).__dict__)
                         self._record_agentic(
                             route, exchanges, fake_file, stats, observed_at=started_at
                         )

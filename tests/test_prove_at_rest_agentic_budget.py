@@ -7,6 +7,7 @@ import io
 import json
 import threading
 import urllib.error
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from email.message import Message
 from pathlib import Path
@@ -876,6 +877,8 @@ def test_daemon_agentic_auth_failure_keeps_existing_outage_buffer(tmp_path, conf
     )
     prober._request_cap = 10
     stats = CycleStats()
+    # The live confirmation runs before the cache write, never inside it.
+    prober._confirm_gateway_auth(stats)
     prober._record_agentic(
         _free("p/auth"), [ProbeExchange(http_status=401, ok=False)], AgenticFakeFile(), stats
     )
@@ -1113,3 +1116,143 @@ def test_acceptance_failure_during_a_prover_probe_keeps_both_for_an_existing_ent
     assert entry.agentic_recovering is True
     assert entry.agentic_pass_streak == 1
     assert entry.agentic_failure_source == "acceptance_failure"
+
+
+# -- #1466 fix round 2: the race opens only while the probe runs ----------------------------------
+
+
+def _prober_with_transport(
+    cache: HealthCache, route: AdmittedRoute, start: datetime, on_first_turn: Callable[[], None]
+) -> Prober:
+    """A prober whose transport runs ``on_first_turn`` once, while the probe is in flight."""
+    fired: list[bool] = []
+
+    def transport(rid: str, payload: dict[str, Any], timeout: float) -> ProbeExchange:
+        if not fired:
+            fired.append(True)
+            on_first_turn()
+        return _turn(rid, payload)
+
+    return Prober(
+        cache, lambda: [route], _dead_chat, agentic_transport=transport, clock=lambda: start
+    )
+
+
+def test_acceptance_failure_written_inside_the_probe_is_kept_for_a_route_with_no_entry(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cache.json"
+    route = _free("p0/m")
+    failure_at = NOW - timedelta(minutes=5)
+    acceptance = HealthCache(path, bucket_capacity=100)
+
+    def acceptance_writes() -> None:
+        acceptance.record_agentic_failure(
+            [route.route_id], at=failure_at, source="acceptance_independent_check"
+        )
+
+    stats = CycleStats()
+    _prober_with_transport(
+        HealthCache(path, bucket_capacity=100), route, NOW, acceptance_writes
+    ).run_agentic_probes(stats, routes=[route])
+    assert stats.agentic_passed == 1
+    entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert entry is not None
+    # The probe is not lost to acceptance's epoch entry ...
+    assert entry.agentic_ok is True
+    assert entry.agentic_checked_at == NOW
+    # ... and acceptance's failure is not lost to the probe.
+    assert entry.agentic_recovering is True
+    assert entry.agentic_failure_at == failure_at
+    assert entry.agentic_failure_source == "acceptance_independent_check"
+    # The probe started after the failure, so it counts toward the streak.
+    assert entry.agentic_pass_streak == 1
+
+
+def test_acceptance_failure_written_inside_the_probe_is_kept_for_an_existing_entry(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cache.json"
+    route = _free("p0/m")
+    seed_at = NOW - timedelta(hours=30)
+    _agentic_prober(HealthCache(path, bucket_capacity=100), route, seed_at).run_agentic_probes(
+        CycleStats(), routes=[route]
+    )
+    failure_at = NOW - timedelta(minutes=5)
+    acceptance = HealthCache(path, bucket_capacity=100)
+    prover_cache = HealthCache(path, bucket_capacity=100)  # loaded before acceptance writes
+
+    def acceptance_writes() -> None:
+        acceptance.record_agentic_failure(
+            [route.route_id], at=failure_at, source="acceptance_independent_check"
+        )
+
+    _prober_with_transport(prover_cache, route, NOW, acceptance_writes).run_agentic_probes(
+        CycleStats(), routes=[route]
+    )
+    entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert entry is not None
+    assert entry.agentic_ok is True
+    assert entry.agentic_checked_at == NOW
+    assert entry.agentic_recovering is True
+    assert entry.agentic_failure_at == failure_at
+    assert entry.agentic_pass_streak == 1
+
+
+def test_the_probe_write_landing_first_does_not_lose_acceptances_later_failure(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cache.json"
+    route = _free("p0/m")
+    _agentic_prober(HealthCache(path, bucket_capacity=100), route, NOW).run_agentic_probes(
+        CycleStats(), routes=[route]
+    )
+    # Acceptance's write is second, from a cache instance loaded before the probe wrote.
+    stale_acceptance = HealthCache(path, bucket_capacity=100)
+    stale_acceptance.record_agentic_failure(
+        [route.route_id], at=NOW + timedelta(minutes=1), source="acceptance_independent_check"
+    )
+    entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert entry is not None
+    # Both survive: the probe's proof and acceptance's failure.
+    assert entry.agentic_ok is True
+    assert entry.agentic_checked_at == NOW
+    assert entry.agentic_recovering is True
+    assert entry.agentic_failure_at == NOW + timedelta(minutes=1)
+    assert entry.agentic_pass_streak == 0
+
+
+def test_the_gateway_auth_check_runs_outside_the_cache_lock(tmp_path: Path) -> None:
+    """The live confirmation is an HTTP call; every other writer waits on the lock only 2 s."""
+    path = tmp_path / "cache.json"
+    route = _free("p0/m")
+    held_during_check: list[bool] = []
+
+    def gateway_auth_check(timeout: float) -> ProbeExchange:
+        # A non-blocking flock on the cache lock file fails only if another holder has it.
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        with lock_path.open("a+", encoding="utf-8") as handle:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                held_during_check.append(True)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                held_during_check.append(False)
+        return ProbeExchange(http_status=200, ok=True)
+
+    prober = Prober(
+        HealthCache(path, bucket_capacity=100),
+        lambda: [route],
+        _dead_chat,
+        agentic_transport=lambda rid, payload, timeout: ProbeExchange(http_status=401, ok=False),
+        gateway_auth_check=gateway_auth_check,
+        clock=lambda: NOW,
+    )
+    stats = CycleStats()
+    prober.run_agentic_probes(stats, routes=[route])
+    assert held_during_check == [False]
+    # The confirmation said the gateway is healthy, so the 401 is a real failure on the route.
+    entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert entry is not None
+    assert entry.agentic_ok is False

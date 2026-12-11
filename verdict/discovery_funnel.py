@@ -89,11 +89,15 @@ def _load_identify_report(path: Path) -> dict[str, Any] | None:
         return None
 
 
+_CAPACITY_VALUES = frozenset(member.value for member in CapacityClass)
+
+
 def identify_route_capacities(report: Mapping[str, Any] | None) -> dict[str, str]:
     """Route -> capacity class from the identify report's pool items (every pool, any class).
 
-    The first item seen for a route wins, as in the funnel. An absent or malformed
-    report gives an empty map.
+    The first item with a valid capacity wins. An item whose capacity is missing or not a
+    ``CapacityClass`` value is dropped, so its route is absent from the map (and reads as
+    UNKNOWN). An absent or malformed report gives an empty map.
     """
     capacities: dict[str, str] = {}
     pools = report.get("task_pools") if report else None
@@ -107,7 +111,7 @@ def identify_route_capacities(report: Mapping[str, Any] | None) -> dict[str, str
                 if not isinstance(item, Mapping):
                     continue
                 route_id, capacity = item.get("route_id"), item.get("capacity")
-                if isinstance(route_id, str) and isinstance(capacity, str) and capacity:
+                if isinstance(route_id, str) and capacity in _CAPACITY_VALUES:
                     capacities.setdefault(route_id, capacity)
     return capacities
 
@@ -221,7 +225,7 @@ def build_funnel(
     hc_free: set[str] | None = None
     # Route -> capacity class, from the identify report's pool items (every class, not
     # just free), so the agentic gate below judges each route by its own class (#1466).
-    route_capacity: dict[str, str] = {}
+    route_capacity = identify_route_capacities(identify_report)
     _free_from_pools: set[str] | None = None  # sentinel: pool_free was the source
     if health_cache is not None:
         hc_routes = health_cache.routes()
@@ -263,8 +267,6 @@ def build_funnel(
                         continue
                     seen.add(r_id)
                     cap = item.get("capacity", "")
-                    if isinstance(cap, str) and cap:
-                        route_capacity[r_id] = cap
                     ce = item.get("capacity_evidence", "")
                     if cap == CapacityClass.FREE.value or cap == "free":
                         pool_free.add(r_id)
@@ -277,8 +279,6 @@ def build_funnel(
                         continue
                     seen.add(r_id)
                     cap = item.get("capacity", "")
-                    if isinstance(cap, str) and cap:
-                        route_capacity[r_id] = cap
                     ce = item.get("capacity_evidence", "")
                     if cap == CapacityClass.FREE.value or cap == "free":
                         pool_free.add(r_id)
