@@ -425,8 +425,9 @@ def test_auto_mixed_capacity_probes_prepaid_only(tmp_path: Path) -> None:
         connections=connections,
     )
     transport = RecordingTransport()
-    # One probe at a time: the asserted order is the plan's capacity-group order,
-    # not whichever worker thread reaches the transport first (#1479).
+    # One probe at a time: the asserted cross-route order is the coordinator's
+    # candidate order (priority band, then route id), not whichever worker
+    # thread reaches the transport first (#1479).
     result = consume(adapter, transport=transport, config=refresh.RefreshConfig(concurrency=1))
     assert result.ok
     assert [(rid, phase) for rid, phase, _ in transport.calls] == [
@@ -949,8 +950,9 @@ def test_manual_plan_metered_liveness_and_assumed_free_tool_screen(
         read_line=lambda _p: "y",
         write=lines.append,
         transport=transport,
-        # One probe at a time: the asserted order is the plan's capacity-group
-        # order, not whichever worker thread reaches the transport first (#1479).
+        # One probe at a time: the asserted cross-route order is the coordinator's
+        # candidate order (priority band, then route id), not whichever worker
+        # thread reaches the transport first (#1479).
         config=refresh.RefreshConfig(concurrency=1),
     )
     assert result.ok
@@ -993,13 +995,14 @@ class GatedTransport(RecordingTransport):
 
 
 def test_manual_plan_probe_order_does_not_depend_on_thread_scheduling(tmp_path: Path) -> None:
-    """#1479: with probes serialized, free-before-metered order is not a thread race.
+    """#1479: with probes serialized, the cross-route call order is the coordinator's candidate order, not a thread race.
 
     ``ap/metered`` (metered, held back by the transport) and ``zz/unknown``
     (assumed free) sit on different providers and pools, so concurrent dispatch
     runs them on separate worker threads and ``transport.calls`` order is then
-    whatever the scheduler yields. One probe at a time makes it the plan's
-    capacity-group order.
+    whatever the scheduler yields. One probe at a time makes it the candidate
+    order. ``ap/metered`` sorts before ``zz/unknown`` by route id even though
+    the plan lists the free group first.
     """
     adapter = adapter_for(
         tmp_path,
