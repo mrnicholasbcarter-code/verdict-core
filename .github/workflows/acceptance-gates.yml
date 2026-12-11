@@ -45,6 +45,8 @@ jobs:
 
       # --- Evidence generation ------------------------------------------------
       # Every producer is decisive: a failed command stops the job (bash -euo pipefail).
+      # The one exception is the G7.1 quickstart step: it records RESULT: FAIL (or
+      # RESULT: WAIVED) and exits 0 so the later producers run; see its comment.
       # Producers that write text artifacts (.log, .txt) record explicit RESULT: PASS/FAIL
       # outcomes. The verifier is fail-closed: missing RESULT: PASS in a text artifact = FAIL.
 
@@ -61,10 +63,13 @@ jobs:
         run: python scripts/flagship_demo.py > evidence/flagship_demo_output.json
 
       # G7.1 needs an operator-supplied RouteRequest with live offers, which a hosted
-      # runner cannot provide. The repository variable VERDICT_ACCEPTANCE_WAIVE_G71
-      # (operator waiver for the uncertified 1.0.0 release, 2026-11-19) records a
-      # failed quickstart as RESULT: WAIVED instead of stopping the job. The report
-      # and the verifier accept WAIVED for G7.1 only, and only while it is "true".
+      # runner cannot provide. A failed quickstart is recorded, not fatal at this step:
+      # the log gets RESULT: FAIL (or RESULT: WAIVED while the repository variable
+      # VERDICT_ACCEPTANCE_WAIVE_G71 is "true"; operator waiver for the uncertified
+      # 1.0.0 release, 2026-11-19), so every later evidence producer still runs and the
+      # report shows all gates. The step exits 0 on a recorded FAIL only because the
+      # last step of the job has no condition and fails the job on G7.1 FAIL. The
+      # report and the verifier accept WAIVED for G7.1 only.
       - name: Record the quickstart (G7.1 evidence)
         env:
           VERDICT_ACCEPTANCE_WAIVE_G71: ${{ vars.VERDICT_ACCEPTANCE_WAIVE_G71 }}
@@ -73,11 +78,22 @@ jobs:
           set -o pipefail
           if python scripts/quickstart.py 2>&1 | tee evidence/quickstart_test.log; then
             exit 0
-          elif [ "${VERDICT_ACCEPTANCE_WAIVE_G71:-}" = "true" ]; then
-            echo "RESULT: WAIVED (VERDICT_ACCEPTANCE_WAIVE_G71=true; operator waiver)" \
-              | tee -a evidence/quickstart_test.log
           else
-            exit 1
+            status=$?
+            if [ "${VERDICT_ACCEPTANCE_WAIVE_G71:-}" = "true" ]; then
+              # The leading newline keeps the line whole when the quickstart's output
+              # ended mid-line; the report only counts lines that start with RESULT:.
+              printf '\nRESULT: WAIVED (VERDICT_ACCEPTANCE_WAIVE_G71=true; operator waiver)\n' \
+                | tee -a evidence/quickstart_test.log
+            else
+              # Written even when the quickstart crashed before printing any RESULT: line,
+              # and last so it overrides an earlier RESULT: PASS. The leading newline keeps
+              # it a whole line when the output ended mid-line. The verify step fails on it.
+              printf '\nRESULT: FAIL (quickstart exit %s)\n' "${status}" \
+                | tee -a evidence/quickstart_test.log
+              echo "::error::G7.1 quickstart failed (exit ${status}); recorded RESULT: FAIL," \
+                "the verify step fails the job"
+            fi
           fi
 
       - name: Record the committed-credential scan (G5.4 evidence)
