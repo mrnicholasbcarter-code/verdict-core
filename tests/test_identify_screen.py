@@ -1652,6 +1652,69 @@ def test_recovering_route_whose_alias_was_handled_first_is_not_skipped_as_alias(
     assert {"p/strong", "alias/strong"} <= {r[0] for r in calls}
 
 
+def _cover_loss_screen(tmp_path, monkeypatch, *, recovering):
+    """FREE ``p/strong`` and SUBSCRIPTION ``alias/strong`` are one backend model.
+
+    ``alias/strong`` has a fresh passport and no agentic proof of its own: it is
+    covered only by its sibling's proof. ``alias/strong`` is handled BEFORE
+    ``p/strong`` (the fixture's screen order): it meets the sibling's proof directly,
+    not a ``skipped_alias`` from an earlier probe. The control run shows both
+    outcomes of that order: ``alias/strong`` ``skipped_fresh``, ``p/strong``
+    ``skipped_alias``.
+    """
+    _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong", "p/strong"])
+    cache = HealthCache(tmp_path / "health.json")
+    if recovering:
+        _agentic_pass(cache, "p/strong")  # failure BEFORE the pass, so the flag is set
+        assert cache.entry("p/strong").agentic_recovering is True
+    else:
+        _fresh_pass(cache, "p/strong")
+        assert cache.entry("p/strong").agentic_recovering is False
+    evidence = replace(
+        snapshot(),
+        route_capacities={
+            "p/weak": "free",
+            "p/strong": "free",
+            "q/model": "subscription",
+            "alias/strong": "subscription",
+        },
+    )
+    calls = []
+    report = identify.screen_models(
+        evidence,
+        metadata=ratings(),
+        cache=HealthCache(cache.path),
+        transport=passing(calls),
+        allow_live_probe=True,
+        max_per_provider=5,
+        max_routes=5,
+        clock=lambda: NOW,
+        capacities=("free", "subscription"),
+    )
+    return report, calls
+
+
+def test_cover_loss_control_a_sound_free_sibling_covers_its_subscription_alias(
+    tmp_path, monkeypatch
+):
+    report, calls = _cover_loss_screen(tmp_path, monkeypatch, recovering=False)
+    assert _row(report, "alias/strong")["result"] == "skipped_fresh"
+    assert _row(report, "alias/strong")["recovering"] is False
+    assert "alias/strong" not in {r[0] for r in calls}
+
+
+def test_recovering_free_sibling_no_longer_covers_its_subscription_alias(tmp_path, monkeypatch):
+    report, calls = _cover_loss_screen(tmp_path, monkeypatch, recovering=True)
+    alias = _row(report, "alias/strong")
+    assert alias["result"] != "skipped_fresh"
+    assert alias["result"] == "pass"
+    assert alias["recovering"] is False  # SUBSCRIPTION: the flag never applies (D5)
+    assert "alias/strong" in {r[0] for r in calls}
+    assert _row(report, "p/strong")["result"] == "pass"
+    assert _row(report, "p/strong")["recovering"] is True
+    assert report["recovering_not_reached"] == 0
+
+
 def test_flagged_subscription_route_is_skipped_fresh_and_reads_not_recovering(
     tmp_path, monkeypatch
 ):
