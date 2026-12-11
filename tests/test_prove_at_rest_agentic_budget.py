@@ -1009,7 +1009,10 @@ def test_a_pass_that_started_before_a_failure_and_finished_after_it_does_not_cou
     clock_now = [NOW]
 
     def transport(rid: str, payload: dict[str, Any], timeout: float) -> ProbeExchange:
-        cache.record(rid, _agentic_probe_result(passed=False), failure_at)
+        # Another process writes the failure to disk while the probe runs.
+        HealthCache(cache.path, bucket_capacity=100).record_agentic_failure(
+            [rid], at=failure_at, source="acceptance_failure"
+        )
         clock_now[0] = NOW + timedelta(minutes=10)
         return _turn(rid, payload)
 
@@ -1051,3 +1054,62 @@ def _agentic_probe_result(*, passed: bool) -> ProbeResult:
         probe_class="agentic",
         agentic_ok=passed,
     )
+
+
+# -- #1466 I1: the prover's agentic write and acceptance's failure write one route ----------------
+
+
+def _agentic_prober(cache: HealthCache, route: AdmittedRoute, start: datetime) -> Prober:
+    return Prober(
+        cache,
+        lambda: [route],
+        _dead_chat,
+        agentic_transport=lambda rid, payload, timeout: _turn(rid, payload),
+        clock=lambda: start,
+    )
+
+
+def test_acceptance_failure_during_a_prover_probe_keeps_both_for_a_route_with_no_entry(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cache.json"
+    route = _free("p0/m")
+    prover_cache = HealthCache(path, bucket_capacity=100)  # loaded before acceptance writes
+    acceptance = HealthCache(path, bucket_capacity=100)
+    acceptance.record_agentic_failure(
+        [route.route_id], at=NOW - timedelta(minutes=5), source="acceptance_failure"
+    )
+    stats = CycleStats()
+    _agentic_prober(prover_cache, route, NOW).run_agentic_probes(stats, routes=[route])
+    assert stats.agentic_passed == 1
+    entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert entry is not None
+    # The probe is not lost to the epoch entry, and the failure is not lost to the probe.
+    assert entry.agentic_ok is True
+    assert entry.agentic_checked_at == NOW
+    assert entry.agentic_recovering is True
+    assert entry.agentic_failure_at == NOW - timedelta(minutes=5)
+    assert entry.agentic_pass_streak == 1
+
+
+def test_acceptance_failure_during_a_prover_probe_keeps_both_for_an_existing_entry(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cache.json"
+    route = _free("p0/m")
+    seed = HealthCache(path, bucket_capacity=100)
+    _agentic_prober(seed, route, NOW - timedelta(hours=30)).run_agentic_probes(
+        CycleStats(), routes=[route]
+    )
+    prover_cache = HealthCache(path, bucket_capacity=100)
+    acceptance = HealthCache(path, bucket_capacity=100)
+    acceptance.record_agentic_failure(
+        [route.route_id], at=NOW - timedelta(minutes=5), source="acceptance_failure"
+    )
+    _agentic_prober(prover_cache, route, NOW).run_agentic_probes(CycleStats(), routes=[route])
+    entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert entry is not None
+    assert entry.agentic_checked_at == NOW
+    assert entry.agentic_recovering is True
+    assert entry.agentic_pass_streak == 1
+    assert entry.agentic_failure_source == "acceptance_failure"

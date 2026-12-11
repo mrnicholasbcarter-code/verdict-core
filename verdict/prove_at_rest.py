@@ -48,6 +48,7 @@ One bucket per provider/pool, shared with real calls through
 
 from __future__ import annotations
 
+import copy
 import http.client
 import json
 import re
@@ -1565,14 +1566,33 @@ class Prober:
                                 sleep=self.sleep,
                             )
                         continue
-                    self._record_agentic(route, exchanges, fake_file, stats, observed_at=started_at)
-                    if stats.auth_outage:
-                        stats.agentic_stopped_reason = "auth_outage"
-                        pending = []
+                    # Record and save under the cache lock, on the freshly loaded file, so a
+                    # failure acceptance wrote meanwhile is kept and the D3 transition sees it
+                    # (#1466). ``stats`` is bumped per attempt, so it is restored on a retry.
+                    before = copy.copy(stats)
+
+                    def record(
+                        _cache: HealthCache,
+                        route: AdmittedRoute = route,
+                        exchanges: Sequence[ProbeExchange] = exchanges,
+                        fake_file: AgenticFakeFile = fake_file,
+                        started_at: datetime = started_at,
+                        before: CycleStats = before,
+                    ) -> None:
+                        stats.__dict__.update(copy.copy(before).__dict__)
+                        self._record_agentic(
+                            route, exchanges, fake_file, stats, observed_at=started_at
+                        )
+
                     try:
-                        self._save()
+                        self.cache.merge_and_save(
+                            record, monotonic=self.monotonic, sleep=self.sleep
+                        )
                     except HealthCacheLockTimeoutError:
                         stats.agentic_stopped_reason = "lock_timeout"
+                        pending = []
+                    if stats.auth_outage:
+                        stats.agentic_stopped_reason = "auth_outage"
                         pending = []
         if not stats.agentic_stopped_reason:
             stats.agentic_stopped_reason = "complete"
