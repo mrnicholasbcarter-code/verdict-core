@@ -1328,3 +1328,41 @@ def test_the_openrouter_free_set_is_never_loaded_under_the_lock_when_screening(
     entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
     assert entry is not None
     assert entry.agentic_ok is False
+
+
+# -- #1466 final review item 7: an older agentic result never overwrites newer disk data ----------
+
+
+def test_an_older_agentic_pass_keeps_newer_disk_health_but_still_advances_the_streak(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cache.json"
+    route = _free("p0/m")
+    prover_cache = HealthCache(path, bucket_capacity=100)  # loaded before the other writer
+    other = HealthCache(path, bucket_capacity=100)
+    # Recovering: a failure 30 minutes before the probe starts.
+    other.record_agentic_failure(
+        [route.route_id], at=NOW - timedelta(minutes=30), source="acceptance_independent_check"
+    )
+    # A newer healthy chat entry lands on disk after the probe started.
+    newer = NOW + timedelta(minutes=5)
+    other.record(route.route_id, ProbeResult("ok", True, False, latency_ms=7.0), newer)
+    other.save()
+    before = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert before is not None
+    assert before.agentic_recovering is True
+    assert before.checked_at == newer
+
+    stats = CycleStats()
+    _agentic_prober(prover_cache, route, NOW).run_agentic_probes(stats, routes=[route])
+    assert stats.agentic_passed == 1
+    entry = HealthCache(path, bucket_capacity=100).entry(route.route_id)
+    assert entry is not None
+    # The newer disk observation is kept whole ...
+    assert entry.checked_at == newer
+    assert entry.latency_ms == 7.0
+    assert entry.agentic_ok is before.agentic_ok
+    assert entry.agentic_checked_at == before.agentic_checked_at
+    # ... and the pass, which started after the failure, still counts toward recovery.
+    assert entry.agentic_recovering is True
+    assert entry.agentic_pass_streak == 1

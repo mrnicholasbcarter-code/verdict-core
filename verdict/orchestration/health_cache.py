@@ -1903,8 +1903,14 @@ class HealthCache:
         *,
         keep_agentic: bool = False,
         keep_tool_ok: bool = False,
+        recovery_only_when_older: bool = False,
     ) -> HealthEntry:
         """Record one probe and return the stored entry. Does not save.
+
+        ``recovery_only_when_older`` is for a result observed before the stored entry's own
+        ``checked_at`` (a probe that started before a newer write landed on disk): the stored
+        entry is kept whole and only its four recovery fields take the probe's effect, so a
+        pass that started after the failure still counts toward recovery (#1466).
 
         ``keep_agentic`` and ``keep_tool_ok`` are for a chat-liveness observation that must
         neither grant nor clear proof: the previous agentic fields, and ``tool_ok`` on a failed
@@ -1915,6 +1921,10 @@ class HealthCache:
             raise HealthCacheError("route must be non-empty")
         current = _aware(now, "now")
         previous = self._routes.get(route)
+        if recovery_only_when_older and previous is not None and previous.checked_at > current:
+            kept = replace(previous, **_recovery_after_probe(previous, result, current))
+            self._routes[route] = kept
+            return kept
         previous_failure_at = (
             previous.last_failure_at or (previous.checked_at if not previous.healthy else None)
             if previous is not None

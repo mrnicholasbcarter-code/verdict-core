@@ -2040,7 +2040,7 @@ class Prober:
             ):
                 self._revoke_half_open_for_pool(_pool_of(route))
             return
-        self.cache.record(route.route_id, result, now)
+        self.cache.record(route.route_id, result, now, recovery_only_when_older=True)
         stats.probed += 1
         if passed:
             stats.fresh += 1
