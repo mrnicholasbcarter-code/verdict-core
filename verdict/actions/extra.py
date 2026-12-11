@@ -890,6 +890,23 @@ def _action_prove_at_rest_census(**kwargs: Any) -> ActionResult:
             raw.get("inventory") or [], raw.get("connections") or [], now=now
         )
     elif isinstance(raw, list):
+        from verdict.orchestration.contracts import CapacityClass
+
+        valid_capacities = [member.value for member in CapacityClass]
+        rows = [row for row in raw if isinstance(row, Mapping) and row.get("route_id")]
+        for row in rows:
+            capacity = row.get("capacity", "unknown")
+            if not isinstance(capacity, str) or capacity not in valid_capacities:
+                return ActionResult(
+                    data={
+                        "error": (
+                            f"inventory route {row['route_id']!s}: unrecognised capacity "
+                            f"{capacity!r}; expected one of {', '.join(valid_capacities)}"
+                        )
+                    },
+                    ok=False,
+                    exit_code=2,
+                )
         routes = tuple(
             AdmittedRoute(
                 route_id=str(row["route_id"]),
@@ -899,8 +916,7 @@ def _action_prove_at_rest_census(**kwargs: Any) -> ActionResult:
                 capacity_evidence=row.get("capacity_evidence"),
                 non_chat=bool(row.get("non_chat", False)),
             )
-            for row in raw
-            if isinstance(row, Mapping) and row.get("route_id")
+            for row in rows
         )
     else:
         return ActionResult(
