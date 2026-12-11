@@ -77,16 +77,6 @@ def test_status_report_judges_each_route_by_the_capacity_the_caller_names() -> N
     assert "recovering" not in evidence_by_route[SUB_ROUTE]
 
 
-def test_status_report_without_a_capacity_class_treats_every_route_as_unknown() -> None:
-    cache = HealthCache(Path("/nonexistent/never-written.json"))
-    cache._routes.update(recovering_cache())
-    report = status_report(cache, now=NOW)
-    # UNKNOWN is gated like FREE: both recovering routes read as unqualified.
-    assert report["agentic_qualified_by_capacity_class"]["subscription"] == 0
-    assert sum(report["agentic_qualified_by_capacity_class"].values()) == 0
-    assert all(not row["qualified"] for row in report["agentic_capability_evidence"].values())
-
-
 def test_status_report_ignores_the_capacity_evidence_reason_string() -> None:
     """``capacity_evidence`` is a reason such as ``plan_free``, never a capacity class."""
     cache = HealthCache(Path("/nonexistent/never-written.json"))
@@ -172,3 +162,89 @@ def test_status_report_rejects_a_capacity_callable_that_returns_a_misspelling() 
     cache._routes.update(recovering_cache())
     with pytest.raises(ValueError):
         status_report(cache, now=NOW, capacity_class=lambda _route: "subscripton")
+
+
+# -- the status action's capacity source: the identify report's pool items (#1466 I3) -----------
+
+
+def _status_action(tmp_path: Path, monkeypatch, pools_payload) -> dict:  # type: ignore[no-untyped-def]
+    import json
+
+    from verdict.actions.extra import _action_prove_at_rest_status
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+    cache = HealthCache(tmp_path / "health.json")
+    # The action reads the real clock, so the fixture proof is relative to it.
+    real_now = datetime.now(timezone.utc)
+    cache._routes.update(
+        {
+            route: replace(
+                entry,
+                agentic_checked_at=real_now - timedelta(hours=1),
+                agentic_failure_at=real_now - timedelta(hours=2),
+                checked_at=real_now - timedelta(hours=1),
+                until=real_now + timedelta(hours=1),
+                last_success_at=real_now - timedelta(hours=1),
+            )
+            for route, entry in recovering_cache().items()
+        }
+    )
+    cache.save()
+    if pools_payload is not None:
+        (home / "identify-latest.json").write_text(
+            json.dumps({"task_pools": pools_payload}), encoding="utf-8"
+        )
+    return _action_prove_at_rest_status(state_path=str(cache.path)).data
+
+
+def _pool_item(route: str, capacity: str) -> dict:  # type: ignore[type-arg]
+    return {"route_id": route, "capacity": capacity}
+
+
+def test_status_action_uses_the_identify_reports_capacity_for_each_route(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    data = _status_action(
+        tmp_path,
+        monkeypatch,
+        {
+            "implementation": {
+                "eligible": [_pool_item(SUB_ROUTE, "subscription")],
+                "fallback": [_pool_item(FREE_ROUTE, "free")],
+            }
+        },
+    )
+    evidence_by_route = data["agentic_capability_evidence"]
+    assert evidence_by_route[SUB_ROUTE]["qualified"] is True
+    assert "recovering" not in evidence_by_route[SUB_ROUTE]
+    assert evidence_by_route[FREE_ROUTE]["qualified"] is False
+    assert evidence_by_route[FREE_ROUTE]["recovering"] is True
+    assert data["agentic_qualified_by_capacity_class"]["subscription"] == 1
+
+
+def test_status_action_reads_metered_from_the_report_and_never_recovers_it(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    data = _status_action(
+        tmp_path,
+        monkeypatch,
+        {"implementation": {"eligible": [_pool_item(SUB_ROUTE, "metered")], "fallback": []}},
+    )
+    assert data["agentic_capability_evidence"][SUB_ROUTE]["qualified"] is True
+    assert data["agentic_qualified_by_capacity_class"]["metered"] == 1
+
+
+def test_status_action_without_an_identify_report_treats_every_route_as_unknown(
+    tmp_path, monkeypatch
+):  # type: ignore[no-untyped-def]
+    data = _status_action(tmp_path, monkeypatch, None)
+    assert all(not row["qualified"] for row in data["agentic_capability_evidence"].values())
+    assert all(row["recovering"] for row in data["agentic_capability_evidence"].values())
+
+
+def test_status_action_treats_a_route_missing_from_the_report_as_unknown(tmp_path, monkeypatch):  # type: ignore[no-untyped-def]
+    data = _status_action(
+        tmp_path,
+        monkeypatch,
+        {"implementation": {"eligible": [_pool_item(SUB_ROUTE, "subscription")], "fallback": []}},
+    )
+    assert data["agentic_capability_evidence"][SUB_ROUTE]["qualified"] is True
+    assert data["agentic_capability_evidence"][FREE_ROUTE]["recovering"] is True

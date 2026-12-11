@@ -89,6 +89,34 @@ def _load_identify_report(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def identify_route_capacities(report: Mapping[str, Any] | None) -> dict[str, str]:
+    """Route -> capacity class from the identify report's pool items (every pool, any class).
+
+    The first item seen for a route wins, as in the funnel. An absent or malformed
+    report gives an empty map.
+    """
+    capacities: dict[str, str] = {}
+    pools = report.get("task_pools") if report else None
+    if not isinstance(pools, Mapping):
+        return capacities
+    for pool_data in pools.values():
+        if not isinstance(pool_data, Mapping):
+            continue
+        for key in ("eligible", "fallback"):
+            for item in pool_data.get(key, []):
+                if not isinstance(item, Mapping):
+                    continue
+                route_id, capacity = item.get("route_id"), item.get("capacity")
+                if isinstance(route_id, str) and isinstance(capacity, str) and capacity:
+                    capacities.setdefault(route_id, capacity)
+    return capacities
+
+
+def load_identify_route_capacities(home: Path) -> dict[str, str]:
+    """Route capacities from ``<home>/identify-latest.json``; empty when it is absent."""
+    return identify_route_capacities(_load_identify_report(home / "identify-latest.json"))
+
+
 def _load_admission(path: Path) -> dict[str, Any] | None:
     """Return the admission-latest.json report or None when absent/invalid."""
     try:

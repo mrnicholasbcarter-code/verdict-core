@@ -825,6 +825,7 @@ def _action_prove_at_rest_status(**kwargs: Any) -> ActionResult:
     """
     from datetime import datetime, timezone
 
+    from verdict.discovery_funnel import load_identify_route_capacities
     from verdict.orchestration.health_cache import HealthCache, default_cache_path
     from verdict.prove_at_rest import status_report
 
@@ -840,7 +841,13 @@ def _action_prove_at_rest_status(**kwargs: Any) -> ActionResult:
             }
         )
     cache = HealthCache(resolved)
-    data = status_report(cache, now=datetime.now(timezone.utc))
+    # The identify report is the capacity source; a route it does not list is UNKNOWN (#1466).
+    capacities = load_identify_route_capacities(verdict_home())
+    data = status_report(
+        cache,
+        now=datetime.now(timezone.utc),
+        capacity_class=lambda route_id: capacities.get(route_id, "unknown"),
+    )
     data["state_path"] = str(resolved)
     data["status"] = "ok"
     return ActionResult(data=data)
