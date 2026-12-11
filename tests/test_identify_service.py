@@ -551,3 +551,15 @@ def test_report_file_requires_screen(monkeypatch, tmp_path):
     with pytest.raises(SystemExit) as exc:
         cli.main()
     assert "--report-file requires --screen" in str(exc.value)
+
+
+def test_report_file_with_a_service_subcommand_is_an_error(monkeypatch, tmp_path):
+    target = tmp_path / "screen-report.json"
+    monkeypatch.setattr(
+        "sys.argv",
+        ["verdict", "identify", "--report-file", str(target), "install-service", "--dry-run"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+    assert "service commands cannot be combined with report modes" in str(exc.value)
+    assert not target.exists()

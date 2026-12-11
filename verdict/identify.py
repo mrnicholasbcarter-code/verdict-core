@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict, deque
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -376,14 +376,26 @@ def _passport_stale_for_screen(route_id: str, now: datetime) -> bool:
     return passport is None or not passport_is_fresh(passport, now=now)
 
 
-def _recovering_not_reached(rows: Sequence[Mapping[str, Any]]) -> int:
+def _recovering_not_reached(
+    rows: Sequence[Mapping[str, Any]],
+    providers: Collection[str] | None,
+    capacities: Collection[str] | None,
+) -> int:
     """Recovering routes the screen considered but did not probe this run (D5).
 
-    ``rows`` holds only routes inside the capacity filter, which the screen never
-    considers otherwise. A route that sent a turn was reached, pass or fail: a
-    failed probe restarts recovery, so the route is not starved.
+    A route outside the provider or capacity filter is never considered, though
+    the lease-held and roster reports still list it, so it is not counted. A
+    route that sent a turn was reached, pass or fail: a failed probe restarts
+    recovery, so the route is not starved.
     """
-    return sum(1 for row in rows if row.get("recovering") and not row.get("turns_sent"))
+    return sum(
+        1
+        for row in rows
+        if row.get("recovering")
+        and not row.get("turns_sent")
+        and not (providers and row["provider"] not in providers)
+        and not (capacities and row["capacity"] not in capacities)
+    )
 
 
 def screen_models(
@@ -603,7 +615,7 @@ def screen_models(
             "routes": rows,
             "routes_checked": 0,
             "passed": 0,
-            "recovering_not_reached": _recovering_not_reached(rows),
+            "recovering_not_reached": _recovering_not_reached(rows, providers, capacities),
             "model_calls": 0,
             "model_requests_sent": 0,
             "stopped_reason": stopped_reason,
@@ -894,7 +906,7 @@ def screen_models(
         "routes": rows,
         "routes_checked": checked,
         "passed": passed,
-        "recovering_not_reached": _recovering_not_reached(rows),
+        "recovering_not_reached": _recovering_not_reached(rows, providers, capacities),
         "model_calls": requests,
         "model_requests_sent": requests,
         "stopped_reason": stopped_reason,

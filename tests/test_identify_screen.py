@@ -1833,6 +1833,73 @@ def test_recovering_route_is_counted_when_the_lease_is_held(tmp_path):
     assert report["recovering_not_reached"] == 1
 
 
+def test_lease_held_report_does_not_count_recovering_routes_outside_the_filters(tmp_path):
+    from verdict.orchestration.verified_refresh import _JobLock
+
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    lock = _JobLock(tmp_path / "verified-refresh.lock")
+    assert lock.acquire()
+    try:
+        by_capacity = screen(
+            tmp_path, [], cache=HealthCache(cache.path), capacities=("subscription",)
+        )
+        by_provider = _screen_free(
+            tmp_path, [], cache=HealthCache(cache.path), providers=("elsewhere",)
+        )
+    finally:
+        lock.release()
+    for report in (by_capacity, by_provider):
+        assert report["stopped_reason"] == "lock_timeout"
+        assert report["recovering_not_reached"] == 0
+
+
+def test_roster_report_does_not_count_recovering_routes_filtered_out(tmp_path):
+    from verdict.discovery.sources.community import parse_fcm
+    from verdict.omniroute_evidence import LiveCandidate
+
+    roster = parse_fcm('export const p = [["org/good", "Good"]];')
+    ids = ["p/org/good"]
+    evidence = replace(
+        snapshot(),
+        proven_by_traffic={},
+        inventory_route_ids=frozenset(ids),
+        inventory_rows={
+            rid: {"owned_by": "p", "capabilities": {"tool_calling": True}} for rid in ids
+        },
+        route_identities={rid: ("p", rid.partition("/")[2]) for rid in ids},
+        live_candidates={rid: LiveCandidate(rid, "p", ("connection",), True) for rid in ids},
+        route_capacities=dict.fromkeys(ids, "free"),
+    )
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/org/good")
+    reports = {}
+    for name, options in {
+        "capacity": {"capacities": ("subscription",)},
+        "provider": {"capacities": ("free",), "providers": ("elsewhere",)},
+        "reached": {"capacities": ("free",)},
+    }.items():
+        calls = []
+        reports[name] = identify.screen_models(
+            evidence,
+            metadata=None,
+            cache=HealthCache(cache.path),
+            transport=passing(calls),
+            allow_live_probe=True,
+            max_per_provider=10,
+            max_routes=10,
+            clock=lambda: NOW,
+            roster=roster,
+            **options,
+        )
+        assert bool(calls) == (name == "reached")
+    assert reports["capacity"]["routes"][0]["result"] == "skipped_capacity"
+    assert reports["provider"]["routes"][0]["result"] == "skipped_provider_filter"
+    assert reports["capacity"]["recovering_not_reached"] == 0
+    assert reports["provider"]["recovering_not_reached"] == 0
+    assert reports["reached"]["recovering_not_reached"] == 0
+
+
 def test_two_screen_runs_with_passing_probes_end_recovery(tmp_path, monkeypatch):
     _seed_fresh_passports(tmp_path, monkeypatch, ["p/weak"])
     cache = HealthCache(tmp_path / "health.json")

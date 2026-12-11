@@ -1219,7 +1219,13 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         )
     elif args.command == "identify":
         if args.service_command:
-            if args.passive or args.screen or args.save_report or args.refresh_health_cache:
+            if (
+                args.passive
+                or args.screen
+                or args.save_report
+                or args.refresh_health_cache
+                or args.report_file is not None
+            ):
                 raise SystemExit("service commands cannot be combined with report modes")
             if args.service_command == "register-webhook":
                 from verdict.credentials_store import (
