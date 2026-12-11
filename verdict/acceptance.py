@@ -31,7 +31,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import IO, Any
 
-from verdict.acceptance_state import ISSUE_PREFIX, acceptance_dir, prune, update_alert_state
+from verdict.acceptance_state import (
+    ISSUE_PREFIX,
+    acceptance_dir,
+    prune,
+    result_files,
+    update_alert_state,
+)
 from verdict.http_safety import open_no_redirect
 from verdict.openrouter_free_set import load_openrouter_free_set
 from verdict.orchestration.provider_catalog import is_inband_billing_refusal
@@ -522,6 +528,143 @@ def gateway_get(base_url: str, api_key: str | None, path: str, timeout: float = 
         return json.loads(response.read())
 
 
+#: More failed measured routes than this in one run means the gateway is suspect, not the models.
+RECORDING_GUARD_MAX_FAILURES = 2
+
+
+def _read_health_cache() -> tuple[Any, str | None]:
+    """Load the health cache read-only, or say why not. Never raises on a bad cache file."""
+    from verdict.orchestration.health_cache import HealthCache, HealthCacheError, default_cache_path
+
+    try:
+        return HealthCache(default_cache_path()), None
+    except (OSError, HealthCacheError) as exc:
+        return None, type(exc).__name__
+
+
+def _capacity_classes(verdicts: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Each route's capacity class, as eligibility reported it (raw; parsed when used)."""
+    return {
+        str(v["route_id"]): v.get("capacity_class")
+        for v in verdicts
+        if v.get("route_id") is not None
+    }
+
+
+def _record_agentic_failures(quality: dict[str, Any]) -> None:
+    """Record model-class failures as recovery, unless the run looks like a gateway outage.
+
+    Only a ``fail`` outcome of class ``model`` on the final attempt is recorded. The guard
+    counts every failed measured listed route, of any class; ``account`` outcomes are not
+    measured. A cache error is named and never fails the run.
+    """
+    from verdict.orchestration.health_cache import (
+        AGENTIC_FAILURE_SOURCE_ACCEPTANCE,
+        HealthCache,
+        default_cache_path,
+    )
+
+    failures = quality.get("listed_failures", [])
+    quality["agentic_failure_recorded"] = []
+    if len(failures) > RECORDING_GUARD_MAX_FAILURES:
+        quality["recording_suppressed"] = "gateway_suspect"
+        return
+    recordable = [
+        row for row in failures if row["failure_class"] == "model" and row["started_at"] is not None
+    ]
+    recorded: list[str] = []
+    try:
+        cache = HealthCache(default_cache_path())
+        for row in recordable:
+            recorded += cache.record_agentic_failure(
+                [row["route"]],
+                at=datetime.fromisoformat(row["started_at"]),
+                source=AGENTIC_FAILURE_SOURCE_ACCEPTANCE,
+            )
+    except Exception as exc:
+        quality["agentic_failure_recorded_error"] = type(exc).__name__
+    quality["agentic_failure_recorded"] = recorded
+
+
+def _caught_by_acceptance(
+    quality: Mapping[str, Any],
+    proof_before: Any,
+    capacities: Mapping[str, Any],
+    sampling_time: datetime,
+) -> int:
+    """Sampled listed routes that failed on a model reply while their proof was qualified."""
+    from verdict.orchestration.contracts import CapacityClass
+    from verdict.orchestration.health_cache import agentic_capability
+
+    if proof_before is None:
+        return 0
+    caught = 0
+    for row in quality.get("listed_failures", []):
+        if row["failure_class"] != "model":
+            continue
+        route = str(row["route"])
+        capacity = CapacityClass(capacities.get(route) or CapacityClass.UNKNOWN)
+        capability = agentic_capability(proof_before.entry(route), sampling_time, capacity)
+        caught += bool(capability["qualified"])
+    return caught
+
+
+def _held_by_acceptance(capacities: Mapping[str, Any]) -> int | None:
+    """Recovering FREE and UNKNOWN routes whose latest failure came from acceptance."""
+    from verdict.orchestration.contracts import CapacityClass
+    from verdict.orchestration.health_cache import (
+        AGENTIC_FAILURE_SOURCE_ACCEPTANCE,
+        agentic_recovery_applies,
+    )
+
+    cache, _error = _read_health_cache()
+    if cache is None:
+        return None
+    return sum(
+        agentic_recovery_applies(entry, capacities.get(route) or CapacityClass.UNKNOWN)
+        for route, entry in cache.routes().items()
+        if entry.agentic_recovering
+        and entry.agentic_failure_source == AGENTIC_FAILURE_SOURCE_ACCEPTANCE
+    )
+
+
+def _previous_recovery_counts() -> dict[str, int | None]:
+    """``caught_by_acceptance`` and ``held_by_acceptance`` from the latest stored result."""
+    counts: dict[str, int | None] = {"caught_by_acceptance": None, "held_by_acceptance": None}
+    try:
+        files = result_files(acceptance_dir())
+        data = json.loads(files[-1].read_text()) if files else {}
+        eligibility = next(c for c in data["checks"] if c["name"] == "eligibility")
+        quality = eligibility["detail"]["independent_check"]
+    except (OSError, ValueError, KeyError, TypeError, StopIteration, AttributeError):
+        return counts
+    for key in counts:
+        value = quality.get(key) if isinstance(quality, dict) else None
+        counts[key] = value if isinstance(value, int) and not isinstance(value, bool) else None
+    return counts
+
+
+def _report_recovery(
+    check: Check,
+    quality: dict[str, Any],
+    proof_before: Any,
+    read_error: str | None,
+    capacities: Mapping[str, Any],
+    sampling_time: datetime,
+) -> None:
+    """Set ``caught_by_acceptance``, ``held_by_acceptance`` and their trend. No provider call."""
+    if read_error is not None:
+        quality["recovery_read_error"] = read_error
+    quality["caught_by_acceptance"] = _caught_by_acceptance(
+        quality, proof_before, capacities, sampling_time
+    )
+    quality["held_by_acceptance"] = _held_by_acceptance(capacities)
+    previous = _previous_recovery_counts()
+    check.detail["recovery_trend"] = {
+        key: {"previous": previous[key], "current": quality[key]} for key in previous
+    }
+
+
 def eligibility_check(
     gateway: str,
     api_key: str | None,
@@ -631,6 +774,9 @@ def eligibility_check(
             connections = providers.get("connections") if isinstance(providers, dict) else []
             cooling = cooling_providers(connections or [], datetime.now(timezone.utc))
             inactive = inactive_providers(connections or [])
+            # Read before measure() and before any write: "qualified at sampling time".
+            sampling_time = datetime.now(timezone.utc)
+            proof_before, read_error = _read_health_cache()
             # Runs even with nothing listed: the sample shows what Verdict misses.
             quality = measure(
                 listed,
@@ -643,6 +789,8 @@ def eligibility_check(
                 seed=seed,
             )
             quality["served_set_source"] = served_set_source
+            capacities = _capacity_classes(verdicts or [])
+            _record_agentic_failures(quality)
             _failed_listed = quality.get("failed_all_listed", [])
             if _failed_listed:
                 try:
@@ -654,6 +802,7 @@ def eligibility_check(
                     quality["rescreen_requested"] = sorted(_failed_listed)
                 except Exception as exc:
                     quality["rescreen_requested_error"] = type(exc).__name__
+            _report_recovery(check, quality, proof_before, read_error, capacities, sampling_time)
             check.detail["independent_check"] = quality
             precision, recall = quality["precision"], quality["recall_estimate"]
             failures = []

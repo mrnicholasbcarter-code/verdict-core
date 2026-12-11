@@ -17,7 +17,7 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 
 from verdict.http_safety import (
@@ -71,11 +71,46 @@ _PROMPT = (
 Post = Callable[[str, dict[str, Any]], tuple[int, Any]]
 
 
+#: ``ToolCheck.failure_class`` values. Only ``model`` is ever recorded as an agentic failure.
+FAILURE_MODEL = "model"  # a timeout, the tool not called, wrong tool output
+FAILURE_CACHE = "cache"  # an untrusted reply: cache hit or fallback model
+FAILURE_REQUEST = "request"  # HTTP 400, 404, 422 and other non-account 4xx
+FAILURE_GATEWAY = "gateway"  # 5xx and connection errors
+
+
 @dataclass(frozen=True)
 class ToolCheck:
     route: str
     outcome: str  # pass | fail | account
     detail: str
+    #: Set on a ``fail`` only. Decided where the failure happens, never from ``detail``.
+    failure_class: str | None = None
+    #: Clock read before the attempt's first request (the start of this attempt).
+    started_at: datetime | None = None
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _log_entry(check: ToolCheck, **extra: Any) -> dict[str, Any]:
+    """One attempt as a JSON-safe row of the run's check log."""
+    row = asdict(check) | extra
+    row["started_at"] = check.started_at.isoformat() if check.started_at else None
+    return row
+
+
+def _status_failure_class(status: int) -> str:
+    """Class of a non-200, non-account HTTP status: 4xx is the request, the rest the gateway."""
+    return FAILURE_REQUEST if 400 <= status < 500 else FAILURE_GATEWAY
+
+
+def _exception_failure_class(exc: BaseException) -> str:
+    """A timeout is the model not answering; every other transport or decode error is the gateway."""
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(cause, TimeoutError):
+        return FAILURE_MODEL
+    return FAILURE_GATEWAY
 
 
 class UntrustedReplyError(Exception):
@@ -125,8 +160,15 @@ def _tool_call(reply: Any) -> tuple[dict[str, Any], str, dict[str, Any]] | None:
         return None
 
 
-def check_route(route: str, post: Post) -> ToolCheck:
+def check_route(
+    route: str, post: Post, *, clock: Callable[[], datetime] | None = None
+) -> ToolCheck:
     """Run the 2-turn check on one route. Never raises."""
+    started_at = (clock or _utcnow)()
+
+    def fail(detail: str, failure_class: str) -> ToolCheck:
+        return ToolCheck(route, "fail", detail, failure_class, started_at)
+
     messages: list[dict[str, Any]] = [{"role": "user", "content": _PROMPT}]
     body: dict[str, Any] = {
         "model": route,
@@ -141,19 +183,19 @@ def check_route(route: str, post: Post) -> ToolCheck:
             try:
                 status, reply = post("/v1/chat/completions", {**body, "messages": messages})
             except UntrustedReplyError as exc:
-                return ToolCheck(route, "fail", f"turn{turn}: {exc.reason}")
+                return fail(f"turn{turn}: {exc.reason}", FAILURE_CACHE)
             if status in ACCOUNT_LEVEL_STATUS:
-                return ToolCheck(route, "account", f"turn{turn}: HTTP {status}")
+                return ToolCheck(route, "account", f"turn{turn}: HTTP {status}", None, started_at)
             if status != 200:
-                return ToolCheck(route, "fail", f"turn{turn}: HTTP {status}")
+                return fail(f"turn{turn}: HTTP {status}", _status_failure_class(status))
             found = _tool_call(reply)
             want = "read_file" if turn == 1 else "write_file"
             if found is None or found[1] != want:
-                return ToolCheck(route, "fail", f"turn{turn}: no {want} call")
+                return fail(f"turn{turn}: no {want} call", FAILURE_MODEL)
             message, _name, args = found
             if turn == 1:
                 if not str(args.get("path", "")).endswith("notes.txt"):
-                    return ToolCheck(route, "fail", "turn1: wrong read_file path")
+                    return fail("turn1: wrong read_file path", FAILURE_MODEL)
                 call_id = message["tool_calls"][0].get("id") or "call_0"
                 messages += [
                     {
@@ -167,10 +209,10 @@ def check_route(route: str, post: Post) -> ToolCheck:
                 not str(args.get("path", "")).endswith("out.txt")
                 or str(args.get("content", "")).strip() != _NOTE.upper()
             ):
-                return ToolCheck(route, "fail", "turn2: wrong write_file arguments")
+                return fail("turn2: wrong write_file arguments", FAILURE_MODEL)
     except Exception as exc:
-        return ToolCheck(route, "fail", f"{type(exc).__name__}")
-    return ToolCheck(route, "pass", "read_file then write_file")
+        return fail(f"{type(exc).__name__}", _exception_failure_class(exc))
+    return ToolCheck(route, "pass", "read_file then write_file", None, started_at)
 
 
 def _live_ids(synced: Mapping[str, Any], catalog: Mapping[str, Any] | None = None) -> set[str]:
@@ -314,7 +356,7 @@ def measure(
 
     def probe(route: str, listed: bool) -> ToolCheck:
         first = check_route(route, post)
-        entries = [asdict(first) | {"listed": listed, "attempt": 1}]
+        entries = [_log_entry(first, listed=listed, attempt=1)]
         final = first
         # BOD-345 change D (operator-approved 2026-11-11): a listed route whose first
         # attempt fails is retried once before it counts against precision. Both attempts
@@ -323,7 +365,7 @@ def measure(
         # attempt.
         if listed and first.outcome == "fail":
             second = check_route(route, post)
-            entries.append(asdict(second) | {"listed": listed, "attempt": 2})
+            entries.append(_log_entry(second, listed=listed, attempt=2))
             final = second
         checks.extend(entries)
         return final
@@ -375,4 +417,18 @@ def measure(
         "recall_min": RECALL_MIN,
         "checks": checks,
         "failed_all_listed": sorted(r.route for r in on_listed if r.outcome == "fail"),
+        # What acceptance may record: the final attempt's class and start, per failed route.
+        "listed_measured": len(listed_measured),
+        "listed_failures": sorted(
+            (
+                {
+                    "route": r.route,
+                    "failure_class": r.failure_class,
+                    "started_at": r.started_at.isoformat() if r.started_at else None,
+                }
+                for r in on_listed
+                if r.outcome == "fail"
+            ),
+            key=lambda row: str(row["route"]),
+        ),
     }

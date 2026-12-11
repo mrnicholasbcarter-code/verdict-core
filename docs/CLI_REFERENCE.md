@@ -584,7 +584,11 @@ The output is intentionally explicit:
 
 Use `verdict prove-at-rest once --allow-live-probe --json` to refresh the
 health cache. `verdict prove-at-rest status --json` only reads that cache and
-does not make network requests. The cache is not the selection ladder's state
+does not make network requests. Its output has a `capacity_source` key that says
+where each route's capacity class came from: `identify_report` when the latest
+identify report was read, `unavailable` when it was not. With `unavailable`, or
+for a route the report does not list, the class reads as unknown. Reading it
+never fails the command. The cache is not the selection ladder's state
 file; selection order is unchanged. See
 [health-cache.md](guides/health-cache.md).
 
@@ -794,6 +798,23 @@ pool. A route left out by this cap is `skipped_pool_cap` (`stopped_reason`
 `pool_cap` when no other cap was reached), and each row reports
 `backend_pool`. These options only remove routes from the probed set or change
 which route is probed first. Without them they change nothing.
+
+`--report-file PATH` (`--screen` only) also writes the screen report, the same
+JSON as `--json`, to PATH. The parent directory is created, and the file is
+replaced whole so a reader never sees a half-written report. If PATH cannot be
+written the screen prints `warning: could not write screen report to ...` on
+stderr and its exit status does not change. It is an error without `--screen` or
+with an `install-service` subcommand. The installed screen service passes
+`--report-file ~/.verdict/screen-report.json`; each run overwrites it.
+
+Each report row has `recovering`: true when the route's agentic check failed and
+it has not yet passed twice (FREE and unknown-capacity routes only; see
+[Agentic recovery after a failure](CONFIGURATION.md#agentic-recovery-after-a-failure)).
+A recovering route is probed even when its last pass is fresh. The report count
+`recovering_not_reached` is the number of recovering routes that got no probe
+this run: skipped for a cap, a back-off, a rate limit or the wall budget, or
+left out by a lock timeout. A recovering route that was probed and failed again
+is not counted.
 
 The screen also learns from its own results (`evidence-driven-screening`,
 decisions 2 to 4; no option turns it on). It only skips and orders probes: no

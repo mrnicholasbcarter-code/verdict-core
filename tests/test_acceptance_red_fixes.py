@@ -19,6 +19,7 @@ import verdict.api as api
 from tests import test_serve_failure_feedback as feedback
 from tests.test_inband_credit_refusal import _Response, answer_body, refusal_body
 from verdict import acceptance, acceptance_toolcheck
+from verdict.acceptance_toolcheck import UntrustedReplyError
 from verdict.orchestration import selection
 from verdict.orchestration.contracts import EligibilityStage, RouteVerdict, TaskRequirements
 from verdict.orchestration.eligibility import EligibilityLadder
@@ -28,6 +29,7 @@ from verdict.orchestration.health_cache import (
     CATEGORY_TIMEOUT,
     HealthCache,
     ProbeResult,
+    default_cache_path,
 )
 from verdict.prove_at_rest import AdmittedRoute, CycleStats, Prober, live_agentic_transport
 from verdict.relay import relay_failure_feedback
@@ -511,45 +513,451 @@ def _acceptance_verdict(route: str, eligible: bool = True) -> dict[str, Any]:
     }
 
 
-def test_acceptance_failing_all_listed_produces_rescreen_hint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Bug 1a: a listed route failing both tool-check attempts gets a rescreen hint.
+def _agentic_pass() -> ProbeResult:
+    return ProbeResult(
+        category=CATEGORY_OK, chat_ok=True, tool_ok=True, probe_class="agentic", agentic_ok=True
+    )
 
-    The HealthCache entry must NOT be written (acceptance is a measurement only).
-    """
-    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
 
-    route = "fakeprov/failing-route"
+def _seed_proof(route: str, at: datetime) -> None:
+    """A route whose probe proof passed at ``at`` (a fresh cache object, saved)."""
+    cache = HealthCache(default_cache_path())
+    cache.record(route, _agentic_pass(), at)
+    cache.save()
+
+
+def _hold(route: str, *, at: datetime, source: str) -> None:
+    """Make ``route`` recovering. Runs on its own cache object, before any other write."""
+    HealthCache(default_cache_path()).record_agentic_failure([route], at=at, source=source)
+
+
+def _tool_reply(body: dict[str, Any]) -> tuple[int, Any]:
+    turn2 = any(m.get("role") == "tool" for m in body.get("messages", []))
+    name = "write_file" if turn2 else "read_file"
+    args = (
+        {"path": "out.txt", "content": "VERDICT ACCEPTANCE PROBE 7"}
+        if turn2
+        else {"path": "notes.txt"}
+    )
+    call = {"id": "c1", "function": {"name": name, "arguments": json.dumps(args)}}
+    return 200, {"choices": [{"message": {"content": "", "tool_calls": [call]}}]}
+
+
+def _behaving_post(behaviour: dict[str, Any]) -> Any:
+    """A fake gateway: per route ``model`` (no tool call), an HTTP status, or an exception."""
+
+    def post(path: str, body: dict[str, Any]) -> tuple[int, Any]:
+        what = behaviour.get(body["model"])
+        if isinstance(what, BaseException):
+            raise what
+        if what == "model":
+            return 200, {"choices": [{"message": {"content": "no tool for you"}}]}
+        if isinstance(what, int):
+            return what, None
+        return _tool_reply(body)
+
+    return post
+
+
+def _acceptance_run(
+    monkeypatch: pytest.MonkeyPatch,
+    routes: list[str],
+    post: Any,
+    *,
+    extra_verdicts: list[dict[str, Any]] | None = None,
+) -> Any:
+    verdicts = [_acceptance_verdict(route) for route in routes] + (extra_verdicts or [])
 
     def run_cli(args: list[str], timeout: float, env: Any) -> tuple[int, str, str]:
-        return 0, json.dumps({"verdicts": [_acceptance_verdict(route)]}), ""
+        return 0, json.dumps({"verdicts": verdicts}), ""
 
     def gateway_get(base: str, key: Any, path: str, timeout: float = 60) -> Any:
         if "synced" in path:
-            return {"fakeprov": [{"id": "failing-route"}]}
+            synced: dict[str, list[dict[str, str]]] = {}
+            for route in routes:
+                provider, _, model = route.partition("/")
+                synced.setdefault(provider, []).append({"id": model})
+            return synced
         if path == "/v1/models":
-            return {"data": [{"id": route}]}
+            return {"data": [{"id": route} for route in routes]}
         return {"connections": []}
 
-    def fail_always(path: str, body: dict[str, Any]) -> tuple[int, Any]:
-        return 502, None
-
     monkeypatch.setattr(acceptance, "gateway_get", gateway_get)
-    monkeypatch.setattr(acceptance_toolcheck, "gateway_post", lambda *a, **k: fail_always)
+    monkeypatch.setattr(acceptance_toolcheck, "gateway_post", lambda *a, **k: post)
+    return acceptance.eligibility_check("http://gw", None, seed="s", _run_cli=run_cli)
 
-    check = acceptance.eligibility_check("http://gw", None, seed="s", _run_cli=run_cli)
+
+def _routes(count: int) -> list[str]:
+    return [f"fakeprov/r{index}" for index in range(count)]
+
+
+def _entry(route: str) -> Any:
+    return HealthCache(default_cache_path()).entry(route)
+
+
+def test_acceptance_failing_all_listed_produces_rescreen_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A listed route failing both attempts on a model reply is held and gets a rescreen hint.
+
+    The failure is recorded as recovery only; the route's own proof fields do not move.
+    """
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/failing-route"
+    proved_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    _seed_proof(route, proved_at)
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: "model"}))
 
     quality = check.detail["independent_check"]
     assert quality.get("rescreen_requested") == [route], (
         f"route failing both attempts must produce a rescreen hint; got {quality!r}"
     )
+    assert quality["agentic_failure_recorded"] == [route]
+    entry = _entry(route)
+    assert entry is not None
+    assert entry.agentic_recovering is True
+    assert entry.agentic_pass_streak == 0
+    assert entry.agentic_failure_source == "acceptance_independent_check"
+    assert entry.agentic_ok is True
+    assert entry.agentic_checked_at == proved_at
+    assert route in HealthCache(default_cache_path()).rescreen_requests()
 
-    from verdict.orchestration.health_cache import HealthCache, default_cache_path
 
-    cache = HealthCache(default_cache_path())
-    assert cache.entry(route) is None, "acceptance must NOT write a health entry"
-    assert route in cache.rescreen_requests()
+def test_acceptance_failure_with_no_entry_creates_the_minimal_recovering_entry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/never-probed"
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: "model"}))
+
+    assert check.detail["independent_check"]["agentic_failure_recorded"] == [route]
+    entry = _entry(route)
+    assert entry is not None and entry.agentic_recovering is True
+    assert entry.agentic_ok is not True and entry.agentic_checked_at is None
+
+
+def test_acceptance_run_with_only_account_outcomes_records_nothing_and_does_not_raise(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review Focus 5: no measured routes means nothing to record, no guard, no error."""
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    routes = _routes(8)
+
+    check = _acceptance_run(monkeypatch, routes, _behaving_post({r: 429 for r in routes}))
+
+    quality = check.detail["independent_check"]
+    assert quality["agentic_failure_recorded"] == []
+    assert "recording_suppressed" not in quality
+    assert "agentic_failure_recorded_error" not in quality
+    assert quality.get("rescreen_requested", []) == []
+    assert all(_entry(route) is None for route in routes)
+
+
+def test_acceptance_account_outcome_records_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    routes = _routes(3)
+
+    check = _acceptance_run(monkeypatch, routes, _behaving_post({routes[0]: 403}))
+
+    quality = check.detail["independent_check"]
+    assert quality["agentic_failure_recorded"] == []
+    assert _entry(routes[0]) is None
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        pytest.param(UntrustedReplyError("omniroute_cache_hit"), id="cache-hit"),
+        pytest.param(400, id="http-400"),
+        pytest.param(404, id="http-404"),
+        pytest.param(422, id="http-422"),
+        pytest.param(500, id="http-500"),
+        pytest.param(502, id="http-502"),
+        pytest.param(ConnectionRefusedError("refused"), id="connection-error"),
+    ],
+)
+def test_acceptance_failure_not_from_the_model_records_nothing_but_queues_the_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: Any
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    proved_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    _seed_proof(route, proved_at)
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: outcome}))
+
+    quality = check.detail["independent_check"]
+    assert quality["agentic_failure_recorded"] == []
+    assert quality["rescreen_requested"] == [route]
+    entry = _entry(route)
+    assert entry is not None and entry.agentic_recovering is False
+    assert route in HealthCache(default_cache_path()).rescreen_requests()
+
+
+def test_acceptance_mass_failure_is_suppressed_as_gateway_suspect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3 failures of 8 measured routes (one model, two 502): record none, queue all hints."""
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    routes = _routes(8)
+    post = _behaving_post({routes[0]: "model", routes[1]: 502, routes[2]: 502})
+
+    check = _acceptance_run(monkeypatch, routes, post)
+
+    quality = check.detail["independent_check"]
+    assert quality["recording_suppressed"] == "gateway_suspect"
+    assert quality["agentic_failure_recorded"] == []
+    assert quality["rescreen_requested"] == sorted(routes[:3])
+    assert all(_entry(route) is None for route in routes)
+
+
+def test_acceptance_two_model_failures_of_eight_are_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    routes = _routes(8)
+
+    check = _acceptance_run(
+        monkeypatch, routes, _behaving_post({routes[3]: "model", routes[5]: "model"})
+    )
+
+    quality = check.detail["independent_check"]
+    assert "recording_suppressed" not in quality
+    assert quality["agentic_failure_recorded"] == [routes[3], routes[5]]
+    recovering = [r for r in routes if (_entry(r) is not None and _entry(r).agentic_recovering)]
+    assert recovering == [routes[3], routes[5]]
+
+
+def test_acceptance_guard_denominator_excludes_account_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The numerator is every failed measured route; account routes are not measured."""
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    routes = _routes(8)
+    behaviour: dict[str, Any] = {r: 429 for r in routes[3:]}
+    behaviour |= {routes[0]: "model", routes[1]: "model", routes[2]: "model"}
+
+    check = _acceptance_run(monkeypatch, routes, _behaving_post(behaviour))
+
+    quality = check.detail["independent_check"]
+    assert quality["recording_suppressed"] == "gateway_suspect"
+    assert quality["agentic_failure_recorded"] == []
+
+
+def test_acceptance_cache_error_does_not_fail_the_run_and_still_queues_the_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+
+    def broken(self: HealthCache, routes: Any, *, at: datetime, source: str) -> list[str]:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(HealthCache, "record_agentic_failure", broken)
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: "model"}))
+
+    quality = check.detail["independent_check"]
+    assert quality["agentic_failure_recorded_error"] == "OSError"
+    assert quality["agentic_failure_recorded"] == []
+    assert quality["rescreen_requested"] == [route]
+    assert "precision" in quality
+
+
+def test_acceptance_ignores_a_stale_failure_time_and_records_an_equal_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The time recorded is the start of the final failing attempt (ties go to the failure)."""
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    started = datetime(2026, 12, 11, 9, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(acceptance_toolcheck, "_utcnow", lambda: started)
+    stale, tied = "fakeprov/stale", "fakeprov/tied"
+    _seed_proof(stale, started + timedelta(minutes=1))
+    _seed_proof(tied, started)
+
+    check = _acceptance_run(
+        monkeypatch, [stale, tied], _behaving_post({stale: "model", tied: "model"})
+    )
+
+    quality = check.detail["independent_check"]
+    assert quality["agentic_failure_recorded"] == [tied]
+    stale_entry, tied_entry = _entry(stale), _entry(tied)
+    assert stale_entry is not None and stale_entry.agentic_recovering is False
+    assert tied_entry is not None and tied_entry.agentic_recovering is True
+    assert tied_entry.agentic_failure_at == started
+
+
+def test_acceptance_precision_counts_the_failing_route_and_caught_counts_it_when_qualified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    _seed_proof(route, datetime.now(timezone.utc) - timedelta(hours=1))
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: "model"}))
+
+    quality = check.detail["independent_check"]
+    assert quality["precision"] == 0.0
+    assert quality["caught_by_acceptance"] == 1
+
+
+@pytest.mark.parametrize("setup", ["no-entry", "stale-proof", "already-recovering"])
+def test_caught_by_acceptance_skips_a_route_whose_proof_was_not_qualified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setup: str
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    now = datetime.now(timezone.utc)
+    if setup == "stale-proof":
+        _seed_proof(route, now - timedelta(hours=30))
+    if setup == "already-recovering":
+        _seed_proof(route, now - timedelta(hours=2))
+        _hold(route, at=now - timedelta(hours=1), source="agentic_probe")
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: "model"}))
+
+    quality = check.detail["independent_check"]
+    assert quality["caught_by_acceptance"] == 0
+    assert quality["precision"] == 0.0
+
+
+def test_caught_by_acceptance_ignores_failures_that_are_not_the_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    _seed_proof(route, datetime.now(timezone.utc) - timedelta(hours=1))
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: 502}))
+
+    assert check.detail["independent_check"]["caught_by_acceptance"] == 0
+
+
+def _held_run(
+    monkeypatch: pytest.MonkeyPatch, held: dict[str, str], capacities: dict[str, str]
+) -> dict[str, Any]:
+    """A clean run over one passing route, with ``held`` routes already in the cache."""
+    now = datetime.now(timezone.utc)
+    for route, source in held.items():
+        _seed_proof(route, now - timedelta(hours=3))
+        _hold(route, at=now - timedelta(hours=2), source=source)
+    extra = [
+        {**_acceptance_verdict(route, eligible=False), "capacity_class": capacity}
+        for route, capacity in capacities.items()
+    ]
+    check = _acceptance_run(monkeypatch, ["fakeprov/ok"], _behaving_post({}), extra_verdicts=extra)
+    quality: dict[str, Any] = check.detail["independent_check"]
+    return quality
+
+
+def test_held_by_acceptance_counts_free_and_unknown_routes_held_by_acceptance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    acceptance_source = "acceptance_independent_check"
+    quality = _held_run(
+        monkeypatch,
+        {
+            "free/held": acceptance_source,
+            "unknown/held": acceptance_source,
+            "gone/held": acceptance_source,  # absent from the verdicts: counts as UNKNOWN
+            "free/probe-held": "agentic_probe",  # the latest failure was a probe failure
+            "sub/held": acceptance_source,
+            "metered/held": acceptance_source,
+        },
+        {
+            "free/held": "free",
+            "unknown/held": "unknown",
+            "free/probe-held": "free",
+            "sub/held": "subscription",
+            "metered/held": "metered",
+        },
+    )
+    assert quality["held_by_acceptance"] == 3
+
+
+def test_held_by_acceptance_drops_a_route_after_a_later_probe_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "free/held"
+    now = datetime.now(timezone.utc)
+    _seed_proof(route, now - timedelta(hours=5))
+    _hold(route, at=now - timedelta(hours=4), source="acceptance_independent_check")
+    _hold(route, at=now - timedelta(hours=3), source="agentic_probe")
+
+    quality = _held_run(monkeypatch, {}, {route: "free"})
+
+    assert quality["held_by_acceptance"] == 0
+
+
+def test_held_by_acceptance_counts_the_failure_this_run_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    route = "fakeprov/r0"
+    _seed_proof(route, datetime.now(timezone.utc) - timedelta(hours=1))
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: "model"}))
+
+    assert check.detail["independent_check"]["held_by_acceptance"] == 1
+
+
+def test_a_misspelled_capacity_in_the_verdicts_fails_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    now = datetime.now(timezone.utc)
+    _seed_proof("odd/held", now - timedelta(hours=3))
+    _hold("odd/held", at=now - timedelta(hours=2), source="acceptance_independent_check")
+
+    with pytest.raises(ValueError):
+        _held_run(monkeypatch, {}, {"odd/held": "fre"})
+
+
+def test_acceptance_trend_pairs_this_run_with_the_previous_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    directory = tmp_path / "acceptance"
+    directory.mkdir()
+    previous = {
+        "checks": [
+            {
+                "name": "eligibility",
+                "detail": {
+                    "independent_check": {"caught_by_acceptance": 2, "held_by_acceptance": 5}
+                },
+            }
+        ]
+    }
+    (directory / "20261211T080000Z.json").write_text(json.dumps(previous))
+    route = "fakeprov/r0"
+    _seed_proof(route, datetime.now(timezone.utc) - timedelta(hours=1))
+
+    check = _acceptance_run(monkeypatch, [route], _behaving_post({route: "model"}))
+
+    assert check.detail["recovery_trend"] == {
+        "caught_by_acceptance": {"previous": 2, "current": 1},
+        "held_by_acceptance": {"previous": 5, "current": 1},
+    }
+
+
+def test_acceptance_trend_has_no_previous_on_the_first_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+
+    check = _acceptance_run(monkeypatch, ["fakeprov/r0"], _behaving_post({}))
+
+    assert check.detail["recovery_trend"] == {
+        "caught_by_acceptance": {"previous": None, "current": 0},
+        "held_by_acceptance": {"previous": None, "current": 0},
+    }
 
 
 def test_acceptance_failing_one_attempt_then_passing_does_not_produce_rescreen_hint(
