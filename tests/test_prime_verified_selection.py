@@ -653,4 +653,6 @@ def test_agentic_recovering_restriction_blocks_selection(tmp_path: Path) -> None
         now=NOW,
     )
     assert "active_restriction" in plan.rows[0].reasons
+    # D4: the reason itself is shown, not only the generic restriction.
+    assert "agentic_recovering" in plan.rows[0].reasons
     assert not plan.rows[0].selectable

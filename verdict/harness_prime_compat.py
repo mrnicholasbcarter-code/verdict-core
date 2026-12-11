@@ -345,6 +345,9 @@ def prime_selection_rows(
             for code in codes
         ):
             reasons.append("active_restriction")
+        if "agentic_recovering" in codes:
+            # D4: name the recovery itself, not only the generic restriction.
+            reasons.append("agentic_recovering")
         readiness: list[str] = []
         if not context.installed:
             readiness.append("binary_missing")
