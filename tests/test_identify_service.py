@@ -546,7 +546,8 @@ def test_report_file_write_is_atomic_and_leaves_no_temporary_file_on_failure(
     assert "rename refused" in capsys.readouterr().err
 
 
-def test_report_file_requires_screen(monkeypatch):
+def test_report_file_requires_screen(monkeypatch, tmp_path):
     monkeypatch.setattr("sys.argv", ["verdict", "identify", "--passive", "--report-file", "x"])
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit) as exc:
         cli.main()
+    assert "--report-file requires --screen" in str(exc.value)

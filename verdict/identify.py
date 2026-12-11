@@ -377,13 +377,13 @@ def _passport_stale_for_screen(route_id: str, now: datetime) -> bool:
 
 
 def _recovering_not_reached(rows: Sequence[Mapping[str, Any]]) -> int:
-    """Recovering routes the screen considered and did not pass this run (D5).
+    """Recovering routes the screen considered but did not probe this run (D5).
 
     ``rows`` holds only routes inside the capacity filter, which the screen never
-    considers otherwise. Any result but a passing probe counts: a skip, a stop, a
-    cap, the wall budget, or a probe that did not pass (the route stays recovering).
+    considers otherwise. A route that sent a turn was reached, pass or fail: a
+    failed probe restarts recovery, so the route is not starved.
     """
-    return sum(1 for row in rows if row.get("recovering") and row.get("result") != "pass")
+    return sum(1 for row in rows if row.get("recovering") and not row.get("turns_sent"))
 
 
 def screen_models(

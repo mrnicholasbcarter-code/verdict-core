@@ -1768,11 +1768,12 @@ def test_recovering_route_on_a_rate_limited_provider_is_not_probed_and_counted(t
     row = _row(report, "p/weak")
     assert row["result"] == "skipped_provider_stopped"
     assert row["recovering"] is True
+    assert row["turns_sent"] == 0
     assert "p/weak" not in {r[0] for r in calls}
     assert report["recovering_not_reached"] == 1
 
 
-def test_recovering_route_whose_probe_fails_is_counted_as_not_passed(tmp_path):
+def test_recovering_route_probed_and_failed_is_not_counted_as_not_reached(tmp_path):
     cache = HealthCache(tmp_path / "health.json")
     _agentic_pass(cache, "p/weak")
     calls = []
@@ -1793,7 +1794,8 @@ def test_recovering_route_whose_probe_fails_is_counted_as_not_passed(tmp_path):
     row = _row(report, "p/weak")
     assert row["result"] == "fail"
     assert row["recovering"] is True
-    assert report["recovering_not_reached"] == 1
+    assert row["turns_sent"] > 0
+    assert report["recovering_not_reached"] == 0
 
 
 def test_recovering_route_the_wall_budget_never_reached_is_counted(tmp_path):
