@@ -631,26 +631,30 @@ agentic check time. A route that acceptance recorded before any probe has none,
 so its recovery keys appear only in `verdict eligibility --json`. Status takes
 each route's class from the identify report (`verdict identify`) and counts
 `agentic_qualified_by_capacity_class` by that class (`free`, `subscription`,
-`unknown`), not by the cache's `capacity_evidence` strings. A route the report
-does not list, or no report at all, has no class: recovery is not applied to it
-(no `recovering` key, today's `qualified`), and a stored recovering proof on such
-a route is counted in `recovery_unclassified`. The discovery funnel's `tool_ok`
-stage reports the same count. `verdict prove-at-rest census --json
---inventory-path FILE` counts the recovering routes in each pool's
+`metered`, `unknown`), not by the cache's `capacity_evidence` strings. A route
+the report does not list, or no report at all, has no class: recovery is not
+applied to it (no `recovering` key, today's `qualified`), and a stored recovering
+proof on such a route is counted in `recovery_unclassified`. Status leaves
+`recovery_unclassified` out of its output when the count is zero. The discovery
+funnel's `tool_ok` stage applies the same rule but over a different set: only
+routes that got an HTTP reply, and it also reads FREE evidence in the health
+cache as a class. Its own `recovery_unclassified` count (shown only when
+non-zero) can therefore differ from status's. `verdict prove-at-rest census
+--json --inventory-path FILE` counts the recovering routes in each pool's
 `agentic_recovering`, taking the routes from the inventory file and the
-recovery state from the health cache. A
-stored entry that has a failed agentic check and no recovery fields is read
-once, at load, as recovering with source `legacy_agentic_failure`, unless its
-failure category is on the ignore list. A SUBSCRIPTION alias whose only fresh
-proof is a recovering FREE alias drops from eligible to fallback: the alias
-proof is no longer valid, which is the sanctioned loss of cover.
+recovery state from the health cache. A stored entry that has a failed agentic
+check and no recovery fields is read once, at load, as recovering with source
+`legacy_agentic_failure`, unless its failure category is on the ignore list. In
+the identify report's `task_pools`, a SUBSCRIPTION alias whose only fresh proof
+is a recovering FREE alias drops from `eligible` to `fallback`: the alias proof
+is no longer valid, which is the sanctioned loss of cover.
 
 **Reading acceptance.** Acceptance reads the health cache twice: before the
 sample, for `caught_by_acceptance`, and after it, for `held_by_acceptance`. If a
 read fails, the count that needs it is null and `recovery_read_error` names why;
 if both fail, each distinct reason is named once, separated by a comma. A
-malformed `capacity_class` in the eligibility verdicts nulls them and reports `recovery_report_error`. The
-eligibility check's `independent_check` reports
+malformed `capacity_class` in the eligibility verdicts nulls them and reports
+`recovery_report_error`. The eligibility check's `independent_check` reports
 `caught_by_acceptance`: the sampled listed routes that failed on a model reply
 while their probe proof was still qualified and not recovering when the sample
 was taken. It also reports `held_by_acceptance`: the recovering FREE or unknown

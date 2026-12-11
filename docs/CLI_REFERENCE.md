@@ -816,8 +816,8 @@ A recovering route is probed even when its last pass is fresh. The report count
 `recovering_not_reached` is the number of recovering routes that got no probe
 this run, for any reason it was skipped: a negative entry, no tool support, a
 billing refusal, an empty bucket, a stopped provider, a cap, a back-off, a rate
-limit, the wall budget, or a lock timeout. A recovering route that was probed and failed again
-is not counted.
+limit, the wall budget, or a lock timeout. A recovering route that was probed
+and failed again is not counted.
 
 The screen also learns from its own results (`evidence-driven-screening`,
 decisions 2 to 4; no option turns it on). It only skips and orders probes: no
