@@ -111,7 +111,11 @@ def identify_route_capacities(report: Mapping[str, Any] | None) -> dict[str, str
                 if not isinstance(item, Mapping):
                     continue
                 route_id, capacity = item.get("route_id"), item.get("capacity")
-                if isinstance(route_id, str) and capacity in _CAPACITY_VALUES:
+                if (
+                    isinstance(route_id, str)
+                    and isinstance(capacity, str)
+                    and capacity in _CAPACITY_VALUES
+                ):
                     capacities.setdefault(route_id, capacity)
     return capacities
 

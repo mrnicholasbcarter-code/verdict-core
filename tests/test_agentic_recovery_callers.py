@@ -312,8 +312,12 @@ def test_identify_route_capacities_skips_an_item_without_a_valid_capacity() -> N
                     {"route_id": "p/a"},
                     {"route_id": "p/b", "capacity": "paid"},
                     {"route_id": "p/c", "capacity": "subscription"},
+                    {"route_id": "p/d", "capacity": ["free"]},
+                    {"route_id": "p/e", "capacity": {"c": "free"}},
+                    {"route_id": "p/f", "capacity": 3},
                 ],
                 "fallback": [
+                    {"route_id": "p/d", "capacity": "metered"},
                     {"route_id": "p/a", "capacity": "metered"},
                     {"route_id": "p/b", "capacity": "free"},
                 ],
@@ -325,4 +329,5 @@ def test_identify_route_capacities_skips_an_item_without_a_valid_capacity() -> N
         "p/a": "metered",
         "p/b": "free",
         "p/c": "subscription",
+        "p/d": "metered",
     }

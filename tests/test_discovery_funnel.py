@@ -161,6 +161,23 @@ class TestBuildFunnelAllSources:
         )
         assert result["stages"]["listed"]["count"] == 100
 
+    def test_unhashable_capacity_value_does_not_break_the_funnel(self) -> None:
+        self.identify_report["task_pools"] = {
+            "implementation": {
+                "eligible": [
+                    {"route_id": "prov/route-a", "capacity": ["free"]},
+                    {"route_id": "prov/route-b", "capacity": {"c": "free"}},
+                ]
+            }
+        }
+        result = build_funnel(
+            identify_report=self.identify_report,
+            health_cache=self.hc,
+            admission=self.admission,
+            now=NOW,
+        )
+        assert result["stages"]["listed"]["count"] == 100
+
     def test_probed_count(self) -> None:
         result = build_funnel(
             identify_report=self.identify_report,
