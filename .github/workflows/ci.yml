@@ -350,7 +350,8 @@ jobs:
           uv lock --check
           uv sync --frozen --python "3.13" --extra dev --extra server --extra dashboard
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-          ruff --version
+      - name: Show the locked ruff version
+        run: ruff --version
       - name: Autofix formatting and safe lint fixes (same-repository pull requests)
         if: env.AUTOFIX == 'true'
         env:
