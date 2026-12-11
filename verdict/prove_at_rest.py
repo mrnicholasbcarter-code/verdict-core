@@ -1914,7 +1914,8 @@ class Prober:
             return
         now = observed_at if observed_at is not None else self.clock()
         last = exchanges[-1]
-        self._note_rate_limit(route, last, now)
+        # A Retry-After hold runs from when the 429 arrived, not from when the probe began.
+        self._note_rate_limit(route, last, self.clock())
         if category_for(last) == CATEGORY_RATE_LIMITED:
             # A 429 says nothing about capability: not tested, retried after the bucket reopens.
             return

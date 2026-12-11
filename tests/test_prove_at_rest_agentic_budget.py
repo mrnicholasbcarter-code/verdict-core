@@ -989,3 +989,62 @@ def test_agentic_probe_is_recorded_at_its_start_time_not_its_finish(tmp_path: Pa
     assert entry is not None
     assert entry.agentic_ok is True
     assert entry.agentic_checked_at == NOW
+
+
+def test_a_pass_that_started_before_a_failure_and_finished_after_it_does_not_count(
+    tmp_path: Path,
+) -> None:
+    """#1466 tasks.md 1.4, through the prove-at-rest agentic path.
+
+    The probe starts at 03:00 and finishes at 03:10. Another writer records an
+    agentic failure at 03:03, while the probe runs. The pass began before that
+    failure, so it must not count towards recovery.
+    """
+    route = _free("p0/m")
+    cache = HealthCache(tmp_path / "cache.json", bucket_capacity=100)
+    failure_at = NOW + timedelta(minutes=3)
+    clock_now = [NOW]
+
+    def transport(rid: str, payload: dict[str, Any], timeout: float) -> ProbeExchange:
+        cache.record(rid, _agentic_probe_result(passed=False), failure_at)
+        clock_now[0] = NOW + timedelta(minutes=10)
+        return _turn(rid, payload)
+
+    stats = CycleStats()
+    Prober(
+        cache, lambda: [route], _dead_chat, agentic_transport=transport, clock=lambda: clock_now[0]
+    ).run_agentic_probes(stats, routes=[route])
+    assert stats.agentic_passed == 1
+    entry = cache.entry(route.route_id)
+    assert entry is not None
+    assert entry.agentic_recovering is True
+    assert entry.agentic_pass_streak == 0
+    assert entry.agentic_failure_at == failure_at
+
+
+def test_a_rate_limit_hold_is_measured_from_the_finish_not_the_probe_start(tmp_path: Path) -> None:
+    """A 429 with ``Retry-After: 60`` on a probe that took 120 s holds the bucket to finish + 60 s."""
+    route = _free("p/m")
+    cache = HealthCache(tmp_path / "cache.json")
+    clock_now = [NOW]
+    finish = NOW + timedelta(seconds=120)
+
+    def transport(rid: str, payload: dict[str, Any], timeout: float) -> ProbeExchange:
+        clock_now[0] = finish
+        return ProbeExchange(http_status=429, ok=False, retry_after_seconds=60)
+
+    Prober(
+        cache, lambda: [route], _dead_chat, agentic_transport=transport, clock=lambda: clock_now[0]
+    ).run_agentic_probes(CycleStats(), routes=[route])
+    # Closed for 60 s after the finish, not 60 s after the start.
+    assert cache.bucket_available_at("p", finish) == finish + timedelta(seconds=60)
+
+
+def _agentic_probe_result(*, passed: bool) -> ProbeResult:
+    return ProbeResult(
+        category="ok" if passed else "agentic_fail",
+        chat_ok=True,
+        tool_ok=passed,
+        probe_class="agentic",
+        agentic_ok=passed,
+    )
