@@ -3031,6 +3031,21 @@ def _proc_untrusted(lock: str, proc_root: Path, lock_file: tuple[int, int] | Non
         os.close(fd)
     return None
 
+def _is_kernel_thread(entry: Path) -> bool:
+    """Whether ``status`` (world-readable, written by the kernel) says this is a kernel thread.
+
+    A kernel thread has no user-space descriptor table: it cannot have opened an
+    ``index.lock``. This is the only unreadable process that does not make a scan INCOMPLETE.
+    A kernel without the ``Kthread:`` field, or an unreadable ``status``, is not a kernel thread.
+    """
+    try:
+        for line in (entry / "status").read_bytes().splitlines():
+            if line.startswith(b"Kthread:"):
+                return line[8:].strip() == b"1"
+    except OSError:
+        pass
+    return False
+
 def _scan_live_git(
     lock_git_dir: str, proc_root: Path, lock_file: tuple[int, int] | None = None
 ) -> LiveGitScan:
@@ -3040,7 +3055,8 @@ def _scan_live_git(
     inode, whatever it is called or runs. The scan is COMPLETE (``unchecked`` empty) only when /proc passed ``_proc_untrusted`` and every process's
     descriptor table was read, or the process had exited. A process that is still running
     and whose table cannot be read (another user's, a permission or other read error) makes
-    it INCOMPLETE, whatever it is called: no name or argument skips a process. The command
+    it INCOMPLETE, whatever it is called or whose it is (another user's included; only a
+    kernel thread, which has no user-space descriptors, is exempt): no name or argument skips a process. The command
     line is only used to describe such a process, never to excuse it.
     """
     lock = os.path.join(lock_git_dir, "index.lock")
@@ -3064,6 +3080,8 @@ def _scan_live_git(
             continue
         if not entry.exists() or _is_dead(entry):
             continue  # it exited while we looked: it holds nothing
+        if _is_kernel_thread(entry):
+            continue  # no user-space descriptors, so it cannot hold a lock file
         unchecked.append(f"pid {pid} ({_describe_unread(entry, lock_git_dir)})")
     return LiveGitScan(pids=tuple(pids), unchecked=tuple(unchecked))
 

@@ -2005,6 +2005,33 @@ def test_an_unreadable_unrelated_process_is_unknown_not_skipped(
     assert "1 process could not be inspected" in row["detail"]
     assert "pid 401" in row["detail"]
 
+def test_an_unreadable_kernel_thread_does_not_make_the_scan_incomplete(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    """Kernel threads are unreadable to a non-root user and have no descriptors to hold a lock."""
+    _fake_proc(proc, 440, comm=b"kworker/0:1", cwd=None, argv=[])
+    (proc / "440" / "status").write_text("Name:\tkworker/0:1\nState:\tI (idle)\nKthread:\t1\n")
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "failed", row
+
+@pytest.mark.parametrize(
+    "status", ["Name:\tcat\nState:\tS (sleeping)\nKthread:\t0\n", "Name:\tcat\n", None]
+)
+def test_an_unreadable_process_that_is_not_a_kernel_thread_is_unknown_even_if_it_says_so(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path, status: str | None
+) -> None:
+    """Another user's user-space process: the default is INCOMPLETE. ``comm`` cannot excuse it."""
+    _fake_proc(proc, 441, comm=b"kworker/0:1", cwd=None, argv=[])  # named like a kernel thread
+    if status is not None:
+        (proc / "441" / "status").write_text(status)
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    _assert_unknown_without_removal_advice(row)
+    assert "pid 441" in row["detail"]
+
 def test_every_unreadable_process_is_counted(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path
 ) -> None:
