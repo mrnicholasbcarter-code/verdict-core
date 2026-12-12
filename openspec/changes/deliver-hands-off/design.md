@@ -44,8 +44,8 @@ Three separate questions, answered separately. #1502 (issue intake) guarantees i
 
 `<verdict_home()>/repos/<key>/deliver/`, where `verdict_home()` is `$VERDICT_HOME` or `$HOME/.verdict` (`verdict/paths.py`) and the key is `<owner>-<repo>-<12 hex>`. The 12 hex digits are the start of SHA-256 over the normalized repository identity `github.com/<owner>/<repo>`, lowercased, with a trailing `.git` and any `www.` removed, so `git@github.com:Me/Proj.git` and `https://github.com/me/proj` give one key and two different repositories never share one (the slug is for people; the digits make it collision-safe, and a clash on the full name is impossible because the name is part of the hashed identity). Under it:
 
-- `<run id>/push/worktree`: the push worktree.
-- `<run id>/review/worktree`: the reviewer's worktree (D3).
+- `<run id>/<attempt id>/push/worktree`: the push worktree (a new attempt id per delivery, D2).
+- `<run id>/<attempt id>/review/worktree`: the reviewer's worktree (D3).
 - `<run id>.lock`: the run lock (D2).
 
 The home is checked, not assumed: delivery resolves it and refuses with `home_inside_checkout` when it lies inside the repository root or any worktree of the repository (`git worktree list`), so a `VERDICT_HOME` pointed into a checkout cannot put state there. Nothing is written inside any checkout, which also removes the need for `.git/info/exclude`.
@@ -62,29 +62,34 @@ The worktree is made with `git worktree add --detach <path> <integration commit>
 
 Delivery owns only `<home>/repos/<key>/deliver/`. Repair worktrees live under the repair capability's own directory, `<home>/repos/<key>/repair/` (#1272), and the sweep never lists, removes or prunes them (D8).
 
-### D2. Cleanup on every exit, protected through the push, ownership-scoped
+### D2. Cleanup on every exit; retain when quiescence is not proven
 
-Lifetime. The worktree exists only while the push runs. It is removed before the ready gate and the CI wait (up to the CI deadline) begin, so waiting never pins a worktree.
+Lifetime. The worktree exists only while the push runs. It is removed before the ready gate and the CI wait begin, so waiting never pins a worktree.
 
-Mechanism. A context manager owns creation and removal: `git worktree remove --force <its own path>` in a `finally`, and nothing else. It does not run `git worktree prune`: prune is repository-global, so it would also drop git's registration for any prunable worktree that delivery does not own (an operator's worktree on a removed disk, a repair worktree). `remove --force` on a path whose directory is already gone succeeds and drops only that registration (checked with git on a scratch repository), so ownership-scoped removal is enough and prune is not needed.
+Two facts shape this section, both checked on this machine with a scratch process.
 
-Ownership. When it creates the worktree, delivery writes an ownership record next to it (`<home>/repos/<key>/deliver/<run id>/owner.json`: repository key, run id, worktree path, creating pid and start time). Cleanup and the sweep act only on paths named by an ownership record of this repository.
+1. After the parent was killed with `SIGKILL`, a lock inherited by the push stayed held until the push exited. That is useful: it vetoes a sweep while the push is alive.
+2. It is not proof of quiescence. When the process the push started closed the inherited descriptor (the default for a child started with `close_fds=True`, and what a gate script can do) and kept running while `git push` itself exited, the lock read FREE with that process still alive. The pre-push gate can run for tens of minutes and starts many grandchildren. So a free lock, or an inherited descriptor, never means "nothing is using the worktree". An earlier revision of this design removed a worktree once its lock could be taken; that is withdrawn.
+
+Rule. A worktree is removed only on positive evidence that nothing it started can still use it, and delivery has that evidence in exactly one situation: delivery itself is alive and ended the push. There it has (a) ended the push's process group and reaped it, so the group is empty, and (b) scanned `/proc` for any surviving process whose working directory, root or open file lies inside the worktree and found none. (b) is a veto and never proof: a process that has escaped the group and holds no file in the worktree is not seen, which is the residual risk; a holder that is seen, or a scan that cannot run, makes delivery retain the worktree instead. This covers success, failure, push timeout, `SIGINT` and `SIGTERM`.
+
+After abnormal death of delivery (`SIGKILL`, OOM kill, power loss: any end that did not record the `closed` state) no evidence of whole-tree quiescence exists, so nothing is removed, however the lock reads and whatever a scan shows. The worktree and its git registration are retained for manual cleanup. This is the simplest safe fallback: the cost of a retained worktree is disk (about 140 MB) and a line of output, and the cost of removing one under a running gate is a destroyed gate. A later delivery of the repository lists every retained worktree (path, run id and `git worktree remove --force <path>`), does not remove or prune any, and uses a new path of its own. If cgroup-scoped execution later supplies whole-tree evidence, that is an amendment to this section, not something this change relies on.
+
+Mechanism. A context manager owns creation and removal and runs only `git worktree remove --force <its own path>` (no `git worktree prune`: prune is repository-global and would also drop the registration of a prunable worktree delivery does not own, such as an operator's worktree on a removed disk or a repair worktree; `remove --force` on a path whose directory is already gone succeeds and drops only that registration, checked on a scratch repository).
+
+Ownership. Delivery writes `<home>/repos/<key>/deliver/<run id>/<attempt id>/owner.json` (repository key, run id, attempt id, worktree path, creating pid and start time, state `push_running` then `closed` or `retained`) and the worktree lives beside it at `.../<attempt id>/push/worktree`. A new attempt id per delivery means a retained worktree never blocks or collides with a later one. Delivery acts only on records of this repository and only removes the worktree of its own current attempt.
 
 | Exit | What happens |
 | --- | --- |
-| Success, gate rejection, `branch_exists`, any failure | `finally` removes it by its own path |
-| Push timeout (1800 s) | `run_command` ends the push's process group (SIGTERM, 5 s grace, SIGKILL) and returns; `finally` removes it |
-| `KeyboardInterrupt` | `run_command` ends the process group on `BaseException` and re-raises; `finally` removes it |
+| Success, gate rejection, `branch_exists`, any failure | `finally`: group ended and reaped, scan clean -> remove by own path, state `closed`; scan finds a holder or cannot run -> state `retained`, reported |
+| Push timeout (1800 s) | `run_command` ends the group (SIGTERM, 5 s grace, SIGKILL), then as above |
+| `KeyboardInterrupt` | `run_command` ends the group on `BaseException` and re-raises; then as above |
 | `SIGTERM` | A handler (main thread only, restored afterwards) raises `KeyboardInterrupt`, so it takes the row above |
-| `SIGKILL` of delivery, OOM kill, power loss | Nothing in delivery runs. The push may still be running (below) |
+| `SIGKILL`, OOM kill, power loss | Nothing in delivery runs. State stays `push_running`; the worktree is retained and reported by the next delivery |
 
-The parent-death problem. The push runs in its own process group and session (`start_new_session=True`), so killing delivery does not kill it, and the pre-push gate can run for tens of minutes inside the worktree. If delivery's death alone released the run lock, a later delivery would see a free lock, call the push's worktree an orphan and remove it under a running gate. So the lock must outlive the parent for as long as the push does: delivery takes the `flock` on `<run id>.lock` and starts the push with that open file descriptor inherited (`pass_fds`, descriptor marked inheritable). A `flock` belongs to the open file description, which the push child shares, so it stays held until the last holder, the push and anything it started that kept the descriptor, exits. Checked with a scratch process: after the parent was killed with `SIGKILL` the lock still reported held, and reported free only after the child ended.
+Fail closed. If delivery cannot take the lock, or cannot pass the descriptor to the push, it ends with `delivery_protection_unavailable` and the push does not start (the lock still gives mutual exclusion between deliveries of one run and the liveness veto above). A record that is missing, unreadable, inconclusive or for another repository leaves its worktree alone. The lock also makes a second delivery of one run end with `delivery_in_progress`.
 
-Fail closed. The protection must be established, not assumed: if delivery cannot take the lock, or cannot pass the descriptor to the push (it ends with `delivery_protection_unavailable`), the push does not start. On the sweep side the same rule applies in reverse: a worktree is removed only when its ownership record is readable, names this repository and this path, and its lock can be taken. A missing or unreadable record, a lock that cannot be opened or that gives an inconclusive answer (any error other than "would block" or "acquired"), or an ownership record for another repository, leaves the worktree and its registration alone. Uncertainty keeps the worktree; a leaked 140 MB directory is cheaper than a destroyed gate.
-
-Recovery. At the start of every delivery, before creating its own worktree, delivery lists `<home>/repos/<key>/deliver/*/owner.json`. For each record whose lock it can take, it removes that record's worktree with `git worktree remove --force <path>` and then the run's directory. A held lock is a live delivery or a surviving push and is left alone. The same lock makes a second delivery of one run end with `delivery_in_progress`.
-
-The limit, stated plainly: if the repository's checkout of git state is itself corrupted, or the lock directory is unreadable, a worktree can outlive delivery until an operator removes it. Otherwise, after `SIGKILL` the orphan stays until the push has finished and the next `verdict deliver` of any run in the same repository, and `git worktree list` shows it until then. It costs disk (about 140 MB) and nothing else. A background reaper was rejected as more machinery than the problem justifies.
+The limit, stated plainly: after `SIGKILL` the worktree stays until an operator removes it. A background reaper was rejected as more machinery than the problem justifies, and an automatic one is exactly the thing that cannot be made safe without whole-tree evidence.
 
 ### D3. An explicit directory keeps the refusal
 
@@ -137,7 +142,13 @@ Still real on main: a search of `deliver*.py` and `ready_gate.py` for `--repo`, 
 
 Design. Resolve once from the explicit repository root (D1: not the working directory and not the run directory), using the URLs git itself would use, not the configured text. `git remote get-url --all origin` returns the effective fetch URLs with every `url.<base>.insteadOf` rewrite applied, and `git remote get-url --push --all origin` returns the effective push URLs with `remote.origin.pushurl` and `url.<base>.pushInsteadOf` applied (both checked against a scratch repository, including several URLs at once). Parsing the raw `remote.origin.url` instead would name a repository the push never reaches whenever a rewrite is configured, which is the same class of bug as `gh` ranking `upstream` above `origin`. Each effective URL is parsed (`git@github.com:O/R(.git)`, `https://github.com/O/R(.git)`, `ssh://git@github.com/O/R(.git)`) to `O/R`. The existing `_GITHUB_REMOTE` in `verdict/doctor_diagnostics.py` is github.com-only and handles two forms; delivery owns the one shared resolver module that replaces it, and the doctor, the story lifecycle (#1434), issue intake (#1502) and repair import it, so no second parser appears.
 
-Ambiguity is refused before any mutation (`origin_ambiguous`): more than one effective fetch URL; more than one effective push URL; any effective URL that is not a github.com repository; or a fetch identity that differs from the push identity. A rewrite is fine when it yields one destination that fetch and push agree on, and the push then goes to that URL. Choosing one of several destinations, or trusting the fetch URL while the push goes elsewhere, would let a PR and its branch land in different repositories. `origin_unresolved` still covers a missing origin.
+Ambiguity is refused before any mutation (`origin_ambiguous`): more than one effective fetch URL; more than one effective push URL; any effective URL that is not a github.com repository; or a fetch identity that differs from the push identity. A rewrite is fine when it yields one destination that fetch and push agree on. Choosing one of several destinations, or trusting the fetch URL while the push goes elsewhere, would let a PR and its branch land in different repositories.
+
+Push by name, not by URL. The first revision pushed to the resolved URL. A chained rewrite breaks that: with `alias:` rewritten to `https://github.com/owner/`, itself rewritten to `https://github.com/other/` by a second `insteadOf` rule, `git remote get-url --push origin` prints the `owner` URL and a push by the remote name reaches `owner` (confirmed with `GIT_TRACE`), but passing the printed URL back to `git push` is rewritten again and reaches `other`. So delivery always runs `git push origin ...` (the name), never a URL it was handed; a URL that is not a fixed point under the rewrite rules is not a destination. The identity used for `gh --repo` is the one git uses for the named remote, so the push and the `gh` calls agree.
+
+Verify the actual target. Resolution and push are separated in time, and git configuration can change between them. Delivery therefore resolves the effective fetch and push URLs again in the same step that starts the push and ends `origin_changed` when the identity differs, and after the push it lists the branch through the same named remote and ends `push_failed` unless it sits at the integration commit (the existing create-only check already lists `origin`). Together these establish that the repository `gh` is told about is the repository that received the branch.
+
+Reason codes. `origin_unresolved` is reserved for an origin that is absent or whose URLs cannot be read. Anything that resolves to something other than a single github.com repository (another host, a non-GitHub URL, several URLs, divergent fetch and push) is `origin_ambiguous`, in every scenario.
 
 - `gh pr list`, `gh pr create`, `gh pr view`, `gh pr ready`, `gh issue view`: add `--repo O/R`, the one identity fetch and push agreed on.
 - `gh api`: replace the `{owner}/{repo}` placeholders with the literal `repos/O/R/...`.
@@ -154,7 +165,7 @@ No design needed. `ready_gate.py:296` returns `REVIEW_FAILED` ("cross-family rev
 The publish stays create-only (`--force-with-lease=refs/heads/B:`), and it stays the only push delivery makes. Repairing a red or blocked PR (#1272, draft PR #1500) is a different act with different ownership:
 
 - Repair records its intent (the commit it is about to push and that commit's parent) before it pushes.
-- Repair owns its worktrees under its own directory and cleans them up itself; delivery's sweep lists only `<home>/repos/<key>/deliver/`.
+- Repair owns its worktrees under its own directory and cleans them up itself; delivery lists and touches only `<home>/repos/<key>/deliver/`.
 - Repair leaves a recorded lineage. Delivery accepts a repair head only by verifying that chain link by link from the integration commit (D5); it never trusts the branch tip or a PR body, and never pushes, force-pushes or resets.
 
 This change defines only the acceptance rule delivery applies. The record format and intent file belong to the repair change; this design does not specify them, and ships without them (only the integration commit is accepted).
@@ -168,7 +179,7 @@ This change defines only the acceptance rule delivery applies. The record format
 ## Risks / Trade-offs
 
 - Cold gate time on every delivery (D4). Accepted; measured and re-checked post-merge.
-- `SIGKILL` leaves an orphan until the next delivery (D2). Accepted; disk only.
+- `SIGKILL` leaves a retained worktree until an operator removes it (D2). Accepted: it costs disk and a reported line, and automatic removal cannot be made safe without whole-tree evidence.
 - A second state file (D5). Accepted to avoid a record whose digest can disagree with it.
 - Adoption never trusts identity for readiness: it needs recorded evidence for the exact head or a fresh revalidation (D5). The cost is one more review and CI collection on a retry that has no evidence, which is also the safe path when someone readied the PR by hand.
 - Three transient files instead of one (D5). Accepted: each says one thing and none can be half-written.
