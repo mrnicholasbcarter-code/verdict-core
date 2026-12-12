@@ -20,9 +20,9 @@ The four stage drafts and the lifecycle depend on each other. The draft contract
 |---|---|---|---|
 | #1502 intake | `f1dbc2fd` | `acf38d6f` | Append-only decision log `<seq>/started.json` then `decision.json` and `decision.sha256`. The only consumer API is `verify_intake(repository, issue, home)`. It returns the newest entry only if it verifies and is `accepted`; otherwise `no_intake`, `intake_in_progress`, `intake_not_accepted`, `intake_digest_mismatch` or `intake_malformed`, and never an older acceptance. Intake holds no run id, stage or risk. No direct `intake.json` |
 | #1507 spec drafting | `f995e6bf` | `222029e1` | Returns a `DesignApproval`; writes no stage into any shared record; digests `spec_revision_digest`, `design_digest`, `tasks_fingerprint` (task wording included, checkbox state and evidence text ignored); applies `wip` once at design-PR creation; the merged design declares risk |
-| #1503 delivery | `750f3a44` | `8cf33c34` | Reads `read_run_binding(run_id)`; needs run id, normalized repository, issue, content digest and integration receipt to match; `run_binding_missing`, `run_repository_mismatch`; `--manual-unbound` records `binding: manual_unbound`; `delivery-pending.json` is identity only; `delivery-ready-evidence.json` holds exact-head gate evidence; the shared origin resolver is independent of the binding |
-| #1500 red-CI loop | none local | `86aadd63` | A repair is one new fast-forward commit on the recorded head, pushed through the real hook; two attempts; the new head re-requires cross-family review |
-| #1501 ADR-052 Amendment 1 | none local | `deef8076` | Narrow opt-in automatic merge (`merge:auto`, low or medium risk). Off until the amendment is approved and #1436 is built |
+| #1503 delivery | `750f3a44` | `8cf33c34` | Reads the binding through `read_run_binding(run id)`; needs run id, normalized repository, issue, content digest and integration receipt to match; `run_binding_missing`, `run_repository_mismatch`; `--manual-unbound` records `binding: manual_unbound`; `delivery-pending.json` is identity only; `delivery-ready-evidence.json` holds exact-head gate evidence; the shared origin resolver is independent of the binding |
+| #1500 red-CI loop (issue #1272) | `7b765ce3` | `86aadd63` | Append-only `ci_repair.json` head lineage of records `{head, parent, origin, tree_digest, attempt, state}` with origin `delivery`, `loop_fix` or `pipeline_autofix` and state `intended`, `pushed` or `observed`; an `intended` record is saved before any network write; `push_fix` is separate from the create-only `push_branch`; `branch_moved` when the PR head is not the parent; adoption of a pipeline autofix is disabled until its output SHA is provable; `ci_repair.lock` (`loop_locked`); `EXIT_CI_STOPPED = 5`; `delivery.json` updated by compare-and-swap; the loop finds its run only through the #1434 binding and applies no label and opens no alert.| A repair is one new fast-forward commit on the recorded head, pushed through the real hook; two attempts; the new head re-requires cross-family review |
+| #1501 ADR-052 Amendment 1 | `c46f1f28` | `deef8076` | Narrow opt-in automatic merge (`merge:auto`, low or medium risk). Off until the amendment is approved and #1436 is built |
 
 Astra findings, each REQUEST CHANGES (`omni/codex/gpt-6.3-astra`, 2026-12-12), and where this design answers them:
 
@@ -34,7 +34,9 @@ Astra findings, each REQUEST CHANGES (`omni/codex/gpt-6.3-astra`, 2026-12-12), a
 | #1500 `86aadd63` | Repair pushes separate from create-only delivery; persist the new head for crash recovery; exclude all fixer families from review; verify pipeline provenance, not author or subject; test interrupted pushes and lookalike commits | D8, D9 |
 | #1501 `deef8076` | Failed gates stay in draft or repair, never READY; reconcile A1 and A2 for raised risk; operator opt-in after design approval; reconcile the no-label rule with #1507; rerun the changes job | D9, D11, D13 |
 
-Controller decisions that bind this design (delegated, 2026-12-12): #1434 owns the durable `(repository, issue, content_digest)` to run binding, stages, reconciliation and closeout. Verdict home is per repository, never the working directory. The shared origin resolver is owned by delivery and is independent of the binding. Only the fixed `wip` label on the controller's own new design PR and `acceptance-red` on its own new alert issue are allowed; labels are never created or edited and `merge:auto` is never applied. The merged design declares risk. READY needs green checks and an independent review on the exact head. A repair records intent before it pushes and is accepted only through a verified recorded chain. #1434 owns trusted persistence and writer authority of the binding. A `manual_unbound` run never qualifies for automatic merge.
+Controller decisions that bind this design (delegated, 2026-12-12): #1434 owns the durable `(repository, issue, content_digest)` to run binding, stages, reconciliation and closeout. Verdict home is per repository, never the working directory. The shared origin resolver is owned by delivery and is independent of the binding. Of the amendment's label allow-list (`wip` on a design PR Verdict opened itself, `acceptance-red` on an alert issue Verdict opened itself), this lifecycle uses only `wip`; labels are never created or edited and `merge:auto` is never applied. The merged design declares risk. READY needs green checks and an independent review on the exact head. A repair records intent before it pushes and is accepted only through a verified recorded chain. #1434 owns trusted persistence and writer authority of the binding. A `manual_unbound` run never qualifies for automatic merge.
+
+Final decisions (Main, 2026-12-12): `verdict story run N` starts or resumes a story and `verdict build-issue N` stays intake-only. There is no same-digest reset of a `FAILED` story in the first slice. An interrupted nonterminal story resumes and its recorded budgets are never reset. Alerting is deferred, and `acceptance-red` is reserved for the #1499 acceptance alert, not for failed stories, so the lifecycle has no alert side effect. The binding port is bound at construction to the trusted explicit root and the per-repository home, with the run id only at the call site, as delivery calls it.
 
 ## Goals / Non-Goals
 
@@ -52,7 +54,7 @@ Non-Goals:
 - a second DAG, a new executor, or model-based transitions;
 - changing intake rules (#1502), the design gates (#1507), delivery's create-only publish (#1503) or the repair loop's rules (#1500);
 - multi-host leasing, a daemon, or a new runtime dependency;
-- closing or commenting on issues, and any label operation beyond the two fixed ones.
+- opening, closing or commenting on issues, alerting on failed or blocked stories (deferred; `acceptance-red` belongs to #1499), and any label operation beyond `wip` on the design PR.
 
 ## Decisions
 
@@ -94,7 +96,7 @@ A binding has an immutable core and a sealing entry:
 - **Core** (`binding.json`): `schema_version`, `story_id`, `run_id` (equal to `story_id`), `repository` (normalized), `issue_number`, `content_digest`, `intake_seq`, `intake_decision_sha256`, `created_at`, `writer` (the lease owner and fence of D6). It is written atomically (temp file, fsync, rename), then `binding.sha256` over the exact bytes, then both are read back and verified. The directory `bindings/<issue>/<content_digest>/` is created with an exclusive `mkdir`: the first creator wins and a second invocation resumes the same story. A core is never rewritten, replaced or deleted.
 - **Sealing**: when the run completes verification, a `run_sealed` ledger entry records `integration_commit`, `receipt_digest` and `events_digest`.
 
-`read_run_binding(run_id)` is the read-only port delivery calls. It returns a `RunBinding` only if the core verifies, its repository equals the resolver's identity for the explicit root, and a `run_sealed` entry exists with a verified chain. It returns `None` before sealing, for an unreadable or malformed store, and for any chain failure. Delivery then ends `run_binding_missing` (#1503). It does not downgrade, and it cannot write.
+**The port.** Bindings are read only through one port, constructed once by the composition root with the trusted explicit repository root (resolved by the shared resolver, D1) and the per-repository Verdict home, and called with the run id alone: `RunBindingPort.read_run_binding(run_id) -> RunBinding | None`. A caller cannot pass a root, home or path per call, so a run id from another repository cannot be read through a port built for this one. It returns a `RunBinding` only if the core verifies, its repository equals the resolver's identity for the construction root, and a `run_sealed` entry exists with a verified chain. It returns `None` before sealing, for an unreadable or malformed store, and for any chain failure. Delivery then ends `run_binding_missing` (#1503, whose call site `read_run_binding(run id)` is unchanged); a differing repository, issue, digest or receipt ends `run_repository_mismatch`. It does not downgrade, and it cannot write.
 
 **Order of the first invocation:**
 1. Resolve the repository (D1). 2. `verify_intake` (D2). 3. Take the story lock (D6). 4. Create the binding core. 5. Append `story_bound`. 6. Only then append the intent to start the run and start it with `run_id = story_id`.
@@ -121,7 +123,7 @@ States (enum): `INTAKE`, `RESEARCH`, `SPECIFY`, `WAIT_APPROVAL`, `PLAN`, `EXECUT
 
 A transition is `(state, event) -> (state', effects)` with a guard over verified evidence: a service return value, a read-only GitHub or git read, or a ledger fold. A model's text is never an event and never a guard input. Models run only inside the stages that already use them (drafting, the DAG's nodes, review), and what returns to the controller is those services' typed results. The table is one data structure; a test iterates every `(state, event)` pair and requires exactly the listed pairs to succeed and every other pair to produce `invalid_transition` with no ledger change.
 
-Terminal states are `DONE`, `CANCELLED` and `FAILED`. `DONE` is entered only when the closeout status for the story passes with the evidence file accepted by `scripts/check_dod.py`; the controller never declares done itself. `CANCELLED` is entered by an operator action or by a superseded story with no outstanding intent. `FAILED` is entered when a budget (D10) is exhausted or the ledger or binding is corrupt. `BLOCKED` is non-terminal and carries a typed reason; it is left only by an event that clears that reason.
+Terminal states are `DONE`, `CANCELLED` and `FAILED`. `DONE` is entered only when the closeout status for the story passes with the evidence file accepted by `scripts/check_dod.py`; the controller never declares done itself. `CANCELLED` is entered by an operator action or by a superseded story with no outstanding intent. `FAILED` is entered when a budget (D10) is exhausted or the ledger or binding is corrupt. A `FAILED` story is terminal for its digest: the first slice has no reset under the same digest, and only an issue edit that produces a new digest starts a new story. `BLOCKED` is non-terminal and carries a typed reason; it is left only by an event that clears that reason.
 
 ### D6. One writer: lock, lease and fence
 
@@ -138,7 +140,7 @@ Rules:
 The controller does not perform GitHub or git effects itself. It calls the owning service and wraps the call:
 
 1. **Intent.** Append and fsync an `intent` entry: a deterministic `effect_id = sha256(story_id, stage, effect_kind, target, ordinal)`, the effect kind, and the exact identity the effect will produce or touch: repository, issue, branch, base, expected head SHA, PR number if known, the correlation marker, and the fence.
-2. **Effect.** Call the service (design PR, delivery, repair push, alert issue). The services keep their own finer-grained intent files (`pr-create.intent` from #1460, `delivery-pending.json` and the ready evidence from #1503, the repair intent from #1500). The lifecycle intent is the outer envelope and does not replace them.
+2. **Effect.** Call the service (design PR, delivery, ready mark, repair push). The services keep their own finer-grained intent files (`pr-create.intent` from #1460, `delivery-pending.json` and the ready evidence from #1503, the repair intent from #1500). The lifecycle intent is the outer envelope and does not replace them.
 3. **Outcome.** Append an `outcome` entry with the service's typed result and the receipt links.
 
 A restart that finds an `intent` with no `outcome` enters `RECOVERING` and, before any retry, reads the exact identity read-only: repository, issue, branch, PR (by marker and expected branches), head SHA, and, where relevant, merge state. The result is one of:
@@ -151,7 +153,7 @@ A restart that finds an `intent` with no `outcome` enters `RECOVERING` and, befo
 
 This is the rule #1460 already applies to PR creation, generalized: ambiguity is never resolved by repeating the effect. It also means a lookalike (same subject, same author, a different head or marker) is never adopted. Effects that cannot be looked up exactly are not offered as retryable at all.
 
-Effect classes in this change: `design_pr`, `run_start`, `deliver_publish`, `ready_mark`, `repair_push`, `alert_issue`. The first and the last are the only effects the controller itself triggers that create a new GitHub object outside delivery.
+Effect classes in this change: `design_pr`, `run_start`, `deliver_publish`, `ready_mark`, `repair_push`. Only `design_pr` creates a GitHub object that delivery does not create. No alert issue is an effect class (D11).
 
 ### D8. Dispatch: existing services only
 
@@ -163,7 +165,7 @@ Effect classes in this change: `design_pr`, `run_start`, `deliver_publish`, `rea
 | PLAN, EXECUTE | the existing planner and `run_golden_path` with `run_id = story_id` | one dispatch; the lifecycle never sees nodes, so there is no second DAG |
 | VERIFY | receipt verification and the run's outcome (`COMPLETE`) | on success appends `run_sealed` |
 | DELIVER, WAIT_CHECKS | `deliver_run` (#1503) | delivery reads the binding through `read_run_binding` |
-| CI_REPAIR | the repair loop (#1500) | bounded by its own two attempts |
+| CI_REPAIR | the repair loop (#1500, issue #1272) | bounded by its own two attempts; its stop (`EXIT_CI_STOPPED`, exit 5 in #1272) maps to `BLOCKED` `ci_stopped` |
 | CLOSEOUT, WAIT_FRESHNESS, WAIT_CONFIRMATION | the existing closeout cycle (`verdict/closeout`) | its statuses (`waiting_install`, `needs_first`, `waiting_checks`, `waiting_window`, `needs_fresh`, `needs_draft`, `awaiting_confirmation`, `needs_person`) map onto these states by a table in the build |
 
 Resume of EXECUTE additionally closes the source-check gap. At each checkpoint the controller records, in a `checkpoint` entry, a digest-linked snapshot of the state `--resume` drops today: per-node failures, `excluded_routes`, `excluded_pools`, escalation counters, salvage flags, processed control message ids, supervisor restart count and total deadline. On resume it supplies that snapshot back to the run. If a field cannot be restored by an existing interface, the build adds the smallest read or write interface to `run.py`; it does not add a parallel store. (Alternative recorded in task 6.3: state in the story why a field is not restored.)
@@ -180,7 +182,7 @@ A PR is `READY` for the controller only when the ledger holds, for one exact hea
 Rules:
 - **Identity is not readiness.** `delivery-pending.json` and a creation marker establish which PR belongs to the run. They are never evidence of review or CI (Astra, #1503). A PR found ready on GitHub with no recorded evidence, or with failing checks on `H`, is not adopted as READY: the state is `CI_REPAIR` or `BLOCKED` `evidence_missing` or `checks_not_green`, and the controller records the observation without marking or unmarking anything.
 - **A head change invalidates.** If the head read from GitHub differs from `H`, the review and the checks no longer apply. The controller re-enters verification for the new head. A new head that is not the next link of the recorded repair chain ends `BLOCKED` `head_moved_unrecorded`.
-- **Repair chain.** A repair is one new fast-forward commit on the recorded head. Its intent (the commit it will push and that commit's parent) is recorded before the push (D7). The new head is recorded in the ledger so a crash after the push and before the outcome recovers it. Acceptance of a repair head is by verifying the recorded chain link by link from the integration commit. The branch tip, the author, the subject line and the PR body are never trusted. Provenance is the recorded intent plus the pipeline's own trailer. A lookalike commit with the same subject and author but no recorded intent is refused `repair_chain_unverified`.
+- **Repair chain.** A repair is one new fast-forward commit on the recorded head. Its intent (the commit it will push and that commit's parent) is recorded before the push (D7). The new head is recorded in the ledger so a crash after the push and before the outcome recovers it. The repair loop (#1272, local `7b765ce3`) owns the lineage in its append-only `ci_repair.json`: records of head, parent, origin (`delivery`, `loop_fix`, `pipeline_autofix`), tree digest, attempt and state (`intended`, `pushed`, `observed`), an `intended` record saved before any network write, `branch_moved` when the PR head is not the recorded parent at push time, and a `ci_repair.lock` writer lock taken under the story lock. The loop updates `delivery.json` by compare-and-swap and the lifecycle only reads it. The lifecycle keeps no second lineage: its intent and outcome (D7) carry the `intended` record's digest and the new head, and it accepts a repair head by verifying that chain link by link from the delivery head. Adoption of a `pipeline_autofix` head stays disabled until the workflow can prove its output SHA (#1272 D9). The branch tip, the author, the subject line and the PR body are never trusted. Provenance is the recorded intent plus the pipeline's own trailer. A lookalike commit with the same subject and author but no recorded intent is refused `repair_chain_unverified`.
 - **Review exclusion.** The set of route families that produced the integration commit and every repair is excluded from review of `H`.
 - **Merge is not here.** READY is the last progress state before an operator merge (D13). `WAIT_MERGE` observes, read-only, whether the PR has merged; the controller then continues to closeout only when a merge commit identity is recorded and the installed-main closeout conditions hold.
 
@@ -197,16 +199,15 @@ Each waiting state names the awaited condition, the read-only observation, and a
 
 An invocation does not block on a wait. It advances until it reaches a wait, a terminal state or a block, writes a `wait` or `transition` entry, and exits with a named status: 0 when it progressed or is waiting, 3 when blocked or refused, 4 when failed (the exit codes `verdict deliver` uses and #1502 adopts). A timer (the closeout timer, #1352) or the operator re-invokes it. This change adds no daemon.
 
-Budgets are counted in the ledger so a restart does not reset them (the source check found supervisor restart count and deadline restart per invocation): attempts per stage (drafting rounds and repair attempts as their owning designs fix them, two repair attempts per ADR-052 decision 4), effect retries (one after proven absence), a story-level wall deadline, and supervisor restarts. An exhausted budget ends `FAILED` with `budget_exhausted` and the name of the budget. The values are configuration with fixed ceilings and no model or provider appears in them.
+Budgets are counted in the ledger so a restart does not reset them (the source check found supervisor restart count and deadline restart per invocation): attempts per stage (drafting rounds and repair attempts as their owning designs fix them, two repair attempts per ADR-052 decision 4), effect retries (one after proven absence), a story-level wall deadline, and supervisor restarts. An exhausted budget ends `FAILED` with `budget_exhausted` and the name of the budget. An interrupted nonterminal story resumes with its recorded budgets; nothing in the first slice resets them. The values are configuration with fixed ceilings and no model or provider appears in them.
 
 ### D11. The GitHub write surface
 
 The controller and the services it dispatches write to GitHub only as follows:
-- the design PR, created by #1507, carries the label `wip`, applied once at creation, only on that new PR. The label must already exist. This is the one use the controller's decisions allow, and it removes the conflict between #1507's automatic `wip` and the amendment's no-label rule: both are satisfied because the controller applies exactly this label to exactly this object;
-- an alert issue for a `FAILED` story or a story `BLOCKED` past its bound, created through the existing alert mechanism with the label `acceptance-red`, only on that new issue, with a marker in its body so reconciliation (D7) finds it; one per story per reason. The label must already exist;
+- the design PR, created by #1507, carries the label `wip`, applied once at creation, only on that new PR. The label must already exist. This is the one use the controller's decisions allow, and it removes the conflict between #1507's automatic `wip` and the amendment's no-label rule: both are satisfied because the controller applies exactly this label to exactly this object (the amendment's other allowed label, `acceptance-red`, is not used here);
 - delivery's draft PR, push and ready mark, as #1503 defines them.
 
-It never creates, edits or removes a label, never applies `merge:auto`, never comments on, assigns, edits or closes an issue, and never approves a PR. A missing label ends the effect `BLOCKED` `label_missing` rather than creating it. The merged design declares the risk; the controller records the declared value in the ledger at `design_approved` and never derives or changes it. A missing or unparseable declaration is recorded as `risk_undeclared`, which blocks any later authorization, not progress to READY.
+It never creates, edits or removes a label, never applies `merge:auto`, never comments on, assigns, edits or closes an issue, and never approves a PR. A missing label ends the effect `BLOCKED` `label_missing` rather than creating it. The lifecycle opens no issue: `acceptance-red` is reserved for the #1499 acceptance alert and is never applied for a failed or blocked story, and alerting for stories is deferred. Such a story is reported by its exit status and its ledger. The merged design declares the risk; the controller records the declared value in the ledger at `design_approved` and never derives or changes it. A missing or unparseable declaration is recorded as `risk_undeclared`, which blocks any later authorization, not progress to READY.
 
 ### D12. Design drift
 
@@ -224,17 +225,23 @@ The proof is a small harness over the existing scripted workers. It needs no net
 
 Components (all existing): `ScriptedExecutor` (`executors.py`, deterministic executor over a callable) and the `_ScriptedExec` pattern with `die_on` in `tests/test_orch_resume.py`; `FakeRunner` and `_make_run` in `tests/test_deliver_service.py` as the fake `git` and `gh` runner; the `tests/conftest.py` per-test `HOME`/`VERDICT_HOME`; `tests/helpers/closeout_fixture.py` for the closeout stage. New: one fault-injection wrapper that raises or kills at a named point, and a fake intake store implementing `verify_intake`.
 
-Crash points, per effect class: (a) before the intent is appended, (b) after the intent and before the effect, (c) after the effect and before the outcome, (d) after the outcome. Six effect classes by four points is 24 cases, parametrized, in-process by an injected exception that unwinds as a crash. In addition, three cases use a real subprocess killed with `SIGKILL` (after intent; mid-effect; while holding the lease), so the `flock`, the lease and `cleanup_workers` are exercised for real.
+Crash points, per effect class: (a) before the intent is appended, (b) after the intent and before the effect, (c) after the effect and before the outcome, (d) after the outcome. Five effect classes by four points is 20 cases, parametrized, in-process by an injected exception that unwinds as a crash. In addition, three cases use a real subprocess killed with `SIGKILL` (after intent; mid-effect; while holding the lease), so the `flock`, the lease and `cleanup_workers` are exercised for real.
 
 Each case: run the story to the crash; assert the ledger verifies; start a new invocation; run to a wait or terminal; then compare with an uncrashed reference run:
 - the ordered state transitions are equal;
-- each mutating fake-`gh` or `git` call (create PR, push, ready mark, alert issue) occurred at most once across both invocations;
+- each mutating fake-`gh` or `git` call (create PR, push, ready mark) occurred at most once across both invocations;
 - the scripted worker was invoked for each DAG node exactly as often as in the reference, so completed nodes are not repeated;
-- no argument list contained `merge`, and no label call other than the two fixed ones.
+- no argument list contained `merge`, and no label call other than `wip` on the design PR and no issue opened.
 
 Further cases: every `(state, event)` pair outside the table; two concurrent invocations (one `story_busy`); a paused writer fenced out after takeover; binding crashes at each step of D3; intake replaced by a refusal after acceptance (blocks); intake replacement interrupted at claim (blocks); a manual-unbound run denied at the merge port; a PR readied by hand after failed checks (not adopted); a head moved off the repair chain; a lookalike repair commit; tampered ledger (first bad `seq` named); ledger folded twice and folded from a copy (same state); a higher schema version (refused, nothing written).
 
 Post-merge live checks (tasks 9.x) run on installed main with an operator-named sandbox story and the unchanged scripted or free-tier route policy: interrupt a real controller with `SIGKILL` at a named point, resume, and confirm no repeated completed work and exactly one draft PR; run two simultaneous invocations; confirm `bound` delivery and `run_binding_missing` after removing the binding (paired with #1503's check); confirm no merge call appeared; and have someone other than the author re-run the restart proof and record the raw output (AGENTS.md Definition of done, item 7).
+
+### D15. Entry points and failure semantics
+
+`verdict story run N` is the lifecycle entry: it resolves the repository from an explicit root, calls `verify_intake`, binds, and advances until a wait, a terminal state or a block, starting a new story or resuming the one for the accepted digest. It is one action in `verdict/actions/registry.py`. `verdict build-issue N` (#1502) stays intake-only: it writes the intake decision log and never a binding, ledger or run. `verdict deliver` keeps its own entry and its binding check.
+
+A `FAILED` story is terminal for its digest. The first slice has no same-digest reset, so a failed story is restarted only by an issue edit that yields a new digest, which is a new story. An interrupted nonterminal story (a crash, a kill, a takeover) always resumes from its ledger with its recorded budgets: stage attempts, effect retries, wall deadline and supervisor restarts are never reset by a resume.
 
 ### Code structure
 
@@ -248,7 +255,9 @@ TRANSITIONS: Mapping[tuple[StoryState, StoryEvent], Transition]   # single table
 @dataclass(frozen=True)
 class RunBinding: run_id: str; repository: str; issue_number: int
                   content_digest: str; integration_receipt_digest: str
-def read_run_binding(run_id: str, *, repository: str, home: Path) -> RunBinding | None: ...
+class RunBindingPort(Protocol):              # D3: root and home fixed at construction
+    def read_run_binding(self, run_id: str) -> RunBinding | None: ...
+def open_binding_port(root: Path, *, home: Path) -> RunBindingPort: ...
 
 class StageLedger:                           # D4: append(kind, fields, *, fence), fold(), verify()
 class StoryLease:                            # D6: acquire() -> fence, takeover(), release()
@@ -264,7 +273,7 @@ def advance(repository: Path, issue: int, *, ports: Ports, clock, runner) -> Sto
 - **A heavier surface than a bare status file.** A ledger, binding and lease are more moving parts. They are what the five criteria and the Astra findings ask for, and each reuses a primitive that already exists (chain ledger, fixed leases, `EventLog` fsync discipline).
 - **Single-host assumption.** `flock` and pid identity do not cover two machines. Recorded as a non-goal; the fence limits the damage of a lost lock.
 - **Same-UID tamper.** Detectable by the chain, not preventable. Matches the existing controller trust model.
-- **Run id equals story id.** One run per digest keeps the binding simple and resume exact, but a fully failed run cannot be re-run under the same digest without an explicit operator act. A failed story is terminal (`FAILED`); the operator changes the issue (new digest) or approves a reset recorded as a ledger entry. Needs operator confirmation (below).
+- **Run id equals story id.** One run per digest keeps the binding simple and resume exact, but a fully failed run cannot be re-run under the same digest in the first slice. A failed story is terminal (`FAILED`); the operator changes the issue (new digest). The first slice has no same-digest reset (resolved decision 2).
 - **Reconciliation can only block.** Where GitHub cannot prove absence, the story stops and waits for a person instead of guessing. That costs interventions in rare ambiguous cases and avoids duplicate effects, which is the stated priority of #1434.
 - **Drafts may still change.** This design binds to local heads. The "Contract alignment" list is the cost of that; if a draft changes a named field, this change updates in the same slice.
 - **Test stubs versus production.** A not-installed stage blocks in production but is stubbed in tests; a test must prove the production path blocks (task 5.2).
@@ -295,15 +304,15 @@ Order of build: shared origin resolver (delivery) first and independent of the b
 
 - #1502: keep `verify_intake` as the only consumer path and the newest-entry rule. No change needed to this design if `content_digest` stays in the verified result.
 - #1507: return `DesignApproval` with `design_digest`, `tasks_fingerprint`, `spec_revision_digest` and the declared risk; write no stage; keep `wip` as the one label, once, on its own new PR.
-- #1503: `read_run_binding(run_id)` must also accept the explicit repository root so the verifier compares normalized identities; `delivery-pending.json` stays identity only; record `binding` in `delivery.json`; keep `--manual-unbound` out of launchers.
-- #1500: record the repair intent (commit and parent) before the push and the new head for recovery; verify provenance by the recorded chain; exclude all fixer families from review.
-- #1501: reconcile "no labels" with the two fixed labels, keep failed gates out of READY, and require an operator opt-in after design approval before any merge.
+- #1503: keep `read_run_binding(run id)` as the call-site shape; the composition root constructs the port with the explicit root and home, so the verifier compares normalized identities; `delivery-pending.json` stays identity only; record `binding` in `delivery.json`; keep `--manual-unbound` out of launchers.
+- #1500 / #1272 (local `7b765ce3`): the recorded `ci_repair.json` lineage already saves `intended` before the push and keeps pipeline-autofix adoption disabled; keep both, expose the `intended` record digest and the new head to the lifecycle, and exclude all fixer families from review.
+- #1501 (local `c46f1f28`): it already carries the label allow-list and assigns the binding to #1434; keep failed gates out of READY and the operator opt-in after design approval, and keep `acceptance-red` for #1499 only.
 
 ## ADR Impact
 
-No ADR is amended by this change. ADR-052 decisions 2, 3, 4 and 12 stand: operator merge, draft PR then ready, two repair tries, and the pipeline builds itself. This change implements the lifecycle they presuppose and records, for #1501 and #1436, three constraints on any future merge authority: binding must be `bound`, evidence must be on the exact head, and the lifecycle's merge port is the single point to enable. If the operator wants the lifecycle's single-writer and effect-intent rules recorded as a standing invariant, that is a short ADR after the build proves them; it is not required to approve this design.
+No ADR is amended by this change. Amendment 1 (#1501, local `c46f1f28`) assigns #1434 the durable binding from (repository, issue, content digest) to a run, the run's stages, reconciliation and closeout after a merge, and has the merge component read that binding. Its label allow-list names `wip` and `acceptance-red`; this lifecycle uses only `wip` and opens no issue. ADR-052 decisions 2, 3, 4 and 12 stand: operator merge, draft PR then ready, two repair tries, and the pipeline builds itself. This change implements the lifecycle they presuppose and records, for #1501 and #1436, three constraints on any future merge authority: binding must be `bound`, evidence must be on the exact head, and the lifecycle's merge port is the single point to enable. If the operator wants the lifecycle's single-writer and effect-intent rules recorded as a standing invariant, that is a short ADR after the build proves them; it is not required to approve this design.
 
-Decisions needing the operator before build:
-1. The entry point name. #1502 makes `verdict build-issue N` intake-only; the epic proposed it as the lifecycle start. Proposal: keep intake as is and add `verdict story run N` that calls the same `verify_intake`. Rename is cosmetic.
-2. Whether a `FAILED` story may be reset by an operator-recorded ledger entry under the same digest, or only by changing the issue.
-3. Whether the `acceptance-red` alert on `FAILED` or long `BLOCKED` is wanted in the first build or deferred.
+Resolved decisions (Main, 2026-12-12):
+1. Entry point: `verdict story run N` starts or resumes; `verdict build-issue N` remains intake-only (D15).
+2. No same-digest reset of a `FAILED` story in the first slice. An interrupted nonterminal story resumes and its budgets are never reset (D5, D10, D15).
+3. Alerting is deferred and the lifecycle opens no issue. `acceptance-red` is reserved for the #1499 acceptance alert, not failed or blocked stories (D11).

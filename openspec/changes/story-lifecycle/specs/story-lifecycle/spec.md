@@ -52,7 +52,7 @@ The lifecycle SHALL identify the repository through the origin resolver delivery
 
 ### Requirement: The binding is readable by delivery only as a verified sealed binding
 
-`read_run_binding(run_id)` SHALL return a binding only when the core verifies, its repository equals the resolver's identity for the explicit root, the issue and content digest match, and a `run_sealed` entry with a verified chain records the integration receipt. It SHALL return nothing for a missing, malformed, unsealed or chain-failing store. It SHALL perform no write. A run recorded `manual_unbound`, a run with no binding, and a run whose binding fails verification SHALL never qualify for automatic merge.
+The lifecycle SHALL expose binding reads only through a `read_run_binding` port constructed with the trusted explicit repository root and the per-repository Verdict home and called with the run id alone; a caller SHALL NOT supply a root, home or path per call. The port SHALL return a binding only when the core verifies, its repository equals the resolver's identity for the explicit root, the issue and content digest match, and a `run_sealed` entry with a verified chain records the integration receipt. It SHALL return nothing for a missing, malformed, unsealed or chain-failing store. It SHALL perform no write. A run recorded `manual_unbound`, a run with no binding, and a run whose binding fails verification SHALL never qualify for automatic merge.
 
 #### Scenario: Binding matches
 - **WHEN** a sealed run is read with the same repository, issue, digest and receipt
@@ -65,6 +65,10 @@ The lifecycle SHALL identify the repository through the origin resolver delivery
 #### Scenario: Sibling repository
 - **WHEN** the integration commit exists in a fork or sibling repository whose identity differs from the binding
 - **THEN** the read does not match and delivery reports `run_repository_mismatch`
+
+#### Scenario: Run id from another repository
+- **WHEN** a port constructed for one repository is called with the run id of a story bound in another repository's home
+- **THEN** nothing is returned and no other home is read
 
 #### Scenario: Manual-unbound run
 - **WHEN** a delivery record says `binding: manual_unbound`
@@ -148,7 +152,7 @@ Before any external effect, the controller SHALL append and flush an `intent` en
 
 ### Requirement: Readiness requires recorded exact-head evidence
 
-The controller SHALL enter `READY` only when the ledger records, for one exact 40-hex head SHA and pull request: required checks green on that head, an independent cross-family review on that head whose route families exclude every family that produced the integration commit or a repair, and a delivery record naming the same head. A creation marker or pending record establishes identity only and SHALL NOT count as review or CI evidence. A head change SHALL invalidate the review and checks and SHALL return the story to verification. A new head SHALL be accepted only as the next link of the recorded repair chain, in which each repair is one fast-forward commit whose intent was recorded before its push; author, subject, branch tip and pull request body SHALL NOT establish provenance.
+The controller SHALL enter `READY` only when the ledger records, for one exact 40-hex head SHA and pull request: required checks green on that head, an independent cross-family review on that head whose route families exclude every family that produced the integration commit or a repair, and a delivery record naming the same head. A creation marker or pending record establishes identity only and SHALL NOT count as review or CI evidence. A head change SHALL invalidate the review and checks and SHALL return the story to verification. A new head SHALL be accepted only as the next link of the recorded repair chain (the repair loop's append-only head lineage, #1272), in which each repair is one fast-forward commit whose intent was recorded before its push and no pipeline-autofix head is adopted until its output SHA is provable; author, subject, branch tip and pull request body SHALL NOT establish provenance.
 
 #### Scenario: Pull request readied by hand after failed checks
 - **WHEN** a pull request is not draft on GitHub but the ledger holds no green evidence for its head
@@ -186,13 +190,41 @@ Each waiting state SHALL name the awaited condition, how it is observed read-onl
 - **WHEN** a story resumes the execution stage
 - **THEN** per-node failures, excluded routes and pools, escalation counters, salvage flags, processed control ids, supervisor restart count and deadline are restored from the recorded checkpoint, or the build records why a field cannot be restored
 
+### Requirement: The story command starts or resumes; intake stays separate
+
+`verdict story run N` SHALL start a story or resume the one for the accepted digest. `verdict build-issue N` SHALL remain intake-only and SHALL write no binding, ledger or run.
+
+#### Scenario: Intake only
+- **WHEN** `verdict build-issue N` accepts an issue
+- **THEN** no binding, ledger or run exists until `verdict story run N` is invoked
+
+#### Scenario: Resume
+- **WHEN** `verdict story run N` finds a nonterminal story for the accepted digest
+- **THEN** it resumes that story and starts no second one
+
+### Requirement: A failed story is terminal for its digest and a resume never resets budgets
+
+A `FAILED` story SHALL NOT be reset under the same digest in the first slice; only an issue edit that yields a new digest starts a new story. An interrupted nonterminal story SHALL resume from its ledger with its recorded budgets, and no resume SHALL reset a stage-attempt, effect-retry, wall-deadline or supervisor-restart budget.
+
+#### Scenario: Retry of a failed story
+- **WHEN** `verdict story run N` is invoked for a digest whose story is `FAILED`
+- **THEN** it reports the failure and changes nothing
+
+#### Scenario: Resume keeps budgets
+- **WHEN** an interrupted story resumes after using one repair attempt and part of its wall deadline
+- **THEN** the ledger still shows one attempt used and the original deadline
+
 ### Requirement: GitHub writes are limited to a fixed surface
 
-The lifecycle and the services it dispatches SHALL write to GitHub only through: the design pull request, carrying the label `wip` applied once at creation to that new pull request; delivery's draft pull request, push and ready mark; and an alert issue for a failed or long-blocked story, carrying the label `acceptance-red`, created once with a correlation marker. It SHALL NOT create, edit or remove any label, apply `merge:auto`, comment on, assign, edit or close an issue, or approve a pull request. A missing label SHALL end `BLOCKED` with `label_missing`. The risk declared in the merged design SHALL be recorded and never derived or changed.
+The lifecycle and the services it dispatches SHALL write to GitHub only through: the design pull request, carrying the label `wip` applied once at creation to that new pull request; delivery's draft pull request, push and ready mark; and the repair push through the owning repair loop. It SHALL open no issue and SHALL NOT apply `acceptance-red`, which is reserved for the #1499 acceptance alert. It SHALL NOT create, edit or remove any label, apply `merge:auto`, comment on, assign, edit or close an issue, or approve a pull request. A missing label SHALL end `BLOCKED` with `label_missing`. The risk declared in the merged design SHALL be recorded and never derived or changed.
 
 #### Scenario: Label does not exist
-- **WHEN** `wip` or `acceptance-red` is absent from the repository
+- **WHEN** `wip` is absent from the repository
 - **THEN** the effect ends `BLOCKED` with `label_missing` and no label is created
+
+#### Scenario: Failed or blocked story
+- **WHEN** a story ends `FAILED` or stays `BLOCKED`
+- **THEN** no issue is opened, no label is applied, and the story is reported by its exit status and its ledger
 
 #### Scenario: Auto-merge label
 - **WHEN** any lifecycle path could apply `merge:auto`
@@ -228,10 +260,10 @@ The lifecycle SHALL contain no merge call and SHALL have no transition to a merg
 
 ### Requirement: Crash replay proves at-most-once effects offline
 
-A deterministic offline suite SHALL, for each effect class `design_pr`, `run_start`, `deliver_publish`, `ready_mark`, `repair_push` and `alert_issue`, crash at four points: before the intent, after the intent, after the effect, and after the outcome. For each, a following invocation SHALL end with the same ordered transitions as an uncrashed reference run, each mutating `git` or `gh` call issued at most once, and every completed scripted worker node not repeated. The suite SHALL use the existing scripted executors and fake command runner and SHALL need no network, model or paid route.
+A deterministic offline suite SHALL, for each effect class `design_pr`, `run_start`, `deliver_publish`, `ready_mark` and `repair_push`, crash at four points: before the intent, after the intent, after the effect, and after the outcome. For each, a following invocation SHALL end with the same ordered transitions as an uncrashed reference run, each mutating `git` or `gh` call issued at most once, and every completed scripted worker node not repeated. The suite SHALL use the existing scripted executors and fake command runner and SHALL need no network, model or paid route.
 
 #### Scenario: Matrix against reference
-- **WHEN** each of the 24 crash cases is replayed
+- **WHEN** each of the 20 crash cases is replayed
 - **THEN** each equals its reference on transitions, mutating-call counts and worker invocations
 
 #### Scenario: Real process kill
@@ -240,7 +272,7 @@ A deterministic offline suite SHALL, for each effect class `design_pr`, `run_sta
 
 #### Scenario: No merge or stray label in any case
 - **WHEN** any case in the suite runs
-- **THEN** no command argument list contains `merge` and no label call other than the two fixed ones is made
+- **THEN** no command argument list contains `merge` and no label call other than `wip` on the design pull request is made and no issue is opened
 
 ### Requirement: Closure needs independent restart proof on installed main
 
