@@ -151,12 +151,40 @@ Intake SHALL refuse an issue that is closed (`issue_closed`), is a pull request 
 - **THEN** the status is `refused` with `issue_not_found`
 
 #### Scenario: Unknown number with a non-zero gh exit
-- **WHEN** `gh api graphql` exits non-zero and its stdout is a JSON body whose `data.repository.issueOrPullRequest` is null, whose only error has type `NOT_FOUND` and path `["repository","issueOrPullRequest"]`, and whose viewer and permission are present
+- **WHEN** the standing read's `gh api graphql` exits non-zero and its stdout is a JSON body whose `data.repository.issueOrPullRequest` is present and null, whose `errors` holds exactly one error, of type `NOT_FOUND` and path `["repository","issueOrPullRequest"]`, and whose viewer and permission are present
 - **THEN** the status is `refused` with `issue_not_found`, the exit code is `3`, and the status is not `failed` with `github_unreachable`
 
 #### Scenario: A NOT_FOUND that is not about the number
 - **WHEN** `gh` exits non-zero with a `NOT_FOUND` error at path `["repository"]`, or with a `NOT_FOUND` plus any other error, or with a number-specific `NOT_FOUND` but no viewer or permission in the body
 - **THEN** the status is `failed` with `github_unreachable`, and not `issue_not_found`
+
+#### Scenario: Two NOT_FOUND errors are not the sole-error answer
+- **WHEN** the standing read's body is otherwise complete (issueOrPullRequest null, viewer and permission present) and `errors` holds two errors that both have type `NOT_FOUND` and path `["repository","issueOrPullRequest"]`, whether or not they are identical
+- **THEN** the status is `failed` with `github_unreachable` and exit code `4` when `gh` exited non-zero, or `failed` with `github_response_invalid` when it exited zero, and in neither case `issue_not_found`
+
+#### Scenario: A NOT_FOUND whose lookup field is not null
+- **WHEN** the standing read has one `NOT_FOUND` at `["repository","issueOrPullRequest"]` but `data.repository.issueOrPullRequest` is missing or is not null
+- **THEN** the status is `failed` and not `issue_not_found`
+
+#### Scenario: A NOT_FOUND for a dependency alias is a dependency that does not resolve
+- **WHEN** the dependency read's `gh api graphql` exits non-zero, `data.repository.d0` is resolved, `data.repository.d1` is null, and the only error has type `NOT_FOUND` and path `["repository","d1"]`
+- **THEN** the status is `refused` with `dependency_unverifiable` and exit code `3`, `d0` is validated normally, and the status is neither `failed` with `github_unreachable` nor `issue_not_found`
+
+#### Scenario: Several aliases each with their own NOT_FOUND
+- **WHEN** the dependency read exits non-zero and two aliases are null, each with exactly one `NOT_FOUND` at its own path `["repository","dK"]`
+- **THEN** both dependencies are `dependency_unverifiable` and the status is `refused`
+
+#### Scenario: An alias NOT_FOUND that does not match the dependency pattern
+- **WHEN** the dependency read has an alias `NOT_FOUND` together with an error of another type, or a `NOT_FOUND` at `["repository"]`, at an alias that was not asked, or at an alias that is not null, or two errors for the same alias, or no `data.repository`, or a `NOT_FOUND` at `["repository","issueOrPullRequest"]`
+- **THEN** the whole read is `failed` with `github_unreachable` (exit non-zero) or `github_response_invalid` (exit zero), and no dependency is classified from that body
+
+#### Scenario: The standing-read exception does not apply to the other reads
+- **WHEN** a `NOT_FOUND` for the issue number arrives in the metadata, text or dependency read
+- **THEN** the status is `failed`, and not `issue_not_found`
+
+#### Scenario: A non-zero exit with JSON and no errors
+- **WHEN** a `gh` call exits non-zero and its stdout is a JSON object whose `errors` is absent, null or empty, even if the rest of the body is complete and valid
+- **THEN** the status is `failed` with `github_unreachable` and exit code `4`, the body is not used as data, and the same body with exit zero is validated as usual
 
 #### Scenario: A NOT_FOUND after the standing read
 - **WHEN** the standing read found the issue and a later read answers `NOT_FOUND` for it
@@ -284,7 +312,7 @@ Intake SHALL require exactly one non-placeholder `## Goal` section and exactly o
 
 ### Requirement: Every declared dependency must be checkable and complete
 
-Intake SHALL gather dependencies from each `#N` or `owner/name#N` in the `## Depends on` section and from GitHub's blocked-by links, and SHALL identify each by the pair (repository, number), never by number alone. A `blockedBy` node SHALL be taken with the repository GitHub returns for it; a node with no repository or no number SHALL end `failed` with `github_response_invalid`. The only supported repository SHALL be the one of the current checkout: a dependency in any other repository, whether written in `## Depends on` or returned by `blockedBy`, SHALL be `dependency_unverifiable`, and SHALL NOT be resolved against, merged with or deduplicated into a local issue of the same number. The dependency answer for each identity SHALL be accepted only when its number and repository equal the identity asked for. A `## Depends on` line with no reference that does not begin with `none`, `nothing` or `n/a` SHALL be `dependency_unverifiable`, as SHALL a dependency in another repository, more than 25 distinct identities, or a reference that does not resolve. A dependency is met only when it is an issue closed as completed or a merged pull request. An open dependency SHALL be `dependency_open`; an issue closed as not planned, or a pull request closed unmerged, SHALL be `dependency_not_completed`. A story with no `## Depends on` section and no blocked-by links has no dependencies.
+Intake SHALL gather dependencies from each `#N` or `owner/name#N` in the `## Depends on` section and from GitHub's blocked-by links, and SHALL identify each by the pair (repository, number), never by number alone. A `blockedBy` node SHALL be taken with the repository GitHub returns for it; a node with no repository or no number SHALL end `failed` with `github_response_invalid`. The only supported repository SHALL be the one of the current checkout: a dependency in any other repository, whether written in `## Depends on` or returned by `blockedBy`, SHALL be `dependency_unverifiable`, and SHALL NOT be resolved against, merged with or deduplicated into a local issue of the same number. The dependency answer for each identity SHALL be accepted only when its number and repository equal the identity asked for. A `## Depends on` line with no reference that does not begin with `none`, `nothing` or `n/a` SHALL be `dependency_unverifiable`, as SHALL a dependency in another repository, more than 25 distinct identities, or a reference that does not resolve, including an alias that `gh` answers `null` with its own `NOT_FOUND` at that alias's path, even though `gh` exits non-zero with it (the standing-read `issue_not_found` rule does not apply to the dependency read). A dependency is met only when it is an issue closed as completed or a merged pull request. An open dependency SHALL be `dependency_open`; an issue closed as not planned, or a pull request closed unmerged, SHALL be `dependency_not_completed`. A story with no `## Depends on` section and no blocked-by links has no dependencies.
 
 #### Scenario: Open dependency
 - **WHEN** the issue names `#1425` and that issue is open
@@ -346,7 +374,7 @@ Intake SHALL gather dependencies from each `#N` or `owner/name#N` in the `## Dep
 
 ### Requirement: Everything unprovable fails closed with a named status
 
-Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `failed`. It SHALL end `failed`, and never `accepted`, when `gh` is missing (`gh_missing`) or not authenticated (`gh_unauthenticated`), a GitHub call times out or exits non-zero (`github_unreachable`), except that a non-zero exit whose body is GitHub's complete answer that the number does not exist is `issue_not_found` and not a failure (a number-specific `NOT_FOUND` SHALL win over the exit status, and only in the standing stage, only when every error is a `NOT_FOUND` at the path of the issue lookup and the viewer and permission are present), a response is not valid JSON or lacks a required field (`github_response_invalid`), a connection has more entries than were read (`github_response_incomplete`), the issue changed between the metadata and text reads (`issue_changed_during_read`), a newer run took over the issue's log before this one finished (`superseded_by_newer_run`), the per-issue lock cannot be taken within its fixed 5-second timeout (`lock_unavailable`), or the claim, the decision or the staged completion marker cannot be written and verified before the marker's rename (`record_write_failed`, never reported once the rename has succeeded). A lock timeout SHALL NOT be a refusal, because it says nothing about the issue or the operator. A `failed` run SHALL NOT mix in refusal reasons. It SHALL report every refusal reason found, in the fixed order of the reason table, with the first as `reason`. An uncaught error SHALL exit non-zero and leave no accepted record.
+Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `failed`. It SHALL end `failed`, and never `accepted`, when `gh` is missing (`gh_missing`) or not authenticated (`gh_unauthenticated`), a GitHub call times out or exits non-zero (`github_unreachable`, which includes a non-zero exit whose JSON body has no `errors`), with two exceptions, each bound to one read: a non-zero exit whose body is GitHub's complete answer that the number does not exist is `issue_not_found` and not a failure (a number-specific `NOT_FOUND` SHALL win over the exit status only in the standing read, and only when `errors` holds exactly one error, of type `NOT_FOUND` and path `["repository","issueOrPullRequest"]`, `data.repository.issueOrPullRequest` is present and null, and the viewer and permission are present), and, in the dependency read only, a non-zero exit whose every error is the `NOT_FOUND` of one asked alias that is null at its own path SHALL leave that dependency `dependency_unverifiable` and not fail the read, a response is not valid JSON or lacks a required field (`github_response_invalid`), a connection has more entries than were read (`github_response_incomplete`), the issue changed between the metadata and text reads (`issue_changed_during_read`), a newer run took over the issue's log before this one finished (`superseded_by_newer_run`), the per-issue lock cannot be taken within its fixed 5-second timeout (`lock_unavailable`), or the claim, the decision or the staged completion marker cannot be written and verified before the marker's rename (`record_write_failed`, never reported once the rename has succeeded). A lock timeout SHALL NOT be a refusal, because it says nothing about the issue or the operator. A `failed` run SHALL NOT mix in refusal reasons. It SHALL report every refusal reason found, in the fixed order of the reason table, with the first as `reason`. An uncaught error SHALL exit non-zero and leave no accepted record.
 
 #### Scenario: GitHub does not answer
 - **WHEN** the `gh` call times out
