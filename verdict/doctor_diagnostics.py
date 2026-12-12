@@ -2733,7 +2733,16 @@ def _combine(answers: list[bool | None]) -> bool | None:
     return False
 
 
-def _uses_git_dir(cwd: str | None, argv: list[str] | None, lock_git_dir: str) -> bool | None:
+#: What a caller that has no environment to offer passes: nothing selects a git dir.
+_NO_ENVIRON: Mapping[str, str] = {}
+
+
+def _uses_git_dir(
+    cwd: str | None,
+    argv: list[str] | None,
+    lock_git_dir: str,
+    environ: Mapping[str, str] | None = _NO_ENVIRON,
+) -> bool | None:
     """Whether a ``git`` process works on ``lock_git_dir``; None when that cannot be told.
 
     ``cwd`` is where the process is *now*. Git applies each ``-C`` as a ``chdir`` while it
@@ -2742,11 +2751,26 @@ def _uses_git_dir(cwd: str | None, argv: list[str] | None, lock_git_dir: str) ->
     be applied, in order, to ``cwd``. Every such state is checked and the process counts
     if any of them uses ``lock_git_dir``. A relative ``--git-dir`` or ``--work-tree`` is
     taken against the directory git ends up in. ``--git-dir`` may name a gitfile.
+
+    ``environ`` is the process environment. ``GIT_DIR`` and ``GIT_WORK_TREE`` select the
+    git directory like their options, which win over them, and a ``GIT_INDEX_FILE`` inside
+    the git directory means its lock is there. None means the environment could not be
+    read: then only a positive answer from the working directory and arguments is kept,
+    and anything else is unknown.
     """
     observed = os.path.realpath(cwd) if cwd is not None else None
+    env: Mapping[str, str] = environ if environ is not None else {}
+    env_git_dir = env.get("GIT_DIR") or None
+    env_work_tree = env.get("GIT_WORK_TREE") or None
+    env_index = env.get("GIT_INDEX_FILE") or None
     if argv is None:
         if observed is not None and _git_dir_used_from(observed, lock_git_dir):
             return True
+        # The options are unknown, so only the environment can still show a use.
+        for value in (env_git_dir, env_index):
+            named = None if value is None else _resolve(observed, value)
+            if named is not None and _inside(named, lock_git_dir):
+                return True
         return None
     chdirs: list[str] = []
     git_dir_arg = work_tree_arg = None
@@ -2777,8 +2801,16 @@ def _uses_git_dir(cwd: str | None, argv: list[str] | None, lock_git_dir: str) ->
             here = _resolve(here, value)
         if here not in states:
             states.append(here)
+    if git_dir_arg is None:
+        git_dir_arg = env_git_dir
+    if work_tree_arg is None:
+        work_tree_arg = env_work_tree
     answers: list[bool | None] = []
     for here in states:
+        if env_index is not None:
+            index = _resolve(here, env_index)
+            if index is not None and _inside(index, lock_git_dir):
+                answers.append(True)
         if git_dir_arg is not None:
             named = _resolve(here, git_dir_arg)
             answers.append(None if named is None else _named_git_dir_is(named, lock_git_dir))
@@ -2788,7 +2820,20 @@ def _uses_git_dir(cwd: str | None, argv: list[str] | None, lock_git_dir: str) ->
             starts.append(_resolve(here, work_tree_arg))
         for start in starts:
             answers.append(None if start is None else _git_dir_used_from(start, lock_git_dir))
-    return _combine(answers)
+    verdict = _combine(answers)
+    if environ is None and verdict is not True:
+        return None  # the environment could have named the git directory
+    return verdict
+
+
+def _git_environment(raw: bytes) -> dict[str, str]:
+    """The ``GIT_*`` entries of a ``/proc/<pid>/environ`` blob; bytes that are not UTF-8 survive."""
+    found: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        name, sep, value = item.partition(b"=")
+        if sep and name.startswith(b"GIT_"):
+            found[os.fsdecode(name)] = os.fsdecode(value)
+    return found
 
 
 def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
@@ -2796,7 +2841,8 @@ def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
 
     Process names are compared as bytes, so a name that is not UTF-8 cannot raise. A
     process that exits mid-scan is skipped. An unreadable process table, or a git process
-    that cannot be inspected (another user's), is reported in ``unchecked``.
+    that cannot be inspected (another user's, or whose environment is unreadable), is
+    reported in ``unchecked``.
     """
     try:
         entries = sorted(
@@ -2835,7 +2881,14 @@ def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
             continue
         except OSError as exc:
             problem = type(exc).__name__
-        verdict = _uses_git_dir(cwd, argv, lock_git_dir)
+        environ: dict[str, str] | None = None
+        try:
+            environ = _git_environment((entry / "environ").read_bytes())
+        except _PROCESS_GONE:
+            continue
+        except OSError as exc:
+            problem = type(exc).__name__
+        verdict = _uses_git_dir(cwd, argv, lock_git_dir, environ)
         if verdict:
             pids.append(pid)
         elif verdict is None:

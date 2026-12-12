@@ -17,12 +17,13 @@ A lock at least 600 s old, with no running `git` command on that git directory, 
 failed row that adds a doctor issue, names the lock path and its age in minutes, and ends
 with `; repair: rm -- <quoted absolute path>`. A running `git` command uses that git
 directory when it runs in the checkout (or a subdirectory) or is pointed at the git
-directory itself; a `git` in a separate checkout nested inside the installed-main one does
+directory itself, by `--git-dir`/`--work-tree` or by `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` in
+its environment; a `git` in a separate checkout nested inside the installed-main one does
 not.
 
 A younger lock, or an older one while a running `git` command uses that git directory,
-SHALL be a note, naming the process. When the process table or a `git` process cannot be
-inspected, the row SHALL be a note that says it could not check, with no issue: unknown is
+SHALL be a note, naming the process. When the process table or a `git` process (its working directory, command line or
+environment) cannot be inspected, the row SHALL be a note that says it could not check, with no issue: unknown is
 never reported as stale. Doctor SHALL NOT remove the lock. When the unit is not loaded,
 has no `WorkingDirectory`, the directory is not a git checkout, or there is no lock,
 doctor SHALL add no row.
@@ -71,6 +72,17 @@ doctor SHALL add no row.
 - **THEN** the row is a `note` that says it could not check, with no doctor issue
 - **TEST** `tests/test_doctor_installed_main_index_lock.py::test_an_unreadable_process_table_is_could_not_check_not_stale`,
   `::test_a_git_process_that_cannot_be_inspected_is_could_not_check_not_stale`
+
+#### Scenario: Git directory chosen through the environment
+- **WHEN** the lock is 3 h old and a running `git` (here a real `git update-index --stdin`) holds it through `GIT_DIR` and `GIT_WORK_TREE` from an unrelated directory, or its environment cannot be read
+- **THEN** the row is a `note` (naming the pid, or saying it could not check) with no `repair:` and no doctor issue, never `failed`
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_real_git_holding_the_lock_through_git_dir_env_is_seen`,
+  `::test_git_dir_in_the_environment_counts_wherever_git_runs`,
+  `::test_a_command_line_git_dir_overrides_the_environment`,
+  `::test_work_tree_in_the_environment_selects_the_checkout`,
+  `::test_index_file_in_the_environment_inside_the_git_dir_counts`,
+  `::test_a_non_utf8_environment_is_read_not_fatal`,
+  `::test_an_unreadable_environment_is_unknown_never_stale`
 
 #### Scenario: Git in a nested checkout
 - **WHEN** the only running `git` works in a checkout nested inside installed-main

@@ -254,6 +254,8 @@ def _fake_proc(
     cwd: Path | None,
     argv: list[bytes | str] | None = None,
     cmdline_readable: bool = True,
+    environ: dict[str, str] | bytes | None = None,
+    environ_readable: bool = True,
 ) -> None:
     """One /proc/<pid> entry. ``cwd=None`` makes the cwd link unreadable (as another user's)."""
     entry = root / str(pid)
@@ -264,6 +266,13 @@ def _fake_proc(
         (entry / "cmdline").write_bytes(b"\0".join(parts) + b"\0")
     else:
         (entry / "cmdline").mkdir()  # reading it raises
+    if not environ_readable:
+        (entry / "environ").mkdir()  # reading it raises, as another user's would
+    elif isinstance(environ, bytes):
+        (entry / "environ").write_bytes(environ)
+    else:
+        pairs = (f"{k}={v}\0" for k, v in (environ or {}).items())
+        (entry / "environ").write_bytes("".join(pairs).encode())
     if cwd is None:
         (entry / "cwd").write_text("")  # readlink raises: not a symlink
     else:
@@ -1010,3 +1019,191 @@ def test_unknown_never_recommends_removal(
     assert _repairs(row) == []
     assert structured_repair(row["detail"], _repairs(row)) is None
     assert "Repair: rm" not in _frame(row["detail"], _repairs(row))
+
+
+# --- review of #1498: a git dir chosen through the environment ----------------------------
+
+
+def _real_git_holding_env_selected_lock(
+    tmp_path: Path, git_dir: Path
+) -> tuple[subprocess.Popen[bytes], Path]:
+    """A real ``git update-index --stdin`` that took ``index.lock`` through GIT_DIR.
+
+    It runs in an unrelated directory with no ``--git-dir`` and no ``-C``: nothing in its
+    cwd or command line names the git directory. Git takes the lock before it reads
+    stdin and holds it until stdin closes, so the pipe keeps the writer alive.
+    """
+    elsewhere = tmp_path / "elsewhere"
+    work_tree = tmp_path / "separate-work-tree"
+    elsewhere.mkdir()
+    work_tree.mkdir()
+    lock = git_dir / "index.lock"
+    child = subprocess.Popen(
+        ["git", "update-index", "--stdin"],
+        cwd=elsewhere,
+        env={
+            **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            "GIT_DIR": str(git_dir),
+            "GIT_WORK_TREE": str(work_tree),
+        },
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while not lock.exists():
+            assert child.poll() is None, "git exited before it took the lock"
+            assert time.monotonic() < deadline, "git never took the lock"
+            time.sleep(0.02)
+        stamp = (NOW - timedelta(hours=3)).timestamp()
+        os.utime(lock, (stamp, stamp))
+    except BaseException:
+        child.kill()
+        child.wait()
+        raise
+    return child, lock
+
+
+@pytest.mark.skipif(not Path("/proc/self/comm").exists(), reason="needs Linux /proc")
+def test_a_real_git_holding_the_lock_through_git_dir_env_is_seen(
+    tmp_path: Path, installed_main: Path
+) -> None:
+    child, lock = _real_git_holding_env_selected_lock(tmp_path, _worktree_gitdir(installed_main))
+    try:
+        assert os.readlink(f"/proc/{child.pid}/cwd") != os.path.realpath(installed_main)
+
+        [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+        assert row["status"] == "note"
+        assert str(child.pid) in row["detail"]
+        assert "repair:" not in row["detail"]
+        assert "repair_path" not in row
+        assert lock.exists()
+    finally:
+        assert child.stdin is not None
+        child.stdin.close()
+        child.kill()
+        child.wait()
+
+
+def test_git_dir_in_the_environment_counts_wherever_git_runs(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    git_dir = _worktree_gitdir(installed_main)
+    _fake_proc(proc, 130, cwd=elsewhere, environ={"GIT_DIR": str(git_dir)})
+    _fake_proc(proc, 131, cwd=elsewhere, environ={"GIT_DIR": str(git_dir.parent.parent)})
+    _fake_proc(proc, 132, cwd=elsewhere, environ={"PATH": "/usr/bin"})
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "note"
+    assert "130" in row["detail"]
+    assert "131" not in row["detail"]
+    assert "132" not in row["detail"]
+
+
+def test_relative_git_dir_in_the_environment_is_taken_against_the_cwd(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    git_dir = _worktree_gitdir(installed_main)
+    start = tmp_path / "start"
+    start.mkdir()
+    _fake_proc(proc, 133, cwd=start, environ={"GIT_DIR": os.path.relpath(git_dir, start)})
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "note"
+    assert "133" in row["detail"]
+
+
+def test_a_command_line_git_dir_overrides_the_environment(
+    tmp_path: Path, installed_main: Path, main_repo: Path, stale: Path, proc: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    env = {"GIT_DIR": str(_worktree_gitdir(installed_main))}
+    _fake_proc(
+        proc, 134, cwd=elsewhere, argv=["git", f"--git-dir={main_repo / '.git'}", "gc"], environ=env
+    )
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "failed"
+
+
+def test_work_tree_in_the_environment_selects_the_checkout(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _fake_proc(proc, 135, cwd=elsewhere, environ={"GIT_WORK_TREE": str(installed_main)})
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "note"
+    assert "135" in row["detail"]
+
+
+def test_index_file_in_the_environment_inside_the_git_dir_counts(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    index = _worktree_gitdir(installed_main) / "index"
+    _fake_proc(proc, 136, cwd=elsewhere, environ={"GIT_INDEX_FILE": str(index)})
+    _fake_proc(
+        proc, 137, cwd=elsewhere, environ={"GIT_INDEX_FILE": str(tmp_path / "scratch-index")}
+    )
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "note"
+    assert "136" in row["detail"]
+    assert "137" not in row["detail"]
+
+
+def test_a_non_utf8_environment_is_read_not_fatal(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    git_dir = str(_worktree_gitdir(installed_main)).encode()
+    _fake_proc(proc, 138, cwd=elsewhere, environ=b"JUNK=\xff\xfe\0GIT_DIR=" + git_dir + b"\0\xff\0")
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "note"
+    assert "138" in row["detail"]
+
+
+def test_an_unreadable_environment_is_unknown_never_stale(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _fake_proc(proc, 139, cwd=elsewhere, environ_readable=False)
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "note"
+    assert "could not check" in row["detail"]
+    assert "139" in row["detail"]
+    assert "repair" not in row
+    assert "repair_path" not in row
+    assert "repair:" not in row["detail"]
+    assert _repairs(row) == []
+
+
+def test_a_git_seen_by_its_arguments_needs_no_environment(
+    installed_main: Path, stale: Path, proc: Path
+) -> None:
+    _fake_proc(proc, 140, cwd=installed_main, environ_readable=False)
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "note"
+    assert "140" in row["detail"]
+    assert "could not check" not in row["detail"]
