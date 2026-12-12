@@ -60,6 +60,7 @@ from verdict.orchestration.verified_refresh import (
     config_from_env,
     refresh_for_consumer,
     select_candidates,
+    shape_candidates,
 )
 
 NOW = datetime(2026, 10, 8, 12, 0, tzinfo=timezone.utc)
@@ -1984,30 +1985,32 @@ def test_route_cap_still_drops_costly_routes_before_prepaid_ones() -> None:
 
 def _plan_then_execute(
     tmp_path: Path,
-    spec: list[tuple[str, int]],
+    spec: list[tuple[str, int] | tuple[str, int, str]],
     *,
     caps: dict[str, Any] | None = None,
     **plan_kwargs: Any,
 ) -> tuple[list[str], list[str]]:
     """Real plan, then real execute with a scripted transport.
 
-    ``caps`` is merged into the plan's ``caps`` argument (the only place the
-    action reads ``max_routes`` from). Returns (printed route ids, probed route
-    ids in call order).
+    ``spec`` rows are (route_id, rank_hint[, capacity_class]); the class defaults
+    to free. ``caps`` is merged into the plan's ``caps`` argument (the only place
+    the action reads ``max_routes`` from). Returns (printed route ids, probed
+    route ids in call order).
     """
+    full = [(r[0], r[1], r[2] if len(r) > 2 else CAPACITY_FREE) for r in spec]
     snapshot_rows = [
         {
             "route_id": rid,
             "provider": rid.split("/", 1)[0],
             "status": "UNVERIFIED",
-            "capacity_class": CAPACITY_FREE,
+            "capacity_class": capacity,
             "refreshable": True,
             "rank_hint": rank,
             "last_success_at": None,
         }
-        for rid, rank in spec
+        for rid, rank, capacity in full
     ]
-    ids = [rid for rid, _ in spec]
+    ids = [rid for rid, _, _ in full]
     plan = cast(
         dict[str, Any],
         action_models_refresh_plan(
@@ -2025,7 +2028,7 @@ def _plan_then_execute(
         assert plan["caps"][name] == value, f"cap {name} was not applied"
     printed = _printed_ids(plan)
     snap = RefreshSnapshot(
-        rows=tuple(_row(rid, capacity=CAPACITY_FREE, rank_hint=rank) for rid, rank in spec),
+        rows=tuple(_row(rid, capacity=capacity, rank_hint=rank) for rid, rank, capacity in full),
         generation="gen1",
         gateway_origin="http://gw",
     )
@@ -2042,6 +2045,7 @@ def _plan_then_execute(
         sleep=lambda _s: None,
         lock_path=tmp_path / "x.lock",
         marker_path=tmp_path / "x.json",
+        approved_classes=[CAPACITY_FREE, CAPACITY_SUBSCRIPTION, CAPACITY_UNKNOWN, CAPACITY_METERED],
     )
     assert result.ok
     probed = list(dict.fromkeys(rid for rid, _phase in transport.calls))
@@ -2069,3 +2073,24 @@ def test_plan_route_cap_applies_before_alias_collapse_without_backfill(tmp_path:
     printed, probed = _plan_then_execute(tmp_path, spec, caps={"max_routes": 2})
     assert printed == ["cc/m"]
     assert probed == ["cc/m"]
+
+
+def test_serial_transport_sees_the_metered_route_first_as_printed(tmp_path: Path) -> None:
+    """#1481 through the real executor: printed order == transport order."""
+    printed, probed = _plan_then_execute(
+        tmp_path,
+        [("zz/unknown", 1, CAPACITY_UNKNOWN), ("ap/metered", 1, CAPACITY_METERED)],
+        include_metered=True,
+    )
+    assert printed == probed == ["ap/metered", "zz/unknown"]
+
+
+def test_shape_candidates_collapses_aliases_before_the_provider_cap() -> None:
+    """Alias collapse comes first, so a dropped duplicate never uses a provider slot."""
+    rows = [
+        _row("cc/m", rank_hint=1, provider="shared"),
+        _row("claude/m", rank_hint=2, provider="shared"),
+        _row("shared/other", rank_hint=3, provider="shared"),
+    ]
+    shaped = shape_candidates(rows, RefreshConfig(max_per_provider=2))
+    assert [r.route_id for r in shaped] == ["cc/m", "shared/other"]
