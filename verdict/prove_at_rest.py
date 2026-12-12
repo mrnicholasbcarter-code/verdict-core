@@ -1933,6 +1933,16 @@ class Prober:
                 )
             ):
                 superseded = True
+                if previous.checked_at > observed:
+                    # The newer entry keeps its proof; only the recovery transition of this
+                    # older probe applies, as on the prove-at-rest path (#1495). No stats,
+                    # auth buffer or pool revocation: this probe's result is not recorded.
+                    cache.record(
+                        route.route_id,
+                        self._agentic_result(route, exchanges, fake_file),
+                        observed,
+                        recovery_only_when_older=True,
+                    )
                 return
             self._record_agentic(
                 route, exchanges, fake_file, stats, observed_at=observed, buffer_auth=False
@@ -1959,6 +1969,56 @@ class Prober:
                 else "fail"
             )
         return outcome
+
+    def _agentic_result(
+        self, route: AdmittedRoute, exchanges: Sequence[ProbeExchange], fake_file: AgenticFakeFile
+    ) -> ProbeResult:
+        """Score one finished, trusted agentic conversation. Pure: writes nothing.
+
+        Shared by ``_record_agentic`` and the superseded branch of ``screen_route``, so
+        both judge pass, identity and failure scope the same way (#1495).
+        """
+        last = exchanges[-1]
+        passed = score_agentic_probe(exchanges) and fake_file.content == AGENTIC_PROBE_EXPECTED
+        # A failed HTTP turn keeps its transport category (catalog_stale,
+        # rate_limited, timeout, ...); "agentic_fail" means the model answered
+        # but did not do the task.
+        category = CATEGORY_OK if passed else ("agentic_fail" if last.ok else category_for(last))
+        # An agentic PASS qualifies the selected route only when every turn
+        # echoed that route's model. An absent echo can't prove identity.
+        if passed and not all(
+            ex.reported_model and self._model_identity_matches(route.route_id, ex.reported_model)
+            for ex in exchanges
+        ):
+            passed = False
+            category = CATEGORY_MODEL_MISMATCH
+        latencies = [ex.latency_ms for ex in exchanges if ex.latency_ms is not None]
+        model_scoped = not passed and _detail_is_model_scoped(
+            category,
+            last.http_status,
+            last.detail,
+            route.route_id,
+            openrouter_free_set=self._openrouter_free_set,
+            allow_fetch=False,
+        )
+        return ProbeResult(
+            category=category,
+            http_status=last.http_status,
+            chat_ok=exchanges[0].ok,
+            tool_ok=passed,
+            latency_ms=sum(latencies) if latencies else None,
+            retry_after_seconds=last.retry_after_seconds,
+            probe_class="agentic",
+            agentic_ok=passed,
+            pool=route.pool,
+            capacity_evidence=(
+                "billing_402_metered"
+                if model_scoped and category == CATEGORY_PAYMENT
+                else _capacity_evidence(route, category, last.http_status)
+            ),
+            identity="verified" if passed else "",
+            failure_scope="route" if model_scoped else None,
+        )
 
     def _record_agentic(
         self,
@@ -1987,46 +2047,8 @@ class Prober:
         if category_for(last) == CATEGORY_RATE_LIMITED:
             # A 429 says nothing about capability: not tested, retried after the bucket reopens.
             return
-        passed = score_agentic_probe(exchanges) and fake_file.content == AGENTIC_PROBE_EXPECTED
-        # A failed HTTP turn keeps its transport category (catalog_stale,
-        # rate_limited, timeout, ...); "agentic_fail" means the model answered
-        # but did not do the task.
-        category = CATEGORY_OK if passed else ("agentic_fail" if last.ok else category_for(last))
-        # An agentic PASS qualifies the selected route only when every turn
-        # echoed that route's model. An absent echo can't prove identity.
-        if passed and not all(
-            ex.reported_model and self._model_identity_matches(route.route_id, ex.reported_model)
-            for ex in exchanges
-        ):
-            passed = False
-            category = CATEGORY_MODEL_MISMATCH
-        latencies = [ex.latency_ms for ex in exchanges if ex.latency_ms is not None]
-        model_scoped = not passed and _detail_is_model_scoped(
-            category,
-            last.http_status,
-            last.detail,
-            route.route_id,
-            openrouter_free_set=self._openrouter_free_set,
-            allow_fetch=False,
-        )
-        result = ProbeResult(
-            category=category,
-            http_status=last.http_status,
-            chat_ok=exchanges[0].ok,
-            tool_ok=passed,
-            latency_ms=sum(latencies) if latencies else None,
-            retry_after_seconds=last.retry_after_seconds,
-            probe_class="agentic",
-            agentic_ok=passed,
-            pool=route.pool,
-            capacity_evidence=(
-                "billing_402_metered"
-                if model_scoped and category == CATEGORY_PAYMENT
-                else _capacity_evidence(route, category, last.http_status)
-            ),
-            identity="verified" if passed else "",
-            failure_scope="route" if model_scoped else None,
-        )
+        result = self._agentic_result(route, exchanges, fake_file)
+        passed = result.agentic_ok
         stats.agentic_probed += 1
         stats.agentic_passed += int(passed)
         if buffer_auth and self._buffer_auth_failure(route, result, now, stats):
