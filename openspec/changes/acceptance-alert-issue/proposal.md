@@ -24,21 +24,21 @@ is a separate change.
   `--issue on`; the operator re-runs that command once to pick it up.
 - `state.json` records `red_since` (when the current red streak began), `last_finished_at` and an
   `issue` object (number, body digest, last write time, last error, back-off).
-- "Red for 3 hours" means wall clock: the current red result started at least 10500 s (3 h
-  less 5 min of timer jitter) after `red_since`, the `started_at` of the first red result of
-  the streak. With the hourly timer that is the fourth consecutive red run. A gap of more
+- "Red for 3 hours" means wall clock: the current red result finished at least 10500 s (3 h
+  less 5 min of timer jitter) after `red_since`, the `finished_at` of the first red result of
+  the streak. Both ends are `finished_at`, so run duration does not count. With the hourly timer that is the fourth consecutive red run. A gap of more
   than 2 h 5 min between results restarts the streak, so a host that was off does not alert
   on time nobody observed.
 - At that point acceptance opens one issue titled `Live acceptance has been red for 3+ hours`,
-  labelled `acceptance-red`, whose body starts with a hidden marker
+  labelled `acceptance-red` (a label the operator provisions once; Verdict never creates or edits labels), whose body starts with a hidden marker
   `<!-- verdict-acceptance-alert:v1 -->`. Every run finds the issue again by label and marker
-  (title as fallback) and never creates a second. While red it edits the body only when the
+  (title as fallback) and never creates a second. The lookup covers every open issue with the label (limit 1000) or, if it cannot prove that, writes nothing. While red it edits the body only when the
   failed checks changed. On the first green run it closes the issue with one comment.
 - The body is built from an allowlist (check names, counts, version, source SHA, times). It
   never contains check reasons, URLs, hostnames, paths or tokens, because the repository is
   public.
 - Every `gh` call is bounded and failure never changes the acceptance result or exit code.
-  Authentication is the host's stored `gh` login only. When `gh` is missing, not logged in,
+  Authentication is the host's stored `gh` login only, and the repository comes from the shared origin resolver that delivery (#1434) owns, never from the current directory. When `gh` is missing, not logged in,
   or rate limited, nothing is filed, the category is recorded in `state.json`, the next run
   retries, and `verdict doctor` warns.
 

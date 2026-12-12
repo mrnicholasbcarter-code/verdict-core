@@ -8,18 +8,18 @@ Tell the operator, in one durable place, that hourly live acceptance has been re
 ### Requirement: The GitHub alert is opt-in per run
 
 `verdict acceptance run` SHALL accept `--issue off|dry-run|on` with default `off`. With `off`
-it SHALL NOT start `gh` or `git` and SHALL write no `issue-*.json` file. With `dry-run` it
+it SHALL NOT start `gh` or the origin resolver and SHALL write no `issue-*.json` file. With `dry-run` it
 SHALL write the intended commands and text to a `0600` file in the acceptance directory and
 SHALL NOT start `gh` or `git`. The acceptance result file and the exit code SHALL NOT depend on
 the value. The unit rendered by `verdict acceptance install-service` SHALL pass `--issue on`.
 
 #### Scenario: Default does nothing
 - **WHEN** acceptance has been red for 5 hours and the run uses no `--issue` flag
-- **THEN** no subprocess is started for GitHub or git, no `issue-*.json` exists, and `state.json` records `red_since`
+- **THEN** no subprocess is started for GitHub, no `issue-*.json` exists, and `state.json` records `red_since`
 
 #### Scenario: Dry-run
 - **WHEN** the threshold is reached with `--issue dry-run`
-- **THEN** one `issue-<stamp>-open.json` with mode `0600` exists, no `gh` or `git` process ran, and `state.json` stores no issue number
+- **THEN** one `issue-<stamp>-open.json` with mode `0600` exists, no `gh` process ran and the resolver was not called, and `state.json` stores no issue number
 
 #### Scenario: Dry-run writes once per streak
 - **WHEN** three consecutive runs past the threshold use `--issue dry-run`
@@ -35,54 +35,84 @@ the value. The unit rendered by `verdict acceptance install-service` SHALL pass 
 
 ### Requirement: Red duration is wall-clock time from the start of the streak
 
-`state.json` SHALL hold `red_since`, the `started_at` of the first red result after a green
+`state.json` SHALL hold `red_since`, the `finished_at` of the first red result after a green
 one (or of the first result seen), and `last_finished_at`. A green result SHALL clear
 `red_since`. The threshold SHALL be reached when the current result is red and its
-`finished_at` minus `red_since` is at least 10500 seconds (3 hours less 5 minutes). The run
-count SHALL NOT matter. A result missing either time SHALL NOT reach the threshold. `red_since`
-SHALL restart at the current result when more than 7500 seconds (2 h 5 min) passed between the
-previous `last_finished_at` and the current `started_at`, or when `red_since` is later than the
+`finished_at` minus `red_since` is at least 10500 seconds (3 hours less 5 minutes). Both ends
+are `finished_at`, so the run duration does not count, and the run count does not matter. A
+result missing either time SHALL NOT reach the threshold. `red_since` SHALL restart at the
+current result's `finished_at` when more than 7500 seconds (2 h 5 min) passed between the
+previous `last_finished_at` and the current `finished_at`, or when `red_since` is later than the
 current `finished_at`. A `state.json` without these keys SHALL be read as no streak history.
 
 #### Scenario: Not yet
 - **WHEN** acceptance is red and the current `finished_at` is 10499 seconds after `red_since`
 - **THEN** no issue is opened
 
+#### Scenario: Exactly at the threshold
+- **WHEN** acceptance is red and the current `finished_at` is exactly 10500 seconds after `red_since`
+- **THEN** the issue is opened
+
 #### Scenario: Third hourly run is not enough
-- **WHEN** acceptance is red on three consecutive hourly runs, the third finishing 2 h 10 min after the first started
+- **WHEN** acceptance is red on three consecutive hourly runs
 - **THEN** no issue is opened
 
 #### Scenario: Reached with timer jitter
-- **WHEN** acceptance is red on the fourth consecutive hourly run, 2 h 57 min or more after `red_since`
+- **WHEN** acceptance is red on the fourth consecutive hourly run, with `finished_at` 3 h less 1 minute after `red_since`
 - **THEN** the issue is opened
+
+#### Scenario: A long run does not count as red time
+- **WHEN** the first red run took 50 minutes and the third finished 2 h after the first finished
+- **THEN** no issue is opened
 
 #### Scenario: Green resets the clock
 - **WHEN** a green result arrives between two red ones
-- **THEN** the second streak's `red_since` is its own first red result
+- **THEN** the second streak's `red_since` is its own first red `finished_at`
 
 #### Scenario: A gap restarts the streak
-- **WHEN** the previous result finished 6 hours before the current red result started, with `red_since` older than that
-- **THEN** `red_since` becomes the current result's `started_at` and no issue is opened
+- **WHEN** the previous result finished 6 hours before the current red result finished, with `red_since` older than that
+- **THEN** `red_since` becomes the current result's `finished_at` and no issue is opened
+
+#### Scenario: Clock moved back
+- **WHEN** `red_since` is later than the current `finished_at`
+- **THEN** `red_since` becomes the current `finished_at` and no issue is opened
 
 #### Scenario: Old state file
 - **WHEN** `state.json` holds `red_streak: 2` and no `red_since`, and the run is red
-- **THEN** `red_since` is set to this result's `started_at` and no issue is opened
+- **THEN** `red_since` is set to this result's `finished_at` and no issue is opened
 
-### Requirement: One alert issue, found by label and marker
+### Requirement: One alert issue, found by an exhaustive lookup of label and marker
 
 Acceptance SHALL keep at most one open alert issue. The issue SHALL carry the label
 `acceptance-red`, a title `Live acceptance has been red for 3+ hours`, and a body whose first
-line is `<!-- verdict-acceptance-alert:v1 -->`. Before creating one it SHALL list open issues
-with that label and treat as the alert any whose body starts with the marker or whose title
-equals the fixed title; if one exists it SHALL use it and SHALL NOT create another, even when
-`state.json` is missing or names a different number. When several match it SHALL use the lowest
-number and SHALL NOT edit or close the others. An open issue that has the label but neither
-the marker nor the title SHALL be ignored. It SHALL run `gh label create --force` before
-creating the issue and SHALL create no issue if that fails.
+line is `<!-- verdict-acceptance-alert:v1 -->`. Before creating, editing or closing one it SHALL
+list open issues with that label (`--limit 1000`), search the whole list, and treat as the
+alert any whose body starts with the marker or whose title equals the fixed title. If one
+exists it SHALL use it and SHALL NOT create another, even when `state.json` is missing or names
+a different number. When several match it SHALL use the lowest number and SHALL NOT edit or
+close the others. An open issue that has the label but neither the marker nor the title SHALL
+be ignored. The lookup SHALL be complete or nothing is written: when the number of items
+returned equals the limit, or the output is not one complete JSON list, the category SHALL be
+`lookup_incomplete` and no `create`, `edit` or `close` call SHALL be made. Acceptance SHALL NOT
+create, edit or delete a label. Before creating an issue it SHALL check with `gh label list`
+that a label named exactly `acceptance-red` exists; when it does not, it SHALL create no issue
+and record `label_missing`.
 
 #### Scenario: Lost state
 - **WHEN** an open alert issue exists on GitHub and `state.json` has no issue number
 - **THEN** the run adopts that issue and creates none
+
+#### Scenario: Alert far down the list
+- **WHEN** 600 unrelated open issues carry `acceptance-red` and the alert is the 600th
+- **THEN** it is found and no second issue is created
+
+#### Scenario: Result list at the limit
+- **WHEN** the lookup returns exactly 1000 items and none match
+- **THEN** the category is `lookup_incomplete` and no `create`, `edit` or `close` call is made
+
+#### Scenario: Truncated or invalid output
+- **WHEN** the lookup output is not a complete JSON list
+- **THEN** the category is `lookup_incomplete` and nothing is written
 
 #### Scenario: Closed by hand
 - **WHEN** `state.json` names an issue that is closed and acceptance is still red
@@ -100,13 +130,21 @@ creating the issue and SHALL create no issue if that fails.
 - **WHEN** two open issues match
 - **THEN** only the lower-numbered one is edited and the other receives no call
 
-#### Scenario: Label call fails
-- **WHEN** `gh label create` fails
-- **THEN** no `gh issue create` is run and `issue.last_error` is set
+#### Scenario: Label missing
+- **WHEN** no label named exactly `acceptance-red` exists
+- **THEN** no `gh issue create` is run, no label is created, and `issue.last_error` is `label_missing`
 
-#### Scenario: Retry after a crash between create and save
-- **WHEN** a run created the issue but did not store its number, and the next run is red
-- **THEN** the next run finds that issue by label and marker and creates none
+#### Scenario: Similar label name
+- **WHEN** the label list holds `acceptance-red-old` but not `acceptance-red`
+- **THEN** the label counts as missing
+
+#### Scenario: Crash after create
+- **WHEN** a run created the issue but died before storing its number, leaving `issue.intent`
+- **THEN** the next run finds that issue by label and marker in the lookup, adopts it and creates none
+
+#### Scenario: Intent without a verified issue
+- **WHEN** `issue.intent` is left over and the complete lookup finds no matching issue
+- **THEN** the intent is cleared and the normal rules decide, with no number taken from `state.json`
 
 ### Requirement: Writes are rare
 
@@ -141,6 +179,23 @@ seconds later.
 - **WHEN** any single run opens, edits or closes an issue
 - **THEN** it starts at most 4 `gh` processes
 
+### Requirement: A write intent is recorded first and repaired only from what is verified
+
+Before an `issue create`, `edit` or `close` call, acceptance SHALL record `issue.intent`
+(action, digest and time) in `state.json` and SHALL clear it after the call returns. A leftover
+intent SHALL be resolved only by the exhaustive lookup: an issue is adopted only if it was seen
+in that lookup carrying the marker or the exact title. A leftover `create` intent SHALL NOT cause
+a second create when such an issue exists, and no issue number SHALL be trusted without being
+seen in the lookup. When the lookup is incomplete the intent SHALL be kept and nothing written.
+
+#### Scenario: Intent kept on incomplete lookup
+- **WHEN** a `create` intent is left over and the lookup is `lookup_incomplete`
+- **THEN** the intent stays and no write call is made
+
+#### Scenario: Intent cleared on success
+- **WHEN** a create call succeeds
+- **THEN** `issue.intent` is absent and the number seen in the lookup is stored
+
 ### Requirement: Recovery closes the issue once
 
 When a green result arrives and an alert issue is stored or a close is pending, acceptance
@@ -167,16 +222,15 @@ wait for a pending close: the lookup reuses the still-open issue.
 
 ### Requirement: The issue is safe to publish
 
-The issue title, body and close comment SHALL be built only from: failed check names matching
-`^[a-z0-9_.-]{1,40}$` (others shown as `unnamed-check`), the integer `eligible_free`,
-`verdict_version`, a lowercase-hex `source_sha` of at most 40 characters, UTC times, the red
+The issue title, body and close comment SHALL be built only from: failed check names that are members of
+the registered check names of the acceptance plan (others shown as `unnamed-check`), the integer `eligible_free`,
+`verdict_version` (only when it is a plain dotted version of at most 32 characters, else omitted), a lowercase-hex `source_sha` of at most 40 characters, UTC times, the red
 duration in whole hours and fixed text. They SHALL NOT include any check `reason` or `detail`,
 the `gateway` or `python` fields, any URL, hostname, `/home/` or other absolute path, exception
 text, or credential. Before any `gh` call a guard SHALL refuse a title, body or comment
 containing `/home/`, `/Users/`, `://` or `@`, or text that `redact_text` would change, record
-`body_refused` and send nothing. Output captured from `gh` SHALL pass `redact_text` and be cut
-to 200 characters before it is stored, and `state.json` SHALL store the category rather than
-the text.
+`body_refused` and send nothing. Output captured from `gh` SHALL be used only to choose a
+category: neither its text nor any part of it SHALL be stored, logged or written to a file.
 
 #### Scenario: Hostile result
 - **WHEN** a failed check's name, reason and detail contain a bearer token, a `/home/` path and an `https://` URL, and `gateway` and `python` hold a URL and a path
@@ -186,52 +240,62 @@ the text.
 - **WHEN** a failed check name that passes the pattern still makes the guard match
 - **THEN** nothing is sent and `issue.last_error` is `body_refused`
 
+#### Scenario: Unregistered check name
+- **WHEN** a failed check is named `deadbeef-token` (matches a character pattern but is not registered)
+- **THEN** the body shows `unnamed-check` for it
+
+#### Scenario: Odd version string
+- **WHEN** `verdict_version` is `1.0 https://x.test/p?t=s`
+- **THEN** the version is omitted from the body
+
 #### Scenario: Bad source SHA
 - **WHEN** `source_sha` is not lowercase hex
 - **THEN** it is omitted from the body
 
-#### Scenario: gh output is cleaned
+#### Scenario: gh output is never stored
 - **WHEN** `gh` exits non-zero with stderr containing a bearer token and 500 characters of text
-- **THEN** nothing stored in `state.json` contains the token and no stored string exceeds 200 characters
-
-#### Scenario: Remote URL with credentials
-- **WHEN** `origin` is `https://user:secret@github.com/o/r.git`
-- **THEN** only `o/r` is used and `secret` appears in no call, file or state
+- **THEN** `state.json`, the logs and every file hold only the category, not the token and not any of that text
 
 ### Requirement: Only a fixed set of commands runs, with the host's own login
 
-Acceptance SHALL run only `gh issue list|create|edit|close`, `gh label create` and `git remote
-get-url origin`, each as an argv list without a shell, with `--repo` set to the `github.com`
-owner and repository of `origin`, stdin closed, a 30 second timeout, `GH_HOST=github.com` and
-`GH_PROMPT_DISABLED=1`. The `origin` of the checkout the package runs from SHALL be accepted
-as `https://github.com/o/r`, `ssh://git@github.com/o/r` or `git@github.com:o/r`, with or
-without `.git`. It SHALL NOT run `gh api`, `gh auth`, `gh pr` or `gh issue view`, pass a token
-argument, or read a token. It SHALL remove `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`
-and `GITHUB_ENTERPRISE_TOKEN` from the child environment, so the only credential is the
-`gh` login stored for the unit's user. The issue SHALL carry the label `acceptance-red` and no
-assignee, and none of the `status-*`, `assigned-model`, `priority-*` or `type/story` labels. An
-`origin` that is not on `github.com` or has no owner and repository SHALL file nothing and
-record `no_github_remote`.
+Acceptance SHALL run only `gh issue list|create|edit|close` and `gh label list`, each as an argv
+list without a shell, with `--repo` set to the `owner/repo` that the shared origin resolver
+owned by delivery returns, stdin closed, a 30 second timeout, `GH_HOST=github.com` and
+`GH_PROMPT_DISABLED=1`. It SHALL NOT parse a remote itself. The resolver SHALL be given an
+explicit repository root passed by the caller, never the process working directory, and the
+acceptance files SHALL be written under the acceptance directory of the Verdict home, never the
+current directory. It SHALL NOT run `gh label create|edit|delete`, `gh api`, `gh auth`, `gh pr`
+or `gh issue view`, pass a token argument, or read a token. It SHALL remove `GH_TOKEN`,
+`GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` from the child environment,
+so the only credential is the `gh` login stored for the unit's user. The only label it SHALL
+apply is `acceptance-red`, on an issue it creates; it SHALL NOT apply `merge:auto`, any
+`status-*`, `assigned-model`, `priority-*` or `type/story` label, or an assignee. When the
+resolver does not return an `owner/repo` on `github.com`, acceptance SHALL file nothing and
+record `no_github_remote`. No remote URL SHALL be stored, logged or passed on.
 
 #### Scenario: Argv allowlist
 - **WHEN** a full open, edit and close cycle runs against a recording runner
-- **THEN** every recorded argv is one of the allowed forms, each has `--repo` (except `git remote`), none goes through a shell, and none contains `api`, `auth`, `pr`, `view` or a token
+- **THEN** every recorded argv is one of the allowed forms, each has `--repo`, none goes through a shell, and none contains `api`, `auth`, `pr`, `view`, `create` after `label`, or a token
 
 #### Scenario: Environment tokens are not used
 - **WHEN** `GH_TOKEN` and `GITHUB_TOKEN` are set in the process environment
 - **THEN** the environment passed to every child has neither
 
-#### Scenario: Remote forms
-- **WHEN** `origin` is each of the three accepted forms
-- **THEN** every one yields `--repo o/r`
+#### Scenario: Run from another directory
+- **WHEN** acceptance runs with the current directory set to an unrelated temporary directory
+- **THEN** the resolver receives the explicit repository root, and every file is written under the Verdict home
 
-#### Scenario: Foreign remote
-- **WHEN** `origin` is `https://example.com/o/r.git`
+#### Scenario: Foreign or unresolved remote
+- **WHEN** the resolver returns no `github.com` repository
 - **THEN** no `gh` call is made and `issue.last_error` is `no_github_remote`
+
+#### Scenario: Remote URL never kept
+- **WHEN** the resolver is fed a URL containing credentials
+- **THEN** that URL appears in no argv, file, log or state
 
 #### Scenario: No work signal
 - **WHEN** the issue is created
-- **THEN** the create argv has exactly one `--label`, `acceptance-red`, and no `--assignee`
+- **THEN** the create argv has exactly one `--label`, `acceptance-red`, no `--assignee`, and never `merge:auto`
 
 ### Requirement: Failure is recorded and never changes acceptance
 
@@ -240,7 +304,7 @@ When `gh` is missing, not logged in, lacks permission, times out, is rate limite
 and return the same exit code as with `--issue off`. The issue step SHALL run after the result
 file is in place and SHALL catch every `Exception`. It SHALL record one category
 (`gh_missing`, `gh_not_logged_in`, `gh_timeout`, `gh_rate_limited`, `gh_failed`,
-`body_refused`, `no_github_remote`) as `issue.last_error` in `state.json` and in the
+`label_missing`, `lookup_incomplete`, `body_refused`, `no_github_remote`) as `issue.last_error` in `state.json` and in the
 `issue_alert` outcome, SHALL NOT retry within the run, and SHALL try again on the next run. A
 success SHALL clear `issue.last_error`. `verdict doctor` SHALL add a warning, from `state.json`
 alone and without calling `gh`, when the threshold has been reached and no alert issue is
