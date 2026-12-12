@@ -1,6 +1,7 @@
 """Native arguments for passive identification and bounded consented screening."""
 
 import argparse
+from pathlib import Path
 from typing import Any
 
 
@@ -92,6 +93,13 @@ def register(subparsers: Any) -> None:
         type=float,
         default=None,
         help="Wall budget for a --screen run (default: the prober default 600)",
+    )
+    parser.add_argument(
+        "--report-file",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="With --screen: also write the JSON report to PATH (atomic; each run overwrites it)",
     )
     parser.add_argument(
         "--capacity", action="extend", type=_capacities, default=[], dest="capacities"

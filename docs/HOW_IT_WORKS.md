@@ -497,7 +497,7 @@ loop described in [How it works](#the-loop), it includes:
 | Area | What you get |
 |---|---|
 | Model evidence | `verdict eligibility --verified` shows each listed model's evidence-backed status (VERIFIED, STALE, FAILED, UNAVAILABLE, UNVERIFIED, INVENTORY_ONLY, EXCLUDED) with the recorded reason; `/eligibility` in the TUI prompt. <!-- claim:C-010 --> |
-| Safe refresh | `/eligibility refresh` shows a bounded request plan grouped by capacity class (FREE, SUBSCRIPTION, UNKNOWN, METERED) and asks about each group. UNKNOWN and METERED default to no and show an estimated spend. From a script, `verdict eligibility --verified --refresh` probes only FREE and SUBSCRIPTION routes unless you add `--include-unknown` or `--allow-metered`. <!-- claim:C-011 --> |
+| Safe refresh | `/eligibility refresh` shows a bounded request plan grouped by capacity class (FREE, SUBSCRIPTION, UNKNOWN, METERED) and asks about each group. The selected routes are listed in the order they will be probed. UNKNOWN and METERED default to no and show an estimated spend. From a script, `verdict eligibility --verified --refresh` probes only FREE and SUBSCRIPTION routes unless you add `--include-unknown` or `--allow-metered`. <!-- claim:C-011 --> |
 | Claude Code report | `/bootstrap claude` is read-only: it tells you what would work if Claude Code pointed at Verdict, and changes nothing. <!-- claim:C-013 --> |
 | Prompt completion | Commands, flags, model ids and run ids complete as you type; see [docs/guides/tui-completion.md](guides/tui-completion.md). <!-- claim:C-014 --> |
 | Payment failures | A reply that says the account has no credits is a payment failure, even with HTTP 200, and routes billed against prepaid credit are not assumed free. |

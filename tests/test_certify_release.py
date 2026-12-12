@@ -856,11 +856,12 @@ def test_step_security_bandit_unmocked_integration():
     import tempfile
     from pathlib import Path
 
-    # Skip if bandit binary is missing
+    # Skip if a security tool is missing. pip-audit is declared for Python 3.11+ only
+    # (pyproject.toml), so a locked environment on 3.10 has bandit but not pip-audit.
     venv_bin = Path.cwd() / ".venv" / "bin"
-    bandit_bin = venv_bin / "bandit"
-    if not bandit_bin.exists():
-        pytest.skip("bandit binary not found in .venv/bin")
+    for tool in ("bandit", "pip-audit"):
+        if not (venv_bin / tool).exists():
+            pytest.skip(f"{tool} binary not found in .venv/bin")
 
     with tempfile.TemporaryDirectory() as tmpdir:
         temp_repo = Path(tmpdir)

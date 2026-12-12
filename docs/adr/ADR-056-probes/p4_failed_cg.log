@@ -1,0 +1,5 @@
+failed/timeout with live pids: {'Result': 'timeout', 'ControlGroup': '/user.slice/user-1001.slice/user@1001.service/app.slice/vr4g-d1fbbfa960.scope', 'LoadState': 'loaded', 'ActiveState': 'failed'}
+2.5s after reset-failed (inactive, populated): {'Result': 'success', 'ControlGroup': '/user.slice/user-1001.slice/user@1001.service/app.slice/vr4g-d1fbbfa960.scope', 'LoadState': 'loaded', 'ActiveState': 'inactive'}
+kill rc 0 
+after kill: {'Result': 'success', 'ControlGroup': '', 'LoadState': 'not-found', 'ActiveState': 'inactive'}
+after stop: {'Result': 'success', 'ControlGroup': '', 'LoadState': 'not-found', 'ActiveState': 'inactive'}

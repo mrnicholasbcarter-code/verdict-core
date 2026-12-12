@@ -111,20 +111,29 @@ Every producer step runs with `bash -euo pipefail` and NO `continue-on-error`.
 A failed producer (exit != 0) stops the job immediately, preventing the verifier
 from running. This is strict but honest: a crashed producer means something is
 broken, not just "no evidence". The "Upload the evidence" step has `if: always()`
-so partial evidence is preserved even when a producer fails.
+so partial evidence is preserved even when a producer fails. The one exception is
+the G7.1 quickstart step, described below.
 
 The report and verify steps are not advisory. The verifier fails the run when
 any gate is not PASS.
 
-**One operator waiver exists: G7.1.** G7.1 needs an operator-supplied RouteRequest
-with live offers (`VERDICT_QUICKSTART_ROUTE_REQUEST`), which a hosted runner cannot
-provide. While the repository variable `VERDICT_ACCEPTANCE_WAIVE_G71` is `true`, a
-failed quickstart appends `RESULT: WAIVED` to `quickstart_test.log` and does not stop
-the job. The report then records G7.1 as `WAIVED`, and the verifier counts it toward
-the release. The verifier rejects the report as invalid if any other gate is
-`WAIVED`, or if G7.1 is `WAIVED` while the variable is not `true`. The operator set
-this waiver for the uncertified 1.0.0 release on 2026-11-19, and the variable is
-switched back off after that release run.
+**The G7.1 quickstart step records its result instead of stopping the job.** G7.1
+needs an operator-supplied RouteRequest with live offers
+(`VERDICT_QUICKSTART_ROUTE_REQUEST`), which a hosted runner cannot provide. When the
+quickstart fails, the step appends one whole line to `quickstart_test.log` and exits 0,
+so every later evidence producer still runs and the report covers all gates:
+
+- Without the waiver: `RESULT: FAIL (quickstart exit N)`, also when the quickstart
+  crashed or was killed before printing any `RESULT:` line. The report records G7.1 as
+  `FAIL` and the final verify step, which has no condition, fails the job. The step is
+  not a `continue-on-error` or `|| true`: it exits 0 only because that verify step fails
+  on the recorded `FAIL`.
+- While the repository variable `VERDICT_ACCEPTANCE_WAIVE_G71` is `true` (one operator
+  waiver for G7.1 only): `RESULT: WAIVED`. The report then records G7.1 as `WAIVED`,
+  and the verifier counts it toward the release. The verifier rejects the report as
+  invalid if any other gate is `WAIVED`, or if G7.1 is `WAIVED` while the variable is
+  not `true`. The operator set this waiver for the uncertified 1.0.0 release on
+  2026-11-19, and the variable is switched back off after that release run.
 
 `scripts/generate_gates_report.py` decides each gate from evidence alone. A
 test-backed gate passes only when the named test is present in the JUnit report

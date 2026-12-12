@@ -1,0 +1,3 @@
+20 runs, helper 200 MiB; first read after kill+stop (launcher already reaped):
+   20 loaded/inactive/success
+time to not-found: min 33 ms, median 39 ms, max 55 ms

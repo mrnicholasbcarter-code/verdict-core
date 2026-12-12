@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from verdict.orchestration.contracts import CapacityClass
 from verdict.orchestration.health_cache import EVIDENCE_FRESH_SECONDS, HealthCache, ProbeResult
 from verdict.orchestration.session_evidence import import_worker_outcomes
 
@@ -309,9 +310,11 @@ def test_session_capability_ttl_is_configurable(tmp_path, monkeypatch):
     source = worker_file(tmp_path, [{**row(), "ts": (NOW - timedelta(days=2)).isoformat()}])
     cache = HealthCache(tmp_path / "health.json")
     import_sessions(source, cache, now=NOW)
-    assert agentic_capability(cache.entry("kc/model:free"), NOW)["qualified"]
+    assert agentic_capability(cache.entry("kc/model:free"), NOW, CapacityClass.FREE)["qualified"]
     monkeypatch.setenv("VERDICT_AGENTIC_CAPABILITY_TTL_S", "86400")
-    assert not agentic_capability(cache.entry("kc/model:free"), NOW)["qualified"]
+    assert not agentic_capability(cache.entry("kc/model:free"), NOW, CapacityClass.FREE)[
+        "qualified"
+    ]
 
 
 def test_session_capability_survives_failed_liveness_but_does_not_authorize_health(tmp_path):
@@ -324,7 +327,7 @@ def test_session_capability_survives_failed_liveness_but_does_not_authorize_heal
     cache.save()
     entry = HealthCache(cache.path).entry("kc/model:free")
     assert not entry.healthy
-    assert agentic_capability(entry, NOW + timedelta(seconds=1))["qualified"]
+    assert agentic_capability(entry, NOW + timedelta(seconds=1), CapacityClass.FREE)["qualified"]
 
 
 def test_newer_agentic_probe_failure_revokes_session_capability(tmp_path):
@@ -335,19 +338,19 @@ def test_newer_agentic_probe_failure_revokes_session_capability(tmp_path):
     source = worker_file(tmp_path, [{**row(), "ts": (NOW - timedelta(days=2)).isoformat()}])
     cache = HealthCache(tmp_path / "health.json")
     import_sessions(source, cache, now=NOW)
-    assert agentic_capability(cache.entry(route), NOW)["qualified"] is True
+    assert agentic_capability(cache.entry(route), NOW, CapacityClass.FREE)["qualified"] is True
     cache.record(
         route,
         ProbeResult("ok", True, True, probe_class="agentic", agentic_ok=False),
         NOW - timedelta(minutes=1),
     )
-    capability = agentic_capability(cache.entry(route), NOW)
+    capability = agentic_capability(cache.entry(route), NOW, CapacityClass.FREE)
     assert capability["qualified"] is False
     # Durable: a later single-call healthy probe must not resurrect it (review).
     cache.record(route, ProbeResult("ok", True, True), NOW - timedelta(seconds=30))
     cache.save()
     reloaded = HealthCache(cache.path).entry(route)
-    assert agentic_capability(reloaded, NOW)["qualified"] is False
+    assert agentic_capability(reloaded, NOW, CapacityClass.FREE)["qualified"] is False
     # Provenance names the revoking probe, not the old session child.
     assert reloaded.agentic_source == "agentic_probe"
     assert reloaded.agentic_child_id is None
@@ -366,7 +369,7 @@ def test_agentic_transport_failure_does_not_revoke_session_capability(tmp_path):
         ProbeResult("rate_limited", False, False, probe_class="agentic", agentic_ok=False),
         NOW - timedelta(minutes=1),
     )
-    assert agentic_capability(cache.entry(route), NOW)["qualified"] is True
+    assert agentic_capability(cache.entry(route), NOW, CapacityClass.FREE)["qualified"] is True
 
 
 @pytest.mark.parametrize("value", ["0", "-5", "nan", "not-a-number"])
@@ -378,7 +381,10 @@ def test_invalid_capability_ttl_fails_closed(tmp_path, monkeypatch, value):
     source = worker_file(tmp_path, [{**row(), "ts": (NOW - timedelta(seconds=30)).isoformat()}])
     cache = HealthCache(tmp_path / "health.json")
     import_sessions(source, cache, now=NOW)
-    assert agentic_capability(cache.entry("kc/model:free"), NOW)["qualified"] is False
+    assert (
+        agentic_capability(cache.entry("kc/model:free"), NOW, CapacityClass.FREE)["qualified"]
+        is False
+    )
 
 
 def test_prove_at_rest_unit_working_directory_is_unquoted(tmp_path) -> None:
@@ -397,7 +403,11 @@ def test_prove_at_rest_unit_working_directory_is_unquoted(tmp_path) -> None:
     ["timeout", "rate_limited", "upstream", "authentication", "payment_required", "permission"],
 )
 def test_availability_failure_preserves_agentic_proof_not_liveness(tmp_path, category, probe_class):
-    from verdict.orchestration.health_cache import AGENTIC_PROBE_TTL_SECONDS, agentic_capability
+    from verdict.orchestration.health_cache import (
+        AGENTIC_PROBE_TTL_SECONDS,
+        AGENTIC_RECOVERY_IGNORED_CATEGORIES,
+        agentic_capability,
+    )
 
     route = "kc/model:free"
     cache = HealthCache(tmp_path / "health.json")
@@ -409,7 +419,17 @@ def test_availability_failure_preserves_agentic_proof_not_liveness(tmp_path, cat
     entry = cache.entry(route)
     assert entry.agentic_ok
     assert entry.agentic_checked_at == NOW
-    assert agentic_capability(entry, failed_at)["qualified"]
+    # An agentic failure that is the model's behaviour starts recovery (#1466): a FREE
+    # route's kept proof stops counting. Every other failure leaves the proof as it was,
+    # and a SUBSCRIPTION or METERED route is never affected.
+    starts_recovery = (
+        probe_class == "agentic" and category not in AGENTIC_RECOVERY_IGNORED_CATEGORIES
+    )
+    assert entry.agentic_recovering is starts_recovery
+    assert agentic_capability(entry, failed_at, CapacityClass.FREE)["qualified"] is (
+        not starts_recovery
+    )
+    assert agentic_capability(entry, failed_at, CapacityClass.SUBSCRIPTION)["qualified"]
     assert not entry.healthy and cache.lookup(route, failed_at).state == "negative"
     assert entry.last_failure_at == failed_at
     assert not cache.healthy_routes(failed_at)
@@ -422,10 +442,14 @@ def test_availability_failure_preserves_agentic_proof_not_liveness(tmp_path, cat
     entry = HealthCache(cache.path).entry(route)
     assert entry.healthy and entry.agentic_checked_at == NOW
     assert entry.last_failure_at == failed_at
-    assert agentic_capability(entry, NOW + timedelta(seconds=AGENTIC_PROBE_TTL_SECONDS))[
-        "qualified"
-    ]
-    assert not agentic_capability(entry, NOW + timedelta(seconds=AGENTIC_PROBE_TTL_SECONDS + 1))[
+    # The ok probe is single-call: it is not a recovery pass, so recovery stays.
+    assert entry.agentic_recovering is starts_recovery
+    at_ttl = NOW + timedelta(seconds=AGENTIC_PROBE_TTL_SECONDS)
+    assert agentic_capability(entry, at_ttl, CapacityClass.FREE)["qualified"] is (
+        not starts_recovery
+    )
+    assert agentic_capability(entry, at_ttl, CapacityClass.SUBSCRIPTION)["qualified"]
+    assert not agentic_capability(entry, at_ttl + timedelta(seconds=1), CapacityClass.FREE)[
         "qualified"
     ]
 
@@ -449,12 +473,14 @@ def test_capability_failure_revokes_probe_proof_durably(tmp_path, result):
     cache = HealthCache(tmp_path / "health.json")
     cache.record(route, ProbeResult("ok", True, True, probe_class="agentic", agentic_ok=True), NOW)
     cache.record(route, result, NOW + timedelta(seconds=1))
-    assert not agentic_capability(cache.entry(route), NOW + timedelta(seconds=1))["qualified"]
+    assert not agentic_capability(
+        cache.entry(route), NOW + timedelta(seconds=1), CapacityClass.FREE
+    )["qualified"]
     cache.record(route, ProbeResult("ok", True, True), NOW + timedelta(seconds=2))
     cache.save()
-    assert not agentic_capability(HealthCache(cache.path).entry(route), NOW + timedelta(seconds=2))[
-        "qualified"
-    ]
+    assert not agentic_capability(
+        HealthCache(cache.path).entry(route), NOW + timedelta(seconds=2), CapacityClass.FREE
+    )["qualified"]
 
 
 @pytest.mark.parametrize("prior_age", [None, 86401])
@@ -472,7 +498,7 @@ def test_availability_failure_never_grants_or_renews_missing_or_expired_proof(tm
     cache.record(route, ProbeResult("timeout", False, False, probe_class="agentic"), NOW)
     cache.save()
     entry = HealthCache(cache.path).entry(route)
-    assert not agentic_capability(entry, NOW)["qualified"]
+    assert not agentic_capability(entry, NOW, CapacityClass.FREE)["qualified"]
     if prior_age is not None:
         assert entry.agentic_checked_at == NOW - timedelta(seconds=prior_age)
 
@@ -492,6 +518,8 @@ def test_availability_failure_does_not_preserve_same_time_or_future_proof(tmp_pa
     cache.save()
     entry = HealthCache(cache.path).entry(route)
     assert not entry.agentic_ok
-    assert not agentic_capability(entry, NOW + timedelta(seconds=2))["qualified"]
+    assert not agentic_capability(entry, NOW + timedelta(seconds=2), CapacityClass.FREE)[
+        "qualified"
+    ]
     assert entry.last_failure_at == NOW
     assert not entry.healthy

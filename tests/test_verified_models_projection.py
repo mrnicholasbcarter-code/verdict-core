@@ -2875,3 +2875,182 @@ def test_nested_project_verified_models_restores_outer_scrub_cache() -> None:
     finally:
         _vm._classify_row = orig
         _scrub_proj.cache = None  # clean up
+
+
+# -- #1466 2.4: a recovering FREE or UNKNOWN route is not proven, with a reason -----------------
+
+_RECOVERY_CASES = [
+    # (kind, inventory row, connection, expected capacity, recovery applies)
+    (
+        "free",
+        row("omniroute/fr/m", owned_by="fr", pricing={"input": 0, "output": 0}),
+        conn("fr", auth="apikey", plan="free"),
+        "free",
+        True,
+    ),
+    (
+        "unknown",
+        row("omniroute/un/m", owned_by="un"),
+        conn("un", auth="apikey", plan=""),
+        "unknown",
+        True,
+    ),
+    ("subscription", row("omniroute/cc/m"), conn("cc"), "subscription", False),
+    (
+        "metered",
+        row("omniroute/ap/m", owned_by="ap", pricing={"input": 1.0, "output": 2.0}),
+        conn("ap", auth="apikey", plan="PAYG"),
+        "metered",
+        False,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("kind", "inventory_row", "connection", "capacity", "recovers"),
+    _RECOVERY_CASES,
+    ids=[case[0] for case in _RECOVERY_CASES],
+)
+def test_recovering_route_with_fresh_agentic_pass_is_restricted_with_the_reason(
+    kind: str,
+    inventory_row: dict[str, Any],
+    connection: dict[str, Any],
+    capacity: str,
+    recovers: bool,
+) -> None:
+    route_id = inventory_row["id"].removeprefix("omniroute/")
+    snaps = snapshots_from_documents(
+        health_cache_doc=health_cache(
+            at_rest_entry(
+                route_id,
+                checked_at=NOW - timedelta(minutes=5),
+                probe_class="agentic",
+                agentic_ok=True,
+                agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+                agentic_recovering=True,
+                agentic_pass_streak=1,
+                agentic_failure_at=iso(NOW - timedelta(hours=3)),
+                agentic_failure_source="agentic_probe",
+            )
+        ),
+        now=NOW,
+    )
+    r = only_row(project_one([inventory_row], [connection], snaps))
+    assert r.capacity_class == capacity
+    if recovers:
+        assert "agentic_recovering" in r.restrictions
+        assert "agentic_not_fresh" not in r.restrictions
+    else:
+        assert "agentic_recovering" not in r.restrictions
+        assert "agentic_not_fresh" not in r.restrictions
+
+
+def test_never_failed_route_with_a_fresh_pass_has_no_agentic_restriction() -> None:
+    snaps = snapshots_from_documents(
+        health_cache_doc=health_cache(
+            at_rest_entry(
+                "fr/m",
+                checked_at=NOW - timedelta(minutes=5),
+                probe_class="agentic",
+                agentic_ok=True,
+                agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+            )
+        ),
+        now=NOW,
+    )
+    inv = [row("omniroute/fr/m", owned_by="fr", pricing={"input": 0, "output": 0})]
+    r = only_row(project_one(inv, [conn("fr", auth="apikey", plan="free")], snaps))
+    assert not {"agentic_recovering", "agentic_not_fresh"} & set(r.restrictions)
+
+
+def test_legacy_at_rest_entry_without_recovery_fields_reads_as_before() -> None:
+    # A failed agentic probe stored by an older writer carries no recovery keys.
+    snaps = snapshots_from_documents(
+        health_cache_doc=health_cache(
+            at_rest_entry(
+                "fr/m",
+                checked_at=NOW - timedelta(minutes=5),
+                probe_class="agentic",
+                agentic_ok=False,
+                agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+            )
+        ),
+        now=NOW,
+    )
+    inv = [row("omniroute/fr/m", owned_by="fr", pricing={"input": 0, "output": 0})]
+    r = only_row(project_one(inv, [conn("fr", auth="apikey", plan="free")], snaps))
+    assert "agentic_recovering" in r.restrictions
+
+
+def _restrictions_for(kind_index: int, **entry_fields: Any) -> list[str]:
+    _kind, inventory_row, connection, _capacity, _recovers = _RECOVERY_CASES[kind_index]
+    route_id = inventory_row["id"].removeprefix("omniroute/")
+    snaps = snapshots_from_documents(
+        health_cache_doc=health_cache(
+            at_rest_entry(route_id, checked_at=NOW - timedelta(minutes=5), **entry_fields)
+        ),
+        now=NOW,
+    )
+    return list(only_row(project_one([inventory_row], [connection], snaps)).restrictions)
+
+
+_NON_RECOVERING = [2, 3]  # subscription, metered
+
+
+@pytest.mark.parametrize("index", _NON_RECOVERING, ids=["subscription", "metered"])
+def test_a_fresh_probe_pass_beats_an_old_session_failure(index: int) -> None:
+    # The pre-#1466 rule judged the probe pass alone: a session failure does not undo it.
+    restrictions = _restrictions_for(
+        index,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+        session_agentic_ok=False,
+        session_agentic_at=iso(NOW - timedelta(hours=1)),
+    )
+    assert "agentic_not_fresh" not in restrictions
+
+
+@pytest.mark.parametrize("index", _NON_RECOVERING, ids=["subscription", "metered"])
+def test_a_stale_probe_pass_is_not_rescued_by_an_old_session_pass(index: int) -> None:
+    restrictions = _restrictions_for(
+        index,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(hours=30)),
+        session_agentic_ok=True,
+        session_agentic_at=iso(NOW - timedelta(days=3)),
+    )
+    assert "agentic_not_fresh" in restrictions
+
+
+def test_recovering_free_route_is_restricted_by_recovery_not_by_the_session_rule() -> None:
+    restrictions = _restrictions_for(
+        0,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+        agentic_recovering=True,
+        agentic_pass_streak=1,
+        agentic_failure_at=iso(NOW - timedelta(hours=3)),
+        agentic_failure_source="agentic_probe",
+    )
+    assert "agentic_recovering" in restrictions
+
+
+@pytest.mark.parametrize("bad", ["abc", [1]], ids=["str", "list"])
+def test_an_unreadable_write_revision_does_not_change_the_projection(bad: Any) -> None:
+    good = _restrictions_for(
+        2,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+    )
+    broken = _restrictions_for(
+        2,
+        probe_class="agentic",
+        agentic_ok=True,
+        agentic_checked_at=iso(NOW - timedelta(minutes=5)),
+        write_revision=bad,
+    )
+    assert broken == good

@@ -1,0 +1,4 @@
+failed/resources unit: Result=resources LoadState=loaded ActiveState=failed
+kill rc 0  -> Result=resources LoadState=loaded ActiveState=failed
+stop rc 0 -> Result=resources LoadState=loaded ActiveState=failed
+reset-failed rc 0 -> Result=success LoadState=not-found ActiveState=inactive

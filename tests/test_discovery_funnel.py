@@ -161,6 +161,23 @@ class TestBuildFunnelAllSources:
         )
         assert result["stages"]["listed"]["count"] == 100
 
+    def test_unhashable_capacity_value_does_not_break_the_funnel(self) -> None:
+        self.identify_report["task_pools"] = {
+            "implementation": {
+                "eligible": [
+                    {"route_id": "prov/route-a", "capacity": ["free"]},
+                    {"route_id": "prov/route-b", "capacity": {"c": "free"}},
+                ]
+            }
+        }
+        result = build_funnel(
+            identify_report=self.identify_report,
+            health_cache=self.hc,
+            admission=self.admission,
+            now=NOW,
+        )
+        assert result["stages"]["listed"]["count"] == 100
+
     def test_probed_count(self) -> None:
         result = build_funnel(
             identify_report=self.identify_report,
@@ -433,3 +450,101 @@ class TestLoaders:
         result = _load_admission(p)
         assert result is not None
         assert "admitted" in result
+
+
+class TestToolOkJudgesEachRouteByItsOwnCapacity:
+    """#1466: a recovering FREE or UNKNOWN route's proof does not count; other classes still do."""
+
+    ROUTE = "prov/route-r"
+
+    def _funnel(
+        self, tmp_path: Path, *, pool_capacity: str | None, evidence: str
+    ) -> dict[str, Any]:
+        _write_health_cache(
+            tmp_path / "health-cache.json",
+            {
+                self.ROUTE: {
+                    "route_id": self.ROUTE,
+                    "category": "ok",
+                    "checked_at": NOW.isoformat(),
+                    "until": NOW.isoformat(),
+                    "consecutive_failures": 0,
+                    "chat_ok": True,
+                    "tool_ok": True,
+                    "http_status": 200,
+                    "agentic_ok": True,
+                    "agentic_checked_at": NOW.isoformat(),
+                    "capacity_evidence": evidence,
+                    "healthy": True,
+                    "agentic_recovering": True,
+                    "agentic_pass_streak": 0,
+                    "agentic_failure_at": NOW.isoformat(),
+                    "agentic_failure_source": "agentic_probe",
+                }
+            },
+        )
+        pools: dict[str, Any] = {}
+        if pool_capacity is not None:
+            item = {
+                "route_id": self.ROUTE,
+                "capacity": pool_capacity,
+                "capacity_evidence": evidence,
+            }
+            pools = {"implementation": {"eligible": [item], "fallback": []}}
+        return build_funnel(
+            identify_report={"inventory_route_count": 1, "task_pools": pools, "source_errors": []},
+            health_cache=HealthCache(tmp_path / "health-cache.json"),
+            admission=None,
+            now=NOW,
+        )
+
+    def test_subscription_route_still_counts(self, tmp_path: Path) -> None:
+        funnel = self._funnel(tmp_path, pool_capacity="subscription", evidence="plan_max")
+        assert funnel["stages"]["tool_ok"]["count"] == 1
+
+    def test_free_route_in_the_pools_does_not_count(self, tmp_path: Path) -> None:
+        funnel = self._funnel(tmp_path, pool_capacity="free", evidence="plan_free")
+        assert funnel["stages"]["tool_ok"]["count"] == 0
+
+    def test_free_by_cache_evidence_without_a_pool_entry_does_not_count(
+        self, tmp_path: Path
+    ) -> None:
+        funnel = self._funnel(tmp_path, pool_capacity=None, evidence="plan_free")
+        assert funnel["stages"]["tool_ok"]["count"] == 0
+
+    def test_unknown_route_does_not_count(self, tmp_path: Path) -> None:
+        funnel = self._funnel(tmp_path, pool_capacity="unknown", evidence="unclassified")
+        assert funnel["stages"]["tool_ok"]["count"] == 0
+
+    @pytest.mark.parametrize(
+        ("capacity", "evidence", "recovers"),
+        [
+            ("free", "plan_free", True),
+            ("unknown", "", True),
+            ("subscription", "plan_max", False),
+            ("metered", "plan_payg", False),
+        ],
+    )
+    def test_drop_reason_names_recovery_for_free_and_unknown_only(
+        self, tmp_path: Path, capacity: str, evidence: str, recovers: bool
+    ) -> None:
+        funnel = self._funnel(tmp_path, pool_capacity=capacity, evidence=evidence)
+        stage = funnel["stages"]["tool_ok"]
+        if recovers:
+            assert stage["count"] == 0
+            assert stage["drops"] == {"agentic_recovering": 1}
+        else:
+            assert stage["count"] == 1
+            assert stage["drops"] == {}
+
+    def test_a_route_the_report_does_not_list_is_unknown_never_subscription(
+        self, tmp_path: Path
+    ) -> None:
+        # Its cache evidence says subscription (plan_max), but the identify report has no
+        # pool row for it: the capacity source gave no class, so the recovery overlay does not
+        # act (today's count and drops) and the route is counted as unclassified (#1466).
+        funnel = self._funnel(tmp_path, pool_capacity=None, evidence="plan_max")
+        stage = funnel["stages"]["tool_ok"]
+        assert stage["count"] == 1
+        assert stage["drops"] == {}
+        assert stage["recovery_unclassified"] == 1

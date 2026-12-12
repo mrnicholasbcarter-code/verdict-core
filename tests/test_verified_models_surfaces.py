@@ -425,7 +425,10 @@ def test_auto_mixed_capacity_probes_prepaid_only(tmp_path: Path) -> None:
         connections=connections,
     )
     transport = RecordingTransport()
-    result = consume(adapter, transport=transport)
+    # One probe at a time: the asserted cross-route order is the coordinator's
+    # candidate order (priority band, then route id), not whichever worker
+    # thread reaches the transport first (#1479).
+    result = consume(adapter, transport=transport, config=refresh.RefreshConfig(concurrency=1))
     assert result.ok
     assert [(rid, phase) for rid, phase, _ in transport.calls] == [
         ("cc/prepaid", "chat"),
@@ -942,7 +945,15 @@ def test_manual_plan_metered_liveness_and_assumed_free_tool_screen(
     transport = RecordingTransport()
     lines: list[str] = []
     result = consume(
-        adapter, manual=True, read_line=lambda _p: "y", write=lines.append, transport=transport
+        adapter,
+        manual=True,
+        read_line=lambda _p: "y",
+        write=lines.append,
+        transport=transport,
+        # One probe at a time: the asserted cross-route order is the coordinator's
+        # candidate order (priority band, then route id), not whichever worker
+        # thread reaches the transport first (#1479).
+        config=refresh.RefreshConfig(concurrency=1),
     )
     assert result.ok
     assert [(rid, phase) for rid, phase, _ in transport.calls] == [
@@ -958,6 +969,66 @@ def test_manual_plan_metered_liveness_and_assumed_free_tool_screen(
     assert {r["route_id"] for r in result.data["rows"] if r["coding_ok"]} == {"zz/unknown"}
     assert "Selected routes (2)" in "\n".join(lines)
     assert "estimated_requests=3" in "\n".join(lines)
+
+
+class GatedTransport(RecordingTransport):
+    """Holds every ``ap/*`` probe until ``zz/unknown`` has recorded a call.
+
+    It forces the interleaving a loaded CI runner produces by accident: the
+    worker thread for ``ap/metered`` starts late, so ``zz/unknown`` lands in
+    ``calls`` first. The wait is bounded so a serial run cannot deadlock.
+    """
+
+    def __init__(self, hold_seconds: float = 0.5) -> None:
+        self.zz_recorded = threading.Event()
+        self.hold_seconds = hold_seconds
+        super().__init__(on_call=self._note_call)
+
+    def _note_call(self, rid: str, _phase: str) -> None:
+        if rid == "zz/unknown":
+            self.zz_recorded.set()
+
+    def __call__(self, rid: str, phase: str, timeout: float) -> ProbeExchange:
+        if rid.startswith("ap/"):
+            self.zz_recorded.wait(self.hold_seconds)
+        return super().__call__(rid, phase, timeout)
+
+
+def test_manual_plan_probe_order_does_not_depend_on_thread_scheduling(tmp_path: Path) -> None:
+    """#1479: with probes serialized, the cross-route call order is the coordinator's candidate order, not a thread race.
+
+    ``ap/metered`` (metered, held back by the transport) and ``zz/unknown``
+    (assumed free) sit on different providers and pools, so concurrent dispatch
+    runs them on separate worker threads and ``transport.calls`` order is then
+    whatever the scheduler yields. One probe at a time makes it the candidate
+    order. ``ap/metered`` sorts before ``zz/unknown`` by route id even though
+    the plan lists the free group first.
+    """
+    adapter = adapter_for(
+        tmp_path,
+        ("ap/metered", "zz/unknown"),
+        age=None,
+        inventory=[
+            row("ap/metered", pricing={"input": 1.0, "output": 2.0}),
+            row("zz/unknown", pricing={"input": 0, "output": 0}),
+        ],
+        connections=[conn("ap", auth="apikey", plan="PAYG"), conn("zz", auth="apikey", plan="")],
+    )
+    transport = GatedTransport()
+    result = consume(
+        adapter,
+        manual=True,
+        read_line=lambda _p: "y",
+        write=lambda _l: None,
+        transport=transport,
+        config=refresh.RefreshConfig(concurrency=1),
+    )
+    assert result.ok
+    assert [(rid, phase) for rid, phase, _ in transport.calls] == [
+        ("ap/metered", "chat"),
+        ("zz/unknown", "chat"),
+        ("zz/unknown", "tool"),
+    ]
 
 
 def test_progress_distinguishes_healthy_chat_from_full_verified() -> None:

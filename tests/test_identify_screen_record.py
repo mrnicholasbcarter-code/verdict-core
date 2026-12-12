@@ -163,8 +163,9 @@ def catalog(specs, admitted=()):
 
 def make_cache(tmp_path):
     # The default bucket lets a provider send three probes a minute; the clock here is
-    # fixed, so give the tests room and leave the pacing to its own tests.
-    return HealthCache(tmp_path / "health.json", bucket_capacity=1000)
+    # fixed, so give the tests room and leave the pacing to its own tests. The cache
+    # clock is fixed to T0 too, so a rescreen hint queued at T0 has not expired (#1476).
+    return HealthCache(tmp_path / "health.json", bucket_capacity=1000, clock=lambda: T0)
 
 
 def run(tmp_path, specs, *, calls=None, transport=None, admitted=(), at=T0, **kwargs):

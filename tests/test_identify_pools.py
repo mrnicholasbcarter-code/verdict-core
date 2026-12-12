@@ -2,6 +2,8 @@
 
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from verdict.identify_pools import build_supply, build_task_pools
 from verdict.metadata.records import (
     FieldProvenance,
@@ -368,3 +370,55 @@ def test_supply_without_tool_proof_is_unknown():
     supply = build_supply(evidence([live("p/a")]), None, NOW)
     assert "tool_proof_unavailable" in supply["unknowns"]
     assert supply["complete"] is False
+
+
+# -- #1466 2.4: a recovering FREE or UNKNOWN route is a fallback with a reason ------------------
+
+
+def _recovering_proof(route, **kwargs):
+    from dataclasses import replace
+
+    return replace(
+        proof(route, **kwargs),
+        agentic_recovering=True,
+        agentic_pass_streak=1,
+        agentic_failure_at=NOW - timedelta(hours=3),
+        agentic_failure_source="agentic_probe",
+    )
+
+
+@pytest.mark.parametrize(
+    ("capacity", "recovers"),
+    [("free", True), ("unknown", True), ("subscription", False), ("metered", False)],
+)
+def test_recovering_route_is_fallback_with_reason_even_with_a_fresh_sibling(capacity, recovers):
+    ev = evidence(
+        [live("claude/x", provider="claude")],
+        capacities={"claude/x": capacity},
+        connections=(conn("c1", "claude"),),
+    )
+    # claude/x and cc/x are one backend model: cc/x's fresh pass would cover claude/x.
+    cache = {"claude/x": _recovering_proof("claude/x"), "cc/x": proof("cc/x")}
+    pool = pools(ev, cache=cache)["implementation"]
+    if recovers:
+        assert pool["eligible"] == []
+        [row] = pool["fallback"]
+        assert (row["tool_proof"], row["tool_proof_route"]) == ("missing", None)
+        assert row["tool_proof_reason"] == "agentic_recovering"
+    else:
+        assert pool["fallback"] == []
+        [row] = pool["eligible"]
+        assert row["tool_proof"] == "fresh" and "tool_proof_reason" not in row
+
+
+def test_a_route_without_proof_has_no_recovery_reason():
+    ev = evidence([live("p/a")], capacities={"p/a": "free"})
+    [row] = pools(ev, cache={})["implementation"]["fallback"]
+    assert "tool_proof_reason" not in row
+
+
+def test_recovering_free_route_is_not_tool_proven_in_supply():
+    ev = evidence([live("p/a")], capacities={"p/a": "free"})
+    supply = build_supply(ev, {"p/a": _recovering_proof("p/a")}, NOW)
+    [provider] = [p for p in supply["providers"] if p["provider"] == "p"]
+    assert provider["tool_proven_routes"] == 0

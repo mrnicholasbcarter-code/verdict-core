@@ -1,0 +1,11 @@
+# started: 2026-12-12T06:25:20Z
+$ gh api repos/mrnicholasbcarter-code/verdict-core/branches/main/protection/required_status_checks --jq '.contexts[]'
+osv-security / osv-scan
+ci-ok
+$ gh api 'repos/mrnicholasbcarter-code/verdict-core/commits/79c5b76b43805a14a7679a3012555ba1f133927e/check-runs?per_page=100' --jq '.total_count, (.check_runs[] | select(.name == "ci-ok" or .name == "osv-security / osv-scan" or .name == "osv-scan") | [.name,.status,.conclusion,.head_sha,.html_url]|@tsv)'
+45
+ci-ok	completed	success	79c5b76b43805a14a7679a3012555ba1f133927e	https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46099370951/job/140840093652
+osv-security / osv-scan	completed	success	79c5b76b43805a14a7679a3012555ba1f133927e	https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46099371255/job/140838076443
+$ gh api 'repos/mrnicholasbcarter-code/verdict-core/actions/workflows/ci.yml/runs?head_sha=79c5b76b43805a14a7679a3012555ba1f133927e' --jq '.workflow_runs[] | [.id,.event,.head_branch,.head_sha,.run_attempt,.conclusion,.html_url]|@tsv'
+46099370951	push	main	79c5b76b43805a14a7679a3012555ba1f133927e	1	success	https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46099370951
+# exit code: 0

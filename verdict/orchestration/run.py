@@ -332,27 +332,32 @@ class _Progress:
         self.pid = os.getpid()
         self._trace_span: Any = None
         self.on_event: Callable[[], None] | None = None
+        self._publish_lock = threading.Lock()
 
     def set_trace_span(self, span: Any) -> None:
         """Attach the root OTel span so ``emit`` can record child spans."""
         self._trace_span = span
 
     def emit(self, type: str, node_id: str = "", **data: Any) -> Any:
-        event = self.log.emit(type, node_id=node_id, **data)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(
-                {
-                    "run_id": self.run_id,
-                    "pid": self.pid,
-                    "seq": event.seq,
-                    "last_event": type,
-                    "last_progress_at": event.at,
-                    "monotonic": time.monotonic(),
-                }
+        # One lock spans the log append and the publish: ``progress.tmp`` is a single shared
+        # file, and publishing under the same lock keeps ``progress.json`` from ever
+        # regressing to an older ``seq`` when emits come from several threads (#1465).
+        with self._publish_lock:
+            event = self.log.emit(type, node_id=node_id, **data)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "run_id": self.run_id,
+                        "pid": self.pid,
+                        "seq": event.seq,
+                        "last_event": type,
+                        "last_progress_at": event.at,
+                        "monotonic": time.monotonic(),
+                    }
+                )
             )
-        )
-        tmp.replace(self.path)
+            tmp.replace(self.path)
         if self.on_event is not None:
             self.on_event()
         # BOD-90: optional OTel child span per event
@@ -754,9 +759,21 @@ def _git_branch(repo: Path) -> str | None:
 
 
 def _update_openspec_progress(
+    graph_path: Path, block: dict[str, Any], graph: WorkGraph, log: EventLog, lock: threading.Lock
+) -> None:
+    """Project node events into durable task/proof state after every event.
+
+    ``lock`` is the run's own lock: the projection mutates the run's shared ``block`` and
+    publishes ``graph.json`` through one fixed ``graph.tmp``, and it is reached from every
+    thread that emits a run event (#1465).
+    """
+    with lock:
+        _update_openspec_progress_locked(graph_path, block, graph, log)
+
+
+def _update_openspec_progress_locked(
     graph_path: Path, block: dict[str, Any], graph: WorkGraph, log: EventLog
 ) -> None:
-    """Project node events into durable task/proof state after every event."""
     import re
 
     task_ids: dict[str, str] = {}
@@ -780,7 +797,7 @@ def _update_openspec_progress(
         node.node_id: task_ids.get(node.node_id, node.node_id) for node in graph.nodes
     }
     states: dict[str, str] = {}
-    for event in log.read():
+    for event in log.read_complete():
         if event.type == "node_state":
             states[event.node_id] = str(event.data.get("state", ""))
         elif event.type == "dispatch":
@@ -1264,7 +1281,10 @@ async def run_golden_path(
         openspec_block.setdefault("branch", _git_branch(repo))
         openspec_block.setdefault("pr", None)
         openspec_block.setdefault("proof_state", "PENDING")
-        events.on_event = lambda: _update_openspec_progress(graph_path, openspec_block, graph, log)
+        progress_lock = threading.Lock()
+        events.on_event = lambda: _update_openspec_progress(
+            graph_path, openspec_block, graph, log, progress_lock
+        )
         events.on_event()
     events.emit(
         "plan_ready",

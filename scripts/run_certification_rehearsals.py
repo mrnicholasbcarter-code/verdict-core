@@ -18,6 +18,7 @@ from verdict.orchestration.connections_snapshot import read_connections_snapshot
 from verdict.orchestration.contracts import (
     PLANNER_MIN_CONTEXT_TOKENS,
     PLANNER_REQUIRED_CAPABILITIES,
+    CapacityClass,
     OrchestrationError,
 )
 from verdict.orchestration.health_cache import ENV_CACHE_PATH, HealthCache, agentic_capability
@@ -350,7 +351,9 @@ def _seed_chaos_state(root: Path, env: dict[str, str]) -> tuple[Path, Path, Path
         entries = HealthCache(cache).routes().values()
     except (ValueError, KeyError, TypeError, AttributeError) as exc:  # HealthCacheError et al.
         raise RehearsalConfigurationError(refused + "is not a valid health cache") from exc
-    if not any(agentic_capability(entry, now)["qualified"] for entry in entries):
+    if not any(
+        agentic_capability(entry, now, CapacityClass.UNKNOWN)["qualified"] for entry in entries
+    ):
         raise RehearsalConfigurationError(refused + "holds no fresh agentic proof")
     return state_dir / "chaos-health.json", cache, ledger
 

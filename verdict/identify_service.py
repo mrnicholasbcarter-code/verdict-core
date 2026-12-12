@@ -198,7 +198,7 @@ def manage_service(
         + f"ExecStart={prefix} --passive --json --save-report --refresh-health-cache\nTimeoutStartSec=2min\n",
         SCREEN_SERVICE: "[Unit]\nDescription=Verdict bounded missing-proof screening\nAfter=network-online.target\n"
         + common
-        + f"ExecStart={prefix} --screen --allow-live-probe --capacity {SCREEN_CAPACITY} --max-per-provider {SCREEN_MAX_PER_PROVIDER} --max-routes {SCREEN_MAX_ROUTES} --provider-pause-seconds {SCREEN_PROVIDER_PAUSE_SECONDS} --max-wall-seconds {SCREEN_MAX_WALL_SECONDS} --json\nTimeoutStartSec=55min\n",
+        + f"ExecStart={prefix} --screen --allow-live-probe --capacity {SCREEN_CAPACITY} --max-per-provider {SCREEN_MAX_PER_PROVIDER} --max-routes {SCREEN_MAX_ROUTES} --provider-pause-seconds {SCREEN_PROVIDER_PAUSE_SECONDS} --max-wall-seconds {SCREEN_MAX_WALL_SECONDS} --report-file %h/.verdict/screen-report.json --json\nTimeoutStartSec=55min\n",
         TIMER: "[Unit]\nDescription=Verdict passive identification timer\n[Timer]\nOnBootSec=2min\n"
         + f"OnUnitActiveSec={PASSIVE_INTERVAL_SECONDS}\nUnit={SERVICE}\n[Install]\nWantedBy=timers.target\n",
         SCREEN_TIMER: "[Unit]\nDescription=Verdict six-hourly bounded screening timer\n[Timer]\n"

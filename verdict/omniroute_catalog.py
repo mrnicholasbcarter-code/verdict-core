@@ -525,13 +525,13 @@ def _extract_rows(document: Mapping[str, Any]) -> tuple[list[Any], str, str | No
     version = document.get("catalogVersion")
     if isinstance(catalog, Mapping) and isinstance(version, str) and version:
         rows: list[Any] = []
-        for provider, group in sorted(catalog.items(), key=lambda item: str(item[0])):
+        for provider_key, group in sorted(catalog.items(), key=lambda item: str(item[0])):
             if not isinstance(group, Mapping) or not isinstance(group.get("models"), list):
                 continue
             for raw_row in group["models"]:
                 if isinstance(raw_row, Mapping) and "provider" not in raw_row:
                     row = dict(raw_row)
-                    row["provider"] = str(provider)
+                    row["provider"] = str(provider_key)
                     rows.append(row)
                 else:
                     rows.append(raw_row)
