@@ -35,11 +35,17 @@
 - [ ] Fork-style origin plus a differing `upstream` remote: scan every recorded argv. Verify: `tests/test_deliver_publish.py::test_fork_checkout_targets_origin_not_upstream`.
 - [ ] Record `repository` in the pending, evidence and final records and fail a changed origin with `delivery_record_mismatch`. Verify: `tests/test_deliver_service.py::test_repository_changed_between_attempts`.
 
+- [ ] The resolver result is frozen and holds no URL in any field; parse each effective URL to host, owner and name with the `^[A-Za-z0-9._-]+$` allowlist (no `.`/`..`, no query, fragment, extra path or escape). Verify: `tests/test_origin_resolver.py::test_result_holds_no_url_in_any_surface`, `::test_owner_and_name_allowlist`, `::test_every_failure_carries_one_reason_code`.
+- [ ] Refuse a credential-bearing effective URL with `origin_credentials_in_url` (HTTPS any userinfo, SSH any userinfo other than `git`), after every rewrite, ahead of `origin_ambiguous` and `origin_changed`, and never retain the userinfo. Verify: `tests/test_origin_resolver.py::test_https_credentials_are_refused_not_stripped`, `::test_rewrite_that_adds_credentials_is_refused`, `::test_credential_only_in_push_worktree_is_refused`, `::test_ssh_userinfo_rules`, `::test_credential_on_another_host_is_refused`.
+- [ ] One case-insensitive comparison used by fetch/push, earlier/push-worktree, trusted binding, recorded `repository` and the home key; records keep the resolver's spelling. Verify: `tests/test_origin_resolver.py::test_https_owner_repo_git_equals_ssh_owner_repo`, `::test_case_alone_is_not_origin_changed`, `tests/test_deliver_service.py::test_record_repository_compared_without_case`, `::test_home_key_is_case_insensitive`, `::test_different_names_are_different_repositories`.
+- [ ] One redaction function in the resolver module applied to every git and gate diagnostic before the tail is cut, failing closed to `diagnostic withheld`. Verify: `tests/test_origin_redaction.py::test_userinfo_removed_from_every_url_form`, `::test_password_containing_at_sign`, `::test_gate_tail_is_redacted_before_the_cut`, `::test_failing_git_stderr_carrying_the_url_is_redacted`, `::test_redaction_failure_withholds_the_text`.
+- [ ] Leak tests use run-time fake sentinels held in a fixture, assert on a precomputed boolean with a message that names the surface, and never print a sentinel on failure; they run isolated (temporary `HOME`, `XDG_CONFIG_HOME`, `VERDICT_HOME`, empty `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_NOSYSTEM=1`, no network) and fail rather than skip when isolation is missing. Verify: `tests/test_origin_redaction.py::test_a_failing_leak_assertion_prints_no_sentinel`, `::test_user_git_config_does_not_change_results`.
+
 ## 4. Spec and docs
 
 - [ ] Archive order: `verdict-deliver` first, then `deliver-hands-off`. Verify: `openspec archive verdict-deliver -y && openspec archive deliver-hands-off -y` in a scratch copy.
 - [ ] Assert delivery performs no label operation and applies no merge label. Verify: `tests/test_deliver_publish.py::test_delivery_client_has_no_label_or_merge_operation`.
-- [ ] Update `docs/` for `--push-from`, `adopted_ready`, `origin_unresolved`, `origin_ambiguous`, `origin_changed`, `delivery_protection_unavailable`, `delivery_in_progress`, the pending record and the evidence record. Verify: `uv run python scripts/check_doc_links.py`.
+- [ ] Update `docs/` for `--push-from`, `adopted_ready`, `origin_unresolved`, `origin_ambiguous`, `origin_credentials_in_url`, `origin_changed`, `delivery_protection_unavailable`, `delivery_in_progress`, the pending record and the evidence record. Verify: `uv run python scripts/check_doc_links.py`.
 
 ## 5. Post-merge checks
 
