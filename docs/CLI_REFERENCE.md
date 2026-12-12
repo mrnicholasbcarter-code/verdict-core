@@ -959,7 +959,10 @@ Issues (exit `1`):
   `verdict harness prime install-service` (see
   [harnesses.md](guides/harnesses.md)), an inactive one
   `systemctl --user enable --now verdict-prime-sync.timer`, a failed one
-  `verdict harness prime sync-models`.
+  `verdict harness prime sync-models`. A stale `index.lock` (600 s or older, no running
+  `git` command) in the installed-main worktree also fails; its row ends with
+  `repair: rm -- <path>`. When doctor cannot tell whether a git command holds the lock it
+  is a note, not an issue.
 - Host prerequisites, each with `repair: <command>`, which text mode prints as
   `Repair:`: `ocr` missing, a different version, or a SHA-256 that is not the
   `verdict.ocr_release` pin (`verdict setup --apply --allow host.ocr`);

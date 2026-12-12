@@ -1,0 +1,88 @@
+# Spec Delta
+
+## Purpose
+
+`verdict doctor` reports an `index.lock` that blocks git in the installed-main worktree, so a
+reinstall that silently does nothing has a visible cause.
+
+## ADDED Requirements
+
+### Requirement: Doctor flags a stale index.lock in the installed-main worktree
+
+`verdict doctor` SHALL look for `index.lock` in the git directory of the checkout named by
+`WorkingDirectory` of `verdict-acceptance.service`. For a linked worktree that is the
+worktree's own admin directory; a lock beside the main repository SHALL NOT count.
+
+A lock at least 600 s old, with no running `git` command on that git directory, SHALL be a
+failed row that adds a doctor issue, names the lock path and its age in minutes, and ends
+with `; repair: rm -- <quoted absolute path>`. A running `git` command uses that git
+directory when it runs in the checkout (or a subdirectory) or is pointed at the git
+directory itself; a `git` in a separate checkout nested inside the installed-main one does
+not.
+
+A younger lock, or an older one while a running `git` command uses that git directory,
+SHALL be a note, naming the process. When the process table or a `git` process cannot be
+inspected, the row SHALL be a note that says it could not check, with no issue: unknown is
+never reported as stale. Doctor SHALL NOT remove the lock. When the unit is not loaded,
+has no `WorkingDirectory`, the directory is not a git checkout, or there is no lock,
+doctor SHALL add no row.
+
+#### Scenario: Stale lock in a linked worktree
+- **WHEN** the installed-main worktree has an `index.lock` 3 h old
+- **THEN** the row is `failed`, its detail names the lock path, `180 min` and `repair: rm -- <path>`
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_stale_lock_in_a_linked_worktree_is_a_failed_row`
+
+#### Scenario: Lock beside the main repository
+- **WHEN** only the main repository has a stale `index.lock`
+- **THEN** there is no row
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_the_lock_beside_the_main_repository_does_not_block_the_worktree`
+
+#### Scenario: Plain checkout and age boundary
+- **WHEN** the installed main is a plain checkout with a 48 h lock, or a lock exactly 600 s old
+- **THEN** the row is `failed`
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_stale_lock_in_a_plain_checkout_is_a_failed_row`,
+  `::test_a_lock_at_exactly_the_limit_is_stale`
+
+#### Scenario: Fresh lock
+- **WHEN** the lock is 20 s old
+- **THEN** the row is a note that git may be running
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_fresh_lock_is_a_note_because_git_may_be_running`
+
+#### Scenario: Nothing to check
+- **WHEN** there is no lock, the unit is not loaded or unreadable, `WorkingDirectory` is missing or absent on disk, the directory is not a git checkout, or its `.git` pointer dangles
+- **THEN** there is no row
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_no_lock_gives_no_row`,
+  `::test_an_unknown_installed_main_gives_no_row`,
+  `::test_a_directory_that_is_not_a_git_checkout_gives_no_row`,
+  `::test_a_dangling_gitdir_pointer_gives_no_row`
+
+#### Scenario: Old lock held by a live git process
+- **WHEN** the lock is 3 h old and a `git` process runs in the installed-main worktree
+- **THEN** the row is a `note` naming the pid, not `failed`; git in an unrelated or nested checkout leaves the row `failed`
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_an_old_lock_with_a_live_git_process_in_the_worktree_is_a_note`,
+  `::test_a_git_in_a_subdirectory_of_the_worktree_counts`,
+  `::test_dash_c_absolute_counts_even_when_the_cwd_is_unreadable`,
+  `::test_a_git_pointed_at_the_lock_git_dir_counts_wherever_it_runs`,
+  `::test_a_git_in_the_main_repository_does_not_count`,
+  `::test_a_real_blocking_git_in_the_worktree_is_seen`
+
+#### Scenario: Process table or a git process cannot be inspected
+- **WHEN** the lock is 3 h old and `/proc` cannot be read, or a `git` process cannot be inspected
+- **THEN** the row is a `note` that says it could not check, with no doctor issue
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_an_unreadable_process_table_is_could_not_check_not_stale`,
+  `::test_a_git_process_that_cannot_be_inspected_is_could_not_check_not_stale`
+
+#### Scenario: Git in a nested checkout
+- **WHEN** the only running `git` works in a checkout nested inside installed-main
+- **THEN** the row stays `failed`
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_git_in_a_checkout_nested_inside_installed_main_does_not_count`
+
+#### Scenario: Report only
+- **WHEN** doctor finds a stale lock
+- **THEN** the lock file still exists afterwards
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_the_check_never_removes_the_lock`
+
+#### Scenario: Wired into doctor
+- **WHEN** the row is failed
+- **THEN** the full doctor collection lists it in its sections and its issues
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_stale_lock_makes_full_doctor_collection_report_an_issue`
