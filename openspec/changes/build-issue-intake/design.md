@@ -59,7 +59,7 @@ Four reads at most, each made only if the one before it passed. None of the firs
 
 1. **Standing read.** `viewer { login databaseId }`, `repository { viewerPermission }`, and for the number only `__typename`, `state` and `author { login __typename ... on User { databaseId } }`. This decides `operator_not_authorised`, `issue_not_found`, `not_an_issue` and `not_operator_authored`. If any of them holds, intake stops: no further read is made, so no issue text, label or edit history is retrieved for an issue the operator is not entitled to name.
 2. **Metadata read.** For the same issue: `stateReason`, `updatedAt`, `labels(first:100)`, `blockedBy(first:50)`, `userContentEdits(first:100)` (editor and `deletedAt` only, not the revision text) and `timelineItems(first:100, itemTypes:[LABELED_EVENT, UNLABELED_EVENT])` (label name and actor). This decides the provenance and scope reasons of D4 and D5. If any holds, intake stops: the text of an issue that is `operator-only`, an epic, too large or edited by someone else is never retrieved.
-3. **Text read.** `title`, `body`, `updatedAt` and the count of `userContentEdits`. The `updatedAt` and edit count must equal what the metadata read returned; if either differs the issue changed between reads and the status is `failed` with `issue_changed_during_read`. The text is then parsed (D6).
+3. **Text read.** One query returns `title` and `body` together with a fresh copy of everything the metadata read decided on: `state`, `stateReason`, `updatedAt`, `labels`, the label events, `blockedBy`, and the edit history's editors, deletion marks and count. Because it is one query, the text and the state it was read under are one snapshot. Intake compares that snapshot with the metadata read **before** it looks at the text. If anything differs, the issue changed between reads: the status is `failed` with `issue_changed_during_read`, the decision names which kinds changed (`body_edit`, `labels`, `state`, `blockers`) and no more, and the retrieved text is discarded unparsed. It is never sanitised, parsed, recorded, logged or retained, whoever made the change. If the snapshot differs because of a revision by anyone but the operator, that is still `failed` and not `refused`: intake did not know of that edit when it decided to ask for the text, and a refusal is only for what the metadata read established. This is how the two cases differ: a foreign edit already present at the metadata read is `refused` with `body_edited_by_other` and the text is never requested; a foreign edit that appears only after it is `failed` with `issue_changed_during_read` (changed kind `body_edit`) and the operator re-runs, which then refuses it at the metadata read. If the snapshot is unchanged, the text is parsed (D6).
 4. **Dependency read.** One query with one alias per distinct dependency number (at most 25) asking `__typename`, `state`, `stateReason` and, for a pull request, `merged`.
 
 Any connection that reports `hasNextPage` (or a `totalCount` above the nodes returned) means the answer is incomplete, so the status is `failed` with `github_response_incomplete`. An incomplete answer is never read as "nothing there". The live backlog is far inside these windows: the largest label and event lists seen are under 10.
@@ -76,7 +76,7 @@ Rules are evaluated in three tiers, matching the reads of D2. Within a tier inta
 
 So a combined refusal can mix reasons only within a tier. An `operator-only` story is reported as `operator_only` (with any other tier 2 reasons) and its text is never retrieved, so it is never also reported as `goal_missing`.
 
-A `failed` outcome (D8, failures) stops everything; no partial refusal is mixed in. Text is parsed only after tiers 1 and 2 pass, so the text of an issue the operator did not write or may not name is never retrieved, let alone sanitised.
+A `failed` outcome (D8, failures) stops everything; no partial refusal is mixed in. Text is requested only after tiers 1 and 2 pass, and parsed only after the text snapshot matches the metadata read (D2), so the text of an issue the operator did not write or may not name is never requested, and text read under a changed state is never parsed.
 
 ### D4. Who may name an issue, and whose text it is
 
@@ -144,7 +144,7 @@ On the live backlog (the prototype ignored the tiers of D3 and counted every rea
 
 Three statuses, no others. Reason codes are stable strings; a new code needs a spec change.
 
-**`accepted`** (exit 0): every rule held and the record is durable (D9). `reasons` is empty.
+**`accepted`** (exit 0): every rule held and the decision is complete, with its completion marker published last (D9) (D9). `reasons` is empty.
 
 **`refused`** (exit 3): the issue, or the operator's standing in the repository, does not meet a rule, and the GitHub answer was complete. In the fixed evaluation order (the tiers of D3 are, top to bottom: the first five rows, the next seven, and the rest):
 
@@ -182,9 +182,10 @@ Three statuses, no others. Reason codes are stable strings; a new code needs a s
 | `github_response_invalid` | not JSON, a missing field or an unexpected type |
 | `github_response_incomplete` | a connection has more pages than were read |
 | `issue_changed_during_read` | the issue's `updatedAt` or edit count differs between the metadata read and the text read |
-| `record_write_failed` | the claim or the decision record could not be written and verified |
+| `record_write_failed` | the claim, the decision record or the completion marker could not be written and verified |
+| `superseded_by_newer_run` | an entry with a higher number appeared before this run could publish its marker |
 
-A run that crashes, is interrupted or hits an exception not listed here exits non-zero with no `accepted` record. `accepted` exists only as the written, verified record, and only while it is the newest entry of the log (D9).
+A run that crashes, is interrupted or hits an exception not listed here exits non-zero with no `accepted` record. `accepted` exists only as a complete, verified entry (decision, checksum and marker), and a consumer is given it only while it is the newest entry of the log (D9).
 
 ### D9. The decision log, the record, and what it hands over
 
@@ -192,27 +193,38 @@ Records are an append-only, per-issue decision log. An accepted record is never 
 
 **Where.** `<intake-base>/<owner>__<name>/issue-<N>/<seq>/`, where `<intake-base>` is `intake/` under the per-repository Verdict home named by the shared resolver (D1), never the current directory, and `<seq>` is a zero-padded integer starting at `000001`.
 
-**Writing a decision, in this order:**
-1. **Claim.** Create the next `<seq>` directory with an exclusive `mkdir` (a concurrent run loses the race and takes the next number) and write `started.json` into it atomically: schema version, `seq`, `issue_number`, `repository`, `started_at`. Nothing is read from GitHub before this succeeds; if it cannot be written the status is `failed` with `record_write_failed` and no GitHub call has been made.
+**Writing a decision, in this order.** A per-issue advisory lock (`flock` on `issue-<N>/.lock`) is held only for steps 1 and 4, never across a GitHub call.
+1. **Claim** (under the lock). Create the next `<seq>` directory with an exclusive `mkdir` and write `started.json` into it atomically: schema version, `seq`, `issue_number`, `repository`, `started_at`. Nothing is read from GitHub before this succeeds; if it cannot be written the status is `failed` with `record_write_failed` and no GitHub call has been made.
 2. **Decide.** Run the reads and rules of D2 to D8.
-3. **Record.** Write `decision.json` atomically (temp file, fsync, rename), then `decision.sha256` (SHA-256 of the exact bytes of `decision.json`), then read both back and verify. Only then does intake report `accepted`. If writing the outcome fails, intake reports `failed` with `record_write_failed`; the claim of step 1 stays, with no `decision.json`.
+3. **Record.** Write `decision.json` atomically (temp file, fsync, rename), then `decision.sha256` (SHA-256 of the exact bytes of `decision.json`), then read both back and verify. If this fails, intake reports `failed` with `record_write_failed`; the claim stays, with no completion marker.
+4. **Complete** (under the lock). Check that no entry with a higher `<seq>` exists. If one does, a newer run has superseded this one: intake writes no marker and reports `failed` with `superseded_by_newer_run`. Otherwise publish `complete.json`, atomically and last: `repository`, `issue_number`, `seq`, the SHA-256 of `decision.json` and `completed_at`. Only after the marker is written and read back does intake report any status. A decision without its marker is incomplete, and is never an acceptance, a refusal the operator can rely on, or a record a consumer returns.
 
-**What the claim does for staleness.** The moment a new run starts, a previous acceptance stops being the newest entry, so it can no longer be consumed, whatever happens next: a refusal, a failure, a crash, a kill, a full disk or an interrupted write all leave the newest entry as "started without a decision". An older acceptance can never again become the newest entry.
+**What the claim does for staleness.** The moment a new run claims its entry, the previous acceptance stops being the newest entry, so it can no longer be consumed, whatever happens next: a refusal, a failure, a crash, a kill, a full disk or an interrupted write leave the newest entry as "started" (`intake_in_progress`) or "decided but not completed" (`intake_incomplete`). An older acceptance can never again become the newest entry, because entries only ever get higher numbers.
 
-**Consumer rule.** `verify_intake(repository, issue, home)` returns the newest `<seq>` entry only if it holds a `decision.json` whose digest verifies, whose `status` is `accepted`, and whose `content_digest` matches its `sections`. Otherwise it returns a named non-acceptance and never an older record: `no_intake`, `intake_in_progress` (newest has only `started.json`), `intake_not_accepted` (newest is refused or failed), `intake_digest_mismatch`, `intake_malformed`. A consumer must call it, not read files itself. It must then treat `sections` as untrusted data and never place them in a shell, a path or a branch name. Whether the live issue still matches (`issue_updated_at`, `content_digest`) is checked again by the consumer before it opens the design PR; that is #1271's design.
+**Consumer rule.** `verify_intake(repository, issue, home)` looks only at the entry with the highest `<seq>`, and returns it as an acceptance only if all of these hold:
+- the entry directory names are all six-digit integers and the sequence has no gap (a stray name or a gap is `intake_malformed`);
+- it holds `started.json`, `decision.json`, `decision.sha256` and `complete.json`;
+- the SHA-256 of `decision.json` equals `decision.sha256` and the digest in `complete.json`;
+- `repository`, `issue_number` and `seq` are the same in `started.json`, `decision.json` and `complete.json`, equal the directory path and equal what the caller asked for (`intake_identity_mismatch` otherwise);
+- `status` is `accepted` and `content_digest` matches `sections`.
+
+Otherwise it returns one named non-acceptance and never an older entry: `no_intake`, `intake_in_progress` (newest has only `started.json`: a claim that has not finished, or one that was abandoned), `intake_incomplete` (newest has a decision but no valid marker), `intake_not_accepted` (newest is a complete refusal or failure), `intake_digest_mismatch`, `intake_identity_mismatch`, `intake_malformed`. Any newer claim, finished or not, therefore blocks every older acceptance. A consumer must call it, not read files itself, and it must treat `sections` as untrusted data and never place them in a shell, a path or a branch name.
+
+**Recheck before acting (see D12).** A verified acceptance says what was true at `finished_at`. It is not permission to act later.
 
 **Fields (schema version 1).** Every `decision.json` has `schema_version`, `seq`, `issue_number`, `status`, `reasons` (codes in the fixed order, empty when accepted), `started_at` and `finished_at` (UTC). What else it has depends on how far intake got, and a field that was not established is absent, not guessed:
 - `repository` and `operator` (`login`, `id`): present once the repository was resolved and the standing read answered.
 - after the metadata read: `issue_updated_at`, `issue_url`, `labels`.
-- only when `accepted`: `untrusted: true`; `title` (sanitised, single line, at most 200 characters); `sections` (`goal`, `outcome` or null, `acceptance_check`); `content_digest` (SHA-256 of the canonical JSON of `sections`); `dependencies` (each reference with its state and how it was found); `stripped` (counts of removed HTML comments, invisible or control characters and link-definition lines; never their content).
+- after the text stage ran and the sanitiser completed, whether the result is `accepted` or a text-tier refusal (`unsafe_markup`, `section_*`, `goal_missing`, `acceptance_missing`, `dependency_*`): `stripped`, the counts of removed HTML comments, invisible or control characters and link-definition lines. These are counts, never content. A decision refused or failed before the text was requested has no `stripped`, and neither has one that failed at the text stage (`issue_changed_during_read`), because that text is discarded unparsed. For `issue_changed_during_read` the decision holds `changed`, the list of kinds (`body_edit`, `labels`, `state`, `blockers`), and nothing else about the content.
+- only when `accepted`: `untrusted: true`; `title` (sanitised, single line, at most 200 characters); `sections` (`goal`, `outcome` or null, `acceptance_check`); `content_digest` (SHA-256 of the canonical JSON of `sections`); `dependencies` (each reference with its state and how it was found).
 
-A refused or failed record carries no issue text at all: the title and sections are never in it. The reasons and counts are enough to act on. Early outcomes therefore have small records by construction: an `operator_not_authorised`, `not_operator_authored`, `issue_not_found` or `not_an_issue` record has no labels, no `issue_updated_at` and no URL, because that data was never requested (D2).
+A refused or failed record carries no issue text at all: the title and sections are never in it, and neither is any substring of them. The reasons and counts are enough to act on. A field that was not established is absent, so the records differ by how far the run got: an `operator_not_authorised`, `not_operator_authored`, `issue_not_found` or `not_an_issue` record has no labels, no `issue_updated_at`, no URL and no `stripped`; a tier-2 refusal has labels, `issue_updated_at` and URL but no `stripped`; a text-tier refusal has all three. A decision that failed before the repository or the viewer was known (`gh_missing`, `gh_unauthenticated`, a failed first read) has no `repository` or `operator` either, and the entry's `started.json` is then the only place the repository is named.
 
 **When no record can be written.** If the repository cannot be resolved (`repository_unknown`) there is no Verdict home to write to, and for `invalid_request` there is no issue to name. Those two outcomes are reported on the command output only, with exit code 3 or 4, and say that no record was written. This cannot leave a stale acceptance: the consumer resolves the repository through the same resolver and fails the same way, and an invalid number names no log.
 
-**What intake guarantees.** An `accepted` decision exists only if every rule held at `finished_at`, the sections are the sanitised text, `decision.sha256` matches `decision.json`, and the entry was the newest when written. It does not guarantee the issue is unchanged afterwards.
+**What intake guarantees.** An `accepted` decision exists only if every rule held at `finished_at`, the text snapshot matched the metadata read, the sections are the sanitised text, `decision.sha256` matches `decision.json`, the completion marker was published last, and the entry was still the newest when the marker was written. It does not guarantee the issue is unchanged afterwards; D12 is what covers that.
 
-**Hand-off.** The title and number go to `verdict deliver --issue N --issue-title …` unchanged in meaning: the slug is built from the sanitised title by deliver's own rules. Binding an accepted intake to a run, the stages after it, reconciliation and closeout belong to #1434: it owns the durable `(repository, issue, content_digest)` to run binding, and calls `verify_intake` as its INTAKE step. Intake keeps no run state and does not know about runs. Intake also never reads, assigns or implies a risk tier: the merged design declares risk, and merge authority is #1436's.
+**Hand-off.** After `verify_intake` and the recheck of D12, the title and number go to `verdict deliver --issue N --issue-title …` unchanged in meaning: the slug is built from the sanitised title by deliver's own rules. Binding an accepted intake to a run, the stages after it, reconciliation and closeout belong to #1434: it owns the durable `(repository, issue, content_digest)` to run binding, and calls `verify_intake` as its INTAKE step. Intake keeps no run state and does not know about runs. Intake also never reads, assigns or implies a risk tier: the merged design declares risk, and merge authority is #1436's.
 
 Until #1271 exists, the command stops after the record. Its text output says so ("accepted; next stage (spec drafting) is not installed") and the exit code is still 0, because intake itself succeeded. It does not start a run, and `verdict orchestrate` is not changed.
 
@@ -226,11 +238,23 @@ Intake never merges, approves, closes, labels, comments, assigns, edits, pushes,
 - **Wired:** the command is a CLI subcommand with a production caller (the operator). #1434's INTAKE step will call `verify_intake`; until it lands, the CLI is the production caller of the decision path and `verify_intake` is reached from the CLI's own read-back check.
 - **Stays true:** the deterministic tests (fixtures recorded from the real GraphQL answers listed under "Evidence boundary") run in CI, including the nightly 03:00 UTC schedule. They are the DoD part 4 job. The live checks (tasks, section 8) are not added to the hourly acceptance run: they would read the live backlog every hour and go red when #1214 is built and closed, for no change in Verdict.
 
+### D12. Recheck before acting: a fresh shared eligibility read, not a timestamp
+
+`recheck_eligibility(accepted)` is the function every downstream action calls immediately before it acts. It is shared: #1271 calls it before it opens the design PR, and #1434 before each dispatch and before delivery, so none of them keeps its own copy of the rules. Matching `issue_updated_at` or `content_digest` alone is not enough, because neither shows that the operator can still write to the repository, that the labels still put the issue in scope, or that a dependency has not been reopened.
+
+It runs the same staged reads and the same rules as the intake itself (D2 to D7), through the same code, against GitHub now:
+- standing: the `gh` login's permission is still `ADMIN`, `MAINTAIN` or `WRITE`, the author is still the operator, the issue is still an open issue;
+- metadata: provenance (no foreign edit, `type/story` still applied by the operator), scope labels, blockers;
+- text: the fresh sections hash to the accepted `content_digest`;
+- dependencies: every dependency is resolved again and still met, so a dependency that was reopened, or closed as not planned, refuses.
+
+It returns `eligible`, or the same reason codes as intake, with `content_changed` added when the text differs. It writes nothing and appends no log entry: it is a question, not a decision. A caller that gets anything but `eligible` stops its action and records the reasons in its own state; to proceed the operator runs `verdict build-issue N` again, which appends a new entry. A GitHub failure at recheck is `failed` and also stops the caller. The newest accepted entry must also still be the newest entry (`verify_intake` is called first in the same function).
+
 ## Risks / Trade-offs
 
 - **Strictness.** 42 of 75 open stories would be refused today. By first reason: `dependency_open` 12, `dependency_unverifiable` 10, `goal_missing` 7, `needs_splitting` 6, `operator_only` 4, `acceptance_missing` 3. The refusals name the fix. If the operator disagrees on B or C, each is one rule to drop, and the others stand.
 - **Edit-history completeness.** D4.3 trusts GitHub's `userContentEdits`. It cannot be exercised live with a second collaborator (only the operator account exists), so the foreign-editor and deleted-revision paths are covered by recorded-shape fixture tests, and the live checks cover only the operator-only path. If GitHub changes the shape, the status is `failed` (`github_response_invalid`), not `accepted`.
-- **Race.** The issue can change after the read. Between the metadata and text reads intake detects it (`issue_changed_during_read`). After the decision, the record's `issue_updated_at` and `content_digest` let a consumer detect it; intake does not hold a lock on GitHub.
+- **Race.** The issue can change after the read. Between the metadata and text reads intake detects it (`issue_changed_during_read`). After the decision, D12's fresh read is what a consumer must run; `issue_updated_at` and `content_digest` are inputs to it, not a substitute. Intake holds no lock on GitHub.
 - **Plain-words injection** is not detectable (D6). It is bounded by provenance (D4) and by the operator's approval of the design PR.
 - **Over-stripping.** Removing `Cf` characters changes emoji sequences and some scripts that need joiners. The goal text is English engineering prose; the cost is cosmetic, and the counts show when it happened.
 - **No claim on the issue.** Two `build-issue` runs on one issue each take their own log entry and both can succeed; the newest wins. Nothing is built from intake alone, and run-level idempotency is the lifecycle's (#1434).
