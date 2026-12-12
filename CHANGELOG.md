@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Rescreen hints in the health cache now expire after 24 hours, the screen's own cycle. Hints for routes the screen never probes used to stay for good (5,859 on one machine, about 13% of the cache file). The first cache save after the upgrade drops the old backlog; no operator action is needed. The screen still removes a hint when it sends that route a turn (#1476).
+- The manual model refresh plan now lists its routes in the order they will be probed: priority band first, then route id, taking providers in turn. It used to print them grouped by capacity class, which is not the run order. It also lists only the alias-family member the coordinator probes, and applies the same per-provider fairness cap, so the plan matches the run. Capacity-group order still decides which routes survive the route cap. Consent groups and costs are unchanged (#1481).
 - The acceptance workflow no longer stops at a failed G7.1 quickstart when the waiver is off. The step records `RESULT: FAIL` (also when the quickstart crashed or was killed without printing a result, and on its own line even when the output ended mid-line), the later evidence producers run, the report records G7.1 as `FAIL`, and the final verify step fails the job. With `VERDICT_ACCEPTANCE_WAIVE_G71=true` the result is `WAIVED`, as before.
 
 ## [1.0.0] - 2026-11-19
