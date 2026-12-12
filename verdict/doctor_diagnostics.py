@@ -2665,10 +2665,6 @@ class LiveGitScan:
 
     pids: tuple[int, ...] = ()
     unchecked: tuple[str, ...] = ()
-    #: Processes that were listed and then verifiably exited while being inspected. An
-    #: exit does not prove the lock is free (another git may have started), so it asks
-    #: for one fresh scan; it is never a "no holder" by itself.
-    vanished: tuple[int, ...] = ()
 
 
 def _resolve(base: str | None, path: str) -> str | None:
@@ -2909,6 +2905,36 @@ def _argv_is_git(argv: list[str]) -> bool:
     return i < len(args) and args[i] in _GIT_ONLY_SUBCOMMANDS
 
 
+def _holds_lock(entry: Path, lock_file: tuple[int, int] | None) -> bool | None:
+    """Whether the process has the lock open: True, False, or None when it cannot be told.
+
+    ``None`` is an unreadable descriptor table (permission, or an entry that is not a real
+    process). A zombie or an exited process has none, so it is ``False``.
+    """
+    if lock_file is None:
+        return None
+    try:
+        names = os.listdir(entry / "fd")
+    except OSError:
+        return False if (not entry.exists() or _is_dead(entry)) else None
+    for name in names:
+        try:
+            seen = os.stat(entry / "fd" / name)  # follows the link: the open file itself
+        except FileNotFoundError:
+            continue  # that descriptor was closed meanwhile
+        except OSError:
+            return None
+        if (seen.st_dev, seen.st_ino) == lock_file:
+            return True
+    return False
+
+
+def _lock_identity(lock: str) -> tuple[int, int, int, int, int]:
+    """What names this lock file. An inode number alone is reused by a replacement lock."""
+    seen = os.stat(lock)
+    return (seen.st_dev, seen.st_ino, seen.st_mtime_ns, seen.st_ctime_ns, seen.st_size)
+
+
 def _is_dead(entry: Path) -> bool:
     """Whether ``/proc/<pid>/status`` says the process is a zombie or dead; unreadable is no."""
     try:
@@ -2920,14 +2946,16 @@ def _is_dead(entry: Path) -> bool:
     return False
 
 
-def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
-    """Running ``git`` commands that use ``lock_git_dir``. Read-only and never raises.
+def _scan_live_git(
+    lock_git_dir: str, proc_root: Path, lock_file: tuple[int, int] | None = None
+) -> LiveGitScan:
+    """Processes that may hold the index lock. Read-only and never raises.
 
-    A process is git when its name, ``argv[0]`` or subcommand says so (names are compared
-    as bytes, so one that is not UTF-8 cannot raise). A process that exits mid-scan is
-    ``vanished`` when its ``/proc`` entry is gone; one that raises "gone" yet is still
-    listed is ``unchecked``. An unreadable process table, or a git process that cannot be
-    inspected (another user's, or whose environment is unreadable), is also ``unchecked``.
+    Primary test: a process whose open file descriptors include the lock file (same device
+    and inode as ``lock_file``) holds it, whatever it is called or how it was started.
+    Only a process whose descriptors cannot be read (another user's) falls back to the
+    command-line heuristics: a plausible git there is a possible holder, never a proof of
+    none. A process that exits mid-scan, or a zombie, holds nothing.
     """
     try:
         entries = sorted(
@@ -2937,18 +2965,20 @@ def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
         return LiveGitScan(unchecked=(f"cannot read {proc_root} ({type(exc).__name__})",))
     pids: list[int] = []
     unchecked: list[str] = []
-    vanished: list[int] = []
 
     def gone(entry: Path, pid: int, exc: BaseException) -> None:
-        if not entry.exists():
-            vanished.append(pid)  # exited while we looked: ask for a fresh scan
-        elif not _is_dead(entry):
-            # "No such process" from an entry that is still listed proves nothing.
+        # "No such process" from an entry that is still listed proves nothing, unless the
+        # kernel says it is a zombie (it holds no descriptors). One that is gone holds nothing.
+        if entry.exists() and not _is_dead(entry):
             unchecked.append(f"pid {pid} ({type(exc).__name__})")
-        # else: a zombie. The kernel says it is dead, and a dead process holds nothing.
 
     for entry in entries:
         pid = int(entry.name)
+        held = _holds_lock(entry, lock_file)
+        if held is not None:
+            if held:
+                pids.append(pid)
+            continue
         try:
             comm = (entry / "comm").read_bytes().strip()
         except _PROCESS_GONE as exc:
@@ -2991,12 +3021,11 @@ def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
             continue
         except OSError as exc:
             problem = type(exc).__name__
-        verdict = _uses_git_dir(cwd, argv, lock_git_dir, environ)
-        if verdict:
-            pids.append(pid)
-        elif verdict is None:
-            unchecked.append(f"pid {pid} ({problem})")
-    return LiveGitScan(pids=tuple(pids), unchecked=tuple(unchecked), vanished=tuple(vanished))
+        # Its descriptors are unreadable, so it cannot be shown to hold the lock. A git that
+        # may use this git directory (or whose use cannot be told) is unknown, never "none".
+        if _uses_git_dir(cwd, argv, lock_git_dir, environ) is not False:
+            unchecked.append(f"pid {pid} (descriptors unreadable; {problem})")
+    return LiveGitScan(pids=tuple(pids), unchecked=tuple(unchecked))
 
 
 def installed_main_lock_rows(
@@ -3023,27 +3052,38 @@ def installed_main_lock_rows(
         return []
     git_dir = os.path.realpath(found)
     lock = os.path.join(git_dir, "index.lock")
-    try:
-        modified = os.stat(lock).st_mtime
-    except OSError:
-        return []
     current = now or datetime.now(timezone.utc)
-    age = f"{max(0.0, current.timestamp() - modified) / 60:.0f} min"
     row = {"label": "Installed main index.lock", "unit": _INSTALLED_MAIN_UNIT}
-    lead = f"{_INSTALLED_MAIN_UNIT}: {lock} is {age} old"
-    if current.timestamp() - modified < INSTALLED_MAIN_LOCK_STALE_SECONDS:
-        return [{**row, "status": "note", "detail": f"{lead}; git may be running"}]
-    scan = _scan_live_git(git_dir, proc_root)
-    if scan.vanished and not scan.pids:
-        # A process that exited mid-scan proves nothing about the lock: another git may have
-        # started in its place. Look once more; only a clean second look can call it stale.
-        scan = _scan_live_git(git_dir, proc_root)
-        if scan.vanished and not scan.pids and not scan.unchecked:
-            scan = LiveGitScan(unchecked=(f"pid {scan.vanished[0]} (process table kept changing)",))
+    for _attempt in range(2):
         try:
-            os.stat(lock)
+            before = _lock_identity(lock)
+        except OSError:
+            return []
+        modified = os.stat(lock).st_mtime
+        age = f"{max(0.0, current.timestamp() - modified) / 60:.0f} min"
+        lead = f"{_INSTALLED_MAIN_UNIT}: {lock} is {age} old"
+        if current.timestamp() - modified < INSTALLED_MAIN_LOCK_STALE_SECONDS:
+            return [{**row, "status": "note", "detail": f"{lead}; git may be running"}]
+        scan = _scan_live_git(git_dir, proc_root, before[:2])
+        try:
+            after = _lock_identity(lock)
         except OSError:
             return []  # the holder finished and released the lock while we looked
+        if after == before:
+            break
+        # The lock was replaced while we scanned: what the scan saw and the age we measured
+        # belong to another file. Measure the new one once more.
+    else:
+        return [
+            {
+                **row,
+                "status": "note",
+                "detail": (
+                    f"{lead}; it was replaced while being checked, so could not check "
+                    "whether a git command holds it; remove it only if no git command is running"
+                ),
+            }
+        ]
     if scan.pids:
         listed = ", ".join(str(pid) for pid in scan.pids)
         return [

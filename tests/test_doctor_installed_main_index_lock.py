@@ -7,9 +7,11 @@ check reads real git layouts built in a temp directory; systemd is injected.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import time
 from collections.abc import Callable
@@ -287,11 +289,15 @@ def _fake_proc(
     cmdline_readable: bool = True,
     environ: dict[str, str] | bytes | None = None,
     environ_readable: bool = True,
+    holds: Path | None = None,
 ) -> None:
     """One /proc/<pid> entry. ``cwd=None`` makes the cwd link unreadable (as another user's)."""
     entry = root / str(pid)
     entry.mkdir(parents=True)
     (entry / "comm").write_bytes(comm + b"\n")
+    if holds is not None:  # a readable descriptor table with the lock open, as a real holder has
+        (entry / "fd").mkdir()
+        (entry / "fd" / "3").symlink_to(holds)
     if cmdline_readable:
         parts = [a if isinstance(a, bytes) else a.encode() for a in (argv or ["git", "status"])]
         (entry / "cmdline").write_bytes(b"\0".join(parts) + b"\0")
@@ -526,30 +532,16 @@ def test_the_repair_path_is_clean_and_absolute_for_a_relative_gitdir_pointer(
 
 
 @pytest.mark.skipif(not Path("/proc/self/comm").exists(), reason="needs Linux /proc")
-def test_a_real_blocking_git_in_the_worktree_is_seen(installed_main: Path, stale: Path) -> None:
-    child = subprocess.Popen(
-        ["git", "cat-file", "--batch"],
-        cwd=installed_main,
-        env=_git_env(),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
+def test_a_real_blocking_git_in_the_worktree_is_seen(installed_main: Path) -> None:
+    child = _hold_lock(
+        _worktree_gitdir(installed_main) / "index.lock", cwd=installed_main, env=_git_env()
     )
     try:
-        deadline = time.monotonic() + 10
-        while True:
-            assert child.poll() is None, "git exited before it could be observed"
-            if Path(f"/proc/{child.pid}/comm").read_text().strip() == "git":
-                break
-            assert time.monotonic() < deadline, "child never became git"
-            time.sleep(0.02)
-
         [row] = _rows(installed_main, proc_root=Path("/proc"))
 
-        assert row["status"] == "note"
-        assert str(child.pid) in row["detail"]
+        _assert_holder(row, child.pid)
     finally:
-        child.kill()
-        child.wait()
+        _release(child)
     [after] = _rows(installed_main, proc_root=Path("/proc"))
     assert str(child.pid) not in after["detail"]
 
@@ -741,35 +733,19 @@ def test_the_collector_attaches_the_structured_repair(
 
 
 def _git_blocking(*args: str, cwd: Path, settles_at: Path) -> subprocess.Popen[bytes]:
-    """A real ``git`` that stays alive on stdin once it has applied its own ``-C`` options."""
-    child = subprocess.Popen(
-        ["git", *args, "cat-file", "--batch"],
+    """A real ``git`` that holds the index lock (aged 3 h) once it has applied its ``-C`` options."""
+    lock = _worktree_gitdir(settles_at) / "index.lock"
+    return _hold_lock(
+        lock,
         cwd=cwd,
         env=_git_env(),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        argv=["git", *args, "update-index", "--stdin"],
+        settles_at=settles_at,
     )
-    want = os.path.realpath(settles_at)
-    deadline = time.monotonic() + 10
-    while True:
-        assert child.poll() is None, "git exited before it could be observed"
-        assert time.monotonic() < deadline, "git never reached its working directory"
-        try:
-            if (
-                Path(f"/proc/{child.pid}/comm").read_text().strip() == "git"
-                and os.readlink(f"/proc/{child.pid}/cwd") == want
-            ):
-                return child
-        except OSError:
-            pass
-        time.sleep(0.02)
 
 
 @pytest.mark.skipif(not Path("/proc/self/comm").exists(), reason="needs Linux /proc")
-def test_a_real_git_after_a_relative_dash_c_is_seen_at_its_new_cwd(
-    installed_main: Path, stale: Path
-) -> None:
+def test_a_real_git_after_a_relative_dash_c_is_seen_at_its_new_cwd(installed_main: Path) -> None:
     sub = installed_main / "sub"
     sub.mkdir()
     child = _git_blocking("-C", "..", cwd=sub, settles_at=installed_main)
@@ -788,9 +764,7 @@ def test_a_real_git_after_a_relative_dash_c_is_seen_at_its_new_cwd(
 
 
 @pytest.mark.skipif(not Path("/proc/self/comm").exists(), reason="needs Linux /proc")
-def test_a_real_git_after_two_relative_dash_c_is_seen(
-    tmp_path: Path, installed_main: Path, stale: Path
-) -> None:
+def test_a_real_git_after_two_relative_dash_c_is_seen(tmp_path: Path, installed_main: Path) -> None:
     (installed_main / "a" / "b").mkdir(parents=True)
     child = _git_blocking(
         "-C", "a", "-C", "b", "-C", "../..", cwd=installed_main, settles_at=installed_main
@@ -1225,24 +1199,13 @@ def test_an_unreadable_environment_is_unknown_never_stale(
     assert _repairs(row) == []
 
 
-def test_a_git_seen_by_its_arguments_needs_no_environment(
-    installed_main: Path, stale: Path, proc: Path
-) -> None:
-    _fake_proc(proc, 140, cwd=installed_main, environ_readable=False)
-
-    [row] = _rows(installed_main, proc_root=proc)
-
-    assert row["status"] == "note"
-    assert "140" in row["detail"]
-    assert "could not check" not in row["detail"]
-
-
 # --- review round 3: what a relative path means, what a process is called, what vanished ----
 
 
 def _hold_lock(
     lock: Path,
     *,
+    age: timedelta | None = timedelta(hours=3),
     cwd: Path,
     env: dict[str, str],
     argv: list[str] | None = None,
@@ -1259,6 +1222,7 @@ def _hold_lock(
         executable=None if executable is None else str(executable),
         cwd=cwd,
         env=env,
+        start_new_session=True,  # so the filters and aliases it starts die with it
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -1274,21 +1238,33 @@ def _hold_lock(
             if lock.exists() and moved:
                 break
             time.sleep(0.02)
-        stamp = (NOW - timedelta(hours=3)).timestamp()
-        os.utime(lock, (stamp, stamp))
+        if age is not None:
+            stamp = (NOW - age).timestamp()
+            os.utime(lock, (stamp, stamp))
     except BaseException:
-        child.kill()
-        child.wait()
+        _release(child)
         raise
     return child
 
 
 def _release(child: subprocess.Popen[bytes]) -> None:
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(child.pid, signal.SIGKILL)  # git and anything it started (a slow filter)
     child.kill()
     child.wait()
     if child.stdin is not None:
         child.stdin.close()
     assert not Path(f"/proc/{child.pid}").exists(), "a git process outlived its test"
+
+
+def _assert_holder(row: dict[str, str], pid: int) -> None:
+    """A live git is known to hold the lock: a note naming it, with no way to repair."""
+    assert row["status"] == "note", row
+    assert str(pid) in row["detail"]
+    assert "repair" not in row
+    assert "repair_path" not in row
+    assert "repair:" not in row["detail"]
+    assert _repairs(row) == []
 
 
 def _assert_unknown_holder(row: dict[str, str], pid: int) -> None:
@@ -1323,7 +1299,7 @@ def test_a_real_git_with_a_relative_git_dir_that_changed_directory_is_unknown_no
     try:
         [row] = _rows(installed_main, proc_root=Path("/proc"))
 
-        _assert_unknown_holder(row, child.pid)
+        _assert_holder(row, child.pid)
         assert (git_dir / "index.lock").exists()
     finally:
         _release(child)
@@ -1355,7 +1331,7 @@ def test_a_real_git_with_a_relative_index_file_that_changed_directory_is_unknown
     try:
         [row] = _rows(installed_main, proc_root=Path("/proc"))
 
-        _assert_unknown_holder(row, child.pid)
+        _assert_holder(row, child.pid)
         assert (git_dir / "index.lock").exists()
     finally:
         _release(child)
@@ -1526,77 +1502,6 @@ def test_a_process_whose_environ_vanishes_but_is_still_listed_is_unknown_not_sta
     _assert_unknown_holder(row, 160)
 
 
-def test_a_process_that_is_verifiably_gone_and_leaves_no_holder_is_stale_after_a_rescan(
-    tmp_path: Path,
-    installed_main: Path,
-    stale: Path,
-    proc: Path,
-    flaky_environ: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    _fake_proc(proc, 161, cwd=elsewhere, environ={})
-    flaky_environ["pid"] = 161
-    flaky_environ["then"] = shutil.rmtree  # the process exits as its environ is read
-    scans: list[Path] = []
-    real_scan = dd._scan_live_git
-    monkeypatch.setattr(
-        dd,
-        "_scan_live_git",
-        lambda git_dir, root: (scans.append(root), real_scan(git_dir, root))[1],
-    )
-
-    [row] = _rows(installed_main, proc_root=proc)
-
-    assert len(scans) == 2, "a vanished process must be followed by one fresh scan"
-    assert row["status"] == "failed"
-
-
-def test_a_process_that_vanishes_while_another_git_takes_over_is_not_stale(
-    tmp_path: Path, installed_main: Path, stale: Path, proc: Path, flaky_environ: dict[str, Any]
-) -> None:
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    _fake_proc(proc, 162, cwd=elsewhere, environ={})
-    flaky_environ["pid"] = 162
-
-    def exits_as_another_starts(entry: Path) -> None:
-        shutil.rmtree(entry)
-        _fake_proc(proc, 163, cwd=installed_main, environ={})
-
-    flaky_environ["then"] = exits_as_another_starts
-
-    [row] = _rows(installed_main, proc_root=proc)
-
-    assert row["status"] == "note"
-    assert "163" in row["detail"]
-
-
-def test_a_process_that_keeps_vanishing_is_unknown_not_stale(
-    tmp_path: Path, installed_main: Path, stale: Path, proc: Path, flaky_environ: dict[str, Any]
-) -> None:
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    _fake_proc(proc, 164, cwd=elsewhere, environ={})
-    flaky_environ["pid"] = 164
-    spawned = iter(range(165, 200))
-
-    def exits_as_a_new_one_starts(entry: Path) -> None:
-        shutil.rmtree(entry)
-        new = next(spawned)
-        _fake_proc(proc, new, cwd=elsewhere, environ={})
-        flaky_environ["pid"] = new
-
-    flaky_environ["then"] = exits_as_a_new_one_starts
-
-    [row] = _rows(installed_main, proc_root=proc)
-
-    assert row["status"] == "note"
-    assert "could not check" in row["detail"]
-    assert _repairs(row) == []
-
-
 def test_a_lock_that_disappears_during_the_scan_gives_no_row(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path, flaky_environ: dict[str, Any]
 ) -> None:
@@ -1646,27 +1551,6 @@ def test_fixture_git_ignores_a_hostile_host_configuration(
     assert str(home) not in seen
 
 
-@_NEEDS_PROC
-def test_a_real_killed_git_that_is_not_yet_reaped_holds_nothing(
-    tmp_path: Path, installed_main: Path
-) -> None:
-    """A zombie keeps its /proc entry (cwd and environ raise) but is dead: the lock is stale."""
-    lock = _worktree_gitdir(installed_main) / "index.lock"
-    child = _hold_lock(lock, cwd=installed_main, env=_git_env())
-    try:
-        child.kill()  # not waited for: it stays a zombie until reaped
-        deadline = time.monotonic() + 10
-        while "State:\tZ" not in Path(f"/proc/{child.pid}/status").read_text():
-            assert time.monotonic() < deadline, "git never became a zombie"
-            time.sleep(0.02)
-
-        [row] = _rows(installed_main, proc_root=Path("/proc"))
-
-        assert row["status"] == "failed", row
-    finally:
-        _release(child)
-
-
 def test_a_listed_entry_that_says_gone_but_is_not_dead_is_unknown(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path
 ) -> None:
@@ -1676,3 +1560,225 @@ def test_a_listed_entry_that_says_gone_but_is_not_dead_is_unknown(
     [row] = _rows(installed_main, proc_root=proc)
 
     _assert_unknown_holder(row, 9)
+
+
+def test_a_holder_is_found_by_its_open_descriptor_whatever_it_is_called(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    _fake_proc(
+        proc, 140, comm=b"zzz", argv=["zzz"], cwd=tmp_path, holds=stale, environ_readable=False
+    )
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    _assert_holder(row, 140)
+
+
+def test_a_process_with_readable_descriptors_that_do_not_hold_the_lock_is_not_a_holder(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    other = tmp_path / "other-file"
+    other.write_text("x")
+    # Looks exactly like git (name, argv, cwd), but holds a different file: no holder at all.
+    _fake_proc(proc, 141, cwd=installed_main, argv=["git", "update-index"], holds=other)
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "failed"
+
+
+def _real_git_binary(tmp_path: Path, name: str) -> Path:
+    real = shutil.which("git")
+    assert real is not None
+    link = tmp_path / "bin" / name
+    link.parent.mkdir(exist_ok=True)
+    link.symlink_to(os.path.realpath(real))
+    return link
+
+
+@_NEEDS_PROC
+def test_a_renamed_git_running_add_with_a_slow_clean_filter_is_a_holder(
+    tmp_path: Path, installed_main: Path
+) -> None:
+    """``add`` is a generic word and the binary is not called git: only the descriptor tells."""
+    binary = _real_git_binary(tmp_path, "scm")
+    (installed_main / "f.txt").write_text("x")
+    _git(installed_main, "config", "filter.slow.clean", "sleep 30; cat")
+    (installed_main / ".gitattributes").write_text("f.txt filter=slow\n")
+    child = _hold_lock(
+        _worktree_gitdir(installed_main) / "index.lock",
+        cwd=installed_main,
+        env=_git_env(),
+        argv=["scm", "add", "f.txt"],
+        executable=binary,
+    )
+    try:
+        [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+        assert row["status"] == "note", row
+        assert "repair" not in row
+        assert _repairs(row) == []
+    finally:
+        _release(child)
+
+
+@_NEEDS_PROC
+def test_a_holder_that_is_a_child_of_a_renamed_git_running_an_alias_is_found(
+    tmp_path: Path, installed_main: Path
+) -> None:
+    binary = _real_git_binary(tmp_path, "scm")
+    _git(installed_main, "config", "alias.zz", "!git update-index --stdin")
+    child = _hold_lock(
+        _worktree_gitdir(installed_main) / "index.lock",
+        cwd=installed_main,
+        env=_git_env(PATH=f"{binary.parent}{os.pathsep}{os.environ['PATH']}"),
+        argv=["scm", "zz"],
+        executable=binary,
+    )
+    try:
+        [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+        assert row["status"] == "note", row
+        assert "repair" not in row
+        assert _repairs(row) == []
+    finally:
+        _release(child)
+
+
+@_NEEDS_PROC
+def test_cat_pretending_to_be_git_is_not_a_holder(tmp_path: Path, installed_main: Path) -> None:
+    lock = _lock(_worktree_gitdir(installed_main) / "index.lock", age=timedelta(hours=3))
+    fifo = tmp_path / "fetch"
+    os.mkfifo(fifo)
+    liar = subprocess.Popen(
+        ["git", str(fifo)], executable="/bin/cat", cwd=installed_main, stdout=subprocess.DEVNULL
+    )
+    other = subprocess.Popen(
+        ["other", "fetch"], executable="/bin/cat", cwd=tmp_path, stdout=subprocess.DEVNULL
+    )
+    try:
+        time.sleep(0.2)  # both block opening the FIFO; neither has the lock
+
+        [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+        assert row["status"] == "failed", row
+        assert lock.exists()
+    finally:
+        for proc in (liar, other):
+            proc.kill()
+            proc.wait()
+
+
+@_NEEDS_PROC
+def test_a_killed_git_that_is_not_reaped_holds_nothing(
+    tmp_path: Path, installed_main: Path
+) -> None:
+    """A zombie has no descriptors: it holds nothing, however /proc shows the rest of it."""
+    lock = _worktree_gitdir(installed_main) / "index.lock"
+    child = _hold_lock(lock, cwd=installed_main, env=_git_env())
+    try:
+        child.kill()  # not waited for: it stays a zombie until reaped
+        deadline = time.monotonic() + 10
+        while "State:\tZ" not in Path(f"/proc/{child.pid}/status").read_text():
+            assert time.monotonic() < deadline, "git never became a zombie"
+            time.sleep(0.02)
+        seen = os.stat(lock)
+
+        scan = dd._scan_live_git(
+            os.path.realpath(_worktree_gitdir(installed_main)),
+            Path("/proc"),
+            (seen.st_dev, seen.st_ino),
+        )
+        [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+        assert child.pid not in scan.pids
+        assert not any(f"pid {child.pid} " in u for u in scan.unchecked)
+        assert row["status"] == "failed", row
+    finally:
+        _release(child)
+
+
+def _replace_lock_after_scan(
+    monkeypatch: pytest.MonkeyPatch, lock: Path, replacements: list[Callable[[], None]]
+) -> None:
+    """Run each replacement right after a scan has finished, before the verdict reads the lock."""
+    real_scan = dd._scan_live_git
+    queue = list(replacements)
+
+    def scan(*args: Any, **kwargs: Any) -> Any:
+        result = real_scan(*args, **kwargs)
+        if queue:
+            queue.pop(0)()
+        return result
+
+    monkeypatch.setattr(dd, "_scan_live_git", scan)
+
+
+@_NEEDS_PROC
+def test_a_stale_lock_replaced_after_the_scan_by_a_live_holders_is_not_judged_by_the_old_age(
+    installed_main: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = _worktree_gitdir(installed_main) / "index.lock"
+    _lock(lock, age=timedelta(hours=3))
+    holders: list[subprocess.Popen[bytes]] = []
+
+    def a_live_git_takes_a_new_lock() -> None:
+        lock.unlink()
+        holders.append(_hold_lock(lock, cwd=installed_main, env=_git_env(), age=None))
+
+    _replace_lock_after_scan(monkeypatch, lock, [a_live_git_takes_a_new_lock])
+    try:
+        [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+        assert row["status"] == "note", row
+        assert "repair" not in row
+        assert _repairs(row) == []
+        assert lock.exists()
+    finally:
+        for holder in holders:
+            _release(holder)
+
+
+def test_a_lock_replaced_again_is_unknown_with_no_repair(
+    installed_main: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = _worktree_gitdir(installed_main) / "index.lock"
+    _lock(lock, age=timedelta(hours=3))
+    generation = iter(range(1, 10))
+
+    def another_old_lock() -> None:
+        lock.unlink()
+        lock.write_text("")
+        stamp = int((NOW - timedelta(hours=3)).timestamp() * 1e9) + next(generation) * 10**9
+        os.utime(lock, ns=(stamp, stamp))
+
+    _replace_lock_after_scan(monkeypatch, lock, [another_old_lock, another_old_lock])
+
+    [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+    assert row["status"] == "note", row
+    assert "could not check" in row["detail"]
+    assert _repairs(row) == []
+
+
+def test_a_lock_that_is_replaced_by_an_identical_inode_is_still_a_different_lock(
+    installed_main: Path, tmp_path: Path
+) -> None:
+    lock = _worktree_gitdir(installed_main) / "index.lock"
+    _lock(lock, age=timedelta(hours=3))
+    before = dd._lock_identity(str(lock))
+    lock.unlink()
+    lock.write_text("")  # commonly takes the freed inode number again
+    os.utime(lock, ns=(1, 2))
+
+    assert dd._lock_identity(str(lock)) != before
+
+
+def test_a_lock_removed_after_the_scan_gives_no_row(
+    installed_main: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = _worktree_gitdir(installed_main) / "index.lock"
+    _lock(lock, age=timedelta(hours=3))
+    _replace_lock_after_scan(monkeypatch, lock, [lock.unlink])
+
+    assert _rows(installed_main, proc_root=Path("/proc")) == []

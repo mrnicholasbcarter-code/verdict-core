@@ -21,13 +21,13 @@ directory itself, by `--git-dir`/`--work-tree` or by `GIT_DIR`/`GIT_WORK_TREE`/`
 its environment; a `git` in a separate checkout nested inside the installed-main one does
 not.
 
-A process is a `git` command when its name is `git`/`git-*` or its command line is git's
-(`argv[0]` is `git`/`git-*`, or the subcommand is one only git has), so a wrapper or renamed
-binary is not skipped. A relative `GIT_DIR`, `GIT_INDEX_FILE`, `--git-dir` or work tree is relative
-to the directory git started in, which is not knowable later; when such a value does not match the
-lock and the process cannot be shown unrelated, the holder is unknown. A process that vanishes
-while the process table is read SHALL trigger one fresh scan and SHALL NOT by itself make the lock
-stale.
+A process holds the lock when one of its open file descriptors is the lock file (same device and
+inode), whatever it is called or runs. A zombie or exited process holds nothing. A process whose
+descriptors cannot be read is unknown only when its command line plausibly is git that may use this git
+directory (a relative `GIT_DIR`, `GIT_INDEX_FILE`, `--git-dir` or work tree cannot be resolved, so it is
+unknown); an unrelated unreadable process is ignored. The lock is re-checked after the scan: if its
+identity (device, inode, mtime, ctime, size) changed, doctor measures again once, and a lock that changed
+again is unknown with no repair text.
 
 A younger lock, or an older one while a running `git` command uses that git directory,
 SHALL be a note, naming the process. When the process table or a `git` process (its working directory, command line or
@@ -100,19 +100,25 @@ doctor SHALL add no row.
   `::test_a_relative_git_dir_or_index_file_that_does_not_match_is_unknown_not_no`,
   `::test_absolute_paths_and_overridden_relative_ones_still_give_a_definite_no`
 
-#### Scenario: Git recognised by its command line
-- **WHEN** the lock is 3 h old and a live `git` runs under a process name other than `git` (renamed binary or wrapper)
-- **THEN** the row is a `note` naming the pid; a non-git process with a git-like word is ignored
-- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_real_git_under_another_process_name_is_seen_by_its_argv`,
-  `::test_a_process_that_only_looks_like_git_by_argv_is_not_noise`
+#### Scenario: A holder is found by its descriptor
+- **WHEN** the lock is 3 h old and a live process has it open (a renamed git running `add` with a slow filter, or the git a renamed git's alias started)
+- **THEN** the row is a `note` naming the pid, with no repair text; `cat` with `argv[0]=git` or `other fetch` is not a holder
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_renamed_git_running_add_with_a_slow_clean_filter_is_a_holder`,
+  `::test_a_holder_that_is_a_child_of_a_renamed_git_running_an_alias_is_found`,
+  `::test_cat_pretending_to_be_git_is_not_a_holder`,
+  `::test_a_holder_is_found_by_its_open_descriptor_whatever_it_is_called`
 
-#### Scenario: A process vanishes during the scan
-- **WHEN** a listed process exits while it is inspected
-- **THEN** doctor scans once more; a lock still held, or a table that keeps changing, is a `note`, and only a clean second scan is `failed`
-- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_process_whose_environ_vanishes_but_is_still_listed_is_unknown_not_stale`,
-  `::test_a_process_that_is_verifiably_gone_and_leaves_no_holder_is_stale_after_a_rescan`,
-  `::test_a_process_that_keeps_vanishing_is_unknown_not_stale`,
-  `::test_a_real_killed_git_that_is_not_yet_reaped_holds_nothing`
+#### Scenario: The lock is replaced during the check
+- **WHEN** a stale lock is replaced right after the scan by a live git's new lock
+- **THEN** the old age is not applied: the row is a `note`, and a lock replaced again is unknown
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_stale_lock_replaced_after_the_scan_by_a_live_holders_is_not_judged_by_the_old_age`,
+  `::test_a_lock_replaced_again_is_unknown_with_no_repair`,
+  `::test_a_lock_that_is_replaced_by_an_identical_inode_is_still_a_different_lock`
+
+#### Scenario: A killed git that is not reaped
+- **WHEN** the holder was killed and is a zombie, or already gone
+- **THEN** it holds nothing and the lock is `failed` (stale)
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_killed_git_that_is_not_reaped_holds_nothing`
 
 #### Scenario: Git in a nested checkout
 - **WHEN** the only running `git` works in a checkout nested inside installed-main
