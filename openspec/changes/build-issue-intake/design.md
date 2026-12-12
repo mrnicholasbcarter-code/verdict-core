@@ -53,7 +53,7 @@ Intake reads GitHub with `gh api graphql`, through the injectable argument-list 
 - Each query text is a constant in the module. `owner`, `name` and the issue number go in as separate arguments (`-f owner=…`, `-f name=…`, `-F n=…`). No issue text is ever an argument.
 - The only verb is a GraphQL `query`. The module has no function whose name contains `merge`, `approve`, `close`, `label`, `comment`, `assign`, `edit`, `create`, `push` or `mutation`, and no `mutation` literal. A test inspects the module like `tests/test_deliver_github_surface.py` does.
 - Credential: the existing `gh` login (ADR-052 decision 6). Intake reads no token, prints none and stores none.
-- Each `gh` call has the command timeout of the runner (120 s default). A timeout, a non-zero exit or output that is not JSON ends `failed` with `github_unreachable` or `github_response_invalid`.
+- Each `gh` call has the command timeout of the runner (120 s default). A timeout, a non-zero exit or output that is not JSON ends `failed` with `github_unreachable` or `github_response_invalid`, with one exception: a number-specific `NOT_FOUND` answer, which wins over the non-zero exit (see "Classifying a `gh` answer" below).
 
 Four reads at most, each made only if the one before it passed. None of the first two requests the issue's `title` or `body`, or any comment:
 
@@ -67,6 +67,13 @@ So the order is: standing read (write authorization established) -> metadata rea
 Any connection that reports `hasNextPage` (or a `totalCount` above the nodes returned) means the answer is incomplete, so the status is `failed` with `github_response_incomplete`. An incomplete answer is never read as "nothing there". The live backlog is far inside these windows: the largest label and event lists seen are under 10.
 
 `issueOrPullRequest(number:)` is used so that a pull request number is reported as `not_an_issue` and not as "not found". A GraphQL `NOT_FOUND` error for that number is the one error that means `issue_not_found`. Every other GraphQL error is `failed`.
+
+**Classifying a `gh` answer.** `gh api graphql` exits non-zero for any GraphQL error, including `NOT_FOUND`, and still writes the whole JSON body to stdout (checked on 2026-12-12 with number 999999: exit 1, `data.repository.issueOrPullRequest` null, one error of type `NOT_FOUND` with path `["repository","issueOrPullRequest"]`, viewer and permission present). So the exit status alone cannot tell "GitHub could not be reached" from "GitHub answered that the number does not exist". Intake decides in this order, using the runner's `returncode`, `stdout` and `stderr`:
+1. The command timed out or could not be run: `failed`, `github_unreachable`.
+2. `stdout` is not JSON: `failed`, `github_unreachable` if the exit was non-zero, `github_response_invalid` if it was zero.
+3. **Number-specific `NOT_FOUND` wins.** In the standing read only, if `errors` is non-empty and every error has type `NOT_FOUND` and path exactly `["repository","issueOrPullRequest"]`, and `data.viewer` and `data.repository.viewerPermission` are present, the answer is `issue_not_found` (a refusal), whatever the exit status was. The non-zero exit is gh's normal way of reporting that error, not a transport failure, and the body is the specific, structured and complete answer from GitHub; if the exit status won, `issue_not_found` could never be reported. The match is that narrow so the win cannot hide anything else: an error at another path (for example `["repository"]`, an unreadable or inaccessible repository), an error of another type, an extra error, or a missing viewer or permission is not this case.
+4. Any other `errors` array is `failed`: `github_unreachable` when the exit was non-zero (which is how gh reports every one of them), `github_response_invalid` when it was zero. In the metadata, text and dependency reads a `NOT_FOUND` for the number is not `issue_not_found`: the issue was found by the standing read, so it is an error like any other there. In the dependency read, an alias whose answer is `null` with a `NOT_FOUND` at its own path is a dependency that does not resolve (`dependency_unverifiable`, D7), and any other error ends the read `failed`.
+5. Exit 0 and no `errors`: the body is validated for required fields and incomplete connections as described above.
 
 ### D3. Evaluation tiers and reasons
 
@@ -137,12 +144,14 @@ A dependency is anything the issue names in two places:
 
 A `## Depends on` section is checkable only if every non-blank line either contains at least one reference or begins with `none`, `nothing` or `n/a` (any case). A line with neither, such as `SB2 (build-issue) merged.`, is `dependency_unverifiable`: prose that names no number cannot be checked, and ignoring it would let an unmet dependency through (approval point C). A line that has a reference may carry other words; only the references are checked. A story with no `## Depends on` section and no `blockedBy` links has no dependencies.
 
-The second read then resolves each distinct identity (at most 25; more is `dependency_unverifiable`). A dependency is met only when it is a closed issue with state reason `COMPLETED`, or a merged pull request. Then:
+The dependency read (the fourth read of D2) then resolves each distinct identity (at most 25; more is `dependency_unverifiable`). A dependency is met only when it is a closed issue with state reason `COMPLETED`, or a merged pull request. Then:
 - open issue or open pull request: `dependency_open`;
 - issue closed as `NOT_PLANNED`, or a pull request closed without merging: `dependency_not_completed`;
 - an identity in another repository, or one that does not resolve or does not match what was asked: `dependency_unverifiable`.
 
 Direct dependencies only: a met dependency's own dependencies were checked when it was built.
+
+**The resolver trace.** The dependency resolver returns, with its verdict, a trace: one entry per distinct identity, holding the qualified identity `owner/name#N` as GitHub spells the repository, how it was found (`section`, `blocked_by` or both) and its outcome (`met`, `open`, `not_completed` or `unverifiable`). The trace is an in-memory return value. It exists so that a test can assert exactly which identities were resolved and how, including the two that share a number (a completed local #9 and an unverifiable `other/repo#9`). It is not written to `decision.json` or `started.json`, and it is not logged: the identities come from the issue's own text, and a refused or failed record holds no text taken from the issue (D9). For an accepted decision the same entries are stored as `dependencies` in the record (D9), because only an accepted decision carries issue-derived content. The resolver's trace and the persisted record are checked separately, so a refusal that names both identities in the trace is still verified to omit `dependencies` on disk.
 
 On the live backlog (the prototype ignored the tiers of D3 and counted every reason a story trips), 13 of the 75 open stories have an open dependency and 12 have a prose-only line that cannot be checked. Among those 12 are #1271 and #1272, whose `## Depends on` lines say "SB2 (build-issue) merged" and "SB1 (deliver) merged" with no number. They are refused until their lines name `#1270` or `#1269`. #1270 itself says the same about SB1 ("SB1 (deliver) merged"), so intake would refuse it until its line is fixed too; #1214, the trial story, has no such section and is accepted.
 
@@ -185,7 +194,7 @@ Three statuses, no others. Reason codes are stable strings; a new code needs a s
 | `repository_unknown` | the shared origin resolver found no usable `github.com` repository |
 | `gh_missing` | `gh` is not installed |
 | `gh_unauthenticated` | `gh auth status` fails |
-| `github_unreachable` | timeout, non-zero exit or network error |
+| `github_unreachable` | timeout, network error, or a non-zero exit that is not a number-specific `NOT_FOUND` (which is `issue_not_found`, D2) |
 | `github_response_invalid` | not JSON, a missing field or an unexpected type |
 | `github_response_incomplete` | a connection has more pages than were read |
 | `issue_changed_during_read` | the issue's `updatedAt` or edit count differs between the metadata read and the text read |
@@ -226,7 +235,7 @@ Otherwise it returns one named non-acceptance and never an older entry: `no_inta
 - `operator` (`login`, `id`): present once the standing read has answered, and absent for a decision that ended before it (`gh_missing`, `gh_unauthenticated`, a failed first read, `record_write_failed`).
 - after the metadata read: `issue_updated_at`, `issue_url`, `labels`.
 - every decision whose sanitiser ran to completion, which means `accepted` and every text-tier refusal (`unsafe_markup`, `section_*`, `goal_missing`, `acceptance_missing`, `dependency_*`): `stripped`, the counts of removed HTML comments, invisible or control characters and link-definition lines. These are counts, never content. A decision refused or failed before the text was requested has no `stripped`, and neither has one that failed at the text stage (`issue_changed_during_read`), because that text is discarded unparsed. For `issue_changed_during_read` the decision holds `changed`, the list of kinds (`operator`, `permission`, `author`, `state`, `body_edit`, `labels`, `blockers`), and nothing else about the content.
-- only when `accepted`: `untrusted: true`; `title` (sanitised, single line, at most 200 characters); `sections` (`goal`, `outcome` or null, `acceptance_check`); `content_digest` (SHA-256 of the canonical JSON of `sections`); `dependencies` (each as its qualified identity `owner/name#N`, with its state and how it was found: `section`, `blocked_by` or both).
+- only when `accepted`: `untrusted: true`; `title` (sanitised, single line, at most 200 characters); `sections` (`goal`, `outcome` or null, `acceptance_check`); `content_digest` (SHA-256 of the canonical JSON of `sections`); `dependencies` (each as its qualified identity `owner/name#N`, with its state and how it was found: `section`, `blocked_by` or both). A `refused` or `failed` decision has no `dependencies`, including a `dependency_*` refusal: the identities come from the issue's `## Depends on` text, and a refusal holds no text taken from the issue (D9, "A refused decision has no issue text"). The qualified identities of a refused run are visible on the dependency resolver's trace (D7), not in the record.
 
 A refused or failed record carries no issue text at all: the title and sections are never in it, and neither is any substring of them. The reasons and counts are enough to act on. A field that was not established is absent, so the records differ by how far the run got: an `operator_not_authorised`, `not_operator_authored`, `issue_not_found` or `not_an_issue` record has no labels, no `issue_updated_at`, no URL and no `stripped`; a tier-2 refusal has labels, `issue_updated_at` and URL but no `stripped`; a text-tier refusal has all three, except `markup_ambiguous`, which has no `stripped` because the sanitiser did not finish. A decision that ended before the standing read answered (`gh_missing`, `gh_unauthenticated`, a failed first read) has `repository` but no `operator`.
 
