@@ -519,9 +519,10 @@ wheels = [
 
 [[package]]
 name = "code-review-graph"
-version = "2.3.8"
+version = "2.4.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "anyio" },
     { name = "fastmcp" },
     { name = "mcp" },
     { name = "networkx" },
@@ -530,9 +531,9 @@ dependencies = [
     { name = "tree-sitter-language-pack" },
     { name = "watchdog" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b0/45/b37d3a9bc11a93fa625eb910018aa09e160685002e92e3a533d48fda3bb1/code_review_graph-2.3.8.tar.gz", hash = "sha256:245d9ef241b45281176cfa401470ba49bf13e6e00a9a9fc872fd8d1be0ef02e0", size = 650551, upload-time = "2026-08-21T22:38:06.029Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cb/43/509bf0abf209062ff7bfecfb71f884c66137a5ceda7d7891c9ba898be4df/code_review_graph-2.4.0.tar.gz", hash = "sha256:0664dc854567872fd0f72bb3b41eeca09f35dc55f6c8f5fe1034a41fb5b44978", size = 1110105, upload-time = "2026-11-11T13:59:30.467Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/f7/7b329026ab076149bbef7c98a6d62f2f23b50e76f4a7d9726d7ef46a3b86/code_review_graph-2.3.8-py3-none-any.whl", hash = "sha256:013ae3c119cc7de337f9e88fe36daef82e2d4def942a014edcf97f126e208547", size = 619971, upload-time = "2026-08-21T22:38:04.806Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/35/9cba6855bd4d0e81b9d48fcf2854a83acd117b0e5d1b7245863179633bc8/code_review_graph-2.4.0-py3-none-any.whl", hash = "sha256:9239d7312d7b50229b4fa85cbddd48d1f4a259ecf8e301ec1c8992b8e83fdacf", size = 1076152, upload-time = "2026-11-11T13:59:28.985Z" },
 ]
 
 [[package]]
