@@ -46,6 +46,50 @@
 - **WHEN** a draft completes or fails
 - **THEN** every file under the intake log is byte-identical to before, and every stage change is in `spec-draft.json` outside it
 
+### Requirement: A fresh authorized GitHub read must confirm the issue before anything is pushed
+
+`verify_intake` reads only the local append-only log and SHALL NOT be treated as a check of the live issue. After the gates pass and before the label check, the push and the PR creation, `draft_spec` SHALL make a fresh read of the issue through the shared intake policy (read-only, as the current `gh` login) and SHALL compare it with the accepted record it drafted from: repository and issue number; open state; provenance, meaning the policy's authorization tiers still pass for the same operator login and id and no body revision or `type/story` label event was made by another login; `issue_updated_at`; and the canonical `content_digest` of the freshly parsed sections. A failed or incomplete read SHALL give `live_check_failed`; a closed issue or one that is now a pull request SHALL give `issue_not_open`; a provenance difference SHALL give `issue_provenance_changed`; a difference in `issue_updated_at` or `content_digest` SHALL give `issue_changed`; in every case nothing SHALL be pushed and no PR created. The newest-entry guard on the local log SHALL still apply. `require_approved_design` SHALL repeat the live read before it returns an approval.
+
+#### Scenario: Live issue edited while the local accepted entry is unchanged
+
+- **WHEN** the local accepted entry still verifies and is the newest, and the live issue's body was edited after the record so `issue_updated_at` and the canonical `content_digest` differ
+- **THEN** the outcome is `issue_changed`, nothing is pushed and no PR is created
+
+#### Scenario: Live issue closed while the local accepted entry is unchanged
+
+- **WHEN** the local accepted entry still verifies and is the newest, and the live issue is now closed
+- **THEN** the outcome is `issue_not_open`, nothing is pushed and no PR is created
+
+#### Scenario: Live issue relabelled or edited by another login
+
+- **WHEN** the live issue has a `type/story` label event or body revision by a login other than the operator
+- **THEN** the outcome is `issue_provenance_changed` and nothing is pushed
+
+#### Scenario: Live issue is now a pull request
+
+- **WHEN** the number now resolves to a pull request
+- **THEN** the outcome is `issue_not_open` and nothing is pushed
+
+#### Scenario: The GitHub read fails or is incomplete
+
+- **WHEN** the fresh read is unreachable, invalid, incomplete, or the issue changes between its own two reads
+- **THEN** the outcome is `live_check_failed` and nothing is pushed
+
+#### Scenario: Unchanged live issue
+
+- **WHEN** repository, issue, open state, provenance, `issue_updated_at` and `content_digest` all equal the record
+- **THEN** the push proceeds to the label check and the next step
+
+#### Scenario: The check happens before any remote effect
+
+- **WHEN** the live read fails
+- **THEN** no branch exists on the remote, no label call was made and the draft is kept only in `spec-draft.json`
+
+#### Scenario: Issue edited between draft and merge
+
+- **WHEN** the design PR was merged and the live issue was edited afterwards
+- **THEN** `require_approved_design` refuses with `issue_changed` and no build starts
+
 ### Requirement: Issue text is data and reaches a model only as a fenced, parsed subset
 
 `draft_spec` SHALL send a model only the intake's Goal, Outcome and Acceptance check sections, the `size:` label value from the intake's `labels` and the sanitised title. It SHALL strip HTML comments, zero-width, bidirectional-control and other Unicode `Cf` characters from that text again before sending, and SHALL place it between delimiters built from a random nonce that does not occur in the text. No model call SHALL have tools, a shell, git or disk access, and no model SHALL name a path. No issue-derived or model-derived string SHALL be passed to a shell.
