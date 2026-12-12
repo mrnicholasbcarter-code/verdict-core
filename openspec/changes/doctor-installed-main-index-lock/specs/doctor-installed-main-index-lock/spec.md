@@ -13,26 +13,36 @@ reinstall that silently does nothing has a visible cause.
 `WorkingDirectory` of `verdict-acceptance.service`. For a linked worktree that is the
 worktree's own admin directory; a lock beside the main repository SHALL NOT count.
 
-A lock at least 600 s old, with no running `git` command on that git directory, SHALL be a
-failed row that adds a doctor issue, names the lock path and its age in minutes, and ends
-with `; repair: rm -- <quoted absolute path>`. A running `git` command uses that git
-directory when it runs in the checkout (or a subdirectory) or is pointed at the git
-directory itself, by `--git-dir`/`--work-tree` or by `GIT_DIR`/`GIT_WORK_TREE`/`GIT_INDEX_FILE` in
-its environment; a `git` in a separate checkout nested inside the installed-main one does
-not.
+A lock at least 600 s old, with no running `git` command on that git directory and a COMPLETE
+process scan (below), SHALL be a failed row that adds a doctor issue, names the lock path and its age in
+minutes, and ends with `; repair: rm -- <quoted absolute path>`. Only that row may carry repair or
+removal text.
 
 A process holds the lock when one of its open file descriptors is the lock file (same device and
-inode), whatever it is called or runs. A zombie or exited process holds nothing. A process whose
-descriptors cannot be read is unknown only when its command line plausibly is git that may use this git
-directory (a relative `GIT_DIR`, `GIT_INDEX_FILE`, `--git-dir` or work tree cannot be resolved, so it is
-unknown); an unrelated unreadable process is ignored. The lock is re-checked after the scan: if its
-identity (device, inode, mtime, ctime, size) changed, doctor measures again once, and a lock that changed
-again is unknown with no repair text.
+inode), whatever it is called or runs; a descriptor that cannot be resolved does not stop the rest of
+that process's table being read. A zombie, an exited process and a kernel thread hold nothing.
 
-A younger lock, or an older one while a running `git` command uses that git directory,
-SHALL be a note, naming the process. When the process table or a `git` process (its working directory, command line or
-environment) cannot be inspected, the row SHALL be a note that says it could not check, with no issue: unknown is
-never reported as stale. Doctor SHALL NOT remove the lock. When the unit is not loaded,
+The scan is COMPLETE only when `/proc` passed its sanity checks and every process's open files were
+read, or the process exited during the scan, or it is a kernel thread. It is INCOMPLETE when at least
+one other process could not be read for any other reason (permission denied, another user's process,
+any other read error), whatever its name or arguments are, or when a sanity check fails. Name and
+argument heuristics MAY only raise a stale result to unknown; they SHALL NOT skip a process or lower
+the result. Processes of other users that cannot be read are INCOMPLETE: there is no narrower rule.
+
+`/proc` SHALL be tested before it is trusted, and the scan is INCOMPLETE unless: `/proc/self`
+resolves to this process's pid; `/proc/mounts` lists that `/proc` as a proc mount with no `hidepid`
+other than `0` or `off` (any other value is INCOMPLETE unless the user is root; an unreadable
+`/proc/mounts` is INCOMPLETE); and this process, having opened the lock itself, can read its own
+`/proc/<pid>/fd` and finds the lock there with the same device and inode.
+
+An INCOMPLETE scan, and a lock changed again after being measured twice (identity: device, inode,
+mtime, ctime, size), SHALL be an unknown note that says why (for example `2 processes could not be
+inspected (...)` or `/proc cannot be trusted: ...`). An unknown output SHALL have no failed row, no
+issue, no `repair_path`, no `repair:` text, no `rm` command, and no advice to remove or delete the
+lock.
+
+A younger lock, or an older one while a running `git` command holds it, SHALL be a note, naming the
+process. Doctor SHALL NOT remove the lock. When the unit is not loaded,
 has no `WorkingDirectory`, the directory is not a git checkout, or there is no lock,
 doctor SHALL add no row.
 
@@ -124,6 +134,38 @@ doctor SHALL add no row.
 - **WHEN** the only running `git` works in a checkout nested inside installed-main
 - **THEN** the row stays `failed`
 - **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_git_in_a_checkout_nested_inside_installed_main_does_not_count`
+
+#### Scenario: A hidden descriptor table is unknown, whatever the process is called
+- **WHEN** a stale-looking lock is held by `writer -c filter.slow.clean=... add file` (a symlink to git) and reading that process's open files is refused
+- **THEN** the row is a `note` ("1 process could not be inspected"), with no failed row, `repair_path`, `repair:` or `rm`
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_symlinked_writer_running_a_slow_filter_whose_fd_table_is_denied_is_unknown`,
+  `::test_the_same_writer_with_readable_descriptors_is_still_found_by_its_descriptor`
+
+#### Scenario: Unreadable processes are never skipped
+- **WHEN** an unrelated process, a same-user process (any read error), or a process of another user cannot have its open files read
+- **THEN** the scan is INCOMPLETE and the row is an unknown note naming the count, with no repair text; a kernel thread, an exited process and a zombie do not make it so
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_an_unreadable_unrelated_process_is_unknown_not_skipped`,
+  `::test_an_unreadable_same_user_process_is_unknown_whatever_the_read_error`,
+  `::test_every_unreadable_process_is_counted`,
+  `::test_a_real_process_of_another_user_that_cannot_be_read_is_unknown`,
+  `::test_an_unreadable_kernel_thread_does_not_make_the_scan_incomplete`,
+  `::test_a_process_that_exited_during_the_scan_does_not_make_it_incomplete`
+
+#### Scenario: /proc is not trusted blindly
+- **WHEN** `/proc` is empty, its `self` is another pid, it does not show this process's own open lock, its mount is not a proc mount, or it is mounted `hidepid>=1` and the user is not root
+- **THEN** the row is an unknown note ("/proc cannot be trusted"), with no repair text; `hidepid=0` and root are accepted
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_an_empty_proc_directory_is_not_a_complete_scan`,
+  `::test_a_proc_whose_self_is_another_pid_is_not_trusted`,
+  `::test_a_proc_that_does_not_show_our_own_open_lock_is_not_trusted`,
+  `::test_a_proc_that_is_not_a_proc_mount_is_not_trusted`,
+  `::test_a_hidepid_proc_is_incomplete_unless_root`, `::test_hidepid_zero_is_a_complete_view`,
+  `::test_the_real_proc_passes_the_sanity_check`
+
+#### Scenario: Unknown gives no removal advice
+- **WHEN** the result is unknown for any reason
+- **THEN** no output holds `repair`, `rm`, "remove" or "delete"
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_the_replaced_lock_unknown_output_has_no_removal_advice`,
+  `::test_the_source_has_no_removal_advice_for_unknown`
 
 #### Scenario: Report only
 - **WHEN** doctor finds a stale lock

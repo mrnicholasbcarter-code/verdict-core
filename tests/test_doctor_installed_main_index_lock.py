@@ -125,6 +125,7 @@ def _repairs(row: dict[str, str]) -> list[dict[str, str]]:
 
 _EMPTY_PROC: list[Path] = []
 
+
 def _trusted_proc(root: Path, *, mounts: str | None = None) -> Path:
     """Make ``root`` pass doctor's /proc sanity checks, as a complete, unfiltered /proc does.
 
@@ -142,6 +143,7 @@ def _trusted_proc(root: Path, *, mounts: str | None = None) -> Path:
     (own / "fd").symlink_to("/proc/self/fd")
     return root
 
+
 def _proc_view(root: Path, *pids: int) -> Path:
     """A trusted /proc that lists only ``pids``, each the real kernel entry."""
     _trusted_proc(root)
@@ -149,10 +151,12 @@ def _proc_view(root: Path, *pids: int) -> Path:
         (root / str(pid)).symlink_to(f"/proc/{pid}")
     return root
 
+
 @pytest.fixture(autouse=True)
 def _no_host_processes(tmp_path: Path) -> None:
     """Tests that do not care about processes see an empty process table, not the host's."""
     _EMPTY_PROC[:] = [_trusted_proc(tmp_path / "empty-proc")]
+
 
 def _rows(working_directory: Path | None, proc_root: Path | None = None) -> list[dict[str, str]]:
     return dd.installed_main_lock_rows(
@@ -1736,6 +1740,7 @@ def _spawn_idle(
         raise
     return child
 
+
 @_NEEDS_PROC
 def test_cat_pretending_to_be_git_is_not_a_holder(tmp_path: Path, installed_main: Path) -> None:
     lock = _lock(_worktree_gitdir(installed_main) / "index.lock", age=timedelta(hours=3))
@@ -1758,6 +1763,7 @@ def test_cat_pretending_to_be_git_is_not_a_holder(tmp_path: Path, installed_main
         _release(liar)
         _release(other)
 
+
 @_NEEDS_PROC
 def test_a_killed_git_that_is_not_reaped_holds_nothing(
     tmp_path: Path, installed_main: Path
@@ -1775,9 +1781,7 @@ def test_a_killed_git_that_is_not_reaped_holds_nothing(
 
         view = _proc_view(tmp_path / "view", child.pid)
         scan = dd._scan_live_git(
-            os.path.realpath(_worktree_gitdir(installed_main)),
-            view,
-            (seen.st_dev, seen.st_ino),
+            os.path.realpath(_worktree_gitdir(installed_main)), view, (seen.st_dev, seen.st_ino)
         )
         [row] = _rows(installed_main, proc_root=view)
 
@@ -1873,9 +1877,11 @@ def test_a_lock_removed_after_the_scan_gives_no_row(
 
     assert _rows(installed_main, proc_root=Path("/proc")) == []
 
+
 # --- review of c98aef5d: an unread process or an untrusted /proc is unknown, never stale ------
 
 _REMOVAL_WORDS = ("rm ", "rm --", "remove", "delete", "unlink", "repair")
+
 
 def _assert_unknown_without_removal_advice(row: dict[str, str]) -> None:
     """Unknown: a note, no failed row, no repair_path, no rm command, no advice to remove."""
@@ -1887,6 +1893,7 @@ def _assert_unknown_without_removal_advice(row: dict[str, str]) -> None:
     for word in _REMOVAL_WORDS:
         assert word not in text, (word, row)
     assert "could not check" in row["detail"]
+
 
 def _deny_fd_listing(
     monkeypatch: pytest.MonkeyPatch, *denied: Path, error: type[OSError] = PermissionError
@@ -1901,6 +1908,7 @@ def _deny_fd_listing(
         return real(path)
 
     monkeypatch.setattr(dd.os, "listdir", listdir)
+
 
 @_NEEDS_PROC
 def test_a_symlinked_writer_running_a_slow_filter_whose_fd_table_is_denied_is_unknown(
@@ -1935,6 +1943,7 @@ def test_a_symlinked_writer_running_a_slow_filter_whose_fd_table_is_denied_is_un
     finally:
         _release(child)
 
+
 @_NEEDS_PROC
 def test_the_same_writer_with_readable_descriptors_is_still_found_by_its_descriptor(
     tmp_path: Path, installed_main: Path
@@ -1959,6 +1968,7 @@ def test_the_same_writer_with_readable_descriptors_is_still_found_by_its_descrip
     finally:
         _release(child)
 
+
 @pytest.mark.parametrize(
     "error", [PermissionError, OSError, NotADirectoryError], ids=["eacces", "eio", "enotdir"]
 )
@@ -1980,6 +1990,7 @@ def test_an_unreadable_same_user_process_is_unknown_whatever_the_read_error(
         assert lock.exists()
     finally:
         _release(mine)
+
 
 @pytest.mark.parametrize(
     ("comm", "argv"),
@@ -2005,6 +2016,7 @@ def test_an_unreadable_unrelated_process_is_unknown_not_skipped(
     assert "1 process could not be inspected" in row["detail"]
     assert "pid 401" in row["detail"]
 
+
 def test_an_unreadable_kernel_thread_does_not_make_the_scan_incomplete(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path
 ) -> None:
@@ -2015,6 +2027,7 @@ def test_an_unreadable_kernel_thread_does_not_make_the_scan_incomplete(
     [row] = _rows(installed_main, proc_root=proc)
 
     assert row["status"] == "failed", row
+
 
 @pytest.mark.parametrize(
     "status", ["Name:\tcat\nState:\tS (sleeping)\nKthread:\t0\n", "Name:\tcat\n", None]
@@ -2032,6 +2045,7 @@ def test_an_unreadable_process_that_is_not_a_kernel_thread_is_unknown_even_if_it
     _assert_unknown_without_removal_advice(row)
     assert "pid 441" in row["detail"]
 
+
 def test_every_unreadable_process_is_counted(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path
 ) -> None:
@@ -2045,6 +2059,7 @@ def test_every_unreadable_process_is_counted(
     assert "3 processes could not be inspected" in row["detail"]
     assert "pid 413" not in row["detail"]
 
+
 def test_a_process_that_exited_during_the_scan_does_not_make_it_incomplete(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path
 ) -> None:
@@ -2054,6 +2069,7 @@ def test_a_process_that_exited_during_the_scan_does_not_make_it_incomplete(
     [row] = _rows(installed_main, proc_root=proc)
 
     assert row["status"] == "failed", row
+
 
 def test_a_zombie_is_inspected_enough_it_holds_nothing(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path
@@ -2065,6 +2081,7 @@ def test_a_zombie_is_inspected_enough_it_holds_nothing(
 
     assert row["status"] == "failed", row
 
+
 def test_a_descriptor_that_cannot_be_resolved_does_not_hide_a_later_one_that_is_the_lock(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path
 ) -> None:
@@ -2074,6 +2091,7 @@ def test_a_descriptor_that_cannot_be_resolved_does_not_hide_a_later_one_that_is_
     [row] = _rows(installed_main, proc_root=proc)
 
     _assert_holder(row, 430)
+
 
 def test_a_descriptor_that_cannot_be_resolved_leaves_the_process_unknown(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path
@@ -2086,7 +2104,9 @@ def test_a_descriptor_that_cannot_be_resolved_leaves_the_process_unknown(
     _assert_unknown_without_removal_advice(row)
     assert "pid 431" in row["detail"]
 
+
 # --- /proc is tested before it is trusted ------------------------------------------------
+
 
 def test_an_empty_proc_directory_is_not_a_complete_scan(
     tmp_path: Path, installed_main: Path, stale: Path
@@ -2098,6 +2118,7 @@ def test_an_empty_proc_directory_is_not_a_complete_scan(
 
     _assert_unknown_without_removal_advice(row)
     assert "/proc cannot be trusted" in row["detail"]
+
 
 def test_a_proc_whose_self_is_another_pid_is_not_trusted(
     tmp_path: Path, installed_main: Path, stale: Path
@@ -2112,6 +2133,7 @@ def test_a_proc_whose_self_is_another_pid_is_not_trusted(
 
     _assert_unknown_without_removal_advice(row)
     assert "not this process" in row["detail"]
+
 
 def test_a_proc_that_does_not_show_our_own_open_lock_is_not_trusted(
     tmp_path: Path, installed_main: Path, stale: Path
@@ -2128,6 +2150,7 @@ def test_a_proc_that_does_not_show_our_own_open_lock_is_not_trusted(
     _assert_unknown_without_removal_advice(row)
     assert "own open files" in row["detail"]
 
+
 def test_a_proc_whose_own_descriptor_table_cannot_be_read_is_not_trusted(
     tmp_path: Path, installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2139,6 +2162,7 @@ def test_a_proc_whose_own_descriptor_table_cannot_be_read_is_not_trusted(
     _assert_unknown_without_removal_advice(row)
     assert "cannot be read" in row["detail"]
 
+
 def test_a_proc_that_is_not_a_proc_mount_is_not_trusted(
     tmp_path: Path, installed_main: Path, stale: Path
 ) -> None:
@@ -2149,14 +2173,14 @@ def test_a_proc_that_is_not_a_proc_mount_is_not_trusted(
 
     _assert_unknown_without_removal_advice(row)
 
+
 @pytest.mark.parametrize("value", ["1", "2", "4", "noaccess", "invisible", "ptraceable", "9"])
 def test_a_hidepid_proc_is_incomplete_unless_root(
     tmp_path: Path, installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
     root = tmp_path / "hidepid-proc"
     _trusted_proc(
-        root,
-        mounts=f"proc {root} proc rw,nosuid,nodev,noexec,relatime,hidepid={value},gid=0 0 0\n",
+        root, mounts=f"proc {root} proc rw,nosuid,nodev,noexec,relatime,hidepid={value},gid=0 0 0\n"
     )
     monkeypatch.setattr(dd.os, "geteuid", lambda: 1000)
 
@@ -2171,6 +2195,7 @@ def test_a_hidepid_proc_is_incomplete_unless_root(
 
     assert as_root["status"] == "failed", as_root
 
+
 @pytest.mark.parametrize("value", ["0", "off"])
 def test_hidepid_zero_is_a_complete_view(
     tmp_path: Path, installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch, value: str
@@ -2183,13 +2208,16 @@ def test_hidepid_zero_is_a_complete_view(
 
     assert row["status"] == "failed", row
 
+
 def test_the_topmost_proc_mount_decides_hidepid(
     tmp_path: Path, installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "remounted-proc"
     _trusted_proc(
         root,
-        mounts=f"proc {root} proc rw 0 0\\nproc {root} proc rw,hidepid=2 0 0\\n".replace("\\n", "\n"),
+        mounts=f"proc {root} proc rw 0 0\\nproc {root} proc rw,hidepid=2 0 0\\n".replace(
+            "\\n", "\n"
+        ),
     )
     monkeypatch.setattr(dd.os, "geteuid", lambda: 1000)
 
@@ -2197,11 +2225,13 @@ def test_the_topmost_proc_mount_decides_hidepid(
 
     _assert_unknown_without_removal_advice(row)
 
+
 @_NEEDS_PROC
 def test_the_real_proc_passes_the_sanity_check(installed_main: Path, stale: Path) -> None:
     seen = os.stat(stale)
 
     assert dd._proc_untrusted(str(stale), Path("/proc"), (seen.st_dev, seen.st_ino)) is None
+
 
 @_NEEDS_PROC
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every process")
@@ -2222,7 +2252,9 @@ def test_a_real_process_of_another_user_that_cannot_be_read_is_unknown(
     _assert_unknown_without_removal_advice(row)
     assert "could not be inspected" in row["detail"]
 
+
 # --- no unknown output tells the user to remove the lock ----------------------------------
+
 
 def test_the_replaced_lock_unknown_output_has_no_removal_advice(
     installed_main: Path, monkeypatch: pytest.MonkeyPatch
@@ -2242,6 +2274,7 @@ def test_the_replaced_lock_unknown_output_has_no_removal_advice(
     [row] = _rows(installed_main)
 
     _assert_unknown_without_removal_advice(row)
+
 
 def test_the_source_has_no_removal_advice_for_unknown() -> None:
     source = Path(dd.__file__).read_text()

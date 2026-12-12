@@ -2673,6 +2673,7 @@ class LiveGitScan:
     def complete(self) -> bool:
         return not self.unchecked
 
+
 def _resolve(base: str | None, path: str) -> str | None:
     """``path`` made absolute against ``base`` and cleaned; None when ``base`` is unknown."""
     if os.path.isabs(path):
@@ -2941,6 +2942,7 @@ def _holds_lock(entry: Path, lock_file: tuple[int, int] | None) -> bool | None:
         return None
     return False
 
+
 def _lock_identity(lock: str) -> tuple[int, int, int, int, int]:
     """What names this lock file. An inode number alone is reused by a replacement lock."""
     seen = os.stat(lock)
@@ -2962,6 +2964,7 @@ def _unescape_mount_field(value: str) -> str:
     """A /proc/mounts field with its ``\\040``-style octal escapes decoded."""
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
 
+
 def _hidepid_problem(proc_root: Path) -> str | None:
     """Why the mount of ``proc_root`` hides other users' processes from us; None if it does not.
 
@@ -2977,8 +2980,10 @@ def _hidepid_problem(proc_root: Path) -> str | None:
     options: str | None = None
     for line in text.splitlines():
         fields = line.split()
-        if len(fields) >= 4 and fields[2] == "proc" and (
-            _unescape_mount_field(fields[1]) == str(proc_root)
+        if (
+            len(fields) >= 4
+            and fields[2] == "proc"
+            and (_unescape_mount_field(fields[1]) == str(proc_root))
         ):
             options = fields[3]  # the last one wins: it is the topmost mount
     if options is None:
@@ -2988,6 +2993,7 @@ def _hidepid_problem(proc_root: Path) -> str | None:
         if name == "hidepid" and value not in ("0", "off") and os.geteuid() != 0:
             return f"{proc_root} is mounted hidepid={value}, which hides other users' processes"
     return None
+
 
 def _proc_untrusted(lock: str, proc_root: Path, lock_file: tuple[int, int] | None) -> str | None:
     """Why ``proc_root`` cannot be trusted as a complete view of running processes; else None.
@@ -3024,12 +3030,15 @@ def _proc_untrusted(lock: str, proc_root: Path, lock_file: tuple[int, int] | Non
                 return f"{proc_root} does not list this process's own open files"
             seen = os.stat(proc_root / str(pid) / "fd" / str(fd))
         except OSError as exc:
-            return f"this process's open files cannot be read from {proc_root} ({type(exc).__name__})"
+            return (
+                f"this process's open files cannot be read from {proc_root} ({type(exc).__name__})"
+            )
         if (seen.st_dev, seen.st_ino) != lock_file:
             return f"{proc_root} does not show a file this process has open"
     finally:
         os.close(fd)
     return None
+
 
 def _is_kernel_thread(entry: Path) -> bool:
     """Whether ``status`` (world-readable, written by the kernel) says this is a kernel thread.
@@ -3045,6 +3054,7 @@ def _is_kernel_thread(entry: Path) -> bool:
     except OSError:
         pass
     return False
+
 
 def _scan_live_git(
     lock_git_dir: str, proc_root: Path, lock_file: tuple[int, int] | None = None
@@ -3084,6 +3094,7 @@ def _scan_live_git(
             continue  # no user-space descriptors, so it cannot hold a lock file
         unchecked.append(f"pid {pid} ({_describe_unread(entry, lock_git_dir)})")
     return LiveGitScan(pids=tuple(pids), unchecked=tuple(unchecked))
+
 
 def _describe_unread(entry: Path, lock_git_dir: str) -> str:
     """Why a process counts as not inspected; a command line that looks like git is added.
