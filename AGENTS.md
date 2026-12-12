@@ -65,9 +65,12 @@ Verdict controls [admission, execution and receipts](docs/adr/0001-verdict-contr
 requests; harness workers execute them. See [ADR-036](docs/adr/ADR-036-goal-to-receipt-orchestration.md).
 
 - Admit before ranking. Never re-admit excluded candidates, treat unknown
-  runtime as healthy, or admit `auto/*` or `combo/*`. Advisory signals may
-  reorder only (`tests/test_admission.py`, `tests/test_decision_signals_advisory.py`).
-- Names prove neither FREE nor PAID. Prefer qualified, available free routes;
+  runtime as healthy (an unknown runtime stays explicit), or admit `auto/*` or
+  `combo/*`. Advisory signals may reorder only (`tests/test_admission.py`,
+  `tests/test_decision_signals_advisory.py`).
+- A route is FREE only from declared or observed facts, and a name never makes
+  it paid. ADR-049 (accepted 2026-11-21) makes this "PAID only from facts" when
+  CP1 lands. Names prove neither FREE nor PAID. Prefer qualified, available free routes;
   otherwise immediately choose the most economical qualified subscription.
   No unsuitable retries, indefinite waits or blind probes. The fallback fixture
   in `tests/test_serve_capacity_order.py` proves exclusion, not subscription
@@ -83,14 +86,18 @@ requests; harness workers execute them. See [ADR-036](docs/adr/ADR-036-goal-to-r
 ## Entry points are not equivalent
 
 - CLI: `verdict/cli.py` → `verdict/commands/dispatch.py` → `verdict/actions/`.
-  `verdict route` checks the catalog only, not `EligibilityGate`.
+  Run `verdict --help` for the authoritative command list. `verdict route`
+  checks the catalog only, not `EligibilityGate`.
 - `verdict/api.py`: `POST /v1/route` requires `execution_path_request` (400
   without it). Chat completions and responses relay upstream with bounded
   attempts. Read-only `/v1/runs`, events and receipt require bearer auth.
   See [configuration](docs/CONFIGURATION.md).
 - `verdict orchestrate`: `verdict/orchestration/run.py` handles the goal,
   plan, DAG and resume; `runtime.py` handles per-node admission, reassignment
-  and review. `verdict watch <run>` inspects progress; `verdict run-receipt <run>` verifies receipts. Run `tests/test_visual_system.py` for screen edits.
+  and review. `verdict watch <run>` inspects progress; `verdict run-receipt <run>` verifies receipts.
+  Screen modules are pinned by plain-output hash guards in
+  `tests/test_visual_system.py`. Run it when you change `home.py`,
+  `terminal_ui.py`, `design.py`, `motion.py`, `present.py` or `orchestration/tui.py`.
 
 ## Commands
 
@@ -115,7 +122,8 @@ TypeScript contracts (when `contracts/` or `verdict/client-sdk/` change), as in
 `npm ci --workspaces`, then `npm run build` and `npm test` in each workspace.
 
 Never edit `verdict/openspec_vendor/` (vendored; `vgate` fails). `openspec/` is
-the canonical specs and active changes; `openspec/specs/` is historical and frozen.
+the canonical specs and active changes; the top-level `specs/` directory is
+historical and frozen.
 
 Before every push run the focused tests, ruff, strict mypy and lint gates above.
 `vgate` does not run every check in CI's `lint` job (reachability ratchet,
@@ -216,14 +224,15 @@ How the closeout command produces that evidence: [DoD closeout guide](docs/guide
 
 - No live or paid provider calls in tests. Live smoke needs `VERDICT_LIVE_SMOKE=1`;
   probes require [consent and a budget](docs/adr/ADR-012-consented-budgeted-probes.md).
-- Isolate `HOME` or `VERDICT_HOME` in tests and scripts. Never write real
-  state. `tests/conftest.py` isolates credentials and receipts; the in-process
+- Isolate state. Point `VERDICT_HOME` (or `HOME`) at a temp directory in tests
+  and scripts. Never write to the real `~/.verdict`. `tests/conftest.py` isolates credentials and receipts; the in-process
   `tests/helpers/home_guard.py` cannot protect child processes or C writes.
   For leak reports use `-p tests.helpers.home_snapshot --home-leak-root=<dir>`
   without xdist (`tests/test_home_isolation.py`).
 - No secrets in code, fixtures, logs or docs. No host paths in `tests/fixtures/`,
-  `docs/assets/` or `docs/proof/`. Announce installs; change `pyproject.toml`
-  and `uv.lock` together. Use `VERDICT_*` for new settings, not `LLMGATE_*`.
+  `docs/assets/` or `docs/proof/`. No silent installs: do not add dependencies
+  or install tools without saying so; change `pyproject.toml` and `uv.lock`
+  together. Use `VERDICT_*` for new settings, not `LLMGATE_*`.
 - Never revive Ruflo, swarm, hivemind, RuVector, SONA or ai-memory. Run
   `scripts/check_no_obsolete_architecture.py` when touching legacy integrations.
 - Label fixtures. Savings, cost and benchmark claims need live receipts in
