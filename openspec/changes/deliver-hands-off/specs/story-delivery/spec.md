@@ -66,15 +66,35 @@ The delivery GitHub client SHALL expose no merge, approve, close or label operat
 
 ### Requirement: Delivery pushes from its own worktree
 
-Unless `--push-from` is given, delivery SHALL create a detached worktree of the run's integration commit, push from it through the pre-push gate, and remove it, so that the caller's checkout, index, branch and working tree are never read for the push and never modified, whether they are clean, dirty or at another commit. Delivery SHALL derive the repository and its Verdict home from the run directory (`git rev-parse --git-common-dir` of the run directory, whose home is `<repository>/.verdict`) and SHALL NOT use the current working directory for that. The worktree SHALL live at `<repository>/.verdict/deliver/<run id>/push/worktree`, a path that git excludes and that no checkout tracks, and SHALL exist only while the push runs; it SHALL be removed before the ready gate and any CI wait begin. Delivery SHALL hold an exclusive non-blocking lock on `<repository>/.verdict/deliver/<run id>.lock` for the whole delivery and SHALL end with `delivery_in_progress`, changing nothing, when another delivery of the same run holds it. The worktree SHALL be removed, and `git worktree prune` run, on success, on every failure, on push timeout, on `SIGINT` and on `SIGTERM`. Delivery SHALL NOT run `uv sync` or create a virtual environment in it. A cross-family review that needs a checkout SHALL use its own short-lived detached worktree of the same commit at `<repository>/.verdict/deliver/<run id>/review/worktree`, never the caller's checkout. Delivery SHALL own and sweep only worktrees under `<repository>/.verdict/deliver/`; worktrees made for repair belong to the repair capability and delivery SHALL NOT remove them.
+Unless `--push-from` is given, delivery SHALL create a detached worktree of the run's integration commit, push from it through the pre-push gate, and remove it, so that the caller's checkout, index, branch and working tree are never read for the push and never modified, whether they are clean, dirty or at another commit. Delivery SHALL write no file inside any checkout of the repository. It SHALL keep its state in a trusted Verdict home per repository, `<verdict home>/repos/<key>/deliver/`, where `<verdict home>` is the configured Verdict home outside every checkout and `<key>` is `<owner>-<repo>-<12 hex>`, the hex being the start of the SHA-256 of the lowercase normalized repository identity `github.com/<owner>/<repo>` (so the SSH and HTTPS forms of one origin give one key and different repositories never share one). Delivery SHALL end with `home_inside_checkout`, changing nothing, when that home lies inside the repository root or any worktree of the repository. The repository SHALL be named explicitly (`--repo DIR`, defaulting to the git top-level of the working directory, resolved once) and SHALL NOT be inferred from the run directory, which need not be inside a git checkout. Before acting, delivery SHALL verify that the run belongs to that repository and SHALL end with `run_repository_mismatch`, changing nothing, when the integration commit is not present in it, when the run recorded a repository and it differs, or when origin does not resolve to the repository identity. The push worktree SHALL live at `<verdict home>/repos/<key>/deliver/<run id>/push/worktree` and SHALL exist only while the push runs; it SHALL be removed before the ready gate and any CI wait begin. Delivery SHALL hold an exclusive non-blocking lock on `<verdict home>/repos/<key>/deliver/<run id>.lock` for the whole delivery and SHALL end with `delivery_in_progress`, changing nothing, when another delivery of the same run holds it. The worktree SHALL be removed, and `git worktree prune` run, on success, on every failure, on push timeout, on `SIGINT` and on `SIGTERM`. Delivery SHALL NOT run `uv sync` or create a virtual environment in it. A cross-family review that needs a checkout SHALL use its own short-lived detached worktree of the same commit at `<verdict home>/repos/<key>/deliver/<run id>/review/worktree`, never the caller's checkout. Delivery SHALL own and sweep only worktrees under `<verdict home>/repos/<key>/deliver/`; worktrees made for repair belong to the repair capability and delivery SHALL NOT remove them.
 
 #### Scenario: Dirty caller checkout at another commit
 - **WHEN** the caller's checkout is on another branch with uncommitted and untracked changes and `verdict deliver` runs without `--push-from`
 - **THEN** the branch is pushed from a detached worktree at the integration commit, and the caller's HEAD, branch, index and working tree are byte-identical before and after
 
 #### Scenario: Delivery run from an unrelated directory
-- **WHEN** `verdict deliver` is run with a working directory outside the run's repository, or inside another repository
-- **THEN** the repository, the worktree, the lock and the pushed commit all come from the run directory, and the working directory's repository is untouched
+- **WHEN** `verdict deliver --repo DIR` is run with a working directory outside `DIR`, or inside another repository
+- **THEN** the worktree, the lock and the pushed commit all belong to `DIR`, and the working directory's repository is untouched
+
+#### Scenario: Nothing is written inside a checkout
+- **WHEN** delivery runs to any outcome
+- **THEN** no file or directory is created or modified inside the repository root or any of its worktrees, apart from the detached worktree git registers under the common git directory and removes again
+
+#### Scenario: Home inside a checkout
+- **WHEN** the configured Verdict home lies inside the repository root or one of its worktrees
+- **THEN** delivery ends with `home_inside_checkout` and creates, pushes and changes nothing
+
+#### Scenario: Run directory is not a checkout
+- **WHEN** the run directory lies outside every git checkout
+- **THEN** delivery works, taking the repository from `--repo` and not from the run directory
+
+#### Scenario: Run from another repository
+- **WHEN** the run's integration commit is not present in the named repository, or the run recorded another repository
+- **THEN** delivery ends with `run_repository_mismatch` and creates, pushes and changes nothing
+
+#### Scenario: Same repository, two spellings
+- **WHEN** origin is `git@github.com:Me/Proj.git` in one checkout and `https://github.com/me/proj` in another
+- **THEN** both resolve to the same key and the same Verdict home
 
 #### Scenario: Push succeeds
 - **WHEN** the gate passes and the create-only push succeeds
@@ -94,7 +114,7 @@ Unless `--push-from` is given, delivery SHALL create a detached worktree of the 
 
 #### Scenario: Killed delivery leaves a worktree
 - **WHEN** delivery is killed without a chance to run cleanup and a later `verdict deliver` of the same repository starts
-- **THEN** that delivery removes every worktree under `<repository>/.verdict/deliver/` whose run lock is not held and prunes git's registrations, before it creates its own
+- **THEN** that delivery removes every worktree under `<verdict home>/repos/<key>/deliver/` whose run lock is not held and prunes git's registrations, before it creates its own
 
 #### Scenario: A live delivery is not swept
 - **WHEN** a later delivery finds a worktree whose run lock is held by a running delivery
@@ -215,7 +235,7 @@ The marker and the pending record establish only identity; they SHALL NOT satisf
 
 ### Requirement: Every GitHub call names the repository from origin
 
-Delivery SHALL resolve the repository once, as `OWNER/REPO`, from `git remote get-url origin` of the run's repository, and SHALL end with `origin_unresolved` before any push or GitHub call when origin is missing or is not a github.com remote. The resolver SHALL be a single shared module that delivery owns and that other capabilities (the doctor, the story lifecycle and repair) import, so no second origin parser exists. Delivery SHALL pass the repository explicitly on every `gh` call that targets a repository: `--repo OWNER/REPO` on `gh pr list`, `gh pr create`, `gh pr view`, `gh pr ready` and `gh issue view`, and literal `repos/OWNER/REPO/...` paths instead of `{owner}/{repo}` placeholders on `gh api`. `gh --version` and `gh auth status` are not repository calls. The repository SHALL be recorded as `repository` in `delivery-pending.json`, `delivery-ready-evidence.json` and `delivery.json`.
+Delivery SHALL resolve the repository once, as `OWNER/REPO`, from `git remote get-url origin` of the explicitly named repository root, and SHALL end with `origin_unresolved` before any push or GitHub call when origin is missing or is not a github.com remote. The resolver SHALL be a single shared module that delivery owns and that other capabilities (the doctor, the story lifecycle, issue intake and repair) import, so no second origin parser exists. It SHALL take the repository root as an explicit argument, SHALL return the root, the `OWNER/REPO` identity and the key, SHALL read only git configuration, and SHALL need no run, no network and no current directory, so it is usable before any run exists. Delivery SHALL pass the repository explicitly on every `gh` call that targets a repository: `--repo OWNER/REPO` on `gh pr list`, `gh pr create`, `gh pr view`, `gh pr ready` and `gh issue view`, and literal `repos/OWNER/REPO/...` paths instead of `{owner}/{repo}` placeholders on `gh api`. `gh --version` and `gh auth status` are not repository calls. The repository SHALL be recorded as `repository` in `delivery-pending.json`, `delivery-ready-evidence.json` and `delivery.json`.
 
 #### Scenario: Fork with an upstream remote
 - **WHEN** origin is `me/proj` and a second remote `upstream` is `org/proj`
@@ -224,6 +244,10 @@ Delivery SHALL resolve the repository once, as `OWNER/REPO`, from `git remote ge
 #### Scenario: Origin is not GitHub
 - **WHEN** origin is missing or points at another host
 - **THEN** delivery ends with `origin_unresolved` and neither pushes nor calls `gh`
+
+#### Scenario: Resolver before any run
+- **WHEN** the resolver is called with a repository root and no run exists
+- **THEN** it returns the identity and key without reading any run or the working directory
 
 #### Scenario: Both URL forms resolve
 - **WHEN** origin is `git@github.com:me/proj.git` or `https://github.com/me/proj`

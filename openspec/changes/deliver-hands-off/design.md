@@ -34,21 +34,29 @@ Consequences. Delivery needs no environment setup, so the design builds none. A 
 
 ## Decisions
 
-### D1. The worktree lives in the repository's Verdict home, per run
+### D1. An explicit repository, a trusted external home, and a verified run binding
 
-The repository is found from the run directory, never from the working directory: `git -C <run dir> rev-parse --git-common-dir` (a run directory is `<repository>/.verdict/runs/<run id>`; `run.py` records the run's repository and `.verdict/` is git-excluded). Its Verdict home is `<repository>/.verdict`. This answers the question of whose state a delivery touches: the repository that produced the run, wherever the operator happens to be standing. The user-global `verdict_home()` was the first draft and is rejected, because two repositories would share one `deliver/` tree and one run id namespace, and a sweep from repository A could meet repository B's worktrees.
+Three separate questions, answered separately. #1502 (issue intake) guarantees it writes no file inside a checkout, and delivery keeps the same promise.
 
-Paths, all under `<repository>/.verdict/deliver/`:
+**Which repository.** The operator names it: `--repo DIR` (a git repository root), defaulting to the git top-level of the working directory, resolved once at the start and passed down as an explicit argument. It is never inferred from the run directory: a run directory need not be inside a git checkout (it can live anywhere `VERDICT_RUNS_DIR` points), and the receipt records no repository, so the run cannot name one. The earlier revision derived it from the run directory and is rejected for that reason.
+
+**Where state lives.** A trusted Verdict home per repository, outside every checkout:
+
+`<verdict_home()>/repos/<key>/deliver/`, where `verdict_home()` is `$VERDICT_HOME` or `$HOME/.verdict` (`verdict/paths.py`) and the key is `<owner>-<repo>-<12 hex>`. The 12 hex digits are the start of SHA-256 over the normalized repository identity `github.com/<owner>/<repo>`, lowercased, with a trailing `.git` and any `www.` removed, so `git@github.com:Me/Proj.git` and `https://github.com/me/proj` give one key and two different repositories never share one (the slug is for people; the digits make it collision-safe, and a clash on the full name is impossible because the name is part of the hashed identity). Under it:
 
 - `<run id>/push/worktree`: the push worktree.
 - `<run id>/review/worktree`: the reviewer's worktree (D3).
 - `<run id>.lock`: the run lock (D2).
 
-Reasons: outside every checkout's tracked tree and git-excluded, so it cannot show up as untracked content in the caller's checkout; deterministic per run, so a crashed delivery's worktree can be found by path and swept; per repository, so a sweep never reaches another repository. The CLI and the reviewer stop using `Path.cwd()` (today `dispatch.py` builds the reviewer with `repo=Path.cwd()`); every path comes from the run directory.
+The home is checked, not assumed: delivery resolves it and refuses with `home_inside_checkout` when it lies inside the repository root or any worktree of the repository (`git worktree list`), so a `VERDICT_HOME` pointed into a checkout cannot put state there. Nothing is written inside any checkout, which also removes the need for `.git/info/exclude`.
 
-Delivery owns only `.verdict/deliver/`. Repair worktrees live under the repair capability's own directory (`.verdict/repair/`, #1272) and the sweep never lists, removes or prunes them (D8).
+**Which run.** Delivery verifies the binding of the run to the repository before it reads anything else, and refuses with `run_repository_mismatch` when any check fails: (1) the run's integration commit exists in the repository (`git cat-file -e <sha>^{commit}`); (2) when the run recorded its repository (`progress.json` carries `repo` for some runs), it names the same root; (3) the origin identity resolves (D6). The durable (repository, issue, content digest) -> run binding is #1434's; this is only the check delivery does before it acts.
+
+**Shared resolver.** One module, owned by delivery, `resolve_repository(root: Path) -> RepositoryIdentity` returning the root, the `OWNER/REPO` identity and the key. It takes the root as an explicit argument, reads only git configuration, needs no run, no network and no current directory, and so is usable before any run exists (issue intake, #1502, calls it with the repository it is about to work in). The doctor and repair import it too.
 
 The worktree is made with `git worktree add --detach <path> <integration commit>`. The shared pre-push hook lives in the common `.git/hooks` and `exec`s `vgate --hook`, so the new worktree gets the gate with no setup. After creation delivery re-checks HEAD and a clean tree with the existing `check_worktree_at_commit`, as defence in depth.
+
+Delivery owns only `<home>/repos/<key>/deliver/`. Repair worktrees live under the repair capability's own directory, `<home>/repos/<key>/repair/` (#1272), and the sweep never lists, removes or prunes them (D8).
 
 ### D2. Cleanup on every exit, and an honest limit
 
@@ -64,7 +72,7 @@ Mechanism. A context manager owns creation and removal: `git worktree remove --f
 | `SIGTERM` | Delivery installs a handler (main thread only, restored afterwards) that raises `KeyboardInterrupt`, so it takes the row above |
 | `SIGKILL`, OOM kill, power loss | Nothing can run. The worktree and git's registration of it persist |
 
-Recovery for the last row. At the start of every delivery, before creating its own worktree, delivery lists `<repository>/.verdict/deliver/*.lock`. For each lock it can take with a non-blocking exclusive `flock`, the owner is dead (the kernel releases the lock on process death), so it removes that run's worktree directory and runs `git worktree prune`. A lock that is held is a live delivery and is left alone. The same lock makes a second delivery of one run end with `delivery_in_progress`.
+Recovery for the last row. At the start of every delivery, before creating its own worktree, delivery lists `<home>/repos/<key>/deliver/*.lock`. For each lock it can take with a non-blocking exclusive `flock`, the owner is dead (the kernel releases the lock on process death), so it removes that run's worktree directory and runs `git worktree prune`. A lock that is held is a live delivery and is left alone. The same lock makes a second delivery of one run end with `delivery_in_progress`.
 
 The limit, stated plainly: after `SIGKILL` the orphan stays until the next `verdict deliver` of any run in the same repository, and until then `git worktree list` in the repository shows it. It costs disk (about 140 MB) and nothing else. The alternative of a background reaper was rejected as more machinery than the problem justifies.
 
@@ -117,7 +125,7 @@ Trust note: the marker is correlation data, not authorization (as in `delivery-c
 
 Still real on main: a search of `deliver*.py` and `ready_gate.py` for `--repo`, `-R` and `GH_REPO` finds none. `gh` ranks remotes `upstream` above `github` above `origin` (cli/cli `context/remote.go`), and no default is set here (`gh repo set-default --view` reports none). In a fork checkout the push goes to `origin` while `gh pr list|create|view|ready` and `gh api repos/{owner}/{repo}/...` resolve against `upstream`.
 
-Design. Resolve once from the run's repository (D1, not the working directory): `git remote get-url origin`, parse `git@github.com:O/R(.git)` and `https://github.com/O/R(.git)` to `O/R`. The existing `_GITHUB_REMOTE` in `verdict/doctor_diagnostics.py` already does this for github.com; delivery owns the one shared resolver module that replaces it, and the doctor, the story lifecycle (#1434) and repair import it, so no second parser appears. Origin missing or not github.com ends with `origin_unresolved` before any push or `gh` call. Then:
+Design. Resolve once from the explicit repository root (D1: not the working directory and not the run directory): `git remote get-url origin`, parse `git@github.com:O/R(.git)` and `https://github.com/O/R(.git)` to `O/R`. The existing `_GITHUB_REMOTE` in `verdict/doctor_diagnostics.py` already does this for github.com; delivery owns the one shared resolver module that replaces it, and the doctor, the story lifecycle (#1434) and repair import it, so no second parser appears. Origin missing or not github.com ends with `origin_unresolved` before any push or `gh` call. Then:
 
 - `gh pr list`, `gh pr create`, `gh pr view`, `gh pr ready`, `gh issue view`: add `--repo O/R`.
 - `gh api`: replace the `{owner}/{repo}` placeholders with the literal `repos/O/R/...`.
@@ -134,14 +142,14 @@ No design needed. `ready_gate.py:296` returns `REVIEW_FAILED` ("cross-family rev
 The publish stays create-only (`--force-with-lease=refs/heads/B:`), and it stays the only push delivery makes. Repairing a red or blocked PR (#1272, draft PR #1500) is a different act with different ownership:
 
 - Repair records its intent (the commit it is about to push and that commit's parent) before it pushes.
-- Repair owns its worktrees under its own directory and cleans them up itself; delivery's sweep lists only `.verdict/deliver/`.
+- Repair owns its worktrees under its own directory and cleans them up itself; delivery's sweep lists only `<home>/repos/<key>/deliver/`.
 - Repair leaves a recorded lineage. Delivery accepts a repair head only by verifying that chain link by link from the integration commit (D5); it never trusts the branch tip or a PR body, and never pushes, force-pushes or resets.
 
 This change defines only the acceptance rule delivery applies. The record format and intent file belong to the repair change; this design does not specify them, and ships without them (only the integration commit is accepted).
 
 ### D9. Boundaries with the story lifecycle, labels and risk
 
-- #1434 owns the durable binding of (repository, issue, content digest) to a run, stage tracking, reconciliation and closeout. Delivery keeps its three local files and binds nothing; it takes the run directory it is given and the repository from that run (D1).
+- #1434 owns the durable binding of (repository, issue, content digest) to a run, stage tracking, reconciliation and closeout. Delivery keeps its three local files and binds nothing; it takes the run directory and the repository it is given, and checks they belong together (D1).
 - Delivery creates, edits, adds and removes no labels and never applies a merge label (`merge:auto`). Its client already exposes none; the spec now says so. The `wip` label on this design PR is the only label operation this work performs, and it was applied to this PR by `gh pr create` at open.
 - Risk: **high, slow lane.** The change sits on the push path and on the PR readiness decision, which AGENTS.md puts in the slow lane (eligibility, spend, account risk, invariant). The design is approved before the build, and a build PR needs an independent review from another model family on the exact head.
 
@@ -152,7 +160,7 @@ This change defines only the acceptance rule delivery applies. The record format
 - A second state file (D5). Accepted to avoid a record whose digest can disagree with it.
 - Adoption never trusts identity for readiness: it needs recorded evidence for the exact head or a fresh revalidation (D5). The cost is one more review and CI collection on a retry that has no evidence, which is also the safe path when someone readied the PR by hand.
 - Three transient files instead of one (D5). Accepted: each says one thing and none can be half-written.
-- Worktree creation fails on a repository whose `.verdict/` is not writable. Delivery then ends with a failure and pushes nothing; `--push-from` remains.
+- Worktree creation fails when the Verdict home is not writable. Delivery then ends with a failure and pushes nothing; `--push-from` remains.
 
 ## Security / Trust Implications
 
@@ -164,7 +172,7 @@ None. No model selection, context or provider policy changes. The only new run-d
 
 ## Migration / Rollback
 
-No migration. Runs delivered before this change have a `delivery.json` and no transient files and behave as before. A run interrupted mid-gate with an older binary has no pending or evidence record, so a ready PR from it is adopted only when the `verdict-create` marker proves identity and a revalidation passes. Rolling back leaves possible stray `delivery-pending.json`, `delivery-ready-evidence.json` and `.verdict/deliver/` entries, all harmless.
+No migration. Runs delivered before this change have a `delivery.json` and no transient files and behave as before. A run interrupted mid-gate with an older binary has no pending or evidence record, so a ready PR from it is adopted only when the `verdict-create` marker proves identity and a revalidation passes. Rolling back leaves possible stray `delivery-pending.json`, `delivery-ready-evidence.json` and `<home>/repos/<key>/deliver/` entries, all harmless.
 
 ## ADR impact
 
