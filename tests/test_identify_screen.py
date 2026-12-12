@@ -348,6 +348,133 @@ def test_newer_negative_during_conversation_wins_and_original_clock_is_kept(tmp_
     assert HealthCache(path).entry("unrelated/route").tool_ok
 
 
+_PROOF_FIELDS = (
+    "category",
+    "checked_at",
+    "chat_ok",
+    "tool_ok",
+    "healthy",
+    "probe_class",
+    "agentic_ok",
+    "agentic_checked_at",
+    "last_success_at",
+    "last_failure_at",
+)
+
+
+def _proof(entry: HealthEntry) -> dict[str, object]:
+    return {name: getattr(entry, name) for name in _PROOF_FIELDS}
+
+
+def _superseded_screen(tmp_path, transport, newer):
+    """Screen one route that is recovering from a failure an hour before the probe.
+
+    ``newer`` writes a newer entry for the route from another cache instance while
+    the probe's last turn is in flight, so the probe's result is superseded (#1495).
+    """
+    path = tmp_path / "health.json"
+    seed = HealthCache(path)
+    seed.record_agentic_failure(
+        ["alias/strong"], at=NOW - timedelta(hours=1), source="acceptance_independent_check"
+    )
+    seed.save()
+    calls: list = []
+    written: dict[str, HealthEntry] = {}
+
+    def send(route, payload, timeout):
+        ex = transport(calls)(route, payload, timeout)
+        if route == "alias/strong" and sum(c[0] == route for c in calls) == 3:
+            other = HealthCache(path)
+            newer(other, route)
+            other.save()
+            written["entry"] = HealthCache(path).entry(route)
+        return ex
+
+    report = screen(tmp_path, calls, transport=send, max_routes=1, cache=HealthCache(path))
+    assert report["routes"][0]["route_id"] == "alias/strong"
+    return report, HealthCache(path).entry("alias/strong"), written["entry"]
+
+
+def _newer_chat_pass(cache: HealthCache, route: str) -> None:
+    cache.record(
+        route, ProbeResult(category="ok", chat_ok=True, tool_ok=False), NOW + timedelta(seconds=1)
+    )
+
+
+def _newer_agentic_failure(cache: HealthCache, route: str) -> None:
+    cache.record(
+        route,
+        ProbeResult(category="agentic_fail", chat_ok=True, tool_ok=False, probe_class="agentic"),
+        NOW + timedelta(seconds=1),
+    )
+
+
+def _answers_without_tools(calls):
+    def send(route, payload, timeout):
+        calls.append((route, payload))
+        return ProbeExchange(
+            http_status=200,
+            ok=True,
+            reported_model=route,
+            latency_ms=2,
+            response_body={"choices": [{"message": {"role": "assistant", "content": "done"}}]},
+        )
+
+    return send
+
+
+def test_superseded_pass_still_counts_toward_recovery(tmp_path):
+    """A pass that started after the failure keeps its recovery credit (#1495)."""
+    report, entry, newer = _superseded_screen(tmp_path, passing, _newer_chat_pass)
+    assert report["routes"][0]["result"] == "skipped_newer_evidence"
+    assert report["passed"] == 0
+    assert entry.agentic_recovering
+    assert entry.agentic_pass_streak == 1
+    assert entry.agentic_failure_at == NOW - timedelta(hours=1)
+    assert entry.agentic_failure_source == "acceptance_independent_check"
+    assert _proof(entry) == _proof(newer)
+
+
+def test_superseded_pass_does_not_count_after_a_newer_failure(tmp_path):
+    """A newer counted failure moves the failure time past the probe: no credit."""
+    report, entry, newer = _superseded_screen(tmp_path, passing, _newer_agentic_failure)
+    assert report["routes"][0]["result"] == "skipped_newer_evidence"
+    assert entry.agentic_recovering
+    assert entry.agentic_pass_streak == 0
+    assert entry.agentic_failure_at == NOW + timedelta(seconds=1)
+    assert _proof(entry) == _proof(newer)
+
+
+def test_superseded_failure_restarts_recovery_and_keeps_newer_proof(tmp_path):
+    """Every counted agentic failure starts recovery, as on the prove-at-rest path."""
+
+    def newer_pass_with_streak(cache: HealthCache, route: str) -> None:
+        cache.record(
+            route,
+            ProbeResult(
+                category="ok",
+                chat_ok=True,
+                tool_ok=True,
+                probe_class="agentic",
+                agentic_ok=True,
+                identity="verified",
+            ),
+            NOW + timedelta(seconds=1),
+        )
+        assert cache.entry(route).agentic_pass_streak == 1
+
+    report, entry, newer = _superseded_screen(
+        tmp_path, _answers_without_tools, newer_pass_with_streak
+    )
+    assert report["routes"][0]["result"] == "skipped_newer_evidence"
+    assert entry.agentic_recovering
+    assert entry.agentic_pass_streak == 0
+    # The failure time only moves forward: the probe started at NOW.
+    assert entry.agentic_failure_at == NOW
+    assert entry.agentic_failure_source == "agentic_probe"
+    assert entry.agentic_ok and _proof(entry) == _proof(newer)
+
+
 def test_evidence_preserves_authoritative_alias_identity_and_capacity(billing_overlay_subscription):
     # CP2 removed oauth → SUBSCRIPTION; write the operator overlay so the
     # fake "alpha/oauth" connection classifies as subscription.
