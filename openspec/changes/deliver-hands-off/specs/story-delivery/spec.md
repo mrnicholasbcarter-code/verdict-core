@@ -66,7 +66,7 @@ The delivery GitHub client SHALL expose no merge, approve, close or label operat
 
 ### Requirement: Delivery pushes from its own worktree
 
-Unless `--push-from` is given, delivery SHALL create a detached worktree of the run's integration commit, push from it through the pre-push gate, and remove it, so that the caller's checkout, index, branch and working tree are never read for the push and never modified, whether they are clean, dirty or at another commit. Delivery SHALL write no file inside any checkout of the repository. It SHALL keep its state in a trusted Verdict home per repository, `<verdict home>/repos/<key>/deliver/`, where `<verdict home>` is the configured Verdict home outside every checkout and `<key>` is `<owner>-<repo>-<12 hex>`, the hex being the start of the SHA-256 of the lowercase normalized repository identity `github.com/<owner>/<repo>` (so the SSH and HTTPS forms of one origin give one key and different repositories never share one). Delivery SHALL end with `home_inside_checkout`, changing nothing, when that home lies inside the repository root or any worktree of the repository. The repository SHALL be named explicitly (`--repo DIR`, defaulting to the git top-level of the working directory, resolved once) and SHALL NOT be inferred from the run directory, which need not be inside a git checkout. Before any push, pull request or other mutation, delivery SHALL verify the run's binding. In the default (autonomous) mode it SHALL read the trusted run binding recorded by the story lifecycle (#1434) and SHALL require that it names this run id, this repository (the identity resolved from the explicitly named root), this issue, this content digest and this run's integration receipt; it SHALL end with `run_binding_missing` when no trusted binding exists for the run and with `run_repository_mismatch` when a binding exists and any of those fields differs, changing nothing in either case. The presence of the integration commit in the repository is necessary and never sufficient: delivery SHALL also check that the commit exists in the named repository, and SHALL still end with `run_repository_mismatch` when it does not, when the run recorded a repository that differs, or when origin does not resolve to the repository identity. A missing or unreadable binding SHALL NOT make delivery fall back to the commit check or to any other mode. A separate, explicit manual mode (`--manual-unbound`) MAY be used by an operator delivering a run that has no binding: it runs only the commit, recorded-repository and origin checks, SHALL be chosen only by that flag and never by delivery itself or by an autonomous caller, and SHALL be recorded in `delivery.json` as `binding: manual_unbound`; autonomous delivery records `binding: bound`. The push worktree SHALL live at `<verdict home>/repos/<key>/deliver/<run id>/push/worktree` and SHALL exist only while the push runs; it SHALL be removed before the ready gate and any CI wait begin. Delivery SHALL hold an exclusive non-blocking lock on `<verdict home>/repos/<key>/deliver/<run id>.lock` for the whole delivery and SHALL end with `delivery_in_progress`, changing nothing, when another delivery of the same run holds it. The worktree SHALL be removed, and `git worktree prune` run, on success, on every failure, on push timeout, on `SIGINT` and on `SIGTERM`. Delivery SHALL NOT run `uv sync` or create a virtual environment in it. A cross-family review that needs a checkout SHALL use its own short-lived detached worktree of the same commit at `<verdict home>/repos/<key>/deliver/<run id>/review/worktree`, never the caller's checkout. Delivery SHALL own and sweep only worktrees under `<verdict home>/repos/<key>/deliver/`; worktrees made for repair belong to the repair capability and delivery SHALL NOT remove them.
+Unless `--push-from` is given, delivery SHALL create a detached worktree of the run's integration commit, push from it through the pre-push gate, and remove it, so that the caller's checkout, index, branch and working tree are never read for the push and never modified, whether they are clean, dirty or at another commit. Delivery SHALL write no file inside any checkout of the repository. It SHALL keep its state in a trusted Verdict home per repository, `<verdict home>/repos/<key>/deliver/`, where `<verdict home>` is the configured Verdict home outside every checkout and `<key>` is `<owner>-<repo>-<12 hex>`, the hex being the start of the SHA-256 of the lowercase normalized repository identity `github.com/<owner>/<repo>` (so the SSH and HTTPS forms of one origin give one key and different repositories never share one). Delivery SHALL end with `home_inside_checkout`, changing nothing, when that home lies inside the repository root or any worktree of the repository. The repository SHALL be named explicitly (`--repo DIR`, defaulting to the git top-level of the working directory, resolved once) and SHALL NOT be inferred from the run directory, which need not be inside a git checkout. Before any push, pull request or other mutation, delivery SHALL verify the run's binding. In the default (autonomous) mode it SHALL read the trusted run binding recorded by the story lifecycle (#1434) and SHALL require that it names this run id, this repository (the identity resolved from the explicitly named root), this issue, this content digest and this run's integration receipt; it SHALL end with `run_binding_missing` when no trusted binding exists for the run and with `run_repository_mismatch` when a binding exists and any of those fields differs, changing nothing in either case. The presence of the integration commit in the repository is necessary and never sufficient: delivery SHALL also check that the commit exists in the named repository, and SHALL still end with `run_repository_mismatch` when it does not, when the run recorded a repository that differs, or when origin does not resolve to the repository identity. A binding that is unreadable, malformed, unverifiable or that names a different run, repository, issue, content digest or receipt SHALL NOT make delivery fall back to the commit check or to any other mode. A separate, explicit manual mode (`--manual-unbound`) MAY be used by an operator delivering a run for which the binding store has been read successfully and confirms that no binding exists; it runs only the commit, recorded-repository and effective-destination checks, SHALL be chosen only by that flag and never by delivery itself or by an autonomous caller, SHALL end with `run_binding_missing` when the store cannot be read or the binding is present but malformed, unreadable or unverifiable, and with `run_repository_mismatch` when a binding exists and differs, and SHALL be recorded in `delivery.json` as `binding: manual_unbound`; autonomous delivery records `binding: bound`. The push worktree SHALL live at `<verdict home>/repos/<key>/deliver/<run id>/push/worktree` and SHALL exist only while the push runs; it SHALL be removed before the ready gate and any CI wait begin. Delivery SHALL hold an exclusive non-blocking lock on `<verdict home>/repos/<key>/deliver/<run id>.lock` for the whole delivery and SHALL end with `delivery_in_progress`, changing nothing, when another delivery of the same run holds it. The worktree SHALL be removed with `git worktree remove --force <its own path>` on success, on every failure, on push timeout, on `SIGINT` and on `SIGTERM`, and delivery SHALL NOT run `git worktree prune` or otherwise touch any worktree it does not own. The push SHALL run in its own process group and session and SHALL inherit the run lock, so the lock stays held, and the worktree stays protected, for as long as the push or anything it started is alive, even when delivery itself is killed. Delivery SHALL fail closed when it cannot establish that protection or cannot establish that a worktree is orphaned: it SHALL NOT start the push when the lock cannot be taken or cannot be inherited by the push, and it SHALL leave a worktree alone when its lock or ownership record is missing, unreadable or inconclusive. Delivery SHALL NOT run `uv sync` or create a virtual environment in it. A review or revalidation that needs a checkout SHALL use its own short-lived detached worktree, checked out at the exact SHA being judged (the integration commit, or the accepted repair head the PR is at), at `<verdict home>/repos/<key>/deliver/<run id>/review/worktree`, never the caller's checkout. Delivery SHALL own and sweep only worktrees under `<verdict home>/repos/<key>/deliver/`; worktrees made for repair belong to the repair capability and delivery SHALL NOT remove them.
 
 #### Scenario: Dirty caller checkout at another commit
 - **WHEN** the caller's checkout is on another branch with uncommitted and untracked changes and `verdict deliver` runs without `--push-from`
@@ -109,8 +109,20 @@ Unless `--push-from` is given, delivery SHALL create a detached worktree of the 
 - **THEN** delivery proceeds and records `binding: bound`
 
 #### Scenario: Explicit manual path
-- **WHEN** an operator passes `--manual-unbound` for a run with no binding and the commit, recorded-repository and origin checks pass
+- **WHEN** an operator passes `--manual-unbound`, the binding store reads successfully and confirms no binding for the run, and the commit, recorded-repository and destination checks pass
 - **THEN** delivery proceeds and records `binding: manual_unbound`
+
+#### Scenario: Manual mode with an unreadable store
+- **WHEN** `--manual-unbound` is passed and the binding store cannot be read
+- **THEN** delivery ends with `run_binding_missing` and pushes and creates nothing
+
+#### Scenario: Manual mode with a malformed binding
+- **WHEN** `--manual-unbound` is passed and a binding exists but is malformed or fails verification
+- **THEN** delivery ends with `run_binding_missing` and does not use the legacy checks
+
+#### Scenario: Manual mode with a mismatched binding
+- **WHEN** `--manual-unbound` is passed and a binding exists that names another repository, issue, content digest or receipt
+- **THEN** delivery ends with `run_repository_mismatch` and does not use the legacy checks
 
 #### Scenario: Manual path is never chosen automatically
 - **WHEN** autonomous delivery finds no binding and no `--manual-unbound` was passed
@@ -134,14 +146,30 @@ Unless `--push-from` is given, delivery SHALL create a detached worktree of the 
 
 #### Scenario: Interrupted delivery
 - **WHEN** delivery receives `SIGINT` or `SIGTERM` while the push runs
-- **THEN** the push process group is ended, the worktree is removed and pruned, and the signal still ends the process
+- **THEN** the push process group is ended, the delivery's own worktree is removed with `git worktree remove --force`, no prune runs, and the signal still ends the process
 
 #### Scenario: Killed delivery leaves a worktree
-- **WHEN** delivery is killed without a chance to run cleanup and a later `verdict deliver` of the same repository starts
-- **THEN** that delivery removes every worktree under `<verdict home>/repos/<key>/deliver/` whose run lock is not held and prunes git's registrations, before it creates its own
+- **WHEN** delivery is killed without a chance to run cleanup, its push has ended, and a later `verdict deliver` of the same repository starts
+- **THEN** that delivery removes, by its recorded path, only the worktrees whose ownership record names a delivery of this repository and whose run lock it can take, using `git worktree remove --force` on each, before it creates its own
+
+#### Scenario: Parent killed while the push runs
+- **WHEN** delivery is killed with `SIGKILL` while its push, started in its own process group, is still running
+- **THEN** the run lock stays held by the push, a later delivery's sweep leaves the worktree alone, and the worktree becomes sweepable only after the push and everything it started have exited
+
+#### Scenario: Lock cannot be inherited
+- **WHEN** delivery cannot take the run lock or cannot pass it to the push process
+- **THEN** it ends with `delivery_protection_unavailable` before the push and creates and pushes nothing
+
+#### Scenario: Uncertain ownership is left alone
+- **WHEN** a worktree's lock or ownership record is missing, unreadable or names another repository
+- **THEN** the sweep leaves that worktree and its git registration untouched and does not remove it
+
+#### Scenario: No global prune
+- **WHEN** a delivery or a sweep runs while the repository has another prunable worktree it does not own
+- **THEN** that worktree's git registration is unchanged afterwards
 
 #### Scenario: A live delivery is not swept
-- **WHEN** a later delivery finds a worktree whose run lock is held by a running delivery
+- **WHEN** a later delivery finds a worktree whose run lock is held, by a running delivery or by a surviving push
 - **THEN** it leaves that worktree alone
 
 #### Scenario: Repair worktrees are not delivery's
@@ -158,7 +186,7 @@ Unless `--push-from` is given, delivery SHALL create a detached worktree of the 
 
 #### Scenario: Review uses its own checkout
 - **WHEN** the extra cross-family review runs while the caller's checkout is at another commit
-- **THEN** the reviewer reads a detached worktree at the integration commit and that worktree is removed when the review returns
+- **THEN** the reviewer reads a detached worktree at the integration commit and that worktree is removed, by its own path, when the review returns
 
 ### Requirement: Delivery records the PR before the ready gate
 
@@ -245,6 +273,14 @@ The marker and the pending record establish only identity; they SHALL NOT satisf
 - **WHEN** the PR head is the tip of a chain of recorded repair commits, each a direct descendant of the previous accepted head
 - **THEN** the head is accepted and evidence must name that exact tip
 
+#### Scenario: Revalidation judges the exact head
+- **WHEN** delivery revalidates a PR whose head is an accepted repair descendant
+- **THEN** the reviewer reads a detached worktree checked out at that exact head, not the integration commit, and the checks are collected for that same SHA
+
+#### Scenario: Revalidation head cannot be checked out
+- **WHEN** the accepted head cannot be fetched or checked out exactly
+- **THEN** delivery ends with `head_moved` and runs no review, collects no checks and changes nothing
+
 #### Scenario: Head is not on the recorded chain
 - **WHEN** the PR head is a commit that no recorded repair record accounts for
 - **THEN** delivery ends with `pr_not_draft` and changes nothing
@@ -259,11 +295,27 @@ The marker and the pending record establish only identity; they SHALL NOT satisf
 
 ### Requirement: Every GitHub call names the repository from origin
 
-Delivery SHALL resolve the repository once, as `OWNER/REPO`, from `git remote get-url origin` of the explicitly named repository root, and SHALL end with `origin_unresolved` before any push or GitHub call when origin is missing or is not a github.com remote. The resolver SHALL be a single shared module that delivery owns and that other capabilities (the doctor, the story lifecycle, issue intake and repair) import, so no second origin parser exists. It SHALL take the repository root as an explicit argument, SHALL return the root, the `OWNER/REPO` identity and the key, SHALL read only git configuration, and SHALL need no run, no network and no current directory, so it is usable before any run exists. Delivery SHALL pass the repository explicitly on every `gh` call that targets a repository: `--repo OWNER/REPO` on `gh pr list`, `gh pr create`, `gh pr view`, `gh pr ready` and `gh issue view`, and literal `repos/OWNER/REPO/...` paths instead of `{owner}/{repo}` placeholders on `gh api`. `gh --version` and `gh auth status` are not repository calls. The repository SHALL be recorded as `repository` in `delivery-pending.json`, `delivery-ready-evidence.json` and `delivery.json`.
+Delivery SHALL resolve the repository once, as `OWNER/REPO`, from the effective URLs of origin in the explicitly named repository root, and SHALL end with `origin_unresolved` before any push or GitHub call when it cannot. The effective URLs are the ones git itself would use after every rewrite: for fetch, `git remote get-url --all origin` (which applies `url.<base>.insteadOf`), and for push, `git remote get-url --push --all origin` (which applies `remote.origin.pushurl` and `url.<base>.pushInsteadOf`). Delivery SHALL normalize each of them to a github.com `OWNER/REPO` identity and SHALL end with `origin_ambiguous` before any push, pull request or other mutation when origin has more than one effective fetch URL or more than one effective push URL, when any effective URL is not a github.com repository, or when the fetch identity and the push identity differ. A rewritten URL is accepted only when the rewrite result is the single destination all of them agree on. The resolver SHALL be a single shared module that delivery owns and that other capabilities (the doctor, the story lifecycle, issue intake and repair) import, so no second origin parser exists. It SHALL take the repository root as an explicit argument, SHALL return the root, the `OWNER/REPO` identity, the key and the effective fetch and push URLs it resolved, SHALL read only git configuration, and SHALL need no run, no network and no current directory, so it is usable before any run exists. Delivery SHALL push to the resolved push URL and name the same repository on every `gh` call: `--repo OWNER/REPO` on `gh pr list`, `gh pr create`, `gh pr view`, `gh pr ready` and `gh issue view`, and literal `repos/OWNER/REPO/...` paths instead of `{owner}/{repo}` placeholders on `gh api`. `gh --version` and `gh auth status` are not repository calls. The repository SHALL be recorded as `repository` in `delivery-pending.json`, `delivery-ready-evidence.json` and `delivery.json`.
 
 #### Scenario: Fork with an upstream remote
 - **WHEN** origin is `me/proj` and a second remote `upstream` is `org/proj`
 - **THEN** every repository-targeting `gh` call carries `me/proj` and none targets `org/proj`
+
+#### Scenario: Rewrite changes the destination
+- **WHEN** origin's configured URL is `https://github.com/me/proj` but `url.<base>.insteadOf` rewrites it to a different github.com repository
+- **THEN** the effective fetch URL is used, so the identity is the rewritten repository and every `gh` call and the push name it
+
+#### Scenario: Push rewrite diverges from fetch
+- **WHEN** a `pushurl` or `pushInsteadOf` makes the effective push repository differ from the effective fetch repository
+- **THEN** delivery ends with `origin_ambiguous` before any push or `gh` call and changes nothing
+
+#### Scenario: Multiple destinations
+- **WHEN** origin has more than one URL, or more than one push URL
+- **THEN** delivery ends with `origin_ambiguous` before any push or `gh` call and changes nothing
+
+#### Scenario: Push URL is not GitHub
+- **WHEN** the effective push URL is not a github.com repository while the fetch URL is
+- **THEN** delivery ends with `origin_ambiguous` and changes nothing
 
 #### Scenario: Origin is not GitHub
 - **WHEN** origin is missing or points at another host
