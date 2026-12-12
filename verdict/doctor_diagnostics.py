@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -2552,17 +2553,11 @@ def service_code_path_rows(
     return rows
 
 
-# ---------------------------------------------------------------------------
-# Installed runtime provenance (BOD-414 / S11, acceptance A29): every
-# installed Verdict unit must import the reviewed build doctor itself runs
-# from, with the same state scope. A unit on a source checkout, a stranded
-# worktree or the census runtime copy is a different source copy and its
-# results cannot count as proof of the reviewed build.
-# ---------------------------------------------------------------------------
-
 #: A lock younger than this may belong to a git command that is still running.
 INSTALLED_MAIN_LOCK_STALE_SECONDS = 600
 _INSTALLED_MAIN_UNIT = "verdict-acceptance.service"
+#: A process that exits while /proc is scanned raises one of these; it holds nothing.
+_PROCESS_GONE = (FileNotFoundError, ProcessLookupError)
 
 
 def _git_dir_of(checkout: Path) -> Path | None:
@@ -2587,38 +2582,137 @@ def _git_dir_of(checkout: Path) -> Path | None:
     return target if target.is_dir() else None
 
 
-def _live_git_pids(checkout: Path, proc_root: Path) -> list[int]:
-    """PIDs of running ``git`` commands working in ``checkout``. Read-only; never raises.
+@dataclass(frozen=True)
+class LiveGitScan:
+    """Which running ``git`` commands use a git directory, and what could not be checked.
 
-    A process counts when its name is ``git`` (or a ``git-*`` helper) and its working
-    directory is inside the checkout or its command line names the checkout (``-C``).
-    A process that vanishes mid-scan, or an unreadable process table, counts as none.
+    ``unchecked`` is not "none found": a process table or a git process that could not be
+    inspected leaves the question open, and an open question is never reported as stale.
     """
-    root = os.path.realpath(checkout)
 
-    def inside(path: str) -> bool:
-        resolved = os.path.realpath(path)
-        return resolved == root or resolved.startswith(root + os.sep)
+    pids: tuple[int, ...] = ()
+    unchecked: tuple[str, ...] = ()
 
+
+def _resolve(base: str | None, path: str) -> str | None:
+    """``path`` made absolute against ``base`` and cleaned; None when ``base`` is unknown."""
+    if os.path.isabs(path):
+        return os.path.realpath(path)
+    if base is None:
+        return None
+    return os.path.realpath(os.path.join(base, path))
+
+
+def _inside(path: str, directory: str) -> bool:
+    return path == directory or path.startswith(directory + os.sep)
+
+
+def _git_dir_used_from(start: str, lock_git_dir: str) -> str | None:
+    """The git directory git uses when run in ``start``: the nearest ancestor's own ``.git``."""
+    if _inside(start, lock_git_dir):
+        return lock_git_dir
+    here = Path(start)
+    for candidate in (here, *here.parents):
+        if os.path.lexists(candidate / ".git"):
+            found = _git_dir_of(candidate)
+            return os.path.realpath(found) if found else None
+    return None
+
+
+def _uses_git_dir(cwd: str | None, argv: list[str] | None, lock_git_dir: str) -> bool | None:
+    """Whether a ``git`` process works on ``lock_git_dir``; None when that cannot be told.
+
+    The directory comes from where git runs (its working directory, moved by ``-C`` and
+    ``--work-tree``) or is named outright by ``--git-dir``. Each of cwd and command line
+    may be missing (unreadable); the answer is None only when what is left cannot decide.
+    """
+    if argv is None:
+        if (
+            cwd is not None
+            and _git_dir_used_from(os.path.realpath(cwd), lock_git_dir) == lock_git_dir
+        ):
+            return True
+        return None
+    here = os.path.realpath(cwd) if cwd is not None else None
+    git_dir_arg = work_tree_arg = None
+    args = argv[1:]
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        arg = args[i]
+        if arg in ("-C", "-c", "--git-dir", "--work-tree") and i + 1 < len(args):
+            value = args[i + 1]
+            if arg == "-C":
+                here = _resolve(here, value)
+            elif arg == "--git-dir":
+                git_dir_arg = value
+            elif arg == "--work-tree":
+                work_tree_arg = value
+            i += 2
+            continue
+        if arg.startswith("--git-dir="):
+            git_dir_arg = arg.split("=", 1)[1]
+        elif arg.startswith("--work-tree="):
+            work_tree_arg = arg.split("=", 1)[1]
+        i += 1
+    if git_dir_arg is not None:
+        named = _resolve(here, git_dir_arg)
+        return None if named is None else named == lock_git_dir
+    start = _resolve(here, work_tree_arg) if work_tree_arg is not None else here
+    if start is None:
+        return None
+    return _git_dir_used_from(start, lock_git_dir) == lock_git_dir
+
+
+def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
+    """Running ``git`` commands that use ``lock_git_dir``. Read-only and never raises.
+
+    Process names are compared as bytes, so a name that is not UTF-8 cannot raise. A
+    process that exits mid-scan is skipped. An unreadable process table, or a git process
+    that cannot be inspected (another user's), is reported in ``unchecked``.
+    """
     try:
-        entries = sorted(proc_root.iterdir(), key=lambda e: e.name)
-    except OSError:
-        return []
+        entries = sorted(
+            (e for e in proc_root.iterdir() if e.name.isdigit()), key=lambda e: int(e.name)
+        )
+    except OSError as exc:
+        return LiveGitScan(unchecked=(f"cannot read {proc_root} ({type(exc).__name__})",))
     pids: list[int] = []
+    unchecked: list[str] = []
     for entry in entries:
-        if not entry.name.isdigit():
-            continue
+        pid = int(entry.name)
         try:
-            comm = (entry / "comm").read_text(encoding="utf-8").strip()
-            if comm != "git" and not comm.startswith("git-"):
-                continue
-            argv = (entry / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
-            cwd = os.readlink(entry / "cwd")
-        except OSError:
+            comm = (entry / "comm").read_bytes().strip()
+        except _PROCESS_GONE:
             continue
-        if inside(cwd) or any(inside(a) for a in argv[1:] if a.startswith("/")):
-            pids.append(int(entry.name))
-    return pids
+        except OSError as exc:
+            unchecked.append(f"pid {pid} ({type(exc).__name__})")
+            continue
+        if comm != b"git" and not comm.startswith(b"git-"):
+            continue
+        argv: list[str] | None = None
+        cwd: str | None = None
+        problem = "unresolved"
+        try:
+            raw = (entry / "cmdline").read_bytes()
+            argv = [os.fsdecode(a) for a in raw.split(b"\0")]
+            if argv and argv[-1] == "":
+                argv.pop()
+        except _PROCESS_GONE:
+            continue
+        except OSError as exc:
+            problem = type(exc).__name__
+        try:
+            cwd = os.readlink(entry / "cwd")
+        except _PROCESS_GONE:
+            continue
+        except OSError as exc:
+            problem = type(exc).__name__
+        verdict = _uses_git_dir(cwd, argv, lock_git_dir)
+        if verdict:
+            pids.append(pid)
+        elif verdict is None:
+            unchecked.append(f"pid {pid} ({problem})")
+    return LiveGitScan(pids=tuple(pids), unchecked=tuple(unchecked))
 
 
 def installed_main_lock_rows(
@@ -2627,50 +2721,55 @@ def installed_main_lock_rows(
     now: datetime | None = None,
     proc_root: Path = Path("/proc"),
 ) -> list[dict[str, str]]:
-    """Doctor row: a stale ``index.lock`` in the installed-main worktree (#1444).
+    """Doctor row for an ``index.lock`` in the installed-main checkout; ``[]`` when none.
 
-    A killed git command leaves ``index.lock`` behind and every later git command in
-    that worktree, including a reinstall, then fails. The worktree is the acceptance
-    unit's ``WorkingDirectory``. A lock at least ``INSTALLED_MAIN_LOCK_STALE_SECONDS``
-    old with no live ``git`` process in the worktree is ``failed``; a younger one, or
-    an old one a live ``git`` process may still hold, is a ``note``. Doctor only
-    reports: it never removes the lock. An unknown installed main, a directory that is not a git
-    checkout or no lock gives no row.
+    Git runs in that checkout on every reinstall, and a lock left by a killed command
+    blocks it silently. A lock at least ``INSTALLED_MAIN_LOCK_STALE_SECONDS`` old with no
+    running git command on its git directory is ``failed``. A younger lock, an old one a
+    running git command may hold, and an old one whose holder could not be checked are
+    ``note``: unknown is never reported as stale. Doctor only reports; it never removes
+    the lock.
     """
     props = (unit_props or _systemctl_show_props)(_INSTALLED_MAIN_UNIT)
     working_directory = props.get("WorkingDirectory", "")
     if props.get("LoadState", "not-found") != "loaded" or not working_directory:
         return []
-    git_dir = _git_dir_of(Path(working_directory))
-    if git_dir is None:
+    found = _git_dir_of(Path(working_directory))
+    if found is None:
         return []
-    lock = git_dir / "index.lock"
+    git_dir = os.path.realpath(found)
+    lock = os.path.join(git_dir, "index.lock")
     try:
-        modified = lock.stat().st_mtime
+        modified = os.stat(lock).st_mtime
     except OSError:
         return []
     current = now or datetime.now(timezone.utc)
-    age = max(0.0, current.timestamp() - modified)
+    age = f"{max(0.0, current.timestamp() - modified) / 60:.0f} min"
     row = {"label": "Installed main index.lock", "unit": _INSTALLED_MAIN_UNIT}
-    if age < INSTALLED_MAIN_LOCK_STALE_SECONDS:
-        return [
-            {
-                **row,
-                "status": "note",
-                "detail": f"{_INSTALLED_MAIN_UNIT}: {lock} is {age:.0f} s old; git may be running",
-            }
-        ]
-    pids = _live_git_pids(Path(working_directory), proc_root)
-    if pids:
-        listed = ", ".join(str(pid) for pid in pids)
+    lead = f"{_INSTALLED_MAIN_UNIT}: {lock} is {age} old"
+    if current.timestamp() - modified < INSTALLED_MAIN_LOCK_STALE_SECONDS:
+        return [{**row, "status": "note", "detail": f"{lead}; git may be running"}]
+    scan = _scan_live_git(git_dir, proc_root)
+    if scan.pids:
+        listed = ", ".join(str(pid) for pid in scan.pids)
         return [
             {
                 **row,
                 "status": "note",
                 "detail": (
-                    f"{_INSTALLED_MAIN_UNIT}: {lock} is {age / 3600:.1f} h old but a git "
-                    f"process is running in the installed-main worktree (pid {listed}); "
-                    "it may still hold the lock"
+                    f"{lead} but a git command is running on the installed-main "
+                    f"worktree (pid {listed}); it may still hold the lock"
+                ),
+            }
+        ]
+    if scan.unchecked:
+        return [
+            {
+                **row,
+                "status": "note",
+                "detail": (
+                    f"{lead}; could not check whether a git command holds it "
+                    f"({'; '.join(scan.unchecked)}); remove it only if no git command is running"
                 ),
             }
         ]
@@ -2679,13 +2778,21 @@ def installed_main_lock_rows(
             **row,
             "status": "failed",
             "detail": (
-                f"{_INSTALLED_MAIN_UNIT}: stale index.lock ({age / 3600:.1f} h old) blocks "
-                f"git in the installed-main worktree and so a reinstall: {lock}. "
-                f"If no git command is running, remove it: rm {lock}"
+                f"{_INSTALLED_MAIN_UNIT}: stale index.lock ({age} old) blocks git in the "
+                f"installed-main worktree; if no git command is running, remove it; "
+                f"repair: rm -- {shlex.quote(lock)}"
             ),
         }
     ]
 
+
+# ---------------------------------------------------------------------------
+# Installed runtime provenance (BOD-414 / S11, acceptance A29): every
+# installed Verdict unit must import the reviewed build doctor itself runs
+# from, with the same state scope. A unit on a source checkout, a stranded
+# worktree or the census runtime copy is a different source copy and its
+# results cannot count as proof of the reviewed build.
+# ---------------------------------------------------------------------------
 
 _RUNTIME_UNITS = (
     "verdict-identify.service",

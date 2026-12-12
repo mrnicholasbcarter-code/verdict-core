@@ -13,11 +13,12 @@ operator decided on 2026-12-11 that `verdict doctor` must flag it.
   worktree from `verdict-acceptance.service`'s `WorkingDirectory`, resolves that
   checkout's own git directory (a linked worktree keeps its lock in its own admin
   directory, not beside the main repository's) and looks for `index.lock`.
-- A lock at least 10 minutes old, with no live `git` process in that checkout (a
+- A lock at least 10 minutes old, with no running `git` command on that git directory (a
   read-only scan of `/proc`), is `failed`: doctor lists it as an issue and exits
   non-zero. The detail names the lock path, its age and the `rm` command.
 - A younger lock, or an older one while a live `git` process runs in the checkout, is a
-  `note`: git may be running.
+  `note`: git may be running. When `/proc` or a `git` process cannot be inspected the row is a
+  `note` that says it could not check (unknown is never stale).
 - Doctor only reports. It never removes the lock.
 - No row when the unit is not loaded, has no `WorkingDirectory`, the directory is not
   a git checkout, or there is no lock.

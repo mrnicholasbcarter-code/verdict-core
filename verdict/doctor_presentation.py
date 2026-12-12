@@ -30,7 +30,7 @@ PROBLEM_STATES = frozenset(
 
 
 #: A row that names its own repair (``...; repair: <command>``) gets exactly that command.
-_EXPLICIT_REPAIR = re.compile(r"\brepair: ((?:verdict|systemctl|journalctl|export|cp) [^;]+)")
+_EXPLICIT_REPAIR = re.compile(r"\brepair: ((?:verdict|systemctl|journalctl|export|cp|rm) [^;]+)")
 
 
 def repair_command(finding: str) -> str:
