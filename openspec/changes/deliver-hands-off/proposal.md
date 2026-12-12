@@ -8,10 +8,12 @@
 
 ## What Changes
 
-- Delivery creates a detached worktree of the integration commit under the Verdict home, pushes from it through the pre-push gate, and removes it before the ready gate starts. The caller's checkout is never touched. Interruption, timeout and `SIGKILL` each have a defined cleanup.
+- Delivery creates a detached worktree of the integration commit under the repository's `.verdict/` (found from the run directory, not the working directory), pushes from it through the pre-push gate, and removes it before the ready gate starts. The caller's checkout is never touched. Interruption, timeout and `SIGKILL` each have a defined cleanup.
 - `--push-from DIR` keeps today's refusal for an explicitly named directory.
-- `delivery-pending.json` is written (ready false) after the PR exists and before the ready gate. A retry resumes from it, and adopts a ready PR that is proven to be the run's own (`adopted_ready`).
-- Origin is resolved once to `OWNER/REPO` and every `gh` call names it. `origin_unresolved` ends delivery early when origin is not github.com.
+- `delivery-pending.json` (identity, ready false) is written after the PR exists and before the ready gate, and `delivery-ready-evidence.json` (review and checks for one exact head) before `gh pr ready`. A retry resumes from them. It adopts a ready PR (`adopted_ready`) only with identity and either recorded evidence for that exact head or a fresh revalidation; a PR readied by hand after failed checks is revalidated, not trusted.
+- Repair pushes stay out of delivery: publish remains create-only, and a repair head is accepted only through a verified recorded chain (#1272).
+- Origin is resolved once to `OWNER/REPO` by a single shared resolver that delivery owns, and every `gh` call names it. `origin_unresolved` ends delivery early when origin is not github.com.
+- Risk: high, slow lane (push path and PR readiness). The durable (repository, issue, content digest) run binding, stages and closeout stay with #1434; delivery performs no label operations.
 - #1367 finding 2 (empty reviewer route) needs no change. It is fixed on main and is recorded in the design as evidence only.
 
 ## Capabilities
@@ -27,10 +29,10 @@ KNOWN: the push gate measured in a fresh worktree of `origin/main` (numbers in `
 
 - Delivery from a dirty checkout at another commit pushes the integration commit and leaves that checkout byte-identical.
 - An interrupted or timed-out delivery leaves no worktree; a killed one is swept by the next delivery.
-- A retry after a failed record write ends with `adopted_ready` or a named status, never `pr_not_draft` for the run's own PR.
+- A retry after a failed record write ends with `adopted_ready` (recorded evidence) or a named status, never `pr_not_draft` for the run's own PR; a PR readied by hand after failed checks never ends `adopted_ready` without a passing revalidation.
 - No repository-targeting `gh` call omits `--repo`, and a fork-style origin test proves it.
 - `(post-merge)` the launcher runs `orchestrate` then `deliver` with no git between and ends with a draft PR on installed main.
 
 ## Impact
 
-Affects `verdict deliver` (`deliver_service.py`, `deliver_publish.py`, `ready_gate.py`, `deliver_review.py`, `parsers_deliver.py`, `dispatch.py`) and the run directory (new `delivery-pending.json`). Library callers that pass `repo_dir` keep today's behavior. Runs delivered before this change have no pending record and are unaffected.
+Affects `verdict deliver` (`deliver_service.py`, `deliver_publish.py`, `ready_gate.py`, `deliver_review.py`, `parsers_deliver.py`, `dispatch.py`), the shared origin resolver, and the run directory (new `delivery-pending.json` and `delivery-ready-evidence.json`). Library callers that pass `repo_dir` keep today's behavior. Runs delivered before this change have no pending record and are unaffected.

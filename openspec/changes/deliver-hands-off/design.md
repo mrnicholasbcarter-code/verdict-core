@@ -10,11 +10,11 @@ This change is design only. It amends `story-delivery`, whose base requirements 
 
 Goals: delivery needs no prepared checkout; the caller's checkout is never touched; an interrupted delivery cleans up; a retry after a crash ends in a named, correct status; `gh` always targets the repository the push targets.
 
-Non-Goals: seeding the worktree with caches or a virtualenv; changing the pre-push gate; changing the ready gate's rules; GitHub hosts other than github.com; re-running review or CI on adoption.
+Non-Goals: seeding the worktree with caches or a virtualenv; changing the pre-push gate; changing the ready gate's rules; GitHub hosts other than github.com; the durable run binding, stages and closeout (#1434); the repair record format (#1272); label operations.
 
 ## Measured: the push gate in a fresh worktree
 
-Method. `git -C /home/nick/dev/verdict-core worktree add --detach /tmp/vgate-measure-deliver-2286775 origin/main` (`1d805ef7`, 140 MB, no `.venv`, no caches). `vgate` was run there the way the hook runs it: `/home/nick/bin/vgate --hook origin <url>` with the pre-push stdin line `refs/heads/verdict/measure <sha> refs/heads/verdict/measure <base>`. The URL was a dummy and the hook mode only reads stdin, so nothing was pushed (confirmed: no `verdict/measure*` branch locally or on origin). The worktree was removed afterwards. The machine was loaded the whole time (load average about 30 on 8 cores), so absolute times are pessimistic and the warm run is noisy.
+Method. `git worktree add --detach /tmp/<throwaway> origin/main` from the main checkout (`1d805ef7`, 140 MB, no `.venv`, no caches). `vgate` was run there the way the hook runs it: `vgate --hook origin <url>` (the operator-owned push gate) with the pre-push stdin line `refs/heads/verdict/measure <sha> refs/heads/verdict/measure <base>`. The URL was a dummy and the hook mode only reads stdin, so nothing was pushed (confirmed: no `verdict/measure*` branch locally or on origin). The worktree was removed afterwards. The machine was loaded the whole time (load average about 30 on 8 cores), so absolute times are pessimistic and the warm run is noisy.
 
 | Run | Pushed range | Result | Wall |
 | --- | --- | --- | --- |
@@ -34,15 +34,21 @@ Consequences. Delivery needs no environment setup, so the design builds none. A 
 
 ## Decisions
 
-### D1. The worktree lives under the Verdict home, per run
+### D1. The worktree lives in the repository's Verdict home, per run
 
-Path `<verdict home>/deliver/<run id>/worktree` (`verdict.paths.verdict_home()`), with a lock file `<verdict home>/deliver/<run id>.lock`.
+The repository is found from the run directory, never from the working directory: `git -C <run dir> rev-parse --git-common-dir` (a run directory is `<repository>/.verdict/runs/<run id>`; `run.py` records the run's repository and `.verdict/` is git-excluded). Its Verdict home is `<repository>/.verdict`. This answers the question of whose state a delivery touches: the repository that produced the run, wherever the operator happens to be standing. The user-global `verdict_home()` was the first draft and is rejected, because two repositories would share one `deliver/` tree and one run id namespace, and a sweep from repository A could meet repository B's worktrees.
 
-- Outside every checkout, so it cannot appear as untracked content in the caller's tree and cannot collide with the caller's `.worktrees/`.
-- Deterministic, so a crashed delivery's worktree can be found by path and swept; a `mkdtemp` name could not be tied back to a run.
-- The run directory (`<repo>/.verdict/runs/<id>/`) was rejected: it sits inside the caller's repository, it is git-excluded but still part of the tree the operator is editing, and it would need the repo to be writable and not on a read-only checkout.
+Paths, all under `<repository>/.verdict/deliver/`:
 
-The repository comes from `git rev-parse --git-common-dir` of the working directory, as `vgate` does, so delivering from inside any worktree of the repository works. The worktree is made with `git worktree add --detach <path> <integration commit>`. The shared pre-push hook lives in the common `.git/hooks` and `exec`s `vgate --hook`, so the new worktree gets the gate with no setup. After creation delivery re-checks HEAD and a clean tree with the existing `check_worktree_at_commit`, as defence in depth.
+- `<run id>/push/worktree`: the push worktree.
+- `<run id>/review/worktree`: the reviewer's worktree (D3).
+- `<run id>.lock`: the run lock (D2).
+
+Reasons: outside every checkout's tracked tree and git-excluded, so it cannot show up as untracked content in the caller's checkout; deterministic per run, so a crashed delivery's worktree can be found by path and swept; per repository, so a sweep never reaches another repository. The CLI and the reviewer stop using `Path.cwd()` (today `dispatch.py` builds the reviewer with `repo=Path.cwd()`); every path comes from the run directory.
+
+Delivery owns only `.verdict/deliver/`. Repair worktrees live under the repair capability's own directory (`.verdict/repair/`, #1272) and the sweep never lists, removes or prunes them (D8).
+
+The worktree is made with `git worktree add --detach <path> <integration commit>`. The shared pre-push hook lives in the common `.git/hooks` and `exec`s `vgate --hook`, so the new worktree gets the gate with no setup. After creation delivery re-checks HEAD and a clean tree with the existing `check_worktree_at_commit`, as defence in depth.
 
 ### D2. Cleanup on every exit, and an honest limit
 
@@ -58,9 +64,9 @@ Mechanism. A context manager owns creation and removal: `git worktree remove --f
 | `SIGTERM` | Delivery installs a handler (main thread only, restored afterwards) that raises `KeyboardInterrupt`, so it takes the row above |
 | `SIGKILL`, OOM kill, power loss | Nothing can run. The worktree and git's registration of it persist |
 
-Recovery for the last row. At the start of every delivery, before creating its own worktree, delivery lists `<verdict home>/deliver/*.lock`. For each lock it can take with a non-blocking exclusive `flock`, the owner is dead (the kernel releases the lock on process death), so it removes that run's worktree directory and runs `git worktree prune`. A lock that is held is a live delivery and is left alone. The same lock makes a second delivery of one run end with `delivery_in_progress`.
+Recovery for the last row. At the start of every delivery, before creating its own worktree, delivery lists `<repository>/.verdict/deliver/*.lock`. For each lock it can take with a non-blocking exclusive `flock`, the owner is dead (the kernel releases the lock on process death), so it removes that run's worktree directory and runs `git worktree prune`. A lock that is held is a live delivery and is left alone. The same lock makes a second delivery of one run end with `delivery_in_progress`.
 
-The limit, stated plainly: after `SIGKILL` the orphan stays until the next `verdict deliver` of any run in that Verdict home, and until then `git worktree list` in the repository shows it. It costs disk (about 140 MB) and nothing else. The alternative of a background reaper was rejected as more machinery than the problem justifies.
+The limit, stated plainly: after `SIGKILL` the orphan stays until the next `verdict deliver` of any run in the same repository, and until then `git worktree list` in the repository shows it. It costs disk (about 140 MB) and nothing else. The alternative of a background reaper was rejected as more machinery than the problem justifies.
 
 ### D3. An explicit directory keeps the refusal
 
@@ -76,49 +82,81 @@ The reviewer is the other reader of the caller's directory. `review.py` stats fi
 
 Measurements are above. Keep `DEFAULT_PUSH_TIMEOUT_S` at 1800 s and keep `--push-timeout`. Raising it on one loaded measurement would hide a real problem (a stale `origin/main` makes the gate test far more than the change). The post-merge task re-times a real delivery on a quiet machine and raises the default only if the data says so. No cache seeding or venv is added: the gate passes cold.
 
-### D5. Identity before the ready gate; adoption on retry (#1367 finding 1)
+### D5. Identity, gate evidence, and adoption on retry (#1367 finding 1)
 
 Finding 1 is real on main: `deliver_run` runs `run_pr_ready_gate` and only then builds the `DeliveryRecord` and calls `write_delivery_record`. A crash or `record_write_failed` after `gh pr ready` leaves a ready PR with no record, and the retry's `find_open_pr` ends with `pr_not_draft`.
 
-The issue asks to write the record (ready false) before the gate and update it after. This design deviates in one respect: the pending identity goes in a new file, `delivery-pending.json`, not in `delivery.json`.
+An earlier revision of this design adopted a ready PR on identity alone (a pending record or the run's `verdict-create` marker). Review on PR #1503 rejected that: identity says the PR is the run's, not that review and CI passed on its head, and someone can mark a PR ready by hand after failed checks. The design now keeps the two apart.
 
-Why. `write_delivery_record` writes `delivery.sha256` first and `delivery.json` second, and the reader treats a mismatch as `delivery_record_invalid`. Updating `delivery.json` in place therefore has a window where a crash between the two writes of the update leaves a record that no longer matches its digest, and today `delivery.json` exists only when delivery is final. A separate single-file atomic write has no such window, and "`delivery.json` exists" keeps meaning "delivery is final". The cost is one more file. When both exist, `delivery.json` wins; the pending file is removed best-effort after the final write.
+Three files, each written atomically as one file (no digest-first pair, so no half-written update window):
 
-Flow. publish succeeds -> write `delivery-pending.json` (run id, issue, PR URL, branch, base, integration commit, receipt and events digests, repository, `ready` false, reason `ready_gate_pending`) -> ready gate -> write `delivery.json` -> remove pending. A failed pending write ends with `record_write_failed` before the gate; the PR is still a draft.
+| File | Written | Says | Never says |
+| --- | --- | --- | --- |
+| `delivery-pending.json` | after publish, before the gate | this PR belongs to this run (identity, `ready` false) | that anything passed |
+| `delivery-ready-evidence.json` | after review and CI pass, before `gh pr ready` | review result and per-check conclusions for one exact head, in one repository | that the PR was marked ready |
+| `delivery.json` | last, as today | the final outcome | n/a |
 
-Resume (pending valid, no `delivery.json`): no worktree, no push, no create. Read the PR with `gh pr view <url> --repo R --json state,isDraft,headRefOid,headRefName,baseRefName`. Not open -> `pr_not_open`. Head is not the integration commit -> `head_moved`. Draft -> run the gate and finish normally. Ready -> adoption.
+Why a pending file and not an in-place update of `delivery.json` as the issue asks: `write_delivery_record` writes `delivery.sha256` then `delivery.json`, and a mismatch reads as `delivery_record_invalid`, so updating in place has a crash window, and `delivery.json` existing today means "final". When `delivery.json` exists it wins; the two transient files are removed best-effort after it.
 
-Adoption (`adopted_ready`, successful). All of: PR open; `headRefOid` equals the integration commit; `headRefName` equals the run's branch and `baseRefName` the run's base; and either the valid pending record names this PR URL, or the PR body carries this run's `<!-- verdict-create:<token> -->` marker (the token is in `pr-create.intent`). The marker alone covers a run whose pending write never happened but whose create did. Adoption writes the final record with `ready` true and reason `adopted_ready`, leaves review and CI fields empty (they were not collected on this attempt, and the record must not claim otherwise), does not re-run the gate, and does not touch the PR. A ready PR without proof stays `pr_not_draft`, so a stranger's ready PR on the branch is never claimed.
+Flow: publish -> pending (failure: `record_write_failed`, draft, no gate) -> review and CI collection -> evidence (failure: `record_write_failed`, no `gh pr ready`) -> `gh pr ready` -> `delivery.json` -> remove transients. A PR therefore never becomes ready without durable evidence of why.
 
-Trust note: the marker is correlation data, not authorization (as in `delivery-create-intent`). Adoption weakens nothing the gate guaranteed, because the PR is only adopted at the exact integration commit, and head and branch are checked.
+Resume (pending valid, no `delivery.json`): no worktree, no push, no create. Read the PR with `gh pr view <url> --repo R --json state,isDraft,headRefOid,headRefName,baseRefName`. Not open -> `pr_not_open`. Head not accepted -> `head_moved`. Draft -> run the gate and finish. Ready -> adoption.
+
+Adoption needs both identity and evidence, and the second cannot be supplied by the first:
+
+1. Identity: open; branch and base match the run; head is an accepted head; and a valid pending record names the PR or the PR body carries the run's marker (token in `pr-create.intent`).
+2. Gate evidence, either recorded (a valid `delivery-ready-evidence.json` for this repository, PR and exact head, with a passing review and green checks) or revalidated (no valid evidence: run the review and collect the checks on the PR's current head).
+
+A revalidation that fails ends with the gate's named reason, records nothing as delivered and does not touch the PR (it is not re-drafted; that is the operator's call). Delivery never calls `gh pr ready` during adoption, and the record carries `evidence: recorded|revalidated`. This is the READY rule applied to a retry: green checks and independent review on the exact head, always.
+
+Accepted head: the integration commit, or the tip of a chain of recorded repair commits, each verified as a direct descendant of the previous accepted head and recorded by the repair capability before it was pushed (D8). Until repair records exist (#1272 not built), only the integration commit is accepted, so this change needs nothing from repair to ship.
+
+Trust note: the marker is correlation data, not authorization (as in `delivery-create-intent`). Evidence and the chain are what authorize a head.
 
 ### D6. `gh` names the repository (#1367 finding 3)
 
 Still real on main: a search of `deliver*.py` and `ready_gate.py` for `--repo`, `-R` and `GH_REPO` finds none. `gh` ranks remotes `upstream` above `github` above `origin` (cli/cli `context/remote.go`), and no default is set here (`gh repo set-default --view` reports none). In a fork checkout the push goes to `origin` while `gh pr list|create|view|ready` and `gh api repos/{owner}/{repo}/...` resolve against `upstream`.
 
-Design. Resolve once: `git remote get-url origin`, parse `git@github.com:O/R(.git)` and `https://github.com/O/R(.git)` to `O/R`. The existing `_GITHUB_REMOTE` in `verdict/doctor_diagnostics.py` already does this for github.com; promote it to a shared helper rather than write a second parser. Origin missing or not github.com ends with `origin_unresolved` before any push or `gh` call. Then:
+Design. Resolve once from the run's repository (D1, not the working directory): `git remote get-url origin`, parse `git@github.com:O/R(.git)` and `https://github.com/O/R(.git)` to `O/R`. The existing `_GITHUB_REMOTE` in `verdict/doctor_diagnostics.py` already does this for github.com; delivery owns the one shared resolver module that replaces it, and the doctor, the story lifecycle (#1434) and repair import it, so no second parser appears. Origin missing or not github.com ends with `origin_unresolved` before any push or `gh` call. Then:
 
 - `gh pr list`, `gh pr create`, `gh pr view`, `gh pr ready`, `gh issue view`: add `--repo O/R`.
 - `gh api`: replace the `{owner}/{repo}` placeholders with the literal `repos/O/R/...`.
 - `gh --version` and `gh auth status` are not repository calls and are unchanged.
 
-Head and base are both in origin's repository, so the PR is never cross-repository and the fork-qualified `owner:branch` head is never needed. The repository is recorded in both records; a record naming another repository than origin now resolves to is `delivery_record_mismatch`.
+Head and base are both in origin's repository, so the PR is never cross-repository and the fork-qualified `owner:branch` head is never needed. The repository is recorded in the pending, evidence and final records; a record naming another repository than origin now resolves to is `delivery_record_mismatch`.
 
 ### D7. #1367 finding 2 is fixed
 
 No design needed. `ready_gate.py:296` returns `REVIEW_FAILED` ("cross-family review named no reviewer route") when `result.route_id.strip()` is empty, before the family check (commit `5933e807`, #1373). `tests/test_deliver_ready_gate.py::test_passing_review_without_a_reviewer_route_stops_with_review_failed` covers `""` and `"   "`; `-k route` gave 6 passed on this head. The checkbox in #1367 is ticked and the evidence is in a comment there. The base requirement already says a review naming no route is refused, and this change restates it unchanged.
+
+### D8. Repair is separate from create-only publish
+
+The publish stays create-only (`--force-with-lease=refs/heads/B:`), and it stays the only push delivery makes. Repairing a red or blocked PR (#1272, draft PR #1500) is a different act with different ownership:
+
+- Repair records its intent (the commit it is about to push and that commit's parent) before it pushes.
+- Repair owns its worktrees under its own directory and cleans them up itself; delivery's sweep lists only `.verdict/deliver/`.
+- Repair leaves a recorded lineage. Delivery accepts a repair head only by verifying that chain link by link from the integration commit (D5); it never trusts the branch tip or a PR body, and never pushes, force-pushes or resets.
+
+This change defines only the acceptance rule delivery applies. The record format and intent file belong to the repair change; this design does not specify them, and ships without them (only the integration commit is accepted).
+
+### D9. Boundaries with the story lifecycle, labels and risk
+
+- #1434 owns the durable binding of (repository, issue, content digest) to a run, stage tracking, reconciliation and closeout. Delivery keeps its three local files and binds nothing; it takes the run directory it is given and the repository from that run (D1).
+- Delivery creates, edits, adds and removes no labels and never applies a merge label (`merge:auto`). Its client already exposes none; the spec now says so. The `wip` label on this design PR is the only label operation this work performs, and it was applied to this PR by `gh pr create` at open.
+- Risk: **high, slow lane.** The change sits on the push path and on the PR readiness decision, which AGENTS.md puts in the slow lane (eligibility, spend, account risk, invariant). The design is approved before the build, and a build PR needs an independent review from another model family on the exact head.
 
 ## Risks / Trade-offs
 
 - Cold gate time on every delivery (D4). Accepted; measured and re-checked post-merge.
 - `SIGKILL` leaves an orphan until the next delivery (D2). Accepted; disk only.
 - A second state file (D5). Accepted to avoid a record whose digest can disagree with it.
-- Adoption can mark a run delivered without this attempt having collected review or CI. The record says so (empty fields, reason `adopted_ready`), and the evidence for the PR is the earlier attempt that marked it ready.
-- Worktree creation fails on a repository with no write access to the Verdict home. Delivery then ends with a failure and pushes nothing; `--push-from` remains.
+- Adoption never trusts identity for readiness: it needs recorded evidence for the exact head or a fresh revalidation (D5). The cost is one more review and CI collection on a retry that has no evidence, which is also the safe path when someone readied the PR by hand.
+- Three transient files instead of one (D5). Accepted: each says one thing and none can be half-written.
+- Worktree creation fails on a repository whose `.verdict/` is not writable. Delivery then ends with a failure and pushes nothing; `--push-from` remains.
 
 ## Security / Trust Implications
 
-Delivery still never merges, approves or closes, and still never sets `VERDICT_PREPUSH_SKIP`. The worktree is created from the verified integration commit, so what the gate tests is exactly what is pushed (stronger than today, where it tests whatever the caller had). `--repo` removes a way for a push and its PR to land in different repositories.
+Delivery still never merges, approves, closes, labels or applies a merge label, and still never sets `VERDICT_PREPUSH_SKIP`. A PR is ready only with green required checks and a passing independent review on its exact head, recorded before `gh pr ready`. The worktree is created from the verified integration commit, so what the gate tests is exactly what is pushed (stronger than today, where it tests whatever the caller had). `--repo` removes a way for a push and its PR to land in different repositories.
 
 ## Routing / Context / Memory Implications
 
@@ -126,7 +164,7 @@ None. No model selection, context or provider policy changes. The only new run-d
 
 ## Migration / Rollback
 
-No migration. Runs delivered before this change have a `delivery.json` and no pending file and behave as before. A run interrupted mid-gate with an older binary has no pending record, so a ready PR from it is adopted only through the `verdict-create` marker. Rolling back leaves a possible stray `delivery-pending.json` and `<verdict home>/deliver/` directory, both harmless.
+No migration. Runs delivered before this change have a `delivery.json` and no transient files and behave as before. A run interrupted mid-gate with an older binary has no pending or evidence record, so a ready PR from it is adopted only when the `verdict-create` marker proves identity and a revalidation passes. Rolling back leaves possible stray `delivery-pending.json`, `delivery-ready-evidence.json` and `.verdict/deliver/` entries, all harmless.
 
 ## ADR impact
 
@@ -135,4 +173,4 @@ Implements ADR-052 decision 3 (push through vgate, draft PR, ready only when gre
 ## Open Questions
 
 - Does the 1800 s default hold on a quiet machine (post-merge task)?
-- Should a later change let the operator set the worktree root for machines where the Verdict home is on a small disk? Not needed now.
+- Should a later change let the operator set the worktree root for machines where the repository disk is small? Not needed now.
