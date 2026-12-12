@@ -21,6 +21,14 @@ directory itself, by `--git-dir`/`--work-tree` or by `GIT_DIR`/`GIT_WORK_TREE`/`
 its environment; a `git` in a separate checkout nested inside the installed-main one does
 not.
 
+A process is a `git` command when its name is `git`/`git-*` or its command line is git's
+(`argv[0]` is `git`/`git-*`, or the subcommand is one only git has), so a wrapper or renamed
+binary is not skipped. A relative `GIT_DIR`, `GIT_INDEX_FILE`, `--git-dir` or work tree is relative
+to the directory git started in, which is not knowable later; when such a value does not match the
+lock and the process cannot be shown unrelated, the holder is unknown. A process that vanishes
+while the process table is read SHALL trigger one fresh scan and SHALL NOT by itself make the lock
+stale.
+
 A younger lock, or an older one while a running `git` command uses that git directory,
 SHALL be a note, naming the process. When the process table or a `git` process (its working directory, command line or
 environment) cannot be inspected, the row SHALL be a note that says it could not check, with no issue: unknown is
@@ -83,6 +91,28 @@ doctor SHALL add no row.
   `::test_index_file_in_the_environment_inside_the_git_dir_counts`,
   `::test_a_non_utf8_environment_is_read_not_fatal`,
   `::test_an_unreadable_environment_is_unknown_never_stale`
+
+#### Scenario: Relative paths git resolved at startup
+- **WHEN** the lock is 3 h old and a live `git` holds it through a relative `GIT_DIR` or `GIT_INDEX_FILE` and has since changed directory
+- **THEN** the row is a `note` that says it could not check, naming the pid, with no `repair:` and no issue
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_real_git_with_a_relative_git_dir_that_changed_directory_is_unknown_not_stale`,
+  `::test_a_real_git_with_a_relative_index_file_that_changed_directory_is_unknown_not_stale`,
+  `::test_a_relative_git_dir_or_index_file_that_does_not_match_is_unknown_not_no`,
+  `::test_absolute_paths_and_overridden_relative_ones_still_give_a_definite_no`
+
+#### Scenario: Git recognised by its command line
+- **WHEN** the lock is 3 h old and a live `git` runs under a process name other than `git` (renamed binary or wrapper)
+- **THEN** the row is a `note` naming the pid; a non-git process with a git-like word is ignored
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_real_git_under_another_process_name_is_seen_by_its_argv`,
+  `::test_a_process_that_only_looks_like_git_by_argv_is_not_noise`
+
+#### Scenario: A process vanishes during the scan
+- **WHEN** a listed process exits while it is inspected
+- **THEN** doctor scans once more; a lock still held, or a table that keeps changing, is a `note`, and only a clean second scan is `failed`
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_process_whose_environ_vanishes_but_is_still_listed_is_unknown_not_stale`,
+  `::test_a_process_that_is_verifiably_gone_and_leaves_no_holder_is_stale_after_a_rescan`,
+  `::test_a_process_that_keeps_vanishing_is_unknown_not_stale`,
+  `::test_a_real_killed_git_that_is_not_yet_reaped_holds_nothing`
 
 #### Scenario: Git in a nested checkout
 - **WHEN** the only running `git` works in a checkout nested inside installed-main

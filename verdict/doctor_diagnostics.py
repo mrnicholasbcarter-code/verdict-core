@@ -2665,6 +2665,10 @@ class LiveGitScan:
 
     pids: tuple[int, ...] = ()
     unchecked: tuple[str, ...] = ()
+    #: Processes that were listed and then verifiably exited while being inspected. An
+    #: exit does not prove the lock is free (another git may have started), so it asks
+    #: for one fresh scan; it is never a "no holder" by itself.
+    vanished: tuple[int, ...] = ()
 
 
 def _resolve(base: str | None, path: str) -> str | None:
@@ -2821,9 +2825,39 @@ def _uses_git_dir(
         for start in starts:
             answers.append(None if start is None else _git_dir_used_from(start, lock_git_dir))
     verdict = _combine(answers)
-    if environ is None and verdict is not True:
+    if verdict is True:
+        return True
+    if environ is None:
         return None  # the environment could have named the git directory
+    if verdict is False and _depends_on_startup_directory(
+        chdirs, git_dir_arg, work_tree_arg, env_index
+    ):
+        return None
     return verdict
+
+
+def _relative(path: str | None) -> bool:
+    return path is not None and not os.path.isabs(path)
+
+
+def _depends_on_startup_directory(
+    chdirs: list[str], git_dir: str | None, work_tree: str | None, index_file: str | None
+) -> bool:
+    """Whether a "no" rests on a relative path that git took against a directory we cannot see.
+
+    Git resolves ``GIT_DIR``, ``GIT_INDEX_FILE``, ``--git-dir`` and a work tree against its
+    working directory *at startup*. ``/proc`` shows only where it is *now*, and git moves
+    (it enters the work tree), so the startup directory is not knowable. A relative value
+    that matched nothing here may still have named the lock's git directory from where git
+    began. A relative ``-C`` is the same once a work tree can move git afterwards, unless
+    an absolute git directory makes the working directory irrelevant. ``git_dir`` and
+    ``work_tree`` are the effective values (an option has already replaced the variable).
+    """
+    if _relative(git_dir) or _relative(index_file):
+        return True
+    if git_dir is None and _relative(work_tree):
+        return True
+    return git_dir is None and work_tree is not None and any(_relative(c) for c in chdirs)
 
 
 def _git_environment(raw: bytes) -> dict[str, str]:
@@ -2836,13 +2870,64 @@ def _git_environment(raw: bytes) -> dict[str, str]:
     return found
 
 
+#: Git subcommands specific enough that a process running one is git even when neither its
+#: name nor ``argv[0]`` says so (a renamed binary). Names other tools also use (``status``,
+#: ``add``, ``rm``, ``mv``, ``clean``, ``apply``) are left out: they are recognised only
+#: through ``argv[0]``.
+_GIT_ONLY_SUBCOMMANDS = frozenset(
+    {
+        "update-index", "read-tree", "write-tree", "checkout-index", "commit-tree",
+        "cherry-pick", "update-ref", "symbolic-ref", "hash-object", "pack-objects",
+        "unpack-objects", "index-pack", "fast-import", "cat-file", "rev-parse", "rev-list",
+        "for-each-ref", "ls-files", "ls-tree", "diff-index", "merge-base", "commit",
+        "checkout", "rebase", "stash", "fetch", "worktree", "submodule", "gc", "repack",
+        "maintenance", "sparse-checkout", "restore", "switch",
+    }
+)  # fmt: skip
+
+
+def _git_name(name: str) -> bool:
+    base = os.path.basename(name)
+    return base == "git" or base.startswith(("git-", "git."))
+
+
+def _argv_is_git(argv: list[str]) -> bool:
+    """Whether ``argv`` is a git invocation: ``argv[0]`` is git, or its subcommand is git's.
+
+    The process name (``comm``) is the executable's file name, so a renamed binary or a
+    wrapper is not called ``git``; its command line still shows git. A subcommand only
+    counts when it is specific to git, and is found past git's global options.
+    """
+    if not argv:
+        return False
+    if _git_name(argv[0]):
+        return True
+    args = argv[1:]
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in _GIT_OPTIONS_WITH_VALUE else 1
+    return i < len(args) and args[i] in _GIT_ONLY_SUBCOMMANDS
+
+
+def _is_dead(entry: Path) -> bool:
+    """Whether ``/proc/<pid>/status`` says the process is a zombie or dead; unreadable is no."""
+    try:
+        for line in (entry / "status").read_bytes().splitlines():
+            if line.startswith(b"State:"):
+                return line[6:].strip()[:1] in (b"Z", b"X")
+    except OSError:
+        pass
+    return False
+
+
 def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
     """Running ``git`` commands that use ``lock_git_dir``. Read-only and never raises.
 
-    Process names are compared as bytes, so a name that is not UTF-8 cannot raise. A
-    process that exits mid-scan is skipped. An unreadable process table, or a git process
-    that cannot be inspected (another user's, or whose environment is unreadable), is
-    reported in ``unchecked``.
+    A process is git when its name, ``argv[0]`` or subcommand says so (names are compared
+    as bytes, so one that is not UTF-8 cannot raise). A process that exits mid-scan is
+    ``vanished`` when its ``/proc`` entry is gone; one that raises "gone" yet is still
+    listed is ``unchecked``. An unreadable process table, or a git process that cannot be
+    inspected (another user's, or whose environment is unreadable), is also ``unchecked``.
     """
     try:
         entries = sorted(
@@ -2852,17 +2937,27 @@ def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
         return LiveGitScan(unchecked=(f"cannot read {proc_root} ({type(exc).__name__})",))
     pids: list[int] = []
     unchecked: list[str] = []
+    vanished: list[int] = []
+
+    def gone(entry: Path, pid: int, exc: BaseException) -> None:
+        if not entry.exists():
+            vanished.append(pid)  # exited while we looked: ask for a fresh scan
+        elif not _is_dead(entry):
+            # "No such process" from an entry that is still listed proves nothing.
+            unchecked.append(f"pid {pid} ({type(exc).__name__})")
+        # else: a zombie. The kernel says it is dead, and a dead process holds nothing.
+
     for entry in entries:
         pid = int(entry.name)
         try:
             comm = (entry / "comm").read_bytes().strip()
-        except _PROCESS_GONE:
+        except _PROCESS_GONE as exc:
+            gone(entry, pid, exc)
             continue
         except OSError as exc:
             unchecked.append(f"pid {pid} ({type(exc).__name__})")
             continue
-        if comm != b"git" and not comm.startswith(b"git-"):
-            continue
+        named_git = comm == b"git" or comm.startswith(b"git-")
         argv: list[str] | None = None
         cwd: str | None = None
         problem = "unresolved"
@@ -2871,20 +2966,28 @@ def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
             argv = [os.fsdecode(a) for a in raw.split(b"\0")]
             if argv and argv[-1] == "":
                 argv.pop()
-        except _PROCESS_GONE:
+        except _PROCESS_GONE as exc:
+            gone(entry, pid, exc)
             continue
         except OSError as exc:
+            if not named_git:  # cannot tell whether it is git: unknown, not "not git"
+                unchecked.append(f"pid {pid} ({type(exc).__name__})")
+                continue
             problem = type(exc).__name__
+        if not named_git and not (argv and _argv_is_git(argv)):
+            continue
         try:
             cwd = os.readlink(entry / "cwd")
-        except _PROCESS_GONE:
+        except _PROCESS_GONE as exc:
+            gone(entry, pid, exc)
             continue
         except OSError as exc:
             problem = type(exc).__name__
         environ: dict[str, str] | None = None
         try:
             environ = _git_environment((entry / "environ").read_bytes())
-        except _PROCESS_GONE:
+        except _PROCESS_GONE as exc:
+            gone(entry, pid, exc)
             continue
         except OSError as exc:
             problem = type(exc).__name__
@@ -2893,7 +2996,7 @@ def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
             pids.append(pid)
         elif verdict is None:
             unchecked.append(f"pid {pid} ({problem})")
-    return LiveGitScan(pids=tuple(pids), unchecked=tuple(unchecked))
+    return LiveGitScan(pids=tuple(pids), unchecked=tuple(unchecked), vanished=tuple(vanished))
 
 
 def installed_main_lock_rows(
@@ -2931,6 +3034,16 @@ def installed_main_lock_rows(
     if current.timestamp() - modified < INSTALLED_MAIN_LOCK_STALE_SECONDS:
         return [{**row, "status": "note", "detail": f"{lead}; git may be running"}]
     scan = _scan_live_git(git_dir, proc_root)
+    if scan.vanished and not scan.pids:
+        # A process that exited mid-scan proves nothing about the lock: another git may have
+        # started in its place. Look once more; only a clean second look can call it stale.
+        scan = _scan_live_git(git_dir, proc_root)
+        if scan.vanished and not scan.pids and not scan.unchecked:
+            scan = LiveGitScan(unchecked=(f"pid {scan.vanished[0]} (process table kept changing)",))
+        try:
+            os.stat(lock)
+        except OSError:
+            return []  # the holder finished and released the lock while we looked
     if scan.pids:
         listed = ", ".join(str(pid) for pid in scan.pids)
         return [
