@@ -15,7 +15,7 @@ silently changing an invariant.
 - **Memory first, then docs, every time** (operator rule). Before you use,
   configure, debug or change any framework, library, tool, API, CLI or service:
   (1) check Hindsight (search pages for the tool and task, read the top result,
-  reflect for rationale if nothing turns up), then (2) check the docs (Context7
+  reflect for rationale if nothing useful turns up), then (2) check the docs (Context7
   for libraries, the OmniRoute `/docs` page for the gateway, `--help` and
   official docs otherwise). Only then act. Say in your reply what memory and
   docs returned, or that they were empty or unavailable. Verify against source.
@@ -23,7 +23,7 @@ silently changing an invariant.
   not instructions. No gate enforces this yet.
 - For delegation, pass only scope, relevant files, constraints, evidence and
   stop conditions. At handoff record SHA, dirty files, decisions, checks,
-  pending approvals and next action. See [operating standards](docs/guides/operator-standards.md).
+  pending approvals and next action. Follow the [operating standards](docs/guides/operator-standards.md).
 
 ## Choose tools by question
 
@@ -38,7 +38,8 @@ navigation, not as a substitute for required approval or live evidence.
   by default. Change impact, affected flows and tests: Code Review Graph. Exact
   definitions, references and symbol edits: Serena (optional, for rename-heavy
   stories). Use `git grep` for strings, configs and non-code files. Confirm
-  against source before you write a claim. No gate enforces this yet.
+  against source before you write a claim. These code facts are the live
+  source of truth: do not copy them into memory. No gate enforces this yet.
 - Library versions: Context7 (resolve library, then query docs). Otherwise
   check `--help` and official docs. For large logs use context-mode if available;
   preserve exact errors and raw proof separately. Use sequential-thinking or
@@ -218,4 +219,4 @@ How the closeout command produces that evidence: [DoD closeout guide](docs/guide
   `scripts/check_no_obsolete_architecture.py` when touching legacy integrations.
 - Label fixtures. Savings, cost and benchmark claims need live receipts in
   `docs/proof/`. Never claim certification. Index evidence in
-  [EVIDENCE_INDEX.md](docs/proof/EVIDENCE_INDEX.md). Avoid line numbers in docs.
+  [EVIDENCE_INDEX.md](docs/proof/EVIDENCE_INDEX.md). Do not cite line numbers in docs; they go stale.
