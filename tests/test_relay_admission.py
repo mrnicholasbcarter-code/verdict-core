@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json as _json
 import time as _time
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path as _Path
@@ -220,7 +221,18 @@ def _s07_seed(
     inventory_age: float = 30.0,
     providers_age: float = 30.0,
     catalog: Any = None,
+    after_step: Callable[[str], None] | None = None,
 ) -> None:
+    """Seed the three local sources the public catalog projects from.
+
+    The running app refreshes every few milliseconds, so it can observe any
+    intermediate state. The order is therefore load-bearing: proof first, then
+    the inventory (catalog, then providers). Until the inventory is complete the
+    app reports 503 (``inventory_absent``/``inventory_incomplete``). Writing the
+    inventory before the proof would expose a valid inventory with no proof,
+    which is a legitimate 200 with an empty list. ``after_step`` is called
+    after each write with the step name so a test can observe every state.
+    """
     from verdict.catalog_cache import put_cached_catalog
     from verdict.free_tier_admit import (
         _write_last_good,
@@ -232,23 +244,38 @@ def _s07_seed(
     assert endpoint is not None
     origin, key = S07_GATEWAY, endpoint[1]
     payload = catalog if catalog is not None else {"data": [row(i) for i in ids]}
-    put_cached_catalog(origin, key, payload, now=S07_NOW - timedelta(seconds=inventory_age))
-    _write_last_good(
-        default_admit_last_good_path(),
-        origin,
-        {"providers": {"connections": [conn("cc"), conn("kr")]}},
-        S07_NOW - timedelta(seconds=providers_age),
-    )
-    (tmp_path / "health-cache.json").write_text(
-        _json.dumps(
-            health_cache(
-                *(
-                    at_rest_entry(i, checked_at=S07_NOW - timedelta(seconds=proof_age))
-                    for i in proven
+
+    def write_catalog() -> None:
+        put_cached_catalog(origin, key, payload, now=S07_NOW - timedelta(seconds=inventory_age))
+
+    def write_providers() -> None:
+        _write_last_good(
+            default_admit_last_good_path(),
+            origin,
+            {"providers": {"connections": [conn("cc"), conn("kr")]}},
+            S07_NOW - timedelta(seconds=providers_age),
+        )
+
+    def write_health() -> None:
+        (tmp_path / "health-cache.json").write_text(
+            _json.dumps(
+                health_cache(
+                    *(
+                        at_rest_entry(i, checked_at=S07_NOW - timedelta(seconds=proof_age))
+                        for i in proven
+                    )
                 )
             )
         )
-    )
+
+    for name, write in (
+        ("health", write_health),
+        ("catalog", write_catalog),
+        ("providers", write_providers),
+    ):
+        write()
+        if after_step is not None:
+            after_step(name)
 
 
 def _s07_wait(client: TestClient, status: int, timeout: float = 3.0) -> Any:
@@ -306,6 +333,54 @@ def test_public_models_are_local_verified_projection_and_readiness_recovers(
         assert _s07_wait(client, 200).status_code == 200
 
     assert transport.requests == []
+
+
+def test_public_models_never_publish_a_half_seeded_directory(
+    monkeypatch: Any, tmp_path: _Path
+) -> None:
+    """#1475: every intermediate seeding state must read as unavailable, not empty-200.
+
+    Deterministic: after each write the test waits for a refresh that *started*
+    after that write, then reads the endpoint, so no sleep or race is involved.
+    """
+    _configure_test_app(monkeypatch, RecordingTransport())
+    _s07_env(monkeypatch, tmp_path)
+    _forbid_refresh(monkeypatch)
+
+    real_load = api.load_public_models
+    loads = {"n": 0}
+
+    def counting_load(**kwargs: Any) -> Any:
+        loads["n"] += 1
+        return real_load(**kwargs)
+
+    monkeypatch.setattr(api, "load_public_models", counting_load)
+
+    with TestClient(api.app) as client:
+        seen: dict[str, tuple[int, list[str]]] = {}
+
+        def observe(step: str) -> None:
+            # A load already in flight may have read the pre-write state; the
+            # second one after this point started strictly after the write.
+            target = loads["n"] + 2
+            deadline = _time.monotonic() + 5
+            while loads["n"] < target and _time.monotonic() < deadline:
+                _time.sleep(0.005)
+            assert loads["n"] >= target, "refresh loop did not run"
+            response = client.get("/v1/models")
+            ids = [m["id"] for m in response.json().get("data", [])]
+            seen[step] = (response.status_code, ids)
+
+        _s07_seed(tmp_path, after_step=observe)
+
+        assert set(seen) == {"health", "catalog", "providers"}
+        # Never a valid-but-empty 200 (the `[] == ['cc/sonnet']` flake): a state
+        # either is unavailable or already carries the proven model.
+        for step, (code, ids) in seen.items():
+            assert code == 503 or ids == ["cc/sonnet"], (step, seen)
+        assert seen["catalog"][0] == 503
+        final = _s07_wait(client, 200)
+        assert [m["id"] for m in final.json()["data"]] == ["cc/sonnet"]
 
 
 @pytest.mark.parametrize(
