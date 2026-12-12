@@ -21,7 +21,11 @@ exist to serve this. New work must say how it advances it.
 
 ## NOW
 
-Focus (2026-12-01): epic #1432, Verdict builds Verdict: a GitHub issue through to a PR ready for the operator's merge ([ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md), D37). `verdict orchestrate` plus `verdict deliver` produced ready pull requests by themselves on 2026-11-26 and 2026-11-27 (#1373, #1379); self-build runs still need a dictated node plan and `--scope cc/,cx/`. The ACP executor is on main (#1442, #1446) and opt-in; its review fixes are in #1448, and it must not become the default before they merge. Installed Verdict cannot run a story until #1444 (serve down, gateway key half rotated) is fixed. 19 stories await closeout and nothing closes them automatically (#1437). Next: #1444, then #1448, then one live ACP run on installed main.
+Epic #1432: take a GitHub issue to a ready PR ([ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md), D37), then verify on installed main (#1437). Readiness is not merge permission.
+
+- Before a live run, check #1444 and verify installed service health and gateway access. An open issue is not a health check.
+- [Workers](docs/guides/harnesses.md): OpenCode by default. ACP stays opt-in; #1453 excluded process shutdown. Check ADR-056 before unattended use.
+- [Closeout](docs/guides/dod-closeout.md): use `verdict closeout status` to inspect progress. Verify all seven conditions before closing a story.
 
 ## Decisions
 
