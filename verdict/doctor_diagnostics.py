@@ -1350,7 +1350,12 @@ def _collect_doctor_diagnostics(
     sections.append(census_runtime_section())
 
     sections.append(("Installed services", "header", ""))
-    for row in (*installed_service_rows(), *service_code_path_rows(), *installed_runtime_rows()):
+    for row in (
+        *installed_service_rows(),
+        *service_code_path_rows(),
+        *installed_runtime_rows(),
+        *installed_main_lock_rows(),
+    ):
         status = first_run_status(row, configured=diag.config_loaded)
         sections.append((row["label"], status, row["detail"]))
         if status in BLOCKING_ROW_STATES:
@@ -2554,6 +2559,133 @@ def service_code_path_rows(
 # worktree or the census runtime copy is a different source copy and its
 # results cannot count as proof of the reviewed build.
 # ---------------------------------------------------------------------------
+
+#: A lock younger than this may belong to a git command that is still running.
+INSTALLED_MAIN_LOCK_STALE_SECONDS = 600
+_INSTALLED_MAIN_UNIT = "verdict-acceptance.service"
+
+
+def _git_dir_of(checkout: Path) -> Path | None:
+    """The directory git keeps this checkout's ``index`` and ``index.lock`` in.
+
+    Read from ``.git`` itself, because git is the tool a stale lock blocks. A plain
+    checkout has a ``.git`` directory; a linked worktree has a ``.git`` file that
+    points at its own admin directory, which is where its lock lives.
+    """
+    marker = checkout / ".git"
+    try:
+        if marker.is_dir():
+            return marker
+        text = marker.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    target = Path(text.removeprefix("gitdir:").strip())
+    if not target.is_absolute():
+        target = checkout / target
+    return target if target.is_dir() else None
+
+
+def _live_git_pids(checkout: Path, proc_root: Path) -> list[int]:
+    """PIDs of running ``git`` commands working in ``checkout``. Read-only; never raises.
+
+    A process counts when its name is ``git`` (or a ``git-*`` helper) and its working
+    directory is inside the checkout or its command line names the checkout (``-C``).
+    A process that vanishes mid-scan, or an unreadable process table, counts as none.
+    """
+    root = os.path.realpath(checkout)
+
+    def inside(path: str) -> bool:
+        resolved = os.path.realpath(path)
+        return resolved == root or resolved.startswith(root + os.sep)
+
+    try:
+        entries = sorted(proc_root.iterdir(), key=lambda e: e.name)
+    except OSError:
+        return []
+    pids: list[int] = []
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / "comm").read_text(encoding="utf-8").strip()
+            if comm != "git" and not comm.startswith("git-"):
+                continue
+            argv = (entry / "cmdline").read_bytes().decode("utf-8", "replace").split("\0")
+            cwd = os.readlink(entry / "cwd")
+        except OSError:
+            continue
+        if inside(cwd) or any(inside(a) for a in argv[1:] if a.startswith("/")):
+            pids.append(int(entry.name))
+    return pids
+
+
+def installed_main_lock_rows(
+    *,
+    unit_props: Callable[[str], dict[str, str]] | None = None,
+    now: datetime | None = None,
+    proc_root: Path = Path("/proc"),
+) -> list[dict[str, str]]:
+    """Doctor row: a stale ``index.lock`` in the installed-main worktree (#1444).
+
+    A killed git command leaves ``index.lock`` behind and every later git command in
+    that worktree, including a reinstall, then fails. The worktree is the acceptance
+    unit's ``WorkingDirectory``. A lock at least ``INSTALLED_MAIN_LOCK_STALE_SECONDS``
+    old with no live ``git`` process in the worktree is ``failed``; a younger one, or
+    an old one a live ``git`` process may still hold, is a ``note``. Doctor only
+    reports: it never removes the lock. An unknown installed main, a directory that is not a git
+    checkout or no lock gives no row.
+    """
+    props = (unit_props or _systemctl_show_props)(_INSTALLED_MAIN_UNIT)
+    working_directory = props.get("WorkingDirectory", "")
+    if props.get("LoadState", "not-found") != "loaded" or not working_directory:
+        return []
+    git_dir = _git_dir_of(Path(working_directory))
+    if git_dir is None:
+        return []
+    lock = git_dir / "index.lock"
+    try:
+        modified = lock.stat().st_mtime
+    except OSError:
+        return []
+    current = now or datetime.now(timezone.utc)
+    age = max(0.0, current.timestamp() - modified)
+    row = {"label": "Installed main index.lock", "unit": _INSTALLED_MAIN_UNIT}
+    if age < INSTALLED_MAIN_LOCK_STALE_SECONDS:
+        return [
+            {
+                **row,
+                "status": "note",
+                "detail": f"{_INSTALLED_MAIN_UNIT}: {lock} is {age:.0f} s old; git may be running",
+            }
+        ]
+    pids = _live_git_pids(Path(working_directory), proc_root)
+    if pids:
+        listed = ", ".join(str(pid) for pid in pids)
+        return [
+            {
+                **row,
+                "status": "note",
+                "detail": (
+                    f"{_INSTALLED_MAIN_UNIT}: {lock} is {age / 3600:.1f} h old but a git "
+                    f"process is running in the installed-main worktree (pid {listed}); "
+                    "it may still hold the lock"
+                ),
+            }
+        ]
+    return [
+        {
+            **row,
+            "status": "failed",
+            "detail": (
+                f"{_INSTALLED_MAIN_UNIT}: stale index.lock ({age / 3600:.1f} h old) blocks "
+                f"git in the installed-main worktree and so a reinstall: {lock}. "
+                f"If no git command is running, remove it: rm {lock}"
+            ),
+        }
+    ]
+
 
 _RUNTIME_UNITS = (
     "verdict-identify.service",

@@ -1,0 +1,10 @@
+## 1. Build
+
+- [x] 1.1 Failing tests for the row (stale, fresh, boundary, linked worktree, plain checkout, unknown installed main, live git process, report-only, wiring)
+- [x] 1.2 `installed_main_lock_rows` and `_live_git_pids` (read-only `/proc` scan) in `verdict/doctor_diagnostics.py`, wired into the "Installed services" section
+- [x] 1.3 Focused tests, ruff check, ruff format --check, mypy --strict, doc links, reachability ratchet
+- [ ] 1.4 Full suite and `scripts/check_lint_gates.py`
+
+## 2. Live checks
+
+- [ ] (post-merge) 2.1 On the host with installed main at merged main, `touch` an `index.lock` in the installed-main worktree's git directory, back-date it, run `verdict doctor` and record the failed row; remove the lock and record that the row is gone
