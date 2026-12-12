@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
+from verdict.orchestration.contracts import OrchestrationError, RunEvent
 from verdict.orchestration.receipt import EventLog
 from verdict.orchestration.reroute_confirmation import (
     ProbeObservation,
@@ -74,7 +76,8 @@ def test_pre_send_failure_leaves_no_claim(
 
     batch = _batch(tmp_path, **({"emit": fail_audit} if failure == "audit" else {}))
     claim = tmp_path / "reroute-confirmations.claim"
-    real_open, real_fsync, real_read = os.open, os.fsync, EventLog.read
+    real_open, real_fsync = os.open, os.fsync
+    real_read, real_read_complete = EventLog.read, EventLog.read_complete
 
     def fail_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
         if failure == "directory_open" and path == tmp_path and flags & os.O_DIRECTORY:
@@ -91,10 +94,16 @@ def test_pre_send_failure_leaves_no_claim(
             raise OSError("fixture event-log read failure")
         return real_read(log)
 
+    def fail_read_complete(log: EventLog) -> Any:
+        if failure == "events_read" and claim.exists():
+            raise OSError("fixture event-log read failure")
+        return real_read_complete(log)
+
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", fail_open)
         patch.setattr(os, "fsync", fail_fsync)
         patch.setattr(EventLog, "read", fail_read)
+        patch.setattr(EventLog, "read_complete", fail_read_complete)
         assert not batch.reserve(8, 1)
     assert batch.stop_reason == "reservation_unavailable"
     assert batch.requests == 0
@@ -803,3 +812,196 @@ def test_run_scoped_batch_refuses_a_second_node(tmp_path: Path) -> None:
     second = _batch(tmp_path, probe=probe)
     assert not second.reserve(8, 2)
     assert second.stop_reason == "reservation_spent"
+
+
+# --- #1509: the claim reads the log while another thread may be appending ---
+
+_CLAIM_FILE = "reroute-confirmations.claim"
+
+
+class _InFlightAppend:
+    """Another thread's ``EventLog.emit``, paused after writing part of its line.
+
+    It holds the log's lock like a real ``emit`` does, so the batch's own audit
+    append waits behind it. ``release`` lets it finish the line.
+    """
+
+    def __init__(self, log: EventLog) -> None:
+        self.log = log
+        self.written = threading.Event()
+        self.release = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        with self.log._lock:
+            try:
+                seq = self.log._seq + 1
+                event = RunEvent(
+                    seq=seq,
+                    at="2026-12-12T00:00:00Z",
+                    type="node_state",
+                    node_id="other",
+                    data={"state": "RUNNING"},
+                )
+                line = json.dumps(event.to_dict(), sort_keys=True, separators=(",", ":")) + "\n"
+                cut = len(line) // 2
+                with self.log.path.open("a", encoding="utf-8") as stream:
+                    stream.write(line[:cut])
+                    stream.flush()
+                    self.written.set()
+                    self.release.wait(5.0)
+                    stream.write(line[cut:])
+                    stream.flush()
+                self.log._seq = seq
+            finally:
+                self.written.set()
+
+    def start(self) -> None:
+        self._thread.start()
+        assert self.written.wait(5.0)
+        assert not self.log.path.read_bytes().endswith(b"\n")
+
+    def finish(self) -> None:
+        self.release.set()
+        self._thread.join(5.0)
+        assert not self._thread.is_alive()
+
+
+def _release_when(started: threading.Event, append: _InFlightAppend) -> threading.Thread:
+    def run() -> None:
+        started.wait(5.0)
+        append.release.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def _signalling_emit(log: EventLog, started: threading.Event) -> Any:
+    def emit(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        return log.emit(*args, **kwargs)
+
+    return emit
+
+
+@pytest.mark.parametrize("earlier_events", [0, 1])
+def test_reservation_succeeds_while_another_thread_is_appending(
+    tmp_path: Path, earlier_events: int
+) -> None:
+    log = EventLog(tmp_path / "events.jsonl")
+    for _ in range(earlier_events):
+        log.emit("node_state", "earlier", state="VALIDATED")
+    audit_started = threading.Event()
+    # Built before the partial bytes exist: ``_batch`` opens a repairing log.
+    batch = _batch(tmp_path, emit=_signalling_emit(log, audit_started))
+    append = _InFlightAppend(log)
+    append.start()
+    releaser = _release_when(audit_started, append)
+
+    assert batch.reserve(8, 11), batch.stop_reason
+    append.finish()
+    releaser.join(5.0)
+
+    events = EventLog(tmp_path / "events.jsonl", repair=False).read()
+    assert [(e.node_id, e.data.get("state")) for e in events][-2:] == [
+        ("other", "RUNNING"),
+        ("worker", "RESERVED"),
+    ]
+    assert [e.seq for e in events] == list(range(1, earlier_events + 3))
+
+
+def test_concurrent_reservations_during_an_append_have_one_winner(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "events.jsonl")
+    log.emit("node_state", "earlier", state="VALIDATED")
+    audit_started = threading.Event()
+    batches = [_batch(tmp_path, emit=_signalling_emit(log, audit_started)) for _ in range(4)]
+    append = _InFlightAppend(log)
+    append.start()
+    releaser = _release_when(audit_started, append)
+
+    with ThreadPoolExecutor(len(batches)) as pool:
+        won = list(pool.map(lambda batch: batch.reserve(8, 11), batches))
+    append.finish()
+    releaser.join(5.0)
+
+    assert sorted(won) == [False, False, False, True]
+    assert sorted(b.stop_reason for b in batches if not b.reserved) == ["reservation_spent"] * 3
+    events = EventLog(tmp_path / "events.jsonl", repair=False).read()
+    assert [e.data.get("state") for e in events].count("RESERVED") == 1
+
+
+def test_recorded_reservation_is_seen_behind_an_append_in_flight(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "events.jsonl")
+    assert _batch(tmp_path, emit=log.emit).reserve(8, 11)
+    # A claim file lost after the reservation was recorded: the log alone must refuse.
+    (tmp_path / _CLAIM_FILE).unlink()
+    later = _batch(tmp_path, emit=log.emit)
+    append = _InFlightAppend(log)
+    append.start()
+    try:
+        assert not later.reserve(8, 11)
+        assert later.stop_reason == "reservation_spent"
+    finally:
+        append.finish()
+    assert later.requests == 0
+
+
+@pytest.mark.parametrize("partial_tail", [False, True])
+@pytest.mark.parametrize("position", ["middle", "last_complete"])
+def test_corrupt_complete_record_still_blocks_reservation(
+    tmp_path: Path, position: str, partial_tail: bool
+) -> None:
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path)
+    batch = _batch(tmp_path, emit=log.emit)
+    log.emit("node_state", "earlier", state="VALIDATED")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("not json\n")
+    if position == "middle":
+        log.emit("node_state", "later", state="VALIDATED")
+    if partial_tail:
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write('{"at":"2026-12-12T00:00:00Z","data":{"state":"RUN')
+    before = path.read_bytes()
+
+    assert not batch.reserve(8, 11)
+    assert batch.stop_reason == "reservation_unavailable"
+    assert batch.requests == 0
+    assert not (tmp_path / _CLAIM_FILE).exists()
+    assert path.read_bytes() == before
+
+
+def test_stale_partial_line_never_authorizes_a_reservation(tmp_path: Path) -> None:
+    """A fragment no writer will finish (a failed write) must not let a send through."""
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path)
+    first, second = _batch(tmp_path, emit=log.emit), _batch(tmp_path, emit=log.emit)
+    log.emit("node_state", "earlier", state="VALIDATED")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('{"at":"2026-12-12T00:00:00Z","data":{"state":"RUN')
+
+    for batch in (first, second):
+        assert not batch.reserve(8, 11)
+        assert batch.stop_reason == "reservation_unavailable"
+        assert batch.requests == 0
+        assert batch.confirm("route-a", "provider-a") is None
+    assert not (tmp_path / _CLAIM_FILE).exists()
+
+
+def test_read_only_event_log_opens_beside_an_append_in_flight(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path)
+    log.emit("node_state", "earlier", state="VALIDATED")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('{"at":"2026-12-12T00:00:00Z","data":{"state":"RUN')
+    before = path.read_bytes()
+
+    reader = EventLog(path, repair=False)
+
+    assert [e.node_id for e in reader.read_complete()] == ["earlier"]
+    with pytest.raises(OrchestrationError, match="torn tail"):
+        reader.read()
+    with pytest.raises(OrchestrationError, match="read-only"):
+        reader.emit("node_state", "x", state="RUNNING")
+    assert path.read_bytes() == before

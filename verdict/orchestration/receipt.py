@@ -144,7 +144,9 @@ class EventLog:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if repair:
             self._repair_torn_tail()
-        events = self.read()
+        # A read-only log never emits, and another thread may be mid-append, so it
+        # opens on the complete lines; ``read`` still reports a torn tail.
+        events = self.read() if repair else self.read_complete()
         self._seq = events[-1].seq if events else 0
 
     @property
@@ -165,6 +167,8 @@ class EventLog:
             os.fsync(stream.fileno())
 
     def emit(self, type: str, /, node_id: str = "", **data: Any) -> RunEvent:
+        if not self._repair:
+            raise OrchestrationError(f"{self.path.name} is open read-only (repair=False)")
         clean = _clean(data, f"{type}.data")
         with self._lock:
             at = self._clock().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
