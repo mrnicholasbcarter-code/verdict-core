@@ -47,7 +47,7 @@ from verdict.orchestration.verified_refresh import (
     RefreshSnapshot,
     RowInput,
     capacity_group,
-    order_candidates,
+    shape_candidates,
 )
 from verdict.prove_at_rest import chat_payload, tool_payload
 
@@ -195,7 +195,8 @@ def _manual_candidates(
     """Candidate rows for the manual path, in capacity-group order.
 
     This order decides which routes survive the route cap, NOT the probe order:
-    the plan re-orders the survivors with ``order_candidates``.
+    the plan shapes the survivors with ``shape_candidates`` (alias families,
+    probe order, fairness cap), exactly as the coordinator will.
 
     By default: the supplied ids whose status is stale/unverified. ``force``
     bypasses the stale/unverified gate (an explicitly disclosed manual force).
@@ -319,7 +320,7 @@ def action_models_refresh_plan(**kwargs: Any) -> ActionResult:
     # The capacity-group order above only decides WHICH routes fit under the
     # route cap (prepaid first). The printed plan lists the survivors in the
     # order the coordinator will actually probe them (#1481); the set is the same.
-    chosen = order_candidates(candidate_rows[: config.max_routes])
+    chosen = shape_candidates(candidate_rows[: config.max_routes], config)
     plan_routes = [
         PlanRoute(
             route_id=row.route_id,

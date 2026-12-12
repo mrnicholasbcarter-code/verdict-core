@@ -1980,3 +1980,84 @@ def test_route_cap_still_drops_costly_routes_before_prepaid_ones() -> None:
     # Survivors are the prepaid pair; they print in probe order (provider y before z),
     # not capacity order (free before subscription).
     assert _printed_ids(plan) == ["y/sub", "z/free"]
+
+
+def _plan_then_execute(
+    tmp_path: Path, spec: list[tuple[str, int]], **plan_kwargs: Any
+) -> tuple[list[str], list[str]]:
+    """Real plan, then real execute with a scripted transport.
+
+    Returns (printed route ids, probed route ids in call order).
+    """
+    snapshot_rows = [
+        {
+            "route_id": rid,
+            "provider": rid.split("/", 1)[0],
+            "status": "UNVERIFIED",
+            "capacity_class": CAPACITY_FREE,
+            "refreshable": True,
+            "rank_hint": rank,
+            "last_success_at": None,
+        }
+        for rid, rank in spec
+    ]
+    ids = [rid for rid, _ in spec]
+    plan = cast(
+        dict[str, Any],
+        action_models_refresh_plan(
+            snapshot_rows=snapshot_rows,
+            needed_ids=ids,
+            now=NOW,
+            consumer="manual",
+            gateway_origin="http://gw",
+            evidence_generation="gen1",
+            caps={"concurrency": 1},
+            **plan_kwargs,
+        ).data,
+    )
+    printed = _printed_ids(plan)
+    snap = RefreshSnapshot(
+        rows=tuple(_row(rid, capacity=CAPACITY_FREE, rank_hint=rank) for rid, rank in spec),
+        generation="gen1",
+        gateway_origin="http://gw",
+    )
+    transport = ScriptedTransport({})
+    result = action_models_refresh_execute(
+        confirmed=True,
+        plan=plan,
+        snapshot=snap,
+        cache=HealthCache(tmp_path / "health-cache.json"),
+        now=NOW,
+        transport=transport,
+        clock=lambda: NOW,
+        monotonic=lambda: 0.0,
+        sleep=lambda _s: None,
+        lock_path=tmp_path / "x.lock",
+        marker_path=tmp_path / "x.json",
+    )
+    assert result.ok
+    probed = list(dict.fromkeys(rid for rid, _phase in transport.calls))
+    return printed, probed
+
+
+def test_plan_lists_only_the_alias_family_member_the_coordinator_probes(tmp_path: Path) -> None:
+    """cc/m and claude/m are one alias family: the coordinator probes one of them.
+
+    The plan must not print (or count, or ask consent for) the member it will skip.
+    """
+    printed, probed = _plan_then_execute(tmp_path, [("cc/m", 1), ("claude/m", 2), ("zz/other", 3)])
+    assert printed == probed
+    assert len(probed) == 2
+
+
+def test_plan_route_cap_applies_after_alias_family_collapse(tmp_path: Path) -> None:
+    """An alias duplicate must not use up a slot under the route cap.
+
+    With max_routes=2 and one alias pair, the cap keeps both distinct models.
+    """
+    printed, probed = _plan_then_execute(
+        tmp_path, [("cc/m", 1), ("claude/m", 2), ("zz/other", 3)], max_routes=2
+    )
+    assert printed == probed
+    assert len(probed) == 2
+    assert any(r.endswith("/other") for r in probed)
