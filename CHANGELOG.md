@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `verdict identify --screen` stops probing where a pass cannot come from and probes the likeliest routes first. A route whose catalog row does not declare tool support is skipped (`skipped_no_tools`); a provider with at least 8 counted results and no pass in seven days is skipped (`skipped_backoff`) except for one probe per 24 hours; admitted routes come first, then other routes of providers that passed, with one probe in eight kept for the rest. A rescreen request no longer moves a route ahead. The report carries `provider_record`. Nothing here admits a route (#1395, slice 1 of #1387).
 
 ### Fixed
+- Rescreen hints in the health cache now expire after 24 hours, the screen's own cycle. Hints for routes the screen never probes used to stay for good (5,859 on one machine, about 13% of the cache file). The first cache save after the upgrade drops the old backlog; no operator action is needed. The screen still removes a hint when it sends that route a turn (#1476).
 - The acceptance workflow no longer stops at a failed G7.1 quickstart when the waiver is off. The step records `RESULT: FAIL` (also when the quickstart crashed or was killed without printing a result, and on its own line even when the output ended mid-line), the later evidence producers run, the report records G7.1 as `FAIL`, and the final verify step fails the job. With `VERDICT_ACCEPTANCE_WAIVE_G71=true` the result is `WAIVED`, as before.
 
 ## [1.0.0] - 2026-11-19

@@ -1132,7 +1132,7 @@ def test_rescreen_requested_bypasses_skipped_fresh_and_probes(
     An unrequested fresh route in the same run is still skipped_fresh.
     """
     _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong", "q/model"])
-    cache = HealthCache(tmp_path / "health.json")  # type: ignore[operator]
+    cache = HealthCache(tmp_path / "health.json", clock=lambda: NOW)  # type: ignore[operator]
     # Both subscription routes have fresh agentic proof (1 hour old — well within 24-h TTL).
     for route in ("alias/strong", "q/model"):
         cache.record(
@@ -1171,7 +1171,7 @@ def test_rescreen_requested_bypasses_skipped_fresh_and_probes(
         )
 
     # The hint must be consumed after the probe sends its first turn.
-    reloaded = HealthCache(tmp_path / "health.json")  # type: ignore[operator]
+    reloaded = HealthCache(tmp_path / "health.json", clock=lambda: NOW)  # type: ignore[operator]
     assert "alias/strong" not in reloaded.rescreen_requests()
 
 

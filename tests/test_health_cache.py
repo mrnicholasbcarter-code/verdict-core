@@ -50,6 +50,7 @@ from verdict.orchestration.health_cache import (
     agentic_capability,
     agentic_recovery_applies,
     classify_state,
+    format_datetime,
     negative_seconds,
     next_backoff_seconds,
 )
@@ -2654,3 +2655,153 @@ def test_a_probe_that_started_before_the_acceptance_failure_does_not_count(tmp_p
     entry = HealthCache(path).entry("free/m")
     assert entry is not None
     assert _recovery(entry) == (True, 0, _t(10), AGENTIC_FAILURE_SOURCE_ACCEPTANCE)
+
+
+# ---------------------------------------------------------------------------
+# Rescreen hints expire after 24 hours (#1476)
+# ---------------------------------------------------------------------------
+
+_HINT_NOW = datetime(2026, 12, 12, 9, 0, tzinfo=timezone.utc)
+
+
+def _hint_cache(path: Path, now: datetime = _HINT_NOW) -> HealthCache:
+    return HealthCache(path, clock=lambda: now)
+
+
+def _hints_on_disk(path: Path) -> dict[str, str]:
+    return json.loads(path.read_text(encoding="utf-8")).get("rescreen_requests", {})
+
+
+def _write_hints(path: Path, hints: dict[str, datetime]) -> None:
+    """Put hints on disk exactly as an older build left them, bypassing expiry."""
+    payload = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    payload["rescreen_requests"] = {route: format_datetime(at) for route, at in hints.items()}
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_rescreen_hint_older_than_a_day_is_dropped_on_read(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    _write_hints(
+        path,
+        {
+            "old/route": _HINT_NOW - timedelta(hours=24, seconds=1),
+            "fresh/route": _HINT_NOW - timedelta(hours=23, minutes=59),
+        },
+    )
+    assert _hint_cache(path).rescreen_requests() == {"fresh/route"}
+
+
+def test_rescreen_hint_expires_at_exactly_twenty_four_hours(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    _write_hints(path, {"edge/route": _HINT_NOW - timedelta(hours=24)})
+    assert _hint_cache(path).rescreen_requests() == set()
+
+
+def test_rescreen_hint_ages_out_in_a_cache_object_that_stays_open(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    clock = [_HINT_NOW]
+    cache = HealthCache(path, clock=lambda: clock[0])
+    cache.request_rescreen(["route/a"], now=_HINT_NOW)
+    assert cache.rescreen_requests() == {"route/a"}
+    clock[0] = _HINT_NOW + timedelta(hours=24, seconds=1)
+    assert cache.rescreen_requests() == set()
+
+
+def test_rescreen_hint_older_than_a_day_is_dropped_on_save(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    _write_hints(
+        path,
+        {"old/route": _HINT_NOW - timedelta(days=3), "fresh/route": _HINT_NOW - timedelta(hours=1)},
+    )
+    assert set(_hints_on_disk(path)) == {"old/route", "fresh/route"}
+    # An unrelated writer (a probe record) saves; it knows nothing about hints.
+    _hint_cache(path).merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _HINT_NOW))
+    assert set(_hints_on_disk(path)) == {"fresh/route"}
+
+
+def test_complete_rescreen_still_removes_a_fresh_hint(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    _write_hints(path, {"a/route": _HINT_NOW, "b/route": _HINT_NOW})
+    _hint_cache(path).complete_rescreen("a/route")
+    assert _hint_cache(path).rescreen_requests() == {"b/route"}
+    assert set(_hints_on_disk(path)) == {"b/route"}
+
+
+def test_requesting_a_hint_again_renews_its_clock(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    # Live (1 h old) when it is queued again, so only a renewal can keep it past 24 h.
+    _write_hints(path, {"a/route": _HINT_NOW - timedelta(hours=1)})
+    later = _HINT_NOW + timedelta(hours=2)
+    _hint_cache(path, later).request_rescreen(["a/route"], now=later)
+    # 25 h after the first request, 23 h after the renewal.
+    assert _hint_cache(path, later + timedelta(hours=23)).rescreen_requests() == {"a/route"}
+
+
+def test_request_rescreen_with_an_old_now_does_not_write_an_expired_hint(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    _hint_cache(path).request_rescreen(["a/route"], now=_HINT_NOW - timedelta(days=2))
+    assert _hints_on_disk(path) == {}
+
+
+def test_save_drops_hints_that_aged_out_while_the_cache_was_open(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    clock = [_HINT_NOW]
+    cache = HealthCache(path, clock=lambda: clock[0])
+    cache.request_rescreen(["a/route"], now=_HINT_NOW)
+    clock[0] = _HINT_NOW + timedelta(hours=6)
+    cache.request_rescreen(["b/route"], now=clock[0])
+    assert set(_hints_on_disk(path)) == {"a/route", "b/route"}
+    clock[0] = _HINT_NOW + timedelta(hours=24, minutes=1)  # a/route aged out, b/route did not
+    cache.save()
+    assert set(_hints_on_disk(path)) == {"b/route"}
+
+
+def test_existing_backlog_is_cleared_by_the_first_save_and_stays_clear(tmp_path: Path) -> None:
+    """The one-time clear needs no migration: the first writer after deploy drops the backlog."""
+    path = tmp_path / "health.json"
+    seed = _hint_cache(path)
+    seed.merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _HINT_NOW))
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["rescreen_requests"] = {
+        f"free/never-probed-{i}": format_datetime(
+            _HINT_NOW - timedelta(days=1 + i % 30, hours=i % 5)
+        )
+        for i in range(500)
+    }
+    payload["rescreen_requests"]["free/recent"] = format_datetime(_HINT_NOW - timedelta(hours=2))
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    _hint_cache(path).merge_and_save(lambda c: None)
+    assert set(_hints_on_disk(path)) == {"free/recent"}
+
+    settled = path.read_bytes()
+    _hint_cache(path).merge_and_save(lambda c: None)
+    assert path.read_bytes() == settled
+
+
+def test_all_hints_expired_leaves_no_hint_key_and_keeps_health(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    cache = _hint_cache(path)
+    cache.merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _HINT_NOW))
+    # The expired hint is on the same route as the health entry.
+    _write_hints(path, {"free/m": _HINT_NOW - timedelta(days=9)})
+    before = _hint_cache(path).entry("free/m")
+    assert before is not None and before.healthy
+    _hint_cache(path).merge_and_save(lambda c: None)
+    assert "rescreen_requests" not in json.loads(path.read_text(encoding="utf-8"))
+    after = _hint_cache(path).entry("free/m")
+    # Hints are scheduling only: dropping one never touches a route's health.
+    assert after is not None and after.to_dict() == before.to_dict()
+
+
+def test_unreadable_and_far_future_hint_stamps_are_dropped(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    _hint_cache(path).merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _HINT_NOW))
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["rescreen_requests"] = {
+        "bad/stamp": "not a time",
+        "future/route": format_datetime(_HINT_NOW + timedelta(days=30)),
+        "skew/route": format_datetime(_HINT_NOW + timedelta(minutes=5)),
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    assert _hint_cache(path).rescreen_requests() == {"skew/route"}

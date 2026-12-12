@@ -346,9 +346,9 @@ def test_queued_free_screen_does_not_jump_the_queue_and_its_hint_stays_pending(t
     from verdict.identify import screen_models
     from verdict.orchestration.health_cache import HealthCache
 
-    cache = HealthCache(tmp_path / "health.json")
+    cache = HealthCache(tmp_path / "health.json", clock=lambda: SCREEN_NOW)
     cache.request_rescreen(("p/strong",), now=SCREEN_NOW)
-    assert HealthCache(cache.path).rescreen_requests() == {"p/strong"}
+    assert HealthCache(cache.path, clock=lambda: SCREEN_NOW).rescreen_requests() == {"p/strong"}
     evidence = snapshot()
     evidence = replace(evidence, route_capacities={r: "free" for r in evidence.proven_by_traffic})
     calls = []
@@ -364,7 +364,7 @@ def test_queued_free_screen_does_not_jump_the_queue_and_its_hint_stays_pending(t
     )
     assert [r for r, _ in calls] == ["alias/strong"] * 3
     assert report["routes_checked"] == 1
-    assert HealthCache(cache.path).rescreen_requests() == {"p/strong"}
+    assert HealthCache(cache.path, clock=lambda: SCREEN_NOW).rescreen_requests() == {"p/strong"}
 
 
 def test_token_metric_requires_three_unique_accepted_same_family_samples():

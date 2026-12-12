@@ -1397,6 +1397,25 @@ def _private_atomic_write(path: Path, body: str) -> None:
         os.close(directory_fd)
 
 
+RESCREEN_HINT_TTL = timedelta(hours=24)
+# A stamp this far ahead of the clock is skew, not a hint to keep forever.
+_RESCREEN_HINT_FUTURE_SKEW = timedelta(hours=1)
+
+
+def _live_rescreen_hints(hints: Mapping[str, str], now: datetime) -> dict[str, str]:
+    """Keep hints younger than the TTL; drop old, unreadable and far-future stamps."""
+    current = _aware(now, "now")
+    live: dict[str, str] = {}
+    for route, stamp in hints.items():
+        try:
+            age = current - parse_datetime(stamp, "rescreen hint")
+        except HealthCacheError:
+            continue
+        if -_RESCREEN_HINT_FUTURE_SKEW <= age < RESCREEN_HINT_TTL:
+            live[route] = stamp
+    return live
+
+
 class HealthCache:
     """JSON file store. One ``fcntl`` lock, then an atomic replace."""
 
@@ -1407,9 +1426,15 @@ class HealthCache:
         bucket_capacity: int = DEFAULT_BUCKET_CAPACITY,
         bucket_window_seconds: float = DEFAULT_BUCKET_WINDOW_SECONDS,
         bucket_overrides: Mapping[str, int] | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
-        """Validate default bucket bounds and load persisted health and scheduling state."""
+        """Validate default bucket bounds and load persisted health and scheduling state.
+
+        ``clock`` only drives rescreen-hint expiry (#1476). Lookups, ``healthy_routes``
+        and the writers still take an explicit ``now``; this clock never decides health.
+        """
         self.path = Path(path).expanduser()
+        self._clock = clock
         if bucket_capacity < 1 or bucket_window_seconds <= 0:
             raise HealthCacheError("default bucket bounds are invalid")
         self.bucket_capacity = bucket_capacity
@@ -1510,12 +1535,18 @@ class HealthCache:
             raise HealthCacheError("routes and buckets must be objects")
         self._routes = {key: HealthEntry.from_dict(value) for key, value in routes.items()}
         requests = payload.get("rescreen_requests", {})
+        # #1476: a hint older than RESCREEN_HINT_TTL is dropped here, so every
+        # reader and every writer (which reloads under the lock) sheds the
+        # backlog; the next save then removes it from disk.
         self._rescreen_requests = (
-            {
-                str(route): str(at)
-                for route, at in requests.items()
-                if isinstance(route, str) and isinstance(at, str)
-            }
+            _live_rescreen_hints(
+                {
+                    route: at
+                    for route, at in requests.items()
+                    if isinstance(route, str) and isinstance(at, str)
+                },
+                self._clock(),
+            )
             if isinstance(requests, Mapping)
             else {}
         )
@@ -1756,8 +1787,12 @@ class HealthCache:
     # -- write API ---------------------------------------------------------
 
     def rescreen_requests(self) -> set[str]:
-        """Scheduling hints only; never health, proof or dispatch permission."""
-        return set(self._rescreen_requests)
+        """Scheduling hints only; never health, proof or dispatch permission.
+
+        A hint expires ``RESCREEN_HINT_TTL`` after it was queued, whether or not
+        the screen ever reaches that route (#1476).
+        """
+        return set(_live_rescreen_hints(self._rescreen_requests, self._clock()))
 
     def request_rescreen(self, routes: Sequence[str], *, now: datetime) -> None:
         """Queue exact free identities for the already-consented screen job."""
@@ -1768,6 +1803,10 @@ class HealthCache:
         def mutate(cache: HealthCache) -> None:
             """Merge timestamped hints into the freshly loaded cache under its lock."""
             cache._rescreen_requests.update({route: stamp for route in routes})
+            # A caller-supplied old ``now`` must not write an already-expired hint.
+            cache._rescreen_requests = _live_rescreen_hints(
+                cache._rescreen_requests, cache._clock()
+            )
 
         self.merge_and_save(mutate)
 
