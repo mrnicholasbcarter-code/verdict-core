@@ -21,7 +21,7 @@ exist to serve this. New work must say how it advances it.
 
 ## NOW
 
-Epic #1432: take a GitHub issue to a ready PR ([ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md), D37), then verify on installed main (#1437). Readiness is not merge permission.
+Epic #1432: take a GitHub issue to a ready PR ([ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md), D37), then verify on installed main (#1437). Readiness is not merge permission for PRs Verdict produces this way. `verdict orchestrate` plus `verdict deliver` produced ready PRs by themselves on 2026-11-26 and 2026-11-27 (#1373, #1379), but self-build runs still need a dictated node plan and `--scope cc/,cx/`. The ACP executor is on main (#1442, #1446) and opt-in. Installed Verdict cannot run a story until #1444 is fixed (#1498 carries the fix).
 
 - Before a live run, check #1444 and verify installed service health and gateway access. An open issue is not a health check.
 - [Workers](docs/guides/harnesses.md): OpenCode by default. ACP stays opt-in; #1453 excluded process shutdown. Check ADR-056 before unattended use.
