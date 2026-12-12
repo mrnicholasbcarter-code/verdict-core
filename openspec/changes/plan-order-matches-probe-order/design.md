@@ -14,7 +14,7 @@
 - Extract `shape_candidates` (alias-family collapse, `order_candidates`, fairness cap) from `select_candidates` and call it from the plan. A single definition cannot drift.
 - Keep capacity-group order for choosing which routes fit under the route cap, so a cap still drops costly routes first. The survivors are then re-ordered for printing.
 - Capacity groups for consent keep their own order. They are a set of consent prompts, not a run order.
-- Alias collapse and the fairness cap run after the route cap, as in the coordinator. A collapsed duplicate frees a slot that is not backfilled, so the plan never lists, or asks consent for, more routes than the cap kept.
+- In the manual planner, alias collapse and the fairness cap run after the route cap (`verdict/actions/model_refresh.py` slices to the cap first, then shapes). A collapsed duplicate frees a slot that is not backfilled, so the plan never lists, or asks consent for, more routes than the cap kept. The coordinator's `select_candidates` shapes before it slices, so agreement between plan and transport comes from the shared `shape_candidates` call and the already-limited IDs the manual executor receives, not from identical operation order.
 
 ## Risks / Trade-offs
 

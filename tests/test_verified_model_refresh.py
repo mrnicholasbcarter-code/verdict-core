@@ -2082,8 +2082,7 @@ def test_serial_transport_sees_the_metered_route_first_as_printed(tmp_path: Path
         [("zz/unknown", 1, CAPACITY_UNKNOWN), ("ap/metered", 1, CAPACITY_METERED)],
         include_metered=True,
     )
-    assert printed == probed
-    assert sorted(probed) == ["ap/metered", "zz/unknown"]
+    assert printed == probed == ["ap/metered", "zz/unknown"]
 
 
 def test_shape_candidates_collapses_aliases_before_the_provider_cap() -> None:
