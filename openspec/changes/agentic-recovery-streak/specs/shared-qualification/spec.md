@@ -93,16 +93,6 @@ A passing agentic probe result SHALL raise the streak of a recovering route by o
 - **WHEN** a passing probe that started at 10:00 is recorded
 - **THEN** the streak does not rise
 
-#### Scenario: A screen probe superseded by a newer write still moves the streak
-
-- **GIVEN** a route recovering from a failure at 09:00
-- **AND** an identify screen probe that started at 10:00
-- **AND** another writer saved a newer entry for the route at 10:01 while the probe ran
-- **WHEN** the probe passes
-- **THEN** the screen reports `skipped_newer_evidence` and the newer entry's proof fields are unchanged
-- **AND** the streak is 1
-- **AND** when the newer entry was a counted failure at 10:01, the streak does not rise
-
 #### Scenario: Traffic, single-call, billing and session results leave recovery alone
 
 - **GIVEN** a recovering route with a streak of 1
