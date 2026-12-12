@@ -4,39 +4,55 @@
 
 ### Requirement: Accepted intake binds to exactly one run before any effect
 
-The lifecycle controller SHALL obtain an accepted intake only through `verify_intake(repository, issue, home)` and SHALL NOT read any intake file directly. Before any run, branch, pull request or other external effect exists, it SHALL record an immutable binding of `(repository, issue, content_digest)` to one `run_id` in the trusted per-repository Verdict home, created exclusively and verified by read-back. A binding SHALL never be rewritten, replaced or deleted. Only the controller holding the story lock and a current fence SHALL create it.
+The lifecycle controller SHALL obtain the accepted intake only through the intake port and SHALL NOT read any intake file directly. Before any run, branch, pull request or other external effect exists, it SHALL publish an immutable binding of `(repository, issue, content_digest)` to one `run_id`, recording the bound `(seq, decision sha256)`, in the trusted per-repository Verdict home. The binding SHALL be one self-verifying file built in a temporary name, flushed, published with a link that fails if the name exists, and verified by read-back, so that no state exists in which a binding and its checksum disagree because of an interrupted write. A directory with no published file, or with only temporary files, SHALL mean unbound. A published binding SHALL never be rewritten, replaced or deleted. It SHALL be published as the `authorize` step of the intake recheck, only by the controller holding the story lock and a current fence.
 
 #### Scenario: First invocation binds before starting
-- **WHEN** `verify_intake` returns accepted for an issue and no binding exists
+- **WHEN** intake is accepted and no binding exists
 - **THEN** the binding and a `story_bound` ledger entry exist before the run start intent is appended, and the run id equals the story id derived from the issue and the first 12 hex characters of the digest
 
-#### Scenario: Crash between acceptance and binding
-- **WHEN** the controller stops after intake is accepted and before the binding exists
-- **THEN** the next invocation creates the binding and no run, branch or pull request was created in between
+#### Scenario: Crash after the directory, before any file
+- **WHEN** the controller stops after creating the binding directory
+- **THEN** the story is unbound and the next invocation binds without error
 
-#### Scenario: Crash after the binding core, before the ledger entry
-- **WHEN** a verified core exists with no `story_bound` entry
-- **THEN** the next invocation verifies the core, appends the entry, and creates no second binding
+#### Scenario: Crash after the temporary file
+- **WHEN** the controller stops after writing the temporary file and before publishing
+- **THEN** the temporary file is ignored and swept, the story is unbound, and the next invocation binds
 
-#### Scenario: Binding conflicts with where it is filed
-- **WHEN** a core's repository, issue or digest differs from its path or its checksum fails
+#### Scenario: Crash after publishing, before the ledger entry
+- **WHEN** a verified binding is published and no `story_bound` entry exists
+- **THEN** the next invocation rechecks intake and appends the entry, and creates no second binding; if the recheck fails the story is `BLOCKED` `intake_superseded` and no run starts
+
+#### Scenario: Corrupt or misfiled binding
+- **WHEN** a published binding fails its digest or disagrees with the repository, issue or digest it is filed under
 - **THEN** the story ends `BLOCKED` with `binding_conflict` and nothing is started or rewritten
 
 #### Scenario: Same issue, new content
-- **WHEN** `verify_intake` returns accepted with a digest different from the bound digest
+- **WHEN** a different accepted decision with a different digest exists
 - **THEN** the story ends `BLOCKED` with `intake_superseded` and the earlier binding is untouched
 
-### Requirement: Intake that is newer, refused or incomplete blocks the prior acceptance
+### Requirement: Intake authority is rechecked at every gate
 
-At the INTAKE stage and again immediately before every model-calling stage and every external effect, the controller SHALL call `verify_intake` and SHALL proceed only on an accepted result whose digest equals the bound digest. Any other result, including `intake_in_progress`, `intake_not_accepted`, `intake_digest_mismatch`, `intake_malformed` and `no_intake`, SHALL end the story `BLOCKED` with that code. The controller SHALL NOT fall back to an earlier acceptance.
+At the INTAKE stage and at every gate, the controller SHALL call `recheck_eligibility(expected, authorize)` of the intake contract, where `expected` is the `(seq, decision sha256)` of the accepted decision recorded in the binding and `authorize` is a local-only callable that runs under the intake lock with no network call. The gates are: before the binding is published, before every dispatch of a model-calling stage, before every external effect and every budget debit, and before delivery. The controller SHALL proceed only when the newest decision is exactly the bound decision and `authorize` ran. A matching `content_digest` alone SHALL NOT authorize. Any other result SHALL end the story `BLOCKED` with the intake code, `intake_superseded` for a newer accepted decision (whether or not the content digest changed), or `intake_lock_timeout`, and the controller SHALL NOT fall back to an earlier acceptance.
 
-#### Scenario: Interrupted intake replacement
-- **WHEN** a newer intake claim exists with no decision
-- **THEN** the next stage check ends `BLOCKED` with `intake_in_progress` and no model call or effect is made
+#### Scenario: Newer acceptance with the same content
+- **WHEN** a newer accepted decision exists with the same `content_digest` as the bound one
+- **THEN** the gate ends `BLOCKED` with `intake_superseded` and `authorize` does not run
+
+#### Scenario: Incomplete replacement during live reads
+- **WHEN** a replacement claim starts after the gate's GitHub reads and before the recheck
+- **THEN** the recheck ends `BLOCKED` with `intake_in_progress` and nothing is authorized
+
+#### Scenario: Revoked permission or reopened dependency
+- **WHEN** write permission is revoked or a dependency is reopened after acceptance
+- **THEN** the next gate ends `BLOCKED` with the intake refusal code and no model call or effect is made
 
 #### Scenario: Refused replacement
 - **WHEN** the newest intake decision is a refusal after an earlier acceptance
 - **THEN** the story ends `BLOCKED` with `intake_not_accepted` and the earlier acceptance is not used
+
+#### Scenario: Intake lock timeout
+- **WHEN** the intake lock is not obtained within its timeout
+- **THEN** the story ends `BLOCKED` with `intake_lock_timeout` and nothing is authorized
 
 ### Requirement: Repository identity comes from the shared origin resolver
 
@@ -107,36 +123,56 @@ State changes SHALL happen only through a single table of `(state, event)` pairs
 - **THEN** no transition occurs unless the owning service returns the typed result
 
 #### Scenario: Stage with no installed service
-- **WHEN** a stage has no installed service in production
+- **WHEN** a state's port is the not-installed sentinel
 - **THEN** the story ends `BLOCKED` with `stage_not_installed` and the stage is not skipped
 
-### Requirement: One writer per story, with a lease and a monotonic fence
+#### Scenario: Production wiring reaches done
+- **WHEN** the production ports are built with fakes only at the external boundary
+- **THEN** no port on the path is the not-installed sentinel and a story reaches `DONE` through research, execution, an external merge and closeout with accepted closeout evidence
 
-An invocation SHALL hold a non-blocking exclusive lock for the story for its whole duration and append a `lease` entry with owner identity, a bounded expiry and a fence one greater than the previous. Every append and every effect intent SHALL carry the fence, and before each, the writer SHALL re-read the ledger tail and stop with `fenced_out` if a greater fence exists. On takeover the new writer SHALL enter `RECOVERING`, revoke the previous generation's workers and verify none remain before any dispatch or retry. A lease SHALL bound waiting and SHALL NOT be treated as proof of progress.
+### Requirement: One writer per story; only the lock displaces a writer
+
+An invocation SHALL hold a non-blocking exclusive lock for the story for its whole duration and append a `lease` entry with owner identity, an informational expiry and a fence one greater than the previous. The lock SHALL be the only way a writer is displaced: the kernel releases it when the holder dies, and a lease expiry SHALL NOT displace a live holder, including a stopped or stalled one. A contender that cannot take the lock SHALL end `story_busy` having written nothing, and SHALL report the holder as stale when the expiry has passed. Every append and every effect intent SHALL carry the fence, and before each, under the lock, the writer SHALL re-read the ledger tail and stop with `fenced_out` if a greater fence exists, and SHALL stop with `lock_lost` if the lock file it holds is no longer the file at its path. On takeover after a holder's death the new writer SHALL enter `RECOVERING`, revoke the previous generation's workers and verify none remain before any dispatch or retry. A lease SHALL bound waiting and SHALL NOT be treated as proof of progress.
 
 #### Scenario: Concurrent invocation
 - **WHEN** a second invocation starts while the first holds the lock
 - **THEN** it ends `story_busy` having written nothing
 
-#### Scenario: Stale writer resumes after takeover
-- **WHEN** a paused writer resumes after another writer took over with a greater fence
-- **THEN** it ends `fenced_out` and appends nothing and performs no effect
+#### Scenario: Paused holder is not displaced
+- **WHEN** the holder is stopped past its expiry and a contender starts
+- **THEN** the contender ends `story_busy` with the holder reported stale, and the holder, once continued, proceeds with its fence unchanged
 
-#### Scenario: Takeover with live workers
-- **WHEN** the previous generation's workers are still running
-- **THEN** they are killed and `populated=0` is verified before any replacement dispatch
+#### Scenario: Holder dies
+- **WHEN** the holder is killed and a new invocation starts
+- **THEN** it takes over with a greater fence, revokes the previous workers, verifies `populated=0` before any dispatch, and reconciles
 
-### Requirement: Durable recovery intent precedes every external effect
+#### Scenario: Restored older ledger
+- **WHEN** the ledger tail carries a greater fence than the writer's own
+- **THEN** the writer ends `fenced_out` and appends nothing and performs no effect
 
-Before any external effect, the controller SHALL append and flush an `intent` entry with a deterministic effect id, the effect kind, and the exact identity the effect will touch: repository, issue, branch, base, expected head, pull request when known, correlation marker, and fence. After the effect it SHALL append an `outcome`. On restart, an intent with no outcome SHALL put the story in `RECOVERING` and the controller SHALL read the exact identity read-only before any retry. A match SHALL be adopted without a second effect. An effect SHALL be retried only after a definitive read proves it absent and its service allows retry, and at most once under the same effect id. Any ambiguity, failed read, multiple candidates, or candidate with a different head or marker SHALL end `BLOCKED` with `effect_unconfirmed` and repeat nothing.
+#### Scenario: Lock file replaced
+- **WHEN** the lock file at the path is not the file the writer holds
+- **THEN** the writer ends `lock_lost` and appends nothing
+
+### Requirement: Durable recovery intent precedes every external effect, and absence never licenses an unsafe retry
+
+Before any external effect, the controller SHALL pass the intake gate and append and flush an `intent` entry with a deterministic effect id, the effect kind, and the exact identity the effect will touch: repository, issue, branch, base, expected head, pull request when known, correlation marker, and fence. The effect id SHALL be embedded in the effect where the owning service allows, so a late completion is recognizable by a read. After the effect it SHALL append an `outcome`. On restart, an intent with no outcome SHALL put the story in `RECOVERING` and the controller SHALL read the exact identity read-only before any retry. A match SHALL be adopted without a second effect. A read that finds an effect absent SHALL NOT be treated as proof that an earlier request did not execute. A remote effect SHALL be retried only when its class declares that a repeat cannot create a second effect whatever the first request does: server-enforced uniqueness, a content-addressed compare-and-swap, or an idempotent state set. A class that declares none SHALL never be retried and SHALL end `effect_unconfirmed` unless adopted. A retry SHALL happen at most once under the same effect id, and a refusal of the kind "already exists" SHALL cause a re-read and adoption, not another attempt. Any ambiguity, failed read, multiple candidates, or candidate with a different head or marker SHALL end `BLOCKED` with `effect_unconfirmed` and repeat nothing.
 
 #### Scenario: Crash after intent, before effect
-- **WHEN** the controller stops after the intent and the read shows the effect absent
+- **WHEN** the controller stops after the intent and the read shows the effect absent for a retry-safe class
 - **THEN** the effect is performed once on restart
 
 #### Scenario: Crash after effect, before outcome
 - **WHEN** the controller stops after the effect and the read finds exactly the intended object
 - **THEN** it is adopted, the outcome is recorded, and the effect was issued once across both invocations
+
+#### Scenario: Delayed completion across restart
+- **WHEN** a first create request completes after the restart's absence read
+- **THEN** the retry is refused as already existing, the object is adopted by a re-read, and exactly one object exists
+
+#### Scenario: Class with no retry safety
+- **WHEN** an intent of a class that declares no retry safety has no outcome and the read finds nothing
+- **THEN** the story ends `BLOCKED` with `effect_unconfirmed` and no second effect is issued
 
 #### Scenario: Ambiguous read
 - **WHEN** the read fails or returns more than one candidate
@@ -150,20 +186,32 @@ Before any external effect, the controller SHALL append and flush an `intent` en
 - **WHEN** the controller stops before the intent is appended
 - **THEN** a later invocation performs the normal path with no adoption step
 
-### Requirement: Readiness requires recorded exact-head evidence
+### Requirement: Readiness requires exact-head evidence bound to the receipt, the lineage and the review
 
-The controller SHALL enter `READY` only when the ledger records, for one exact 40-hex head SHA and pull request: required checks green on that head, an independent cross-family review on that head whose route families exclude every family that produced the integration commit or a repair, and a delivery record naming the same head. A creation marker or pending record establishes identity only and SHALL NOT count as review or CI evidence. A head change SHALL invalidate the review and checks and SHALL return the story to verification. A new head SHALL be accepted only as the next link of the recorded repair chain (the repair loop's append-only head lineage, #1272), in which each repair is one fast-forward commit whose intent was recorded before its push and no pipeline-autofix head is adopted until its output SHA is provable; author, subject, branch tip and pull request body SHALL NOT establish provenance.
+The controller SHALL enter `READY` only when one recorded evidence record for an exact 40-hex head SHA and pull request is confirmed by recomputation from its sources: the sealed integration receipt and events digest equal to the story's `run_sealed` pair and to the delivery record; the head reached from the delivery head through the repair loop's append-only head lineage with every link recorded and observed; required checks green on that head; and an independent cross-family review whose start head and end head equal that head, whose diff digest equals the recomputed diff of that head against the base, and whose route families are disjoint from every family that produced the integration commit or a repair. A receipt, delivery record or run id of another story SHALL be refused `receipt_mismatch`. A creation marker or pending record establishes identity only and SHALL NOT count as review or CI evidence. A head change SHALL invalidate the review and checks and SHALL return the story to verification, and a review that ran while the head moved SHALL NOT be promoted to the new head. A new head SHALL be accepted only as the next link of the recorded lineage, in which each repair is one fast-forward commit whose intent was recorded before its push and no pipeline-autofix head is adopted until its output SHA is provable; author, subject, branch tip and pull request body SHALL NOT establish provenance.
 
 #### Scenario: Pull request readied by hand after failed checks
 - **WHEN** a pull request is not draft on GitHub but the ledger holds no green evidence for its head
 - **THEN** the story is not `READY`, the controller changes nothing on GitHub, and records `checks_not_green` or `evidence_missing`
+
+#### Scenario: Receipt substitution
+- **WHEN** the evidence cites a receipt or delivery record whose digests differ from the story's sealed pair, or from another run
+- **THEN** the story ends `BLOCKED` with `receipt_mismatch` and is not `READY`
+
+#### Scenario: Reviewer also repaired
+- **WHEN** a reviewer route family also produced the integration commit or a repair
+- **THEN** the review is refused and the story stays out of `READY`
+
+#### Scenario: Head moves during review
+- **WHEN** the head at the end of a review differs from the head at its start
+- **THEN** the review is not promoted to the new head and the story re-enters verification
 
 #### Scenario: Head moves
 - **WHEN** the head read from GitHub differs from the recorded head
 - **THEN** earlier review and checks no longer apply and the story re-enters verification
 
 #### Scenario: Head moved off the recorded chain
-- **WHEN** the new head is not the next link of the recorded repair chain
+- **WHEN** the new head is not the next link of the recorded lineage
 - **THEN** the story ends `BLOCKED` with `head_moved_unrecorded`
 
 #### Scenario: Lookalike repair commit
@@ -174,13 +222,21 @@ The controller SHALL enter `READY` only when the ledger records, for one exact 4
 - **WHEN** the controller stops after pushing a repair and before the outcome
 - **THEN** the recorded intent identifies the new head, which is verified and adopted without a second push
 
-### Requirement: Waiting is explicit, bounded, and resumable
+### Requirement: Waiting is explicit and bounded, and budgets are durable debits taken before dispatch
 
-Each waiting state SHALL name the awaited condition, how it is observed read-only, and its bound. An invocation SHALL NOT block on a wait: it SHALL record the wait and exit with a named status, and a later invocation SHALL continue. Budgets for stage attempts, effect retries, story wall time and supervisor restarts SHALL be recorded in the ledger so a restart does not reset them, and an exhausted budget SHALL end `FAILED` naming the budget.
+Each waiting state SHALL name the awaited condition, how it is observed read-only, and its bound. An invocation SHALL NOT block on a wait: it SHALL record the wait and exit with a named status, and a later invocation SHALL continue. Before any dispatch or retry that spends a budget (stage attempts, effect retries, repair attempts, supervisor restarts), the controller SHALL pass the intake gate and append and flush a `debit` entry naming the budget, amount, ordinal, dispatch or effect id, route, pool, control id and fence, and SHALL dispatch only after the append returns. The remaining budget SHALL be the ceiling minus the fold of the debits. A crash SHALL NOT refund a debit: a debit without an outcome is spent, its route and pool join the exclusion sets and its control id counts as processed. Restored counters SHALL be the maximum of the last checkpoint and the debit-derived counts. The wall deadline SHALL be fixed at the first binding and never moved by a resume. An exhausted budget SHALL end `FAILED` naming the budget. Resume SHALL restore per-node failures, excluded routes and pools, escalation counters, salvage flags, processed control ids, supervisor restart count and deadline from the checkpoint, and SHALL fail closed with `checkpoint_unrestorable` if a field cannot be applied; a field SHALL NOT be documented as not restored.
 
 #### Scenario: Waiting for approval
 - **WHEN** the design pull request is open and not merged
 - **THEN** the story is `WAIT_APPROVAL`, the invocation exits waiting, and nothing is polled in a loop
+
+#### Scenario: Crash between debit and dispatch
+- **WHEN** the controller stops after the debit and before the dispatch
+- **THEN** the budget is still debited after restart and no refund occurs
+
+#### Scenario: Crash between dispatch and checkpoint
+- **WHEN** the controller stops after the dispatch and before the checkpoint
+- **THEN** the restored counters are at least the debit-derived counts, the dispatched route joins the exclusion set, and no extra attempt is taken
 
 #### Scenario: Budget survives restart
 - **WHEN** a restart follows two used repair attempts
@@ -188,7 +244,7 @@ Each waiting state SHALL name the awaited condition, how it is observed read-onl
 
 #### Scenario: Execution state survives resume
 - **WHEN** a story resumes the execution stage
-- **THEN** per-node failures, excluded routes and pools, escalation counters, salvage flags, processed control ids, supervisor restart count and deadline are restored from the recorded checkpoint, or the build records why a field cannot be restored
+- **THEN** every listed field is restored from the checkpoint and the debit-derived counts, or the story ends `checkpoint_unrestorable`
 
 ### Requirement: The story command starts or resumes; intake stays separate
 
@@ -246,17 +302,25 @@ The controller SHALL compare the merged design against the digests recorded at a
 - **WHEN** only a checkbox or evidence text changes
 - **THEN** the story continues
 
-### Requirement: No merge authority until #1436
+### Requirement: No new merge authority; an externally validated merge continues to closeout
 
-The lifecycle SHALL contain no merge call and SHALL have no transition to a merge effect. `READY` SHALL be the last progress state before an operator merge. A single merge-authority port SHALL exist whose only implementation denies with `merge_authority_disabled`. `WAIT_MERGE` SHALL observe merge state read-only. A static check SHALL fail if any command the lifecycle can build contains `merge`.
+The lifecycle SHALL contain no merge call and SHALL have no transition to a merge effect. `READY` SHALL be the last state the lifecycle advances by itself. A single merge-authority port SHALL exist whose only implementation denies with `merge_authority_disabled`. `WAIT_MERGE` SHALL observe merge state read-only and SHALL accept a merge made by anyone only after validating that the pull request is merged in the resolved repository into the recorded base branch, that the head it consumed equals the recorded head, and that the merge commit exists on the base branch; it SHALL record a `merge_observed` entry with that commit. A validated merge SHALL move the story to `CLOSEOUT`. A static check SHALL fail if any command the lifecycle can build contains `merge`.
 
 #### Scenario: Ready run asks for merge
 - **WHEN** a bound, ready run reaches the merge port
 - **THEN** it is denied with `merge_authority_disabled` and no merge command is issued
 
-#### Scenario: Operator merges
-- **WHEN** the operator merges the pull request
-- **THEN** `WAIT_MERGE` observes it read-only and the story continues to closeout only with a recorded merge commit identity
+#### Scenario: Operator merges the recorded head
+- **WHEN** the operator merges the pull request and the consumed head equals the recorded head
+- **THEN** `WAIT_MERGE` records `merge_observed` read-only and the story continues to closeout
+
+#### Scenario: Merge of a different head
+- **WHEN** the pull request is merged with a head other than the recorded head
+- **THEN** the story ends `BLOCKED` with `merged_head_mismatch` and does not reach closeout
+
+#### Scenario: Closed without merge
+- **WHEN** the pull request is closed unmerged
+- **THEN** the story ends `BLOCKED` with `pr_closed_unmerged`
 
 ### Requirement: Crash replay proves at-most-once effects offline
 
@@ -281,3 +345,15 @@ The story SHALL NOT be reported done on fixture results alone. Post-merge tasks 
 #### Scenario: Post-merge proof recorded
 - **WHEN** the change is merged and installed
 - **THEN** the `(post-merge)` tasks stay open until each live check has been run and its raw output recorded
+
+### Requirement: Research is deterministic and installed
+
+The RESEARCH stage SHALL be installed in production as a deterministic recorder that calls no model: it resolves the base revision and the source revisions from the explicit repository root read-only and records them in a `research_basis` ledger entry with the bound intake decision, and the execution stage SHALL pass them to the runtime that derives per-node research packs from them. The stage SHALL NOT bypass a design or review gate. An unreadable repository SHALL end `BLOCKED` with `research_basis_unreadable`.
+
+#### Scenario: Research without a model
+- **WHEN** a story reaches RESEARCH
+- **THEN** `research_basis` is recorded from git reads alone and no model route is called
+
+#### Scenario: Unreadable repository
+- **WHEN** the base revision cannot be read
+- **THEN** the story ends `BLOCKED` with `research_basis_unreadable`

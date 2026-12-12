@@ -68,8 +68,8 @@ Layout under that home:
 
 ```
 lifecycle/
-  bindings/<issue>/<content_digest>/binding.json     # D3, exclusive create, never rewritten
-  bindings/<issue>/<content_digest>/binding.sha256
+  bindings/<issue>/<content_digest>/binding.json     # D3, one self-verifying file, published atomically, never rewritten
+  bindings/<issue>/<content_digest>/.tmp-*            # D3, unpublished staging, ignored and swept under the lock
   stories/<story_id>/ledger.jsonl                     # D4, append-only hash chain
   stories/<story_id>/outputs/<seq>-<kind>.txt         # cited bytes, written before the citing entry
   stories/<story_id>/lock                             # D6, flock target
@@ -77,31 +77,37 @@ lifecycle/
 
 `story_id` is `story-<issue>-<digest12>`: the first 12 hex characters of `content_digest`. It is also the run id, so the same key always names the same run.
 
-### D2. Intake is consumed through one function
+### D2. Intake authority is rechecked at every gate, not read once
 
-The controller never reads intake files. At the INTAKE stage, and again immediately before each model-calling stage and each external effect, it calls `verify_intake(repository, issue, home)` where `home` is the same per-repository home. Only an `accepted` result with a `content_digest` that matches the story's binding passes. The results map as follows:
+The controller never reads intake files. Matching `content_digest` is not enough: a newer accepted decision with the same content, a replacement claim still in progress, a revoked write permission or a reopened dependency would all keep the digest equal while the authority behind it is gone. The controller therefore uses the shared recheck of #1502 D12 (local `faa90907`), `recheck_eligibility(expected, authorize)`:
 
-| `verify_intake` returns | Controller result |
+- `expected` is the `(seq, decision.sha256)` of the accepted decision the story is bound to, recorded in the binding core (D3). `verify_intake(repository, issue, home)` supplies it once, at the first invocation.
+- `authorize` is a local-only callable that runs under the intake lock with no network call. Intake reads the newest entry, requires it to be that exact decision, re-verifies it, and only then runs `authorize`. The controller's `authorize` callables are the binding publish (D3) and the append of the next `intent` or `debit` (D7, D10); a gate does nothing else under the lock.
+- Live GitHub reads the gate needs (permission, dependencies, issue state) happen before the recheck and are fed to it; the recheck then decides on the newest decision, so a replacement that starts between the reads and the recheck blocks the gate.
+
+Gates: before the binding is published (#1271 uses the same function before the design PR), before every dispatch of a model-calling stage, before every external effect and every budget debit, and before delivery. A wait that only observes does not need one. A gate that does not run `authorize` authorizes nothing: the stage does not start and the story ends `BLOCKED` with the intake detail below.
+
+| Recheck result | Controller result |
 |---|---|
-| accepted, digest equals the bound digest | proceed |
-| accepted, digest differs | `BLOCKED` `intake_superseded` (the story is for older content; a new digest is a new story) |
-| `intake_in_progress`, `intake_not_accepted`, `intake_digest_mismatch`, `intake_malformed`, `no_intake` | `BLOCKED` with that code as `intake_not_verified` detail; never the older acceptance |
+| newest decision is the bound `(seq, sha256)` and verifies; `authorize` ran | proceed |
+| newest decision is accepted with a different `(seq, sha256)`, with the same or another `content_digest` | `BLOCKED` `intake_superseded` (the detail names whether the content digest changed; a new digest is a new story) |
+| a newer claim has no decision (`intake_in_progress`), or the newest decision is refused, malformed or fails its digest | `BLOCKED` with that intake code; never the older acceptance |
+| intake lock not obtained within its timeout | `BLOCKED` `intake_lock_timeout`; nothing is authorized |
+| permission revoked, issue closed or retyped, a dependency reopened (as the intake rules define) | `BLOCKED` with the intake refusal code |
 
-Because intake's newest-entry rule already blocks stale acceptance after a failed or interrupted replacement, a new `build-issue` run in progress blocks the story at its next check with no extra mechanism. Intake stays ignorant of runs, stages and risk. The controller keeps the one thing intake cannot: which run the accepted digest belongs to.
+Intake stays ignorant of runs, stages and risk. The controller keeps the one thing intake cannot: which run the accepted decision belongs to. The effects already issued before a replacement started are not undone; D7 reconciles them and the next gate blocks everything after them.
 
 ### D3. The binding: immutable, recorded first, sealed later
 
 A binding has an immutable core and a sealing entry:
 
-- **Core** (`binding.json`): `schema_version`, `story_id`, `run_id` (equal to `story_id`), `repository` (normalized), `issue_number`, `content_digest`, `intake_seq`, `intake_decision_sha256`, `created_at`, `writer` (the lease owner and fence of D6). It is written atomically (temp file, fsync, rename), then `binding.sha256` over the exact bytes, then both are read back and verified. The directory `bindings/<issue>/<content_digest>/` is created with an exclusive `mkdir`: the first creator wins and a second invocation resumes the same story. A core is never rewritten, replaced or deleted.
-- **Sealing**: when the run completes verification, a `run_sealed` ledger entry records `integration_commit`, `receipt_digest` and `events_digest`.
+- **Core** (`binding.json`): `schema_version`, `story_id`, `run_id` (equal to `story_id`), `repository` (normalized), `issue_number`, `content_digest`, `intake_seq`, `intake_decision_sha256`, `created_at`, `writer` (the lease owner and fence of D6), and `self_digest`, the SHA-256 of the canonical JSON of every other field. It is one file, so no state exists in which a core and its checksum disagree by an interrupted write. The writer builds it as `.tmp-<fence>-<random>` in the same directory, `fsync`s it, publishes it with `os.link` to `binding.json` (which fails if the name exists, so the first publisher wins and a second invocation resumes that story), `fsync`s the directory, unlinks the temp file, and reads the published file back to verify `self_digest`. A published core is never rewritten, replaced or deleted. The directory is created idempotently and an empty directory, or one holding only `.tmp-*` files, means **unbound**.
 
 **The port.** Bindings are read only through one port, constructed once by the composition root with the trusted explicit repository root (resolved by the shared resolver, D1) and the per-repository Verdict home, and called with the run id alone: `RunBindingPort.read_run_binding(run_id) -> RunBinding | None`. A caller cannot pass a root, home or path per call, so a run id from another repository cannot be read through a port built for this one. It returns a `RunBinding` only if the core verifies, its repository equals the resolver's identity for the construction root, and a `run_sealed` entry exists with a verified chain. It returns `None` before sealing, for an unreadable or malformed store, and for any chain failure. Delivery then ends `run_binding_missing` (#1503, whose call site `read_run_binding(run id)` is unchanged); a differing repository, issue, digest or receipt ends `run_repository_mismatch`. It does not downgrade, and it cannot write.
 
-**Order of the first invocation:**
-1. Resolve the repository (D1). 2. `verify_intake` (D2). 3. Take the story lock (D6). 4. Create the binding core. 5. Append `story_bound`. 6. Only then append the intent to start the run and start it with `run_id = story_id`.
+**Order of the first invocation:** 1. Resolve the repository (D1). 2. `verify_intake` (D2) for `(seq, sha256)`. 3. Take the story lock (D6). 4. Run `recheck_eligibility(expected, authorize)` where `authorize` is the binding publish above, so the binding exists only if the accepted decision was still the newest at the moment it was written. 5. Append `story_bound` citing `self_digest`. 6. Only then append the run-start intent (D7) through another gate and start the run with `run_id = story_id`.
 
-**Crash recovery for the binding.** Intake accepted but no binding: the next invocation redoes step 4. A core with no `story_bound` entry: the next invocation verifies the core and appends the entry. Bound but no run directory: the intent to start the run has no outcome and the run directory is absent, so the reconciliation of D7 finds the effect absent and starts it. Run directory present with no receipt: resume through the existing `--resume`. A core that disagrees with the repository, issue or digest it is filed under, or that fails its digest: `BLOCKED` `binding_conflict` with nothing started.
+**Crash recovery for the binding.** Recovery looks only at what is on disk under the lock and has no partial state to repair. (a) Crash after the directory is created or after a temp file is written: no `binding.json`, so the story is unbound; the next invocation sweeps `.tmp-*` and redoes steps 4 to 5. (b) Crash after the link and before the directory `fsync` or the temp unlink: after a restart `binding.json` is either present and verifying, or absent (case a); a leftover temp is swept. (c) Core published, no `story_bound`: the next invocation verifies `self_digest` and the intake `(seq, sha256)` through the recheck, then appends `story_bound`; if the recheck fails the core stays, the story is `BLOCKED` `intake_superseded`, and no run starts. (d) `story_bound` present, run start intent absent or without outcome: D7 reconciliation. (e) A core that fails `self_digest`, or disagrees with the repository, issue or digest it is filed under: `BLOCKED` `binding_conflict` with nothing started; a link-published file cannot be torn, so this means tampering or disk corruption and is never repaired in place.
 
 **Writer authority.** Only the lifecycle controller, holding the story lock and a current fence, appends to the ledger or creates a core. Delivery, repair, workers and the CLI `--manual-unbound` route write nothing here. The store is outside every checkout and workers get no path to it (their environment is scrubbed as `scrub_fencing_env` already does for fencing variables). A same-UID process that edits files is outside the trust model, as `controller_operations.py` already says; the hash chain and digest make an edit detectable, and a detected edit ends `ledger_corrupt` rather than being repaired.
 
@@ -127,31 +133,42 @@ Terminal states are `DONE`, `CANCELLED` and `FAILED`. `DONE` is entered only whe
 
 ### D6. One writer: lock, lease and fence
 
-An invocation takes a non-blocking exclusive `flock` on `stories/<story_id>/lock` and holds it for the whole invocation. If it is held, the invocation ends `story_busy` having written nothing. On acquire it appends a `lease` entry with `owner` (pid and start identity from `process_identity`), `acquired_at`, a bounded `expires_at`, and `fence = previous fence + 1`. The fence is a monotonic integer stored in the ledger.
+An invocation takes a non-blocking exclusive `flock` on `stories/<story_id>/lock` and holds it for its whole duration. The kernel releases the lock when the holder dies, and only then. If the lock is held, the invocation ends `story_busy` having written nothing, whatever the holder is doing, including when it is paused or stalled. On acquire the writer appends a `lease` entry with `owner` (pid and start identity from `process_identity`), `acquired_at`, an informational `expires_at`, and `fence = previous fence + 1`.
 
-Rules:
-- Every append and every `intent` carries the writer's fence. Before an append or an effect, under the lock, the writer re-reads the ledger tail; if the tail fence is greater than its own, it stops with `fenced_out` and writes nothing.
-- A lease bounds waiting; it does not prove progress, which matches `controller_operations.py` ("Leases describe bounded waits, not progress").
-- Takeover: the lock is free but the last `lease` entry has no release. The new writer enters `RECOVERING`, appends a takeover lease with `fence+1`, revokes the previous generation's workers through the existing `cleanup_workers` (kill containment, verify `populated=0`) before any replacement dispatch, and then reconciles (D7).
-- Scope: one host. The `flock` is the primary exclusion; the fence is the second line for a lock that is lost or a pid that is reused. Multi-host is out of scope.
+What each mechanism does, and does not:
+- **The lock is the only displacement mechanism.** A lease expiry never displaces a live holder. A stopped (`SIGSTOP`) or stalled holder keeps the lock; contenders end `story_busy` and report `holder_stale: true` with the owner identity once `expires_at` has passed, so an operator can act. The controller itself never signals another invocation.
+- **Takeover happens only when the lock is acquired**, which means the previous holder is dead (or the operator killed it). The new writer then finds a last `lease` with no release, enters `RECOVERING`, appends a takeover lease with `fence + 1`, revokes the previous generation's workers through the existing `cleanup_workers` (kill containment, verify `populated=0`) before any dispatch or retry, and reconciles (D7).
+- **The fence guards what the lock cannot see.** Under the lock, before every append and every effect, the writer re-reads the ledger tail and stops with `fenced_out` if a greater fence exists (a ledger restored from an older copy, a second host on a shared directory). It also checks that the lock file it holds is still the file at the path (same device and inode) and stops with `lock_lost` otherwise. Neither check displaces anyone.
+- A lease bounds waiting; it does not prove progress, as `controller_operations.py` says of its leases.
+- Scope: one host. Multi-host is out of scope.
 
-### D7. Intent before every effect, reconciliation before every retry
+### D7. Intent before every effect, reconciliation and idempotency before every retry
 
 The controller does not perform GitHub or git effects itself. It calls the owning service and wraps the call:
 
-1. **Intent.** Append and fsync an `intent` entry: a deterministic `effect_id = sha256(story_id, stage, effect_kind, target, ordinal)`, the effect kind, and the exact identity the effect will produce or touch: repository, issue, branch, base, expected head SHA, PR number if known, the correlation marker, and the fence.
-2. **Effect.** Call the service (design PR, delivery, ready mark, repair push). The services keep their own finer-grained intent files (`pr-create.intent` from #1460, `delivery-pending.json` and the ready evidence from #1503, the repair intent from #1500). The lifecycle intent is the outer envelope and does not replace them.
+1. **Gate and intent.** Run the intake recheck (D2) with `authorize` appending and flushing an `intent` entry: a deterministic `effect_id = sha256(story_id, stage, effect_kind, target, ordinal)`, the effect kind, and the exact identity the effect will produce or touch (repository, issue, branch, base, expected head SHA, PR number if known, correlation marker, fence). The `effect_id` is also embedded in the effect itself (branch name, PR marker or commit trailer, as the owning service allows) so a late completion is recognizable by a read.
+2. **Effect.** Call the service (design PR, delivery, ready mark, repair push). The services keep their own finer intent files (`pr-create.intent` from #1460, `delivery-pending.json` and the ready evidence from #1503, and the repair loop's append-only `ci_repair.json` of #1272, whose `intended` record is saved before any network write). The lifecycle intent is the outer envelope and does not replace them.
 3. **Outcome.** Append an `outcome` entry with the service's typed result and the receipt links.
 
-A restart that finds an `intent` with no `outcome` enters `RECOVERING` and, before any retry, reads the exact identity read-only: repository, issue, branch, PR (by marker and expected branches), head SHA, and, where relevant, merge state. The result is one of:
+A restart that finds an `intent` with no `outcome` enters `RECOVERING` and, before any retry, reads the exact identity read-only: repository, issue, branch, PR (by marker and expected branches, all states), head SHA and, where relevant, merge state.
 
 | Reconciliation result | Next |
 |---|---|
 | effect present and matches the intent exactly | append `outcome` as adopted; continue; no second effect |
-| effect proven absent by a definitive read, and the service's own intent allows retry | retry once under the same `effect_id`, within the budget of D10 |
+| absent on the read, and the effect class is retry-safe (below) | retry once under the same `effect_id`, within the budget of D10 |
+| absent, but the class is not retry-safe | `BLOCKED` `effect_unconfirmed`; nothing is repeated |
 | anything else: a read failed, the lookup is ambiguous, two candidates match, a candidate carries a different head or marker | `BLOCKED` `effect_unconfirmed`; nothing is repeated |
 
-This is the rule #1460 already applies to PR creation, generalized: ambiguity is never resolved by repeating the effect. It also means a lookalike (same subject, same author, a different head or marker) is never adopted. Effects that cannot be looked up exactly are not offered as retryable at all.
+**An absence read is not proof of non-execution.** A request killed with the client may still be in flight and complete after the read (a delayed completion across the restart). So a remote retry is allowed only when a repeat cannot create a second effect, whatever the first request does. Each effect class declares one of these, and a class declaring none is never retried (it can only be adopted or ends `effect_unconfirmed`):
+
+| Effect class | Retry-safety | Why a delayed first request cannot duplicate |
+|---|---|---|
+| `design_pr`, `deliver_publish` (branch push, draft PR) | server-enforced uniqueness | the branch push is create-only and GitHub refuses a second open PR for the same head and base, so a late first request makes the retry fail with `already exists`; that refusal triggers a re-read and adoption, never a third attempt |
+| `repair_push` | content-addressed, compare-and-swap | the push moves the branch from the recorded parent to the recorded commit; a delayed duplicate is a no-op on the same object, and a branch that has moved fails the swap (`branch_moved`) |
+| `ready_mark` | state set | marking ready is idempotent |
+| `run_start` | local, proven by death | the run directory is created exclusively by run id; the previous generation's workers were revoked and `populated=0` verified (D6), which proves non-execution of the local effect |
+
+For every retry-safe remote class the harness also proves the claim (D14): the fake `gh` queues a first request to complete after the restart's absence read, and exactly one object may result.
 
 Effect classes in this change: `design_pr`, `run_start`, `deliver_publish`, `ready_mark`, `repair_push`. Only `design_pr` creates a GitHub object that delivery does not create. No alert issue is an effect class (D11).
 
@@ -160,7 +177,7 @@ Effect classes in this change: `design_pr`, `run_start`, `deliver_publish`, `rea
 | Stage | Dispatches to | Notes |
 |---|---|---|
 | INTAKE | `verify_intake` (#1502) | read only |
-| RESEARCH | no service is installed today | in production a stage with no installed service ends `BLOCKED` `stage_not_installed`; it is never skipped silently. Stubs exist only in tests (#1434 dependency note) |
+| RESEARCH | a deterministic recorder, no model: `ResearchBasis` (below) | resolves the base revision and the source revisions from the explicit repository root, read-only, records them in a `research_basis` ledger entry, and feeds the per-node research packs the runtime already builds (`create_research_pack` and `reuse_research_pack` in `worker_context.py`, called from `runtime.py`). It calls no model and bypasses no design or review gate (#1507 and the DAG's own admission still apply) |
 | SPECIFY, WAIT_APPROVAL | spec drafting (#1507): `DesignApproval`, design PR | approval is the operator's merge of the design PR and nothing else; edits after approval use #1507's classification (task wording changes versus checkbox-only changes) |
 | PLAN, EXECUTE | the existing planner and `run_golden_path` with `run_id = story_id` | one dispatch; the lifecycle never sees nodes, so there is no second DAG |
 | VERIFY | receipt verification and the run's outcome (`COMPLETE`) | on success appends `run_sealed` |
@@ -168,23 +185,27 @@ Effect classes in this change: `design_pr`, `run_start`, `deliver_publish`, `rea
 | CI_REPAIR | the repair loop (#1500, issue #1272) | bounded by its own two attempts; its stop (`EXIT_CI_STOPPED`, exit 5 in #1272) maps to `BLOCKED` `ci_stopped` |
 | CLOSEOUT, WAIT_FRESHNESS, WAIT_CONFIRMATION | the existing closeout cycle (`verdict/closeout`) | its statuses (`waiting_install`, `needs_first`, `waiting_checks`, `waiting_window`, `needs_fresh`, `needs_draft`, `awaiting_confirmation`, `needs_person`) map onto these states by a table in the build |
 
-Resume of EXECUTE additionally closes the source-check gap. At each checkpoint the controller records, in a `checkpoint` entry, a digest-linked snapshot of the state `--resume` drops today: per-node failures, `excluded_routes`, `excluded_pools`, escalation counters, salvage flags, processed control message ids, supervisor restart count and total deadline. On resume it supplies that snapshot back to the run. If a field cannot be restored by an existing interface, the build adds the smallest read or write interface to `run.py`; it does not add a parallel store. (Alternative recorded in task 6.3: state in the story why a field is not restored.)
+**RESEARCH has a reachable production path.** The stage is installed, not a stub. `ResearchBasis` runs `git rev-parse` for the base commit and the blob revisions of the paths the approved design's tasks name, through the injected argument-list runner, then appends `research_basis` with `repo_revision`, `source_revisions` and the intake `(seq, sha256)`. EXECUTE passes those two values to the runtime, which already derives per-node packs from them. Nothing in RESEARCH needs an LLM, so no research step can be skipped or bypassed by policy, and an unreadable repository ends `BLOCKED` `research_basis_unreadable`, not `stage_not_installed`. `stage_not_installed` remains only for a state whose port is the `NotInstalled` sentinel, and a production-wiring test requires every state on the path to `DONE` to have a real port (D14).
+
+Resume of EXECUTE additionally closes the source-check gap. Restoration is mandatory. At each checkpoint the controller records, in a `checkpoint` entry, a digest-linked snapshot of the state `--resume` drops today: per-node failures, `excluded_routes`, `excluded_pools`, escalation counters, salvage flags, processed control message ids, supervisor restart count and total deadline. On resume it supplies that snapshot back to the run and the run fails closed (`checkpoint_unrestorable`) if it cannot apply a field. Where `run.py` has no interface to restore a field, the build adds the smallest one; documenting a field as not restored is not an option, because an unrestored counter is a reset budget. A crash between a dispatch and its checkpoint is covered by the durable pre-dispatch debits of D10, which the restored counters never fall below.
 
 The lifecycle never reuses `ExecutionSession`.
 
-### D9. READY means exact head, recorded
+### D9. READY means exact head, with evidence bound to the receipt, the lineage and the review
 
-A PR is `READY` for the controller only when the ledger holds, for one exact head SHA `H` (40 hex) and PR number `P`:
-- an `evidence` record of required checks green on `H`, read from GitHub and recorded with the check names and conclusions;
-- an independent cross-family review passed on `H`, with the reviewer route families recorded and none of them a fixer family from this story's repair chain, and the diff reviewed being exactly the diff of `H` against the base recorded;
-- the delivery record (or the pending and ready-evidence records of #1503) naming the same `H`.
+A PR is `READY` for the controller only when the ledger holds one `ready_evidence` record for an exact head SHA `H` (40 hex) and PR number `P`, and the guard recomputes every link below from sources rather than trusting the record:
+
+1. **Sealed integration receipt.** The record cites `receipt_digest` and `events_digest` from the story's `run_sealed` entry, and the delivery record names the same pair and the same `integration_commit`. The guard re-verifies the receipt against `events.jsonl` and requires the pair to equal the binding's sealed pair. A receipt, delivery record or `run_id` from any other story is refused `receipt_mismatch`.
+2. **Accepted repair lineage.** `H` is either the integration commit's delivery head, or the last link of the repair loop's append-only `ci_repair.json` lineage (#1272, local `7b765ce3`: records of head, parent, origin, tree digest, attempt and state, with an `intended` record saved before any network write, and `branch_moved` when the PR head is not the recorded parent at push time). The guard walks the lineage link by link from the delivery head to `H`, requires every link `observed`, and records the lineage digest. Adoption of a `pipeline_autofix` head stays disabled until its output SHA is provable (#1272 D9). Author, subject, branch tip and PR body never establish provenance; a commit with the repair subject and author but no recorded `intended` link is refused `repair_chain_unverified`.
+3. **Green required checks on `H`**, read from GitHub and recorded with the check names and conclusions.
+4. **Independent review of `H`.** The review record names `head_at_start`, `head_at_end`, the base, and a diff digest. The guard requires `head_at_start == head_at_end == H`, recomputes the digest of the diff of `H` against the base, and requires the reviewer route families to be disjoint from the set of families that produced the integration commit (from the receipt) and every repair (from the lineage). A review whose head moved while it ran is never promoted to a review of the new head.
+5. **The delivery record** (or the pending and ready-evidence records of #1503) names the same `H`.
 
 Rules:
 - **Identity is not readiness.** `delivery-pending.json` and a creation marker establish which PR belongs to the run. They are never evidence of review or CI (Astra, #1503). A PR found ready on GitHub with no recorded evidence, or with failing checks on `H`, is not adopted as READY: the state is `CI_REPAIR` or `BLOCKED` `evidence_missing` or `checks_not_green`, and the controller records the observation without marking or unmarking anything.
-- **A head change invalidates.** If the head read from GitHub differs from `H`, the review and the checks no longer apply. The controller re-enters verification for the new head. A new head that is not the next link of the recorded repair chain ends `BLOCKED` `head_moved_unrecorded`.
-- **Repair chain.** A repair is one new fast-forward commit on the recorded head. Its intent (the commit it will push and that commit's parent) is recorded before the push (D7). The new head is recorded in the ledger so a crash after the push and before the outcome recovers it. The repair loop (#1272, local `7b765ce3`) owns the lineage in its append-only `ci_repair.json`: records of head, parent, origin (`delivery`, `loop_fix`, `pipeline_autofix`), tree digest, attempt and state (`intended`, `pushed`, `observed`), an `intended` record saved before any network write, `branch_moved` when the PR head is not the recorded parent at push time, and a `ci_repair.lock` writer lock taken under the story lock. The loop updates `delivery.json` by compare-and-swap and the lifecycle only reads it. The lifecycle keeps no second lineage: its intent and outcome (D7) carry the `intended` record's digest and the new head, and it accepts a repair head by verifying that chain link by link from the delivery head. Adoption of a `pipeline_autofix` head stays disabled until the workflow can prove its output SHA (#1272 D9). The branch tip, the author, the subject line and the PR body are never trusted. Provenance is the recorded intent plus the pipeline's own trailer. A lookalike commit with the same subject and author but no recorded intent is refused `repair_chain_unverified`.
-- **Review exclusion.** The set of route families that produced the integration commit and every repair is excluded from review of `H`.
-- **Merge is not here.** READY is the last progress state before an operator merge (D13). `WAIT_MERGE` observes, read-only, whether the PR has merged; the controller then continues to closeout only when a merge commit identity is recorded and the installed-main closeout conditions hold.
+- **A head change invalidates.** If the head read from GitHub differs from `H`, the review and the checks no longer apply and the story re-enters verification for the new head. A head that is not the next link of the recorded lineage ends `BLOCKED` `head_moved_unrecorded`.
+- **Repair intent.** A repair is one new fast-forward commit on the recorded head. Its intent (the commit and its parent) is recorded before the push (D7), so a crash after the push recovers the new head from the record.
+- **Merge is not here.** READY is the last state the lifecycle advances by itself. `WAIT_MERGE` observes, read-only, whether the PR has been merged by someone else (D13).
 
 ### D10. Waiting states, budgets, resumable invocation
 
@@ -199,7 +220,9 @@ Each waiting state names the awaited condition, the read-only observation, and a
 
 An invocation does not block on a wait. It advances until it reaches a wait, a terminal state or a block, writes a `wait` or `transition` entry, and exits with a named status: 0 when it progressed or is waiting, 3 when blocked or refused, 4 when failed (the exit codes `verdict deliver` uses and #1502 adopts). A timer (the closeout timer, #1352) or the operator re-invokes it. This change adds no daemon.
 
-Budgets are counted in the ledger so a restart does not reset them (the source check found supervisor restart count and deadline restart per invocation): attempts per stage (drafting rounds and repair attempts as their owning designs fix them, two repair attempts per ADR-052 decision 4), effect retries (one after proven absence), a story-level wall deadline, and supervisor restarts. An exhausted budget ends `FAILED` with `budget_exhausted` and the name of the budget. An interrupted nonterminal story resumes with its recorded budgets; nothing in the first slice resets them. The values are configuration with fixed ceilings and no model or provider appears in them.
+**Budgets are durable debits, taken before dispatch.** Budgets are counted in the ledger, so a restart does not reset them (the source check found supervisor restart count and deadline restart per invocation): attempts per stage (drafting rounds and repair attempts as their owning designs fix them, two repair attempts per ADR-052 decision 4), effect retries, a story-level wall deadline, and supervisor restarts. Before any dispatch or retry that spends a budget, under the lock and after the intake gate (D2), the controller appends and flushes a `debit` entry: the budget name, the amount, the ordinal, the `dispatch_id` or `effect_id`, the route and pool chosen, the control message id when one applies, and the fence. Only after the append returns does it dispatch. The remaining budget is the ceiling minus the fold of the debits, never a counter held in memory or in the run's own files.
+
+A crash never refunds. A debit with no matching outcome is spent: the dispatch might have run, so the attempt is counted, its route and pool join the exclusion sets conservatively, and its control id counts as processed. The restored counters are the maximum of the last checkpoint and the debit-derived counts, so a crash between a dispatch and its checkpoint cannot lower a counter. The wall deadline is `story_started_at + ceiling` from the first `story_bound`, and a resume never moves it. An exhausted budget ends `FAILED` with `budget_exhausted` and the name of the budget. An interrupted nonterminal story resumes with its recorded budgets; nothing in the first slice resets them.
 
 ### D11. The GitHub write surface
 
@@ -213,11 +236,18 @@ It never creates, edits or removes a label, never applies `merge:auto`, never co
 
 Between approval and build, the controller compares the live merged design against the digests in the `design_approved` entry, as #1507 classifies. A task-wording change (a changed `tasks_fingerprint`) or a design or spec change is `design_changed`: `BLOCKED` until the operator merges a new design PR. A checkbox-only or evidence-text-only change is allowed. The controller compares; it does not edit the design.
 
-### D13. No merge authority
+### D13. No new merge authority; an external merge is validated and continues to closeout
 
-The lifecycle contains no merge call. `READY` has no outbound transition to a merge effect. The reserved `MERGE` state has no inbound transition. A single port, `MergeAuthority.authorize(binding, head, risk) -> Denied(reason)`, exists and its only implementation returns `Denied('merge_authority_disabled')`. #1436 replaces that implementation after the ADR-052 amendment is approved and its own guards are built; nothing in this change enables it. A static check over the lifecycle module and its tests fails if any argument list it can produce contains `merge`.
+The lifecycle contains no merge call and creates no merge authority. `READY` has no outbound transition to a merge effect and the reserved `MERGE` state has no inbound transition. A single port, `MergeAuthority.authorize(binding, head, risk) -> Denied(reason)`, exists and its only implementation returns `Denied('merge_authority_disabled')`. #1436 replaces that implementation after the ADR-052 amendment is approved and its own guards are built. A static check over the lifecycle module and its tests fails if any argument list it can produce contains `merge`.
 
-When #1436 does arrive, a run qualifies only if its binding is `bound`. A run recorded `binding: manual_unbound` in its delivery record, a run with no lifecycle binding, a binding whose chain fails verification, or one whose sealing entry is missing never qualifies. This is stated as an invariant now so #1436 cannot weaken it. Operator merge remains the only path until then.
+That does not stop a story whose pull request someone else merged. `WAIT_MERGE` observes the PR read-only and accepts a merge, by the operator or by the future #1436 component, only after it validates it against the ledger:
+- the PR is `MERGED`, in the resolved repository, into the recorded base branch;
+- the head the merge consumed equals the recorded `H` (a merge of any other head ends `BLOCKED` `merged_head_mismatch` and does not reach closeout);
+- the merge commit SHA is read, recorded in a `merge_observed` entry with `H`, the PR number and the merge time, and exists on the base branch.
+
+A validated `merge_observed` moves the story to `CLOSEOUT`, which runs the existing closeout cycle (`verdict/closeout`) and needs its own installed-main evidence before `DONE`. An unmerged, closed-unmerged or unvalidated PR does not advance the story, and a closed-unmerged PR is `BLOCKED` `pr_closed_unmerged`.
+
+When #1436 does arrive, a run qualifies for automatic merge only if its binding is `bound`. A run recorded `binding: manual_unbound` in its delivery record, a run with no lifecycle binding, a binding whose chain fails verification, or one whose sealing entry is missing never qualifies. This is stated as an invariant now so #1436 cannot weaken it.
 
 ### D14. Offline crash-replay plan
 
@@ -233,7 +263,7 @@ Each case: run the story to the crash; assert the ledger verifies; start a new i
 - the scripted worker was invoked for each DAG node exactly as often as in the reference, so completed nodes are not repeated;
 - no argument list contained `merge`, and no label call other than `wip` on the design PR and no issue opened.
 
-Further cases: every `(state, event)` pair outside the table; two concurrent invocations (one `story_busy`); a paused writer fenced out after takeover; binding crashes at each step of D3; intake replaced by a refusal after acceptance (blocks); intake replacement interrupted at claim (blocks); a manual-unbound run denied at the merge port; a PR readied by hand after failed checks (not adopted); a head moved off the repair chain; a lookalike repair commit; tampered ledger (first bad `seq` named); ledger folded twice and folded from a copy (same state); a higher schema version (refused, nothing written).
+Production wiring: a test builds the production `Ports` with fakes only at the external boundary (the `gh` and `git` runner, the executor, and the intake store), asserts that no port is the `NotInstalled` sentinel, and runs one story to `DONE` through RESEARCH, EXECUTE, an external merge and closeout, with accepted closeout evidence. Further cases (each a named test): delayed completion, where the fake `gh` completes a first create after the restart's absence read and exactly one PR results, per retry-safe class; pre-dispatch debits, with a crash after the debit and before the dispatch and a crash after the dispatch and before the checkpoint, asserting no extra attempt and no counter below its debit count; `lock_lost` when the lock file is replaced, and a `SIGSTOP`ed holder against a contender (`story_busy`, then the holder resumes unharmed) kept separate from `SIGKILL` of a holder (takeover); readiness evidence with a substituted receipt, a reviewer family that also repaired, and a head that moves while the review runs; same-content newer acceptance, an incomplete replacement during live reads, revoked permission, a reopened dependency and an intake lock timeout, each authorizing nothing; two concurrent invocations (one `story_busy`); a writer fenced out by a restored older ledger; binding crashes after the directory, after the temp write and after the link (D3); intake replaced by a refusal after acceptance (blocks); a manual-unbound run denied at the merge port; a PR readied by hand after failed checks (not adopted); a head moved off the repair chain; a lookalike repair commit; tampered ledger (first bad `seq` named); ledger folded twice and folded from a copy (same state); a higher schema version (refused, nothing written).
 
 Post-merge live checks (tasks 9.x) run on installed main with an operator-named sandbox story and the unchanged scripted or free-tier route policy: interrupt a real controller with `SIGKILL` at a named point, resume, and confirm no repeated completed work and exactly one draft PR; run two simultaneous invocations; confirm `bound` delivery and `run_binding_missing` after removing the binding (paired with #1503's check); confirm no merge call appeared; and have someone other than the author re-run the restart proof and record the raw output (AGENTS.md Definition of done, item 7).
 
@@ -302,7 +332,7 @@ Order of build: shared origin resolver (delivery) first and independent of the b
 
 ### Contract alignment (what the drafts must keep or change)
 
-- #1502: keep `verify_intake` as the only consumer path and the newest-entry rule. No change needed to this design if `content_digest` stays in the verified result.
+- #1502 (local `faa90907`): keep `verify_intake` for the first read and `recheck_eligibility(expected, authorize)` (D12) for every gate; the recheck must return the decision `(seq, sha256)` and run `authorize` under the intake lock with no network call. If #1502 renames either, this design follows.
 - #1507: return `DesignApproval` with `design_digest`, `tasks_fingerprint`, `spec_revision_digest` and the declared risk; write no stage; keep `wip` as the one label, once, on its own new PR.
 - #1503: keep `read_run_binding(run id)` as the call-site shape; the composition root constructs the port with the explicit root and home, so the verifier compares normalized identities; `delivery-pending.json` stays identity only; record `binding` in `delivery.json`; keep `--manual-unbound` out of launchers.
 - #1500 / #1272 (local `7b765ce3`): the recorded `ci_repair.json` lineage already saves `intended` before the push and keeps pipeline-autofix adoption disabled; keep both, expose the `intended` record digest and the new head to the lifecycle, and exclude all fixer families from review.
