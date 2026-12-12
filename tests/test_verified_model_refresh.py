@@ -7,6 +7,7 @@ marker paths. No real gateway or model is ever contacted.
 from __future__ import annotations
 
 import contextlib
+import re
 import threading
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
@@ -28,10 +29,12 @@ from verdict.orchestration.health_cache import (
     ProbeResult,
     usable_until,
 )
+from verdict.orchestration.verified_models_render import render_refresh_plan
 from verdict.orchestration.verified_refresh import (
     CAPACITY_FREE,
     CAPACITY_METERED,
     CAPACITY_SUBSCRIPTION,
+    CAPACITY_UNKNOWN,
     DEFAULT_MAX_REQUESTS,
     HARD_MAX_ROUTES,
     OUTCOME_AUTO_DISABLED,
@@ -1824,3 +1827,156 @@ def test_a_raising_probe_is_recorded_and_the_job_continues(tmp_path: Path) -> No
     cache = HealthCache(tmp_path / "health-cache.json")
     assert cache.entry("p2/m") is None
     assert all(cache.entry(f"p{i}/m") is not None for i in (0, 1, 3))
+
+
+# ---------------------------------------------------------------------------
+# #1481: the printed manual plan is in the order the coordinator will probe
+# ---------------------------------------------------------------------------
+
+
+def test_printed_plan_order_equals_probe_order_at_concurrency_one(tmp_path: Path) -> None:
+    """The plan prints routes in the coordinator's candidate order.
+
+    Priority band (stale-with-success, half-open, never verified), then
+    round-robin by provider with a rank/route-id tie-break. The capacity mix is
+    deliberately interleaved so a capacity-class sort would print a different
+    order than the one the probes run in.
+    """
+    last_ok = NOW - timedelta(days=2)
+    # (route_id, status, capacity, rank_hint, last_success_at)
+    spec: list[tuple[str, str, str, int, datetime | None]] = [
+        ("a/new", "UNVERIFIED", CAPACITY_FREE, 1, None),
+        ("b/old", "STALE", CAPACITY_FREE, 5, last_ok),
+        ("a/old", "STALE", CAPACITY_SUBSCRIPTION, 3, last_ok),
+        ("b/new", "UNVERIFIED", CAPACITY_SUBSCRIPTION, 2, None),
+        ("c/old", "STALE", CAPACITY_FREE, 1, last_ok),
+        ("d/half", "UNVERIFIED", CAPACITY_SUBSCRIPTION, 9, last_ok),
+        ("c/new", "UNVERIFIED", CAPACITY_FREE, 4, None),
+    ]
+    snapshot_rows = [
+        {
+            "route_id": rid,
+            "provider": rid.split("/", 1)[0],
+            "status": status,
+            "capacity_class": capacity,
+            "refreshable": True,
+            "rank_hint": rank,
+            "last_success_at": last.isoformat() if last else None,
+        }
+        for rid, status, capacity, rank, last in spec
+    ]
+    ids = [row[0] for row in spec]
+    plan = cast(
+        dict[str, Any],
+        action_models_refresh_plan(
+            snapshot_rows=snapshot_rows,
+            needed_ids=ids,
+            now=NOW,
+            consumer="manual",
+            gateway_origin="http://gw",
+            evidence_generation="gen1",
+            caps={"concurrency": 1},
+        ).data,
+    )
+    assert plan["caps"]["concurrency"] == 1
+
+    printed = [
+        m.group(1)
+        for line in render_refresh_plan(plan).splitlines()
+        if (m := re.match(r"^\s+\d+\. (\S+)  provider=", line))
+    ]
+    assert sorted(printed) == sorted(ids)
+
+    snap = RefreshSnapshot(
+        rows=tuple(
+            _row(rid, status=status, capacity=capacity, rank_hint=rank, last_success_at=last)
+            for rid, status, capacity, rank, last in spec
+        ),
+        generation="gen1",
+        gateway_origin="http://gw",
+    )
+    transport = ScriptedTransport({})
+    result = action_models_refresh_execute(
+        confirmed=True,
+        plan=plan,
+        snapshot=snap,
+        cache=HealthCache(tmp_path / "health-cache.json"),
+        now=NOW,
+        transport=transport,
+        clock=lambda: NOW,
+        monotonic=lambda: 0.0,
+        sleep=lambda _s: None,
+        lock_path=tmp_path / "x.lock",
+        marker_path=tmp_path / "x.json",
+    )
+    assert result.ok
+    probed = list(dict.fromkeys(rid for rid, _phase in transport.calls))
+    assert sorted(probed) == sorted(ids)  # the probed set is unchanged
+    assert printed == probed
+
+
+def _issue1481_plan(rows: list[tuple[str, str]], **kwargs: Any) -> dict[str, Any]:
+    snapshot_rows = [
+        {
+            "route_id": rid,
+            "provider": rid.split("/", 1)[0],
+            "status": "UNVERIFIED",
+            "capacity_class": capacity,
+            "refreshable": True,
+            "rank_hint": None,
+            "last_success_at": None,
+        }
+        for rid, capacity in rows
+    ]
+    return cast(
+        dict[str, Any],
+        action_models_refresh_plan(
+            snapshot_rows=snapshot_rows,
+            needed_ids=[rid for rid, _ in rows],
+            now=NOW,
+            consumer="manual",
+            gateway_origin="http://gw",
+            evidence_generation="gen1",
+            **kwargs,
+        ).data,
+    )
+
+
+def _printed_ids(plan: dict[str, Any]) -> list[str]:
+    return [
+        m.group(1)
+        for line in render_refresh_plan(plan).splitlines()
+        if (m := re.match(r"^\s+\d+\. (\S+)  provider=", line))
+    ]
+
+
+def test_plan_lists_the_metered_route_first_when_it_is_probed_first() -> None:
+    """The #1481 case: ap/metered is probed before zz/unknown, so it is printed first."""
+    plan = _issue1481_plan(
+        [("zz/unknown", CAPACITY_UNKNOWN), ("ap/metered", CAPACITY_METERED)],
+        include_metered=True,
+        caps={"concurrency": 1},
+    )
+    assert _printed_ids(plan) == ["ap/metered", "zz/unknown"]
+    # The consent groups keep their own order: the unknown group is still disclosed first.
+    assert [g["capacity_class"] for g in plan["capacity_groups"]] == [
+        CAPACITY_UNKNOWN,
+        CAPACITY_METERED,
+    ]
+
+
+def test_route_cap_still_drops_costly_routes_before_prepaid_ones() -> None:
+    """Printing in probe order must not change which routes survive the route cap."""
+    plan = _issue1481_plan(
+        [
+            ("a/metered", CAPACITY_METERED),
+            ("b/unknown", CAPACITY_UNKNOWN),
+            ("z/free", CAPACITY_FREE),
+            ("y/sub", CAPACITY_SUBSCRIPTION),
+        ],
+        include_metered=True,
+        caps={"max_routes": 2},
+    )
+    # Survivors are the prepaid pair; they print in probe order (provider y before z),
+    # not capacity order (free before subscription).
+    assert _printed_ids(plan) == ["y/sub", "z/free"]

@@ -590,6 +590,24 @@ def _rank_hint(row: RowInput) -> tuple[int, str]:
     return (hint if hint is not None else 1_000_000_000, row.route_id)
 
 
+def order_candidates(rows: Sequence[RowInput]) -> list[RowInput]:
+    """The coordinator's probe order: priority band, then round-robin by provider.
+
+    Within a band, providers take turns and each provider's routes run in rank
+    order with the route id as the stable tie-break (unknown rank last). This is
+    the single definition of probe order: ``select_candidates`` uses it to pick
+    what runs, and the manual plan uses it to print routes in the order they
+    will actually be probed. It only orders; it never adds or drops a row.
+    """
+    banded: dict[int, list[RowInput]] = {}
+    for row in rows:
+        banded.setdefault(_priority(row), []).append(row)
+    ordered: list[RowInput] = []
+    for band in sorted(banded):
+        ordered.extend(_round_robin_by_provider(banded[band]))
+    return ordered
+
+
 def select_candidates(
     snapshot: RefreshSnapshot,
     *,
@@ -617,19 +635,7 @@ def select_candidates(
     # the same capability. Keep the highest-priority member per family; effort
     # variants stay distinct -- a no-think proof never qualifies another effort.
     candidates = _one_per_alias_family(candidates)
-    if explicit:
-        # Explicit ids are their own top band; preserve priority then rank
-        # inside it but keep all supplied refreshable ids ahead of nothing.
-        banded: dict[int, list[RowInput]] = {}
-        for row in candidates:
-            banded.setdefault(_priority(row), []).append(row)
-    else:
-        banded = {}
-        for row in candidates:
-            banded.setdefault(_priority(row), []).append(row)
-    ordered: list[RowInput] = []
-    for band in sorted(banded):
-        ordered.extend(_round_robin_by_provider(banded[band]))
+    ordered = order_candidates(candidates)
     # Fairness cap: one provider may contribute at most ``max_per_provider``
     # routes per cycle, so a large single-provider pool cannot crowd out the
     # rest of the plan before the route cap is even reached.
@@ -2326,6 +2332,7 @@ __all__ = [
     "capacity_group",
     "config_from_env",
     "maintenance_from_env",
+    "order_candidates",
     "refresh_for_consumer",
     "select_candidates",
 ]
