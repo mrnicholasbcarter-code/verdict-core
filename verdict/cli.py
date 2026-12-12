@@ -2437,10 +2437,10 @@ def cmd_doctor(
             if detail:
                 ui.console.print(Text(f"  {detail}", style="MUTED"))
         else:
-            ui.doctor_finding(label, state, detail)
+            ui.doctor_finding(label, state, detail, diag.repairs)
     for warning in diag.warnings:
         ui.doctor_finding("WARNING", "warning", warning)
-    ui.doctor_summary(diag.issues, diag.fixed)
+    ui.doctor_summary(diag.issues, diag.fixed, diag.repairs)
     if diag.issues and not diag.config_loaded:
         ui.panel(
             "Next step", "Run verdict setup to initialize your configuration file.", tone="WARNING"

@@ -11,13 +11,21 @@ import os
 import shlex
 import subprocess
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from verdict import doctor_diagnostics as dd
-from verdict.doctor_presentation import repair_command
+from verdict.doctor_presentation import (
+    REMOVE_INDEX_LOCK,
+    index_lock_removal_command,
+    repair_command,
+    structured_repair,
+)
+from verdict.terminal_ui import TerminalUI
 
 NOW = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
 UNIT = "verdict-acceptance.service"
@@ -49,7 +57,9 @@ def installed_main(tmp_path: Path, main_repo: Path) -> Path:
     return path
 
 
-def _props(working_directory: Path | None, *, load_state: str = "loaded"):
+def _props(
+    working_directory: Path | None, *, load_state: str = "loaded"
+) -> Callable[[str], dict[str, str]]:
     def props(unit: str) -> dict[str, str]:
         assert unit == UNIT
         values = {"LoadState": load_state}
@@ -73,6 +83,13 @@ def _worktree_gitdir(worktree: Path) -> Path:
     return Path(pointer.removeprefix("gitdir: "))
 
 
+def _repairs(row: dict[str, str]) -> list[dict[str, str]]:
+    """The structured repair the collector attaches for a row (as ``_collect`` does)."""
+    if row["status"] != "failed" or "repair_path" not in row:
+        return []
+    return [{"kind": REMOVE_INDEX_LOCK, "finding": row["detail"], "path": row["repair_path"]}]
+
+
 _EMPTY_PROC: list[Path] = []
 
 
@@ -84,9 +101,10 @@ def _no_host_processes(tmp_path: Path) -> None:
     _EMPTY_PROC[:] = [empty]
 
 
-def _rows(working_directory: Path | None, **kwargs: object) -> list[dict[str, str]]:
-    kwargs.setdefault("proc_root", _EMPTY_PROC[0])
-    return dd.installed_main_lock_rows(unit_props=_props(working_directory), now=NOW, **kwargs)
+def _rows(working_directory: Path | None, proc_root: Path | None = None) -> list[dict[str, str]]:
+    return dd.installed_main_lock_rows(
+        unit_props=_props(working_directory), now=NOW, proc_root=proc_root or _EMPTY_PROC[0]
+    )
 
 
 def test_stale_lock_in_a_linked_worktree_is_a_failed_row(installed_main: Path) -> None:
@@ -150,7 +168,9 @@ def test_no_lock_gives_no_row(installed_main: Path) -> None:
         pytest.param(_props(Path("/x"), load_state="not-found"), id="unit-not-loaded"),
     ],
 )
-def test_an_unknown_installed_main_gives_no_row(props, tmp_path: Path) -> None:
+def test_an_unknown_installed_main_gives_no_row(
+    props: Callable[[str], dict[str, str]], tmp_path: Path
+) -> None:
     assert dd.installed_main_lock_rows(unit_props=props, now=NOW) == []
 
 
@@ -439,7 +459,8 @@ def test_the_failed_row_ends_with_a_repair_the_text_view_prints(
 
     assert row["status"] == "failed"
     assert row["detail"].endswith(f"; repair: rm -- {shlex.quote(str(stale))}")
-    assert repair_command(row["detail"]) == f"rm -- {shlex.quote(str(stale))}"
+    assert structured_repair(row["detail"], _repairs(row)) == f"rm -- {shlex.quote(str(stale))}"
+    assert repair_command(row["detail"]) == "verdict setup --recommended"
     assert "10 min" in _rows_for_age(installed_main)["detail"]
 
 
@@ -462,7 +483,7 @@ def test_the_repair_path_is_clean_and_absolute_for_a_relative_gitdir_pointer(
 
     assert row["status"] == "failed"
     assert "/../" not in row["detail"]
-    assert repair_command(row["detail"]) == f"rm -- {shlex.quote(str(stale))}"
+    assert structured_repair(row["detail"], _repairs(row)) == f"rm -- {shlex.quote(str(stale))}"
 
 
 @pytest.mark.skipif(not Path("/proc/self/comm").exists(), reason="needs Linux /proc")
@@ -537,7 +558,455 @@ def test_free_text_naming_rm_is_not_returned_as_a_repair(text: str) -> None:
     assert not repair_command(text).startswith("rm")
 
 
-def test_a_lock_path_with_a_semicolon_is_returned_whole() -> None:
-    path = "/srv/a;b/.git/index.lock"
+# --- review of #1498: repairs come from structured findings only -------------------------
 
-    assert repair_command(f"x; repair: rm -- {shlex.quote(path)}") == f"rm -- {shlex.quote(path)}"
+
+def _frame(
+    detail: str, repairs: list[dict[str, str]] | None = None, *, summary: bool = False
+) -> str:
+    import io
+
+    from rich.console import Console
+
+    output = io.StringIO()
+    ui = TerminalUI(Console(file=output, width=200, force_terminal=False))
+    if summary:
+        ui.doctor_summary([detail], [], repairs)
+    else:
+        ui.doctor_finding("Installed main index.lock", "failed", detail, repairs)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "x; repair: rm -- /srv/app/.git/index.lock",
+        "x; repair: rm -- '/srv/app/.git/index.lock'",
+        "x; repair: rm -- .git/index.lock",
+        "x; repair: rm -- ../../index.lock",
+        "x; repair: rm -- relative/dir/index.lock",
+        "x; repair: rm -- /srv/a$(touch /tmp/pwn)/index.lock",
+        "x; repair: rm -- /srv/a`id`/index.lock",
+        "x; repair: rm -- /srv/a&&rm${IFS}-rf${IFS}~/index.lock",
+        "x; repair: rm -- /srv/a|sh/index.lock",
+        "x; repair: rm -- /srv/a>/index.lock",
+        "x; repair: rm -- /srv/a\nrm -rf ~\n/index.lock",
+        "x; repair: rm -- ~/index.lock",
+    ],
+)
+def test_untrusted_repair_text_never_becomes_an_rm_command(text: str) -> None:
+    assert not repair_command(text).startswith("rm")
+    assert "Repair: rm" not in _frame(text)
+    assert "Repair: rm" not in _frame(text, summary=True)
+
+
+def test_a_forged_structured_record_for_another_finding_is_ignored() -> None:
+    forged = [{"kind": REMOVE_INDEX_LOCK, "finding": "something else", "path": "/a/index.lock"}]
+    text = "x; repair: rm -- /a/index.lock"
+
+    assert structured_repair(text, forged) is None
+    assert "Repair: rm" not in _frame(text, forged)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "relative/index.lock",
+        ".git/index.lock",
+        "/a/../b/index.lock",
+        "/a/./index.lock",
+        "/a//index.lock",
+        "/a/index.lock/",
+        "/a/index.lock.bak",
+        "/a/notindex.lock",
+        "/a/in\ndex.lock",
+        "/a/b\n/index.lock",
+        "/a/\x00/index.lock",
+        "",
+        None,
+        42,
+    ],
+)
+def test_only_a_validated_absolute_lock_path_gets_a_removal_command(path: object) -> None:
+    assert index_lock_removal_command(path) is None
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/srv/app/.git/index.lock", "/srv/a b/.git/index.lock", "/srv/a;b/$(x)'q'/.git/index.lock"],
+)
+def test_the_removal_command_quotes_the_path_and_round_trips(path: str) -> None:
+    command = index_lock_removal_command(path)
+
+    assert command == f"rm -- {shlex.quote(path)}"
+    assert shlex.split(command) == ["rm", "--", path]
+
+
+def test_a_structured_finding_prints_the_quoted_removal_in_both_views(
+    tmp_path: Path, main_repo: Path
+) -> None:
+    odd = tmp_path / "a b;c"
+    odd.mkdir()
+    repo = odd / "main"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    lock = _lock(repo / ".git" / "index.lock", age=timedelta(hours=3))
+
+    [row] = _rows(repo)
+    repairs = _repairs(row)
+
+    assert repairs == [{"kind": REMOVE_INDEX_LOCK, "finding": row["detail"], "path": str(lock)}]
+    expected = f"Repair: rm -- {shlex.quote(str(lock))}"
+    assert expected in _frame(row["detail"], repairs)
+    assert expected in _frame(row["detail"], repairs, summary=True)
+
+
+def test_a_lock_path_that_cannot_be_validated_gets_a_finding_and_no_command(
+    installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dd, "index_lock_removal_command", lambda path: None)
+
+    [row] = _rows(installed_main)
+
+    assert row["status"] == "failed"
+    assert "repair" not in row
+    assert "repair_path" not in row
+    assert "repair:" not in row["detail"]
+
+
+def test_the_collector_attaches_the_structured_repair(
+    installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = _rows(installed_main)
+    monkeypatch.setattr(dd, "installed_main_lock_rows", lambda: rows)
+    # the same stub setup the other collector tests use
+    work = installed_main.parent / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(dd, "_omniroute_api_request", lambda *a, **k: None)
+    monkeypatch.setattr(dd, "gateway_health_failure", lambda *a, **k: None)
+    monkeypatch.setattr(dd, "host_prerequisite_rows", lambda: [])
+    monkeypatch.setattr(dd, "_systemctl_show_props", lambda unit: {})
+    import verdict.documentation_preflight as documentation_preflight
+
+    monkeypatch.setattr(documentation_preflight, "discover_sources", lambda _root=None: ())
+
+    diag = dd._collect_doctor_diagnostics(False, interactive=False, preflight_timeout=1.0)
+
+    assert [r["path"] for r in diag.repairs] == [str(stale)]
+    assert diag.repairs[0]["finding"] in diag.issues
+
+
+# --- review of #1498: which git is running, and what could not be told ------------------
+
+
+def _git_blocking(*args: str, cwd: Path, settles_at: Path) -> subprocess.Popen[bytes]:
+    """A real ``git`` that stays alive on stdin once it has applied its own ``-C`` options."""
+    child = subprocess.Popen(
+        ["git", *args, "cat-file", "--batch"],
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    want = os.path.realpath(settles_at)
+    deadline = time.monotonic() + 10
+    while True:
+        assert child.poll() is None, "git exited before it could be observed"
+        assert time.monotonic() < deadline, "git never reached its working directory"
+        try:
+            if (
+                Path(f"/proc/{child.pid}/comm").read_text().strip() == "git"
+                and os.readlink(f"/proc/{child.pid}/cwd") == want
+            ):
+                return child
+        except OSError:
+            pass
+        time.sleep(0.02)
+
+
+@pytest.mark.skipif(not Path("/proc/self/comm").exists(), reason="needs Linux /proc")
+def test_a_real_git_after_a_relative_dash_c_is_seen_at_its_new_cwd(
+    installed_main: Path, stale: Path
+) -> None:
+    sub = installed_main / "sub"
+    sub.mkdir()
+    child = _git_blocking("-C", "..", cwd=sub, settles_at=installed_main)
+    try:
+        # git has applied ``-C ..``: its cwd is the worktree, not ``sub``.
+        assert os.readlink(f"/proc/{child.pid}/cwd") == os.path.realpath(installed_main)
+
+        [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+        assert row["status"] == "note"
+        assert str(child.pid) in row["detail"]
+        assert "repair" not in row
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.skipif(not Path("/proc/self/comm").exists(), reason="needs Linux /proc")
+def test_a_real_git_after_two_relative_dash_c_is_seen(
+    tmp_path: Path, installed_main: Path, stale: Path
+) -> None:
+    (installed_main / "a" / "b").mkdir(parents=True)
+    child = _git_blocking(
+        "-C", "a", "-C", "b", "-C", "../..", cwd=installed_main, settles_at=installed_main
+    )
+    try:
+        assert os.readlink(f"/proc/{child.pid}/cwd") == os.path.realpath(installed_main)
+
+        [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+        assert row["status"] == "note"
+        assert str(child.pid) in row["detail"]
+    finally:
+        child.kill()
+        child.wait()
+
+
+def test_dash_c_values_apply_cumulatively_to_the_launch_directory(
+    tmp_path: Path, installed_main: Path
+) -> None:
+    lock_dir = os.path.realpath(_worktree_gitdir(installed_main))
+    here = os.path.realpath(installed_main.parent)
+    outside = tmp_path / "outside"
+    (outside / "x").mkdir(parents=True)
+    git = ["git", "-C", "outside", "-C", "x", "-C", "../../installed-main"]
+
+    # Not moved yet (still at the launch directory), partly moved, fully moved.
+    assert dd._uses_git_dir(here, [*git, "status"], lock_dir) is True
+    assert dd._uses_git_dir(str(outside), [*git, "status"], lock_dir) is True
+    assert dd._uses_git_dir(str(outside / "x"), [*git, "status"], lock_dir) is True
+    assert dd._uses_git_dir(str(installed_main), [*git, "status"], lock_dir) is True
+    # Chained relative values are not each taken against our own working directory.
+    assert dd._uses_git_dir(here, ["git", "-C", "outside", "-C", "x"], lock_dir) is False
+
+
+def test_relative_dash_c_is_not_taken_against_our_own_cwd(
+    tmp_path: Path, installed_main: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_dir = os.path.realpath(_worktree_gitdir(installed_main))
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "installed-main").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)  # doctor's own cwd, where ``installed-main`` would resolve
+
+    result = dd._uses_git_dir(str(elsewhere), ["git", "-C", "installed-main", "status"], lock_dir)
+
+    assert result is False
+
+
+def test_explicit_git_dir_through_a_linked_worktree_gitfile_counts(
+    tmp_path: Path, proc: Path, installed_main: Path, main_repo: Path, stale: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    gitfile = installed_main / ".git"
+    _fake_proc(proc, 120, cwd=elsewhere, argv=["git", f"--git-dir={gitfile}", "status"])
+    _fake_proc(proc, 121, cwd=elsewhere, argv=["git", "--git-dir", str(gitfile), "status"])
+    _fake_proc(
+        proc,
+        122,
+        cwd=tmp_path,
+        argv=["git", "-C", "elsewhere", "--git-dir", os.path.relpath(gitfile, elsewhere), "gc"],
+    )
+    # A gitfile of the main repository's does not point at the lock directory.
+    _fake_proc(proc, 123, cwd=elsewhere, argv=["git", f"--git-dir={main_repo / '.git'}", "gc"])
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "note"
+    for pid in ("120", "121", "122"):
+        assert pid in row["detail"]
+    assert "123" not in row["detail"]
+
+
+def test_explicit_git_dir_gitfile_that_cannot_be_read_is_unknown(
+    tmp_path: Path, installed_main: Path
+) -> None:
+    lock_dir = os.path.realpath(_worktree_gitdir(installed_main))
+    broken = tmp_path / "broken.git"
+    broken.write_text("not a gitfile")
+
+    assert dd._uses_git_dir(str(tmp_path), ["git", f"--git-dir={broken}", "gc"], lock_dir) is None
+
+
+def _returns_promptly(call: Callable[..., Any], *args: object) -> Any:
+    """Run ``call`` on a thread; fail if it blocks, otherwise return or re-raise its outcome."""
+    import threading
+
+    outcome: list[tuple[str, object]] = []
+
+    def run() -> None:
+        try:
+            outcome.append(("value", call(*args)))
+        except BaseException as exc:
+            outcome.append(("error", exc))
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive(), "blocked reading a special file"
+    kind, value = outcome[0]
+    if kind == "error":
+        raise value  # type: ignore[misc]
+    return value
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs mkfifo")
+def test_a_fifo_as_the_git_marker_is_not_read_and_not_a_checkout(tmp_path: Path) -> None:
+    checkout = tmp_path / "co"
+    checkout.mkdir()
+    os.mkfifo(checkout / ".git")
+
+    assert _returns_promptly(dd._git_dir_of, checkout) is None
+    with pytest.raises(dd._GitMetadataUnknownError):
+        _returns_promptly(dd._locate_git_dir, checkout)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs mkfifo")
+def test_a_fifo_swapped_in_for_a_gitfile_is_not_blocked_on(tmp_path: Path) -> None:
+    fifo = tmp_path / "gitfile"
+    os.mkfifo(fifo)
+
+    with pytest.raises(dd._GitMetadataUnknownError):
+        _returns_promptly(dd._read_gitfile, fifo)
+
+
+@pytest.mark.skipif(not Path("/dev/zero").exists(), reason="needs /dev/zero")
+def test_a_device_as_the_git_marker_is_not_read(tmp_path: Path) -> None:
+    checkout = tmp_path / "co"
+    checkout.mkdir()
+    (checkout / ".git").symlink_to("/dev/zero")
+
+    assert _returns_promptly(dd._git_dir_of, checkout) is None
+
+
+def test_an_oversized_gitfile_is_not_read_whole(tmp_path: Path, installed_main: Path) -> None:
+    checkout = tmp_path / "co"
+    checkout.mkdir()
+    pointer = f"gitdir: {_worktree_gitdir(installed_main)}\n"
+    (checkout / ".git").write_text(pointer + "#" * 1_000_000)
+
+    assert dd._git_dir_of(checkout) is None
+
+
+def test_a_gitfile_to_a_regular_file_is_not_a_checkout(tmp_path: Path) -> None:
+    checkout = tmp_path / "co"
+    checkout.mkdir()
+    target = tmp_path / "plain"
+    target.write_text("")
+    (checkout / ".git").write_text(f"gitdir: {target}\n")
+
+    assert dd._git_dir_of(checkout) is None
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs mkfifo")
+def test_a_special_marker_above_a_git_cwd_is_unknown_never_stale(
+    tmp_path: Path, proc: Path, installed_main: Path, stale: Path
+) -> None:
+    odd = tmp_path / "odd"
+    (odd / "sub").mkdir(parents=True)
+    os.mkfifo(odd / ".git")
+    _fake_proc(proc, 130, cwd=odd / "sub")
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "note"
+    assert "could not check" in row["detail"]
+    assert "130" in row["detail"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can search any directory")
+def test_inaccessible_metadata_is_unknown_not_a_negative_match(
+    tmp_path: Path, proc: Path, installed_main: Path, stale: Path
+) -> None:
+    locked = tmp_path / "locked"
+    (locked / "sub").mkdir(parents=True)
+    _fake_proc(proc, 131, cwd=locked / "sub")
+    locked.chmod(0)
+    try:
+        lock_dir = os.path.realpath(_worktree_gitdir(installed_main))
+        assert dd._git_dir_used_from(os.path.realpath(locked / "sub"), lock_dir) is None
+        assert dd._uses_git_dir(str(locked / "sub"), ["git", "status"], lock_dir) is None
+
+        [row] = _rows(installed_main, proc_root=proc)
+    finally:
+        locked.chmod(0o700)
+
+    assert row["status"] == "note"
+    assert "could not check" in row["detail"]
+    assert "131" in row["detail"]
+
+
+def test_inaccessible_metadata_is_unknown_when_stat_is_refused(
+    tmp_path: Path, installed_main: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Same as above without relying on file modes (also holds when the tests run as root)."""
+    lock_dir = os.path.realpath(_worktree_gitdir(installed_main))
+    start = tmp_path / "somewhere" / "sub"
+    start.mkdir(parents=True)
+    real = os.stat
+
+    def refusing(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if str(path) == str(start / ".git"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", refusing)
+
+    assert dd._git_dir_used_from(os.path.realpath(start), lock_dir) is None
+    assert dd._uses_git_dir(str(start), ["git", "log"], lock_dir) is None
+
+
+def test_a_decided_state_still_wins_over_an_unknown_one(
+    tmp_path: Path, installed_main: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_dir = os.path.realpath(_worktree_gitdir(installed_main))
+
+    # cwd unreadable, but an absolute -C that lands in the worktree is decisive for the
+    # state in which git has applied it, and the other state is unknown: found wins.
+    assert dd._uses_git_dir(None, ["git", "-C", str(installed_main), "gc"], lock_dir) is True
+    # A relative -C with an unreadable cwd cannot be decided at all.
+    assert dd._uses_git_dir(None, ["git", "-C", "rel", "gc"], lock_dir) is None
+
+
+@pytest.mark.parametrize(
+    "case", ["no-proc-table", "unreadable-cwd", "unreadable-comm", "special-marker", "bad-gitfile"]
+)
+def test_unknown_never_recommends_removal(
+    case: str, tmp_path: Path, proc: Path, installed_main: Path, stale: Path
+) -> None:
+    proc_root = proc
+    if case == "no-proc-table":
+        proc_root = tmp_path / "missing-proc"
+    elif case == "unreadable-cwd":
+        _fake_proc(proc, 140, cwd=None)
+    elif case == "unreadable-comm":
+        (proc / "141").mkdir()
+        (proc / "141" / "comm").mkdir()
+    elif case == "special-marker":
+        if not hasattr(os, "mkfifo"):
+            pytest.skip("needs mkfifo")
+        odd = tmp_path / "odd"
+        (odd / "sub").mkdir(parents=True)
+        os.mkfifo(odd / ".git")
+        _fake_proc(proc, 142, cwd=odd / "sub")
+    else:
+        bad = tmp_path / "bad"
+        (bad / "sub").mkdir(parents=True)
+        (bad / ".git").write_text("gitdir: /no/such/place\n")
+        _fake_proc(proc, 143, cwd=bad / "sub")
+
+    [row] = _rows(installed_main, proc_root=proc_root)
+
+    assert row["status"] == "note"
+    assert "could not check" in row["detail"]
+    assert "repair" not in row
+    assert "repair_path" not in row
+    assert "repair:" not in row["detail"]
+    assert "rm " not in row["detail"]
+    assert _repairs(row) == []
+    assert structured_repair(row["detail"], _repairs(row)) is None
+    assert "Repair: rm" not in _frame(row["detail"], _repairs(row))

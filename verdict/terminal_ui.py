@@ -473,13 +473,24 @@ class TerminalUI:
                 "Review certification above. Run verdict doctor to check the full installation.",
             )
 
-    def doctor_finding(self, label: str, state: str, detail: str = "") -> None:
-        """Keep the observed problem and its next action adjacent, in every mode."""
-        from verdict.doctor_presentation import PROBLEM_STATES, repair_command
+    def doctor_finding(
+        self,
+        label: str,
+        state: str,
+        detail: str = "",
+        repairs: Sequence[Mapping[str, object]] | None = None,
+    ) -> None:
+        """Keep the observed problem and its next action adjacent, in every mode.
+
+        ``repairs`` are structured records from the doctor collector; text never makes one.
+        """
+        from verdict.doctor_presentation import PROBLEM_STATES, repair_command, structured_repair
 
         self.status(label, state, detail)
         if not self.machine and state.lower() in PROBLEM_STATES:
-            command = repair_command(f"{label} {state} {detail}")
+            command = structured_repair(detail, repairs) or repair_command(
+                f"{label} {state} {detail}"
+            )
             self.console.print(Text(f"    Repair: {command}", style="ACCENT"))
 
     def doctor(self, report: Mapping[str, Any]) -> None:
@@ -510,10 +521,15 @@ class TerminalUI:
             content = Text("No capabilities discovered.", style="MUTED")
         self.console.print(design_panel(content, title="CAPABILITIES", mode=mode))
 
-    def doctor_summary(self, issues: Sequence[str], fixed: Sequence[str]) -> None:
+    def doctor_summary(
+        self,
+        issues: Sequence[str],
+        fixed: Sequence[str],
+        repairs: Sequence[Mapping[str, object]] | None = None,
+    ) -> None:
         from verdict.design import PresentationMode
         from verdict.design import panel as design_panel
-        from verdict.doctor_presentation import repair_command
+        from verdict.doctor_presentation import repair_command, structured_repair
 
         mode = PresentationMode(True, True, False, self.console.width)
         issue_items: list[Text] = []
@@ -527,7 +543,9 @@ class TerminalUI:
             issue_items.append(line)
             shown_count += 1
             if not self.machine and not resolved:
-                cmd = repair_command(f"{label} {state} {issue}")
+                cmd = structured_repair(issue, repairs) or repair_command(
+                    f"{label} {state} {issue}"
+                )
                 issue_items.append(Text(f"    Repair: {cmd}", style="ACCENT"))
         if issue_items:
             issue_content: Group | Text = Group(*issue_items)

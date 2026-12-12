@@ -919,7 +919,10 @@ shared diagnostics collector (`_collect_doctor_diagnostics` in
 on exit code for the same host state. Text mode renders the result; `--json`
 serialises it (`status`, `issues`, `warnings`, `repaired`, `sections`,
 `documentation_preflight`, `gateway_lifecycle`, `shared_memory`,
-`capability_bootstrap`, `runtime_health`).
+`capability_bootstrap`, `repairs`, `runtime_health`). `repairs` lists the structured
+repairs the collector attached to findings (`kind`, `finding`, `path`); text mode prints a
+`rm -- <path>` repair only from such a record, built from a validated absolute path and
+quoted with `shlex.quote`, never from finding text.
 
 `gateway_lifecycle` reports gateway readiness as a named state
 (`not_required`, `already_ready`, `started`, `failed_to_start`, `unhealthy`)

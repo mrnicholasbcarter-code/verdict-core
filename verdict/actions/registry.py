@@ -555,6 +555,7 @@ def _action_doctor(**kwargs: Any) -> ActionResult:
         "shared_memory": diag.shared_memory,
         "capability_bootstrap": diag.capability_report,
         "acceptance": diag.acceptance,
+        "repairs": diag.repairs,
     }
     return ActionResult(data=data, ok=not diag.issues, exit_code=1 if diag.issues else 0)
 

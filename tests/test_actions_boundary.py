@@ -138,6 +138,7 @@ class TestDoctorJsonUnchanged:
             "shared_memory",
             "capability_bootstrap",
             "acceptance",
+            "repairs",
         }
         assert set(data.keys()) == expected_keys
         assert data["status"] == "ok"

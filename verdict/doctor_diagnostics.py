@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,7 @@ from rich.prompt import Prompt
 # _doctor_gateway_lifecycle and _collect_doctor_diagnostics keep working.
 # ---------------------------------------------------------------------------
 from verdict.actions.helpers import _cli_bootstrap
+from verdict.doctor_presentation import REMOVE_INDEX_LOCK, index_lock_removal_command
 from verdict.http_safety import open_no_redirect
 
 # ---------------------------------------------------------------------------
@@ -149,6 +151,8 @@ class DoctorDiagnostics:
         self.warnings: list[str] = []
         self.fixed: list[str] = []
         self.sections: list[tuple[str, str, str]] = []
+        #: Structured repairs the collector itself attached to findings (never parsed text).
+        self.repairs: list[dict[str, str]] = []
         self.capability_report: dict[str, Any] = {}
         self.documentation_preflight: dict[str, Any] = {}
         self.shared_memory: Any = None
@@ -1361,6 +1365,10 @@ def _collect_doctor_diagnostics(
         sections.append((row["label"], status, row["detail"]))
         if status in BLOCKING_ROW_STATES:
             issues_found.append(row["detail"])
+        if status == "failed" and row.get("repair_path"):
+            diag.repairs.append(
+                {"kind": REMOVE_INDEX_LOCK, "finding": row["detail"], "path": row["repair_path"]}
+            )
 
     sections.append(("Host prerequisites", "header", ""))
     for row in host_prerequisite_rows():
@@ -2560,28 +2568,91 @@ _INSTALLED_MAIN_UNIT = "verdict-acceptance.service"
 _PROCESS_GONE = (FileNotFoundError, ProcessLookupError)
 
 
+class _GitMetadataUnknownError(Exception):
+    """Repository metadata could not be read or trusted; the question stays open."""
+
+
+#: A gitfile is one short line; anything larger is not read.
+_GITFILE_MAX_BYTES = 4096
+
+
+def _read_gitfile(gitfile: str | Path) -> Path:
+    """The admin directory a ``.git`` file points at.
+
+    Only a regular file is read: the file is opened non-blocking and checked again on
+    the open descriptor, so a FIFO or device swapped in for it cannot stall the scan, and
+    the read is bounded. Raises ``_GitMetadataUnknownError`` when it cannot be read or does not
+    name an existing directory.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(gitfile, flags)
+    except OSError as exc:
+        raise _GitMetadataUnknownError(str(gitfile)) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _GitMetadataUnknownError(f"{gitfile} is not a regular file")
+        data = os.read(fd, _GITFILE_MAX_BYTES + 1)
+    except OSError as exc:
+        raise _GitMetadataUnknownError(str(gitfile)) from exc
+    finally:
+        os.close(fd)
+    if len(data) > _GITFILE_MAX_BYTES:
+        raise _GitMetadataUnknownError(f"{gitfile} is too large for a gitfile")
+    try:
+        text = data.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise _GitMetadataUnknownError(str(gitfile)) from exc
+    if not text.startswith("gitdir:"):
+        raise _GitMetadataUnknownError(f"{gitfile} is not a gitfile")
+    pointer = text.removeprefix("gitdir:").strip()
+    if not pointer or "\0" in pointer:
+        raise _GitMetadataUnknownError(f"{gitfile} names no directory")
+    target = Path(pointer)
+    if not target.is_absolute():
+        target = Path(gitfile).parent / target
+    try:
+        is_dir = stat.S_ISDIR(os.stat(target).st_mode)
+    except OSError as exc:
+        raise _GitMetadataUnknownError(str(target)) from exc
+    if not is_dir:
+        raise _GitMetadataUnknownError(f"{target} is not a directory")
+    return target
+
+
+def _locate_git_dir(checkout: str | Path) -> Path | None:
+    """The git directory ``checkout/.git`` stands for; None when ``checkout`` has no ``.git``.
+
+    Raises ``_GitMetadataUnknownError`` when the marker is there but cannot be read: an
+    unsearchable parent, a special file, a malformed or oversized gitfile. That is
+    unknown, not "no git directory".
+    """
+    marker = os.path.join(checkout, ".git")
+    try:
+        mode = os.stat(marker).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise _GitMetadataUnknownError(marker) from exc
+    if stat.S_ISDIR(mode):
+        return Path(marker)
+    if stat.S_ISREG(mode):
+        return _read_gitfile(marker)
+    raise _GitMetadataUnknownError(f"{marker} is not a directory or a regular file")
+
+
 def _git_dir_of(checkout: Path) -> Path | None:
     """The directory git keeps this checkout's ``index`` and ``index.lock`` in.
 
     Read from ``.git`` itself, because git is the tool a stale lock blocks. A plain
     checkout has a ``.git`` directory; a linked worktree has a ``.git`` file that
-    points at its own admin directory, which is where its lock lives.
+    points at its own admin directory, which is where its lock lives. None when there is
+    no such directory or it cannot be read.
     """
-    marker = checkout / ".git"
     try:
-        if marker.is_dir():
-            return marker
-        text = marker.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
+        return _locate_git_dir(checkout)
+    except _GitMetadataUnknownError:
         return None
-    if not text.startswith("gitdir:"):
-        return None
-    target = Path(text.removeprefix("gitdir:").strip())
-    if not target.is_absolute():
-        target = checkout / target
-    # os.path.isdir, not Path.is_dir: on Python 3.10-3.13 the latter raises PermissionError
-    # for a path under a directory that cannot be searched.
-    return target if os.path.isdir(target) else None
 
 
 @dataclass(frozen=True)
@@ -2609,42 +2680,85 @@ def _inside(path: str, directory: str) -> bool:
     return path == directory or path.startswith(directory + os.sep)
 
 
-def _git_dir_used_from(start: str, lock_git_dir: str) -> str | None:
-    """The git directory git uses when run in ``start``: the nearest ancestor's own ``.git``."""
+def _git_dir_used_from(start: str, lock_git_dir: str) -> bool | None:
+    """Whether git run in ``start`` uses ``lock_git_dir``: the nearest ancestor's own ``.git``.
+
+    None when metadata on the way could not be read: that is unknown, never "no".
+    """
     if _inside(start, lock_git_dir):
-        return lock_git_dir
+        return True
     here = Path(start)
-    for candidate in (here, *here.parents):
-        if os.path.lexists(candidate / ".git"):
-            found = _git_dir_of(candidate)
-            return os.path.realpath(found) if found else None
-    return None
+    try:
+        for candidate in (here, *here.parents):
+            found = _locate_git_dir(candidate)
+            if found is not None:
+                return os.path.realpath(found) == lock_git_dir
+    except _GitMetadataUnknownError:
+        return None
+    return False
+
+
+def _named_git_dir_is(named: str, lock_git_dir: str) -> bool | None:
+    """Whether an explicit ``--git-dir`` value is ``lock_git_dir``; a gitfile is followed."""
+    if _inside(named, lock_git_dir):
+        return True
+    try:
+        mode = os.stat(named).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return None
+    if stat.S_ISDIR(mode):
+        return False
+    if not stat.S_ISREG(mode):
+        return None
+    try:
+        return os.path.realpath(_read_gitfile(named)) == lock_git_dir
+    except _GitMetadataUnknownError:
+        return None
+
+
+#: Global options that take their value as the next argument.
+_GIT_OPTIONS_WITH_VALUE = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+)
+
+
+def _combine(answers: list[bool | None]) -> bool | None:
+    """True if any state uses the git dir; else None if any is unknown; else False."""
+    if any(answer is True for answer in answers):
+        return True
+    if any(answer is None for answer in answers):
+        return None
+    return False
 
 
 def _uses_git_dir(cwd: str | None, argv: list[str] | None, lock_git_dir: str) -> bool | None:
     """Whether a ``git`` process works on ``lock_git_dir``; None when that cannot be told.
 
-    The directory comes from where git runs (its working directory, moved by ``-C`` and
-    ``--work-tree``) or is named outright by ``--git-dir``. Each of cwd and command line
-    may be missing (unreadable); the answer is None only when what is left cannot decide.
+    ``cwd`` is where the process is *now*. Git applies each ``-C`` as a ``chdir`` while it
+    reads its options, one after another, so by the time a process is observed any prefix
+    of the ``-C`` values may already be reflected in ``cwd``. Only the rest still has to
+    be applied, in order, to ``cwd``. Every such state is checked and the process counts
+    if any of them uses ``lock_git_dir``. A relative ``--git-dir`` or ``--work-tree`` is
+    taken against the directory git ends up in. ``--git-dir`` may name a gitfile.
     """
+    observed = os.path.realpath(cwd) if cwd is not None else None
     if argv is None:
-        if (
-            cwd is not None
-            and _git_dir_used_from(os.path.realpath(cwd), lock_git_dir) == lock_git_dir
-        ):
+        if observed is not None and _git_dir_used_from(observed, lock_git_dir):
             return True
         return None
-    here = os.path.realpath(cwd) if cwd is not None else None
+    chdirs: list[str] = []
     git_dir_arg = work_tree_arg = None
     args = argv[1:]
     i = 0
     while i < len(args) and args[i].startswith("-"):
         arg = args[i]
-        if arg in ("-C", "-c", "--git-dir", "--work-tree") and i + 1 < len(args):
+        if arg in _GIT_OPTIONS_WITH_VALUE and i + 1 < len(args):
             value = args[i + 1]
             if arg == "-C":
-                here = _resolve(here, value)
+                if value:  # git leaves the directory alone for an empty -C
+                    chdirs.append(value)
             elif arg == "--git-dir":
                 git_dir_arg = value
             elif arg == "--work-tree":
@@ -2656,13 +2770,25 @@ def _uses_git_dir(cwd: str | None, argv: list[str] | None, lock_git_dir: str) ->
         elif arg.startswith("--work-tree="):
             work_tree_arg = arg.split("=", 1)[1]
         i += 1
-    if git_dir_arg is not None:
-        named = _resolve(here, git_dir_arg)
-        return None if named is None else named == lock_git_dir
-    start = _resolve(here, work_tree_arg) if work_tree_arg is not None else here
-    if start is None:
-        return None
-    return _git_dir_used_from(start, lock_git_dir) == lock_git_dir
+    states: list[str | None] = []
+    for applied_from_end in range(len(chdirs) + 1):
+        here = observed
+        for value in chdirs[len(chdirs) - applied_from_end :]:
+            here = _resolve(here, value)
+        if here not in states:
+            states.append(here)
+    answers: list[bool | None] = []
+    for here in states:
+        if git_dir_arg is not None:
+            named = _resolve(here, git_dir_arg)
+            answers.append(None if named is None else _named_git_dir_is(named, lock_git_dir))
+            continue
+        starts = [here]
+        if work_tree_arg is not None:
+            starts.append(_resolve(here, work_tree_arg))
+        for start in starts:
+            answers.append(None if start is None else _git_dir_used_from(start, lock_git_dir))
+    return _combine(answers)
 
 
 def _scan_live_git(lock_git_dir: str, proc_root: Path) -> LiveGitScan:
@@ -2775,16 +2901,15 @@ def installed_main_lock_rows(
                 ),
             }
         ]
+    detail = (
+        f"{_INSTALLED_MAIN_UNIT}: stale index.lock ({age} old) blocks git in the "
+        f"installed-main worktree; if no git command is running, remove it"
+    )
+    command = index_lock_removal_command(lock)
+    if command is None:  # a path that cannot be quoted safely gets a finding, not a command
+        return [{**row, "status": "failed", "detail": f"{detail}: {lock!r}"}]
     return [
-        {
-            **row,
-            "status": "failed",
-            "detail": (
-                f"{_INSTALLED_MAIN_UNIT}: stale index.lock ({age} old) blocks git in the "
-                f"installed-main worktree; if no git command is running, remove it; "
-                f"repair: rm -- {shlex.quote(lock)}"
-            ),
-        }
+        {**row, "status": "failed", "repair_path": lock, "detail": f"{detail}; repair: {command}"}
     ]
 
 
