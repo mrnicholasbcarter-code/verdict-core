@@ -102,6 +102,7 @@ from verdict.orchestration.health_cache import (
     HealthEntry,
     ProbeResult,
     agentic_capability,
+    agentic_recovery_applies,
     default_cache_path,
 )
 from verdict.orchestration.provider_catalog import is_catalog_stale_error, is_inband_billing_refusal
@@ -701,6 +702,8 @@ def order_cycle(
     ]
     candidate_ids = {route.route_id for route in candidates}
     # Evidence is advisory: prefer warm pools within each existing ordering pass.
+    # A cached route this cycle does not list has no capacity here: UNKNOWN (#1466).
+    capacity_by_route = {route.route_id: route.capacity for route in routes}
     warm = {
         entry.pool or pool_of(entry.route_id)
         for entry in cache.routes().values()
@@ -708,7 +711,9 @@ def order_cycle(
             entry.last_success_at is not None
             and timedelta(0) <= now - entry.last_success_at <= timedelta(hours=24)
         )
-        or agentic_capability(entry, now)["qualified"]
+        or agentic_capability(
+            entry, now, capacity_by_route.get(entry.route_id, CapacityClass.UNKNOWN)
+        )["qualified"]
     }
     # Gateway-served ids first, then warm pools. Both only reorder admitted routes.
     candidates.sort(key=lambda route: (_live_rank(route), _pool_of(route) not in warm))
@@ -946,6 +951,10 @@ class Prober:
     # this screen/cycle. Half-open is never granted or retained for these.
     _screen_failed_pools: set[str] = field(default_factory=set, init=False, repr=False)
     _gateway_auth_result: ProbeExchange | None = field(default=None, init=False, repr=False)
+    # The public OpenRouter free set, loaded at most once per cycle and always outside the
+    # cache lock (a missing or expired cache means a network fetch with a 30 s timeout).
+    _openrouter_free_set: OpenRouterFreeSet | None = field(default=None, init=False, repr=False)
+    _openrouter_free_set_loaded: bool = field(default=False, init=False, repr=False)
     _cycle_pools: set[str] = field(default_factory=set, init=False, repr=False)
     _cycle_started: float = field(default=0.0, init=False, repr=False)
     # Request cap of the running phase, for the gateway-auth confirmation.
@@ -999,6 +1008,8 @@ class Prober:
         self._auth_fail_pools = []  # fresh auth-outage window per cycle
         self._auth_fail_buffer = []
         self._gateway_auth_result = None
+        self._openrouter_free_set = None
+        self._openrouter_free_set_loaded = False
         self._cycle_started = started
         self._request_cap = self.max_requests
         routes = list(self.routes_loader())
@@ -1268,6 +1279,42 @@ class Prober:
         self._auth_fail_buffer = []
         self._auth_fail_pools = []
 
+    def _load_free_set_for(self, route: AdmittedRoute, exchanges: Sequence[ProbeExchange]) -> None:
+        """Load the OpenRouter free set once per cycle, before the cache lock is taken.
+
+        Only a 402/403 on an ``openrouter/`` route needs it (the key-limit scoping rule),
+        so a passing probe or any other route never causes a fetch.
+        """
+        if self._openrouter_free_set_loaded or not exchanges:
+            return
+        if exchanges[-1].http_status not in (402, 403):
+            return
+        if route.route_id.split("/", 1)[0].lower() != "openrouter":
+            return
+        self._openrouter_free_set = load_openrouter_free_set_for_prober()
+        self._openrouter_free_set_loaded = True
+
+    def _confirm_gateway_auth(self, stats: CycleStats) -> None:
+        """Run the one-per-cycle gateway auth confirmation. It is a live HTTP call.
+
+        Callers must not hold the cache lock. The result is kept in
+        ``_gateway_auth_result``; it stays ``None`` when the budget forbids the call.
+        """
+        if self.gateway_auth_check is None or self._gateway_auth_result is not None:
+            return
+        remaining = self.max_wall_seconds - (self.monotonic() - self._cycle_started)
+        if stats.requests >= self._request_cap or remaining <= 0:
+            stats.stopped_reason = "request_cap" if remaining > 0 else "wall_cap"
+            return
+        stats.requests += 1
+        try:
+            self._gateway_auth_result = self.gateway_auth_check(
+                min(self.probe_timeout_seconds, remaining)
+            )
+        except (TimeoutError, OSError, http.client.HTTPException):
+            # Transport or protocol errors never prove an auth outage.
+            self._gateway_auth_result = ProbeExchange(http_status=None, ok=False)
+
     def _buffer_auth_failure(
         self, route: AdmittedRoute, result: ProbeResult, now: datetime, stats: CycleStats
     ) -> bool:
@@ -1280,19 +1327,9 @@ class Prober:
         self._auth_fail_pools.append(_pool_of(route))
         if self.gateway_auth_check is not None:
             if self._gateway_auth_result is None:
-                remaining = self.max_wall_seconds - (self.monotonic() - self._cycle_started)
-                if stats.requests >= self._request_cap or remaining <= 0:
-                    # Confirmation cannot run within budget. Keep the buffer unwritten.
-                    stats.stopped_reason = "request_cap" if remaining > 0 else "wall_cap"
-                    return True
-                stats.requests += 1
-                try:
-                    self._gateway_auth_result = self.gateway_auth_check(
-                        min(self.probe_timeout_seconds, remaining)
-                    )
-                except (TimeoutError, OSError, http.client.HTTPException):
-                    # Transport or protocol errors never prove an auth outage.
-                    self._gateway_auth_result = ProbeExchange(http_status=None, ok=False)
+                # The confirmation could not run within budget (``_confirm_gateway_auth``
+                # recorded why). Keep the buffer unwritten.
+                return True
             outage = self._gateway_auth_result.http_status in (401, 403)
             if not outage:
                 self._flush_auth_fail_buffer(stats)
@@ -1453,7 +1490,7 @@ class Prober:
             self._save()
         running: dict[
             Future[tuple[list[ProbeExchange], AgenticFakeFile, bool]],
-            tuple[AdmittedRoute, BucketReservation | None],
+            tuple[AdmittedRoute, BucketReservation | None, datetime],
         ] = {}
         busy: Counter[str] = Counter()
         with ThreadPoolExecutor(max_workers=self.agentic_concurrency) as pool:
@@ -1511,9 +1548,13 @@ class Prober:
                         continue
                     pending.remove(route)
                     busy[route_pool] += 1
+                    # The start time, not the finish time, is what recovery compares
+                    # with a failure (#1466 D3): a probe that began before a failure
+                    # cannot prove the route recovered from it.
                     running[pool.submit(self._converse, route.route_id, deadline)] = (
                         route,
                         reservation,
+                        self.clock(),
                     )
                 if not running:
                     if not pending or stats.agentic_stopped_reason:
@@ -1541,7 +1582,7 @@ class Prober:
                         break
                 done, _ = wait(running, return_when=FIRST_COMPLETED)
                 for future in done:
-                    route, reservation = running.pop(future)
+                    route, reservation, started_at = running.pop(future)
                     busy[_pool_of(route)] -= 1
                     exchanges, fake_file, finished = future.result()
                     stats.requests += len(exchanges)
@@ -1557,14 +1598,38 @@ class Prober:
                                 sleep=self.sleep,
                             )
                         continue
-                    self._record_agentic(route, exchanges, fake_file, stats)
-                    if stats.auth_outage:
-                        stats.agentic_stopped_reason = "auth_outage"
-                        pending = []
+                    # The gateway confirmation is a live HTTP call: it runs before, and never
+                    # inside, the cache lock that every other writer waits on.
+                    if _untrusted_turn(exchanges) is None and exchanges[-1].http_status in (
+                        401,
+                        403,
+                    ):
+                        self._confirm_gateway_auth(stats)
+                    self._load_free_set_for(route, exchanges)
+                    # Record and save under the cache lock, on the freshly loaded file, so a
+                    # failure acceptance wrote meanwhile is kept and the D3 transition sees it
+                    # (#1466). The callback runs once; it never retries.
+
+                    def record(
+                        _cache: HealthCache,
+                        route: AdmittedRoute = route,
+                        exchanges: Sequence[ProbeExchange] = exchanges,
+                        fake_file: AgenticFakeFile = fake_file,
+                        started_at: datetime = started_at,
+                    ) -> None:
+                        self._record_agentic(
+                            route, exchanges, fake_file, stats, observed_at=started_at
+                        )
+
                     try:
-                        self._save()
+                        self.cache.merge_and_save(
+                            record, monotonic=self.monotonic, sleep=self.sleep
+                        )
                     except HealthCacheLockTimeoutError:
                         stats.agentic_stopped_reason = "lock_timeout"
+                        pending = []
+                    if stats.auth_outage:
+                        stats.agentic_stopped_reason = "auth_outage"
                         pending = []
         if not stats.agentic_stopped_reason:
             stats.agentic_stopped_reason = "complete"
@@ -1873,6 +1938,7 @@ class Prober:
                 route, exchanges, fake_file, stats, observed_at=observed, buffer_auth=False
             )
 
+        self._load_free_set_for(route, exchanges)
         self.cache.merge_and_save(record, monotonic=self.monotonic)
         if category_for(exchanges[-1]) == CATEGORY_RATE_LIMITED:
             outcome["result"] = "rate_limited"
@@ -1904,13 +1970,20 @@ class Prober:
         observed_at: datetime | None = None,
         buffer_auth: bool = True,
     ) -> None:
+        """Score one agentic conversation and record it in the cache.
+
+        Runs inside a ``merge_and_save`` callback, under the cache lock. The caller must
+        have run ``_confirm_gateway_auth`` and ``_load_free_set_for`` first: nothing here
+        may make a network call.
+        """
         if _untrusted_turn(exchanges) is not None:
             # Decided before any cache mutation (BOD-219): a cached or other-model
             # turn proves nothing about this route, so nothing is written.
             return
         now = observed_at if observed_at is not None else self.clock()
         last = exchanges[-1]
-        self._note_rate_limit(route, last, now)
+        # A Retry-After hold runs from when the 429 arrived, not from when the probe began.
+        self._note_rate_limit(route, last, self.clock())
         if category_for(last) == CATEGORY_RATE_LIMITED:
             # A 429 says nothing about capability: not tested, retried after the bucket reopens.
             return
@@ -1929,7 +2002,12 @@ class Prober:
             category = CATEGORY_MODEL_MISMATCH
         latencies = [ex.latency_ms for ex in exchanges if ex.latency_ms is not None]
         model_scoped = not passed and _detail_is_model_scoped(
-            category, last.http_status, last.detail, route.route_id
+            category,
+            last.http_status,
+            last.detail,
+            route.route_id,
+            openrouter_free_set=self._openrouter_free_set,
+            allow_fetch=False,
         )
         result = ProbeResult(
             category=category,
@@ -1962,7 +2040,7 @@ class Prober:
             ):
                 self._revoke_half_open_for_pool(_pool_of(route))
             return
-        self.cache.record(route.route_id, result, now)
+        self.cache.record(route.route_id, result, now, recovery_only_when_older=True)
         stats.probed += 1
         if passed:
             stats.fresh += 1
@@ -2525,19 +2603,23 @@ def _detail_is_model_scoped(
     route_id: str = "",
     *,
     openrouter_free_set: OpenRouterFreeSet | None = None,
+    allow_fetch: bool = True,
 ) -> bool:
     """Only a named route/model without account-wide markers is route-scoped.
 
     BOD-418: a Key-limit 403/402 on an OpenRouter route that is *not* in the
     public 0/0 free set is route-scoped so it cannot cool the FREE pool.
     The same error on a confirmed-free route stays account/provider scoped.
+
+    With ``allow_fetch=False`` a missing free set is never loaded here (it can be a
+    network fetch); callers under the cache lock pass the set they loaded earlier.
     """
     if _is_inband_refusal(category, http_status):
         # The refusal is about this route's price: free community routes on the
         # same key still answer, so it must not stop the provider or its pool.
         return True
     free_set = openrouter_free_set
-    if free_set is None and route_id.split("/", 1)[0].lower() == "openrouter":
+    if allow_fetch and free_set is None and route_id.split("/", 1)[0].lower() == "openrouter":
         free_set = load_openrouter_free_set_for_prober()
     if key_limit_on_non_free_is_route_scoped(
         route_id=route_id, http_status=http_status, detail=detail, free_set=free_set
@@ -3039,26 +3121,62 @@ def status_report(
     cache: HealthCache,
     *,
     now: datetime | None = None,
-    capacity_class: Callable[[str], str] | None = None,
+    capacity_class: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Counts by state and class, top healthy coding workers, cold providers."""
+    """Counts by state and class, top healthy coding workers, cold providers.
+
+    ``capacity_class`` answers a route's class, or ``None`` when its source does not list
+    the route. Recovery acts only where the source supplied a class: an unlisted route keeps
+    today's keys and ``qualified`` (no ``recovering`` key) and is counted under
+    ``recovery_unclassified`` when its stored proof is recovering (#1466). With no callable at
+    all every route reads UNKNOWN, as before.
+    """
     current = now or _now()
     by_state = {STATE_FRESH: 0, STATE_STALE: 0, STATE_NEGATIVE: 0, STATE_UNPROBED: 0}
     by_class: dict[str, int] = {}
     agentic_by_class = dict.fromkeys(("free", "subscription", "metered", "unknown"), 0)
+
+    def _capacity_of(route_id: str) -> CapacityClass | None:
+        # No callable means UNKNOWN; a callable's answer must be a real class, so a
+        # misspelling raises ValueError instead of reading as UNKNOWN (#1466). ``None`` is the
+        # source's "not listed": no class, so the recovery overlay does not act.
+        if capacity_class is None:
+            return CapacityClass.UNKNOWN
+        answer = capacity_class(route_id)
+        return None if answer is None else CapacityClass(answer)
+
+    unclassified_recovering = 0
+
+    capability_evidence: dict[str, dict[str, Any]] = {}
+
+    def _capability_of(entry: HealthEntry, route_capacity: CapacityClass | None) -> dict[str, Any]:
+        nonlocal unclassified_recovering
+        if route_capacity is not None:
+            return agentic_capability(entry, current, route_capacity)
+        if entry.agentic_recovering:
+            unclassified_recovering += 1
+        # Today's keys and values: the same entry read as not recovering.
+        return agentic_capability(
+            replace(entry, agentic_recovering=False), current, CapacityClass.UNKNOWN
+        )
+
     workers: list[HealthEntry] = []
     providers: dict[str, set[str]] = {}
     for entry in cache.routes().values():
         state = entry.state_at(current)
         by_state[state] = by_state.get(state, 0) + 1
         evidence = entry.capacity_evidence or "unknown"
-        proof = agentic_capability(entry, current)
+        # The route's capacity class, or UNKNOWN when the caller has none or names no
+        # class. Never the ``capacity_evidence`` reason string: not a class (#1466).
+        route_capacity = _capacity_of(entry.route_id)
+        proof = _capability_of(entry, route_capacity)
+        if entry.session_agentic_at is not None or entry.agentic_checked_at is not None:
+            capability_evidence[entry.route_id] = proof
         if proof["qualified"]:
-            capacity = (
-                capacity_class(entry.route_id)
-                if capacity_class is not None
-                else (entry.capacity_evidence or "unknown").lower()
-            )
+            if capacity_class is None:
+                capacity = (entry.capacity_evidence or "unknown").lower()
+            else:
+                capacity = "unknown" if route_capacity is None else route_capacity.value
             agentic_by_class[capacity if capacity in agentic_by_class else "unknown"] += 1
 
         if state in {STATE_FRESH, STATE_STALE}:
@@ -3075,17 +3193,13 @@ def status_report(
     )
     # Providers that appear only as negatives, plus providers we were told
     # about through buckets but have no fresh route.
-    return {
+    report: dict[str, Any] = {
         "cache_path": str(cache.path),
         "schema_version": "1",
         "route_count": len(cache.routes()),
         "counts_by_state": by_state,
         "agentic_qualified_by_capacity_class": agentic_by_class,
-        "agentic_capability_evidence": {
-            entry.route_id: agentic_capability(entry, current)
-            for entry in cache.routes().values()
-            if entry.session_agentic_at is not None or entry.agentic_checked_at is not None
-        },
+        "agentic_capability_evidence": capability_evidence,
         "healthy_by_capacity_evidence": by_class,
         "top_healthy_coding_workers": [
             {
@@ -3103,6 +3217,10 @@ def status_report(
         "cold_providers": cold,
         "legacy_state": "ignored",
     }
+    if unclassified_recovering:
+        # Only when it is non-zero, so a status report with none keeps today's keys.
+        report["recovery_unclassified"] = unclassified_recovering
+    return report
 
 
 # ---------------------------------------------------------------------------
@@ -3153,6 +3271,7 @@ def census_report(
                 "canonical_probed": 0,
                 "usable": 0,
                 "agentic_ok": 0,
+                "agentic_recovering": 0,
                 "unusable": {},
                 "unknown_unprobed": 0,
                 "inherited_from_alias": 0,
@@ -3175,8 +3294,13 @@ def census_report(
         else:
             bucket["unknown_unprobed"] += 1
         entry = cache.entry(route.route_id)
-        if entry is not None and entry.agentic_ok:
-            bucket["agentic_ok"] += 1
+        if entry is not None:
+            # A recovering FREE or UNKNOWN route is counted as recovering, never as
+            # agentic-proven (#1466); every other route keeps the raw ``agentic_ok`` count.
+            if agentic_recovery_applies(entry, route.capacity):
+                bucket["agentic_recovering"] += 1
+            elif entry.agentic_ok:
+                bucket["agentic_ok"] += 1
 
     return {
         "schema_version": "1",

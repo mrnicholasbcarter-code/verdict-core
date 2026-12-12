@@ -825,6 +825,7 @@ def _action_prove_at_rest_status(**kwargs: Any) -> ActionResult:
     """
     from datetime import datetime, timezone
 
+    from verdict.discovery_funnel import load_identify_route_capacities
     from verdict.orchestration.health_cache import HealthCache, default_cache_path
     from verdict.prove_at_rest import status_report
 
@@ -840,7 +841,13 @@ def _action_prove_at_rest_status(**kwargs: Any) -> ActionResult:
             }
         )
     cache = HealthCache(resolved)
-    data = status_report(cache, now=datetime.now(timezone.utc))
+    # The identify report is the capacity source. A route it does not list, or a missing or
+    # unusable report, has no class: recovery does not act on it and it is counted under
+    # ``recovery_unclassified``. Neither fails the command (#1466).
+    report_capacities = load_identify_route_capacities(verdict_home())
+    capacities = report_capacities or {}
+    data = status_report(cache, now=datetime.now(timezone.utc), capacity_class=capacities.get)
+    data["capacity_source"] = "identify_report" if report_capacities is not None else "unavailable"
     data["state_path"] = str(resolved)
     data["status"] = "ok"
     return ActionResult(data=data)
@@ -883,6 +890,23 @@ def _action_prove_at_rest_census(**kwargs: Any) -> ActionResult:
             raw.get("inventory") or [], raw.get("connections") or [], now=now
         )
     elif isinstance(raw, list):
+        from verdict.orchestration.contracts import CapacityClass
+
+        valid_capacities = [member.value for member in CapacityClass]
+        rows = [row for row in raw if isinstance(row, Mapping) and row.get("route_id")]
+        for row in rows:
+            capacity = row.get("capacity", "unknown")
+            if not isinstance(capacity, str) or capacity not in valid_capacities:
+                return ActionResult(
+                    data={
+                        "error": (
+                            f"inventory route {row['route_id']!s}: unrecognised capacity "
+                            f"{capacity!r}; expected one of {', '.join(valid_capacities)}"
+                        )
+                    },
+                    ok=False,
+                    exit_code=2,
+                )
         routes = tuple(
             AdmittedRoute(
                 route_id=str(row["route_id"]),
@@ -892,8 +916,7 @@ def _action_prove_at_rest_census(**kwargs: Any) -> ActionResult:
                 capacity_evidence=row.get("capacity_evidence"),
                 non_chat=bool(row.get("non_chat", False)),
             )
-            for row in raw
-            if isinstance(row, Mapping) and row.get("route_id")
+            for row in rows
         )
     else:
         return ActionResult(

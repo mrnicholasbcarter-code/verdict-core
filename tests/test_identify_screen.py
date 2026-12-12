@@ -919,7 +919,8 @@ def test_without_new_options_the_screen_matches_main(tmp_path):
     The golden file is this screen's JSON as produced by main at 59cfc45d, changed
     only where #1395 changes the default screen: the two groq routes whose catalog
     row does not declare tool support are ``skipped_no_tools`` and take no slot, and
-    the report carries ``provider_record``.
+    the report carries ``provider_record``, and changed only where #1466 adds the row
+    field ``recovering`` and the report count ``recovering_not_reached``.
     """
     calls = []
     report = screen_inventory(tmp_path, calls, GOLDEN_INVENTORY, max_per_provider=1, max_routes=4)
@@ -1525,3 +1526,503 @@ def test_screen_inventory_id_marker_still_excludes_when_the_row_says_chat(tmp_pa
     assert marked not in rows, f"id-marked route was screened: {report['routes']}"
     assert marked not in probed(calls)
     assert control in rows and control in probed(calls)
+
+
+def _agentic_pass(route_cache: HealthCache, route: str) -> None:
+    route_cache.record(
+        route,
+        ProbeResult(
+            category="ok",
+            chat_ok=True,
+            tool_ok=True,
+            probe_class="agentic",
+            agentic_ok=True,
+            identity="verified",
+        ),
+        NOW - timedelta(hours=1),
+    )
+    route_cache.save()
+    # The failure lands after the pass: the route is recovering with its proof in hand (#1466).
+    route_cache.record_agentic_failure(
+        [route], at=NOW - timedelta(minutes=30), source="agentic_probe"
+    )
+
+
+def test_recovering_subscription_route_is_still_skipped_fresh(tmp_path, monkeypatch):
+    """The screen judges a SUBSCRIPTION route by its own class: recovery does not apply."""
+    _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong"])
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "alias/strong")
+    calls = []
+    report = screen(tmp_path, calls, cache=HealthCache(cache.path))
+    assert report["routes"][0]["route_id"] == "alias/strong"
+    assert report["routes"][0]["result"] == "skipped_fresh"
+
+
+def test_recovering_free_route_is_not_skipped_fresh(tmp_path, monkeypatch):
+    """A recovering FREE route's fresh proof does not excuse it from the screen."""
+    _seed_fresh_passports(tmp_path, monkeypatch, ["p/weak"])
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    calls = []
+    report = screen(tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",))
+    assert report["routes"][0]["route_id"] == "p/weak"
+    assert report["routes"][0]["result"] != "skipped_fresh"
+    assert {r[0] for r in calls} == {"p/weak"}
+
+
+def _free_snapshot():
+    """The shared fixture with every route FREE, so each one can be recovering."""
+    base = snapshot()
+    return replace(base, route_capacities=dict.fromkeys(base.route_capacities, "free"))
+
+
+def _screen_free(tmp_path, calls, **kwargs):
+    options = dict(
+        metadata=ratings(),
+        transport=passing(calls),
+        allow_live_probe=True,
+        max_per_provider=5,
+        max_routes=5,
+        clock=lambda: NOW,
+        capacities=("free",),
+    )
+    options.update(kwargs)
+    return identify.screen_models(_free_snapshot(), **options)
+
+
+def _fresh_pass(route_cache: HealthCache, route: str) -> None:
+    route_cache.record(
+        route,
+        ProbeResult(
+            category="ok",
+            chat_ok=True,
+            tool_ok=True,
+            probe_class="agentic",
+            agentic_ok=True,
+            identity="verified",
+        ),
+        NOW - timedelta(hours=1),
+    )
+    route_cache.save()
+
+
+def _row(report, route):
+    return next(r for r in report["routes"] if r["route_id"] == route)
+
+
+def test_recovering_route_with_a_fresh_pass_is_probed_and_reported(tmp_path, monkeypatch):
+    _seed_fresh_passports(tmp_path, monkeypatch, ["p/weak"])
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    calls = []
+    report = screen(tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",))
+    row = _row(report, "p/weak")
+    assert row["result"] == "pass"
+    assert row["recovering"] is True
+    assert {r[0] for r in calls} == {"p/weak"}
+    assert report["recovering_not_reached"] == 0
+
+
+def test_a_sibling_pass_does_not_skip_a_recovering_route_as_alias_or_fresh(tmp_path, monkeypatch):
+    _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong", "p/strong"])
+    cache = HealthCache(tmp_path / "health.json")
+    _fresh_pass(cache, "alias/strong")
+    _agentic_pass(cache, "p/strong")
+    calls = []
+    report = _screen_free(tmp_path, calls, cache=HealthCache(cache.path))
+    assert _row(report, "alias/strong")["result"] == "skipped_fresh"
+    assert _row(report, "alias/strong")["recovering"] is False
+    assert _row(report, "p/strong")["result"] == "pass"
+    assert _row(report, "p/strong")["recovering"] is True
+    assert "p/strong" in {r[0] for r in calls}
+
+
+def test_recovering_route_whose_alias_was_handled_first_is_not_skipped_as_alias(tmp_path):
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/strong")
+    calls = []
+    report = _screen_free(tmp_path, calls, cache=HealthCache(cache.path))
+    handled = [
+        r["route_id"] for r in report["routes"] if r["route_id"] in {"alias/strong", "p/strong"}
+    ]
+    assert len(handled) == 2
+    assert _row(report, "p/strong")["result"] == "pass"
+    assert _row(report, "alias/strong")["result"] == "pass"
+    assert {"p/strong", "alias/strong"} <= {r[0] for r in calls}
+
+
+def _cover_loss_screen(tmp_path, monkeypatch, *, recovering):
+    """FREE ``p/strong`` and SUBSCRIPTION ``alias/strong`` are one backend model.
+
+    ``alias/strong`` has a fresh passport and no agentic proof of its own: it is
+    covered only by its sibling's proof. ``alias/strong`` is handled BEFORE
+    ``p/strong`` (the fixture's screen order): it meets the sibling's proof directly,
+    not a ``skipped_alias`` from an earlier probe. The control run shows both
+    outcomes of that order: ``alias/strong`` ``skipped_fresh``, ``p/strong``
+    ``skipped_alias``.
+    """
+    _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong", "p/strong"])
+    cache = HealthCache(tmp_path / "health.json")
+    if recovering:
+        _agentic_pass(cache, "p/strong")  # failure BEFORE the pass, so the flag is set
+        assert cache.entry("p/strong").agentic_recovering is True
+    else:
+        _fresh_pass(cache, "p/strong")
+        assert cache.entry("p/strong").agentic_recovering is False
+    evidence = replace(
+        snapshot(),
+        route_capacities={
+            "p/weak": "free",
+            "p/strong": "free",
+            "q/model": "subscription",
+            "alias/strong": "subscription",
+        },
+    )
+    calls = []
+    report = identify.screen_models(
+        evidence,
+        metadata=ratings(),
+        cache=HealthCache(cache.path),
+        transport=passing(calls),
+        allow_live_probe=True,
+        max_per_provider=5,
+        max_routes=5,
+        clock=lambda: NOW,
+        capacities=("free", "subscription"),
+    )
+    return report, calls
+
+
+def test_cover_loss_control_a_sound_free_sibling_covers_its_subscription_alias(
+    tmp_path, monkeypatch
+):
+    report, calls = _cover_loss_screen(tmp_path, monkeypatch, recovering=False)
+    assert _row(report, "alias/strong")["result"] == "skipped_fresh"
+    assert _row(report, "alias/strong")["recovering"] is False
+    assert "alias/strong" not in {r[0] for r in calls}
+
+
+def test_recovering_free_sibling_no_longer_covers_its_subscription_alias(tmp_path, monkeypatch):
+    report, calls = _cover_loss_screen(tmp_path, monkeypatch, recovering=True)
+    alias = _row(report, "alias/strong")
+    assert alias["result"] != "skipped_fresh"
+    assert alias["result"] == "pass"
+    assert alias["recovering"] is False  # SUBSCRIPTION: the flag never applies (D5)
+    assert "alias/strong" in {r[0] for r in calls}
+    assert _row(report, "p/strong")["result"] == "pass"
+    assert _row(report, "p/strong")["recovering"] is True
+    assert report["recovering_not_reached"] == 0
+
+
+def test_flagged_subscription_route_is_skipped_fresh_and_reads_not_recovering(
+    tmp_path, monkeypatch
+):
+    _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong"])
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "alias/strong")
+    assert cache.entry("alias/strong").agentic_recovering is True
+    calls = []
+    report = screen(tmp_path, calls, cache=HealthCache(cache.path))
+    row = _row(report, "alias/strong")
+    assert row["result"] == "skipped_fresh"
+    assert row["recovering"] is False
+    assert "alias/strong" not in {r[0] for r in calls}
+    assert report["recovering_not_reached"] == 0
+
+
+def test_a_fresh_route_that_is_not_recovering_is_still_skipped_fresh(tmp_path, monkeypatch):
+    _seed_fresh_passports(tmp_path, monkeypatch, ["p/weak"])
+    cache = HealthCache(tmp_path / "health.json")
+    _fresh_pass(cache, "p/weak")
+    calls = []
+    report = screen(tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",))
+    row = _row(report, "p/weak")
+    assert row["result"] == "skipped_fresh"
+    assert row["recovering"] is False
+    assert "p/weak" not in {r[0] for r in calls}
+
+
+def test_recovering_route_in_negative_state_is_skipped_negative_and_counted(tmp_path):
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    cache.record("p/weak", ProbeResult(category="upstream", chat_ok=False, tool_ok=False), NOW)
+    cache.save()
+    calls = []
+    report = screen(tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",))
+    row = _row(report, "p/weak")
+    assert row["result"] == "skipped_negative"
+    assert row["recovering"] is True
+    assert "p/weak" not in {r[0] for r in calls}
+    assert report["recovering_not_reached"] == 1
+
+
+def test_recovering_route_over_the_provider_cap_is_skipped_as_today(tmp_path):
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "a/two")
+    calls = []
+    report = screen_inventory(
+        tmp_path,
+        calls,
+        [("a/one", 1, 200_000, True), ("a/two", 1, 200_000, True)],
+        cache=HealthCache(cache.path),
+        max_per_provider=1,
+    )
+    assert probed(calls) == ["a/one"]
+    assert results(report)["a/two"] == "skipped_cap"
+    assert _row(report, "a/two")["recovering"] is True
+    assert report["recovering_not_reached"] == 1
+
+
+def test_recovering_route_under_provider_backoff_is_skipped_as_today(tmp_path):
+    from verdict.screen_record import RECORD_FILE, ScreenRecord
+
+    record = ScreenRecord.load(tmp_path / RECORD_FILE)
+    for i in range(8):
+        record.add("bad", f"bad/seen{i}", "tool_failure", NOW - timedelta(hours=1))
+    record.save(NOW)
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "bad/m00")
+    calls = []
+    report = screen_inventory(
+        tmp_path, calls, [("bad/m00", 1, 200_000, True)], cache=HealthCache(cache.path)
+    )
+    assert calls == []
+    assert results(report) == {"bad/m00": "skipped_backoff"}
+    assert report["recovering_not_reached"] == 1
+
+
+def test_recovering_route_without_declared_tools_is_skipped_no_tools(tmp_path):
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "a/notools")
+    calls = []
+    report = screen_inventory(
+        tmp_path, calls, [("a/notools", 1, 200_000, False)], cache=HealthCache(cache.path)
+    )
+    assert calls == []
+    assert results(report) == {"a/notools": "skipped_no_tools"}
+    assert _row(report, "a/notools")["recovering"] is True
+
+
+def test_recovering_route_outside_the_capacity_filter_is_not_screened_or_counted(tmp_path):
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    calls = []
+    report = screen(tmp_path, calls, cache=HealthCache(cache.path), capacities=("subscription",))
+    assert "p/weak" not in {r["route_id"] for r in report["routes"]}
+    assert "p/weak" not in {r[0] for r in calls}
+    assert report["recovering_not_reached"] == 0
+
+
+def test_recovering_route_on_a_rate_limited_provider_is_not_probed_and_counted(tmp_path):
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    calls = []
+    good = passing(calls)
+
+    def send(route, payload, timeout):
+        if route == "alias/strong":
+            calls.append((route, payload))
+            return ProbeExchange(http_status=429, ok=False, retry_after_seconds=60)
+        return good(route, payload, timeout)
+
+    report = _screen_free(tmp_path, calls, cache=HealthCache(cache.path), transport=send)
+    assert _row(report, "alias/strong")["result"] == "rate_limited"
+    row = _row(report, "p/weak")
+    assert row["result"] == "skipped_provider_stopped"
+    assert row["recovering"] is True
+    assert row["turns_sent"] == 0
+    assert "p/weak" not in {r[0] for r in calls}
+    assert report["recovering_not_reached"] == 1
+
+
+def test_recovering_route_probed_and_failed_is_not_counted_as_not_reached(tmp_path):
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    calls = []
+
+    def send(route, payload, timeout):
+        calls.append((route, payload))
+        return ProbeExchange(
+            http_status=200,
+            ok=True,
+            reported_model=route,
+            latency_ms=2,
+            response_body={"choices": [{"message": {"role": "assistant", "content": "no tools"}}]},
+        )
+
+    report = screen(
+        tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",), transport=send
+    )
+    row = _row(report, "p/weak")
+    assert row["result"] == "fail"
+    assert row["recovering"] is True
+    assert row["turns_sent"] > 0
+    assert report["recovering_not_reached"] == 0
+
+
+def test_recovering_route_the_wall_budget_never_reached_is_counted(tmp_path):
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    calls = []
+    report = screen(
+        tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",), max_wall_seconds=0
+    )
+    assert calls == []
+    assert _row(report, "p/weak")["result"] == "skipped_deadline"
+    assert report["recovering_not_reached"] == 1
+
+
+def test_recovering_route_is_counted_when_the_lease_is_held(tmp_path):
+    from verdict.orchestration.verified_refresh import _JobLock
+
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    _agentic_pass(cache, "alias/strong")
+    lock = _JobLock(tmp_path / "verified-refresh.lock")
+    assert lock.acquire()
+    try:
+        calls = []
+        report = screen(
+            tmp_path, calls, cache=HealthCache(cache.path), capacities=("free", "subscription")
+        )
+    finally:
+        lock.release()
+    assert calls == []
+    assert report["stopped_reason"] == "lock_timeout"
+    assert _row(report, "p/weak")["recovering"] is True
+    # A SUBSCRIPTION route is outside the helper's scope: not flagged, not counted.
+    assert _row(report, "alias/strong")["recovering"] is False
+    assert report["recovering_not_reached"] == 1
+
+
+def test_lease_held_report_does_not_count_recovering_routes_outside_the_filters(tmp_path):
+    from verdict.orchestration.verified_refresh import _JobLock
+
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    lock = _JobLock(tmp_path / "verified-refresh.lock")
+    assert lock.acquire()
+    try:
+        by_capacity = screen(
+            tmp_path, [], cache=HealthCache(cache.path), capacities=("subscription",)
+        )
+        by_provider = _screen_free(
+            tmp_path, [], cache=HealthCache(cache.path), providers=("elsewhere",)
+        )
+    finally:
+        lock.release()
+    for report in (by_capacity, by_provider):
+        assert report["stopped_reason"] == "lock_timeout"
+        assert report["recovering_not_reached"] == 0
+
+
+def test_roster_report_does_not_count_recovering_routes_filtered_out(tmp_path):
+    from verdict.discovery.sources.community import parse_fcm
+    from verdict.omniroute_evidence import LiveCandidate
+
+    roster = parse_fcm('export const p = [["org/good", "Good"]];')
+    ids = ["p/org/good"]
+    evidence = replace(
+        snapshot(),
+        proven_by_traffic={},
+        inventory_route_ids=frozenset(ids),
+        inventory_rows={
+            rid: {"owned_by": "p", "capabilities": {"tool_calling": True}} for rid in ids
+        },
+        route_identities={rid: ("p", rid.partition("/")[2]) for rid in ids},
+        live_candidates={rid: LiveCandidate(rid, "p", ("connection",), True) for rid in ids},
+        route_capacities=dict.fromkeys(ids, "free"),
+    )
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/org/good")
+    reports = {}
+    for name, options in {
+        "capacity": {"capacities": ("subscription",)},
+        "provider": {"capacities": ("free",), "providers": ("elsewhere",)},
+        "reached": {"capacities": ("free",)},
+    }.items():
+        calls = []
+        reports[name] = identify.screen_models(
+            evidence,
+            metadata=None,
+            cache=HealthCache(cache.path),
+            transport=passing(calls),
+            allow_live_probe=True,
+            max_per_provider=10,
+            max_routes=10,
+            clock=lambda: NOW,
+            roster=roster,
+            **options,
+        )
+        assert bool(calls) == (name == "reached")
+    assert reports["capacity"]["routes"][0]["result"] == "skipped_capacity"
+    assert reports["provider"]["routes"][0]["result"] == "skipped_provider_filter"
+    assert reports["capacity"]["recovering_not_reached"] == 0
+    assert reports["provider"]["recovering_not_reached"] == 0
+    assert reports["reached"]["recovering_not_reached"] == 0
+
+
+def test_two_screen_runs_with_passing_probes_end_recovery(tmp_path, monkeypatch):
+    _seed_fresh_passports(tmp_path, monkeypatch, ["p/weak"])
+    cache = HealthCache(tmp_path / "health.json")
+    _agentic_pass(cache, "p/weak")
+    calls = []
+    first = screen(tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",))
+    assert _row(first, "p/weak")["result"] == "pass"
+    mid = HealthCache(cache.path).entry("p/weak")
+    assert (mid.agentic_recovering, mid.agentic_pass_streak) == (True, 1)
+    second = screen(
+        tmp_path,
+        calls,
+        cache=HealthCache(cache.path),
+        capacities=("free",),
+        clock=lambda: NOW + timedelta(hours=6),
+    )
+    assert _row(second, "p/weak")["result"] == "pass"
+    assert len([r for r in calls if r[0] == "p/weak"]) == 6
+    assert HealthCache(cache.path).entry("p/weak").agentic_recovering is False
+
+
+def test_roster_proof_facts_use_each_routes_own_capacity():
+    from verdict.discovery.sources.community import parse_fcm
+
+    roster = parse_fcm(
+        'export const p = [["weak", "Weak"]];\nexport const q = [["model", "Model"]];'
+    )
+    free_route, sub_route = "p/weak", "q/model"
+    evidence = replace(
+        snapshot(),
+        usable_providers=frozenset({"p", "q"}),
+        proven_by_traffic={},
+        inventory_route_ids=frozenset({free_route, sub_route}),
+        inventory_rows={free_route: {"owned_by": "p"}, sub_route: {"owned_by": "q"}},
+        route_identities={},
+        route_capacities={free_route: "free", sub_route: "subscription"},
+    )
+    cache = {}
+    for route in (free_route, sub_route):
+        entry = HealthCache(Path("/nonexistent/never-written.json"))
+        entry.record(
+            route,
+            ProbeResult(
+                category="ok", chat_ok=True, tool_ok=True, probe_class="agentic", agentic_ok=True
+            ),
+            NOW - timedelta(hours=1),
+        )
+        cache[route] = replace(
+            entry.entry(route),
+            agentic_recovering=True,
+            agentic_failure_at=NOW - timedelta(minutes=30),
+            agentic_failure_source="agentic_probe",
+        )
+    report = identify._roster_report(
+        identify._roster_routes(roster, evidence), [], evidence, tool_proof=cache, observed_at=NOW
+    )
+    facts = {
+        route: proof["fresh_tool_proof"]
+        for row in report["roster"]
+        for route, proof in row["route_evidence"].items()
+    }
+    assert facts[free_route] is False
+    assert facts[sub_route] is True

@@ -571,6 +571,122 @@ example `blocked_private`) and never changes that setting.
   usable window; otherwise a warning (never a failure) with the registration
   reason and the repair `verdict identify register-webhook`.
 
+## Agentic recovery after a failure
+
+A route's agentic (tool-use) proof lasts 24 hours. A failure used to cost it
+that proof only until the next pass; a route that flapped came straight back.
+Now a route whose agentic check failed is unlisted until it has passed twice.
+This applies to FREE routes and to routes whose capacity class is unknown (see
+the caveat on unknown routes below). A subscription or metered route keeps the
+single-pass rule it had before.
+
+**The two-pass rule.** A failure marks the route `agentic_recovering` and sets
+its pass streak to 0. Each later 3-turn agentic probe pass that started after
+the failure adds 1. At 2 the route is no longer recovering and its proof
+qualifies again. A failure while recovering resets the streak to 0 and moves the
+failure time forward. A pass that started at or before the failure does not
+count. The 2-turn acceptance check never counts as a pass.
+
+**What counts as a failure.** The route needs a 3-turn agentic probe result.
+These failure categories are not the model's tool behaviour. They neither start
+recovery nor reset it:
+
+- `rate_limited`
+- `authentication`
+- `payment_required`
+- `permission`
+- `not_found`
+- `gone`
+- `catalog_stale`
+- `model_mismatch`
+
+Every other category counts, including a category this list does not know. A
+chat-only result, or a failed chat probe, never touches recovery.
+
+**What acceptance records.** `verdict acceptance` also runs a 2-turn tool check
+on a sample of listed routes, and retries a failing route once. A route is
+recorded as a failure only when every failing attempt was the model's: a timeout,
+no tool call, a wrong path or wrong output. The time recorded is when the last
+attempt started. These are never recorded, though the rescreen hint is still
+queued: a cache hit or fallback reply, an HTTP 4xx other than an account status,
+a 5xx, a connection error (including one that ends in a timeout), and a route
+whose first attempt failed for any of those reasons. An account status (401, 402,
+403, 429) and a provider's in-band credit refusal are not measured failures at
+all. If more than 2 sampled listed routes fail in one run, the gateway is
+suspected and nothing is recorded: the check reports
+`recording_suppressed: gateway_suspect`. With no measured routes it records
+nothing and sets no `recording_suppressed`; the detail still reports an empty
+`agentic_failure_recorded`, the counts and the trend. A cache write error is
+reported as `agentic_failure_recorded_error` and never fails the run.
+
+**The `agentic_recovering` reason.** A recovering route is refused with the
+reason `agentic_recovering`. It is refused before the fresh-failure check and
+before the registry fallback, so neither can list it. The route's
+`agentic_capability` in `verdict eligibility --json` carries the progress:
+`recovering`, `pass_streak`, `passes_needed` (2), `failure_at` and
+`failure_source` (`agentic_probe`, `acceptance_independent_check` or
+`legacy_agentic_failure`). `verdict prove-at-rest status --json` shows the
+same keys per route under `agentic_capability_evidence`, for routes that have an
+agentic check time. A route that acceptance recorded before any probe has none,
+so its recovery keys appear only in `verdict eligibility --json`. Status takes
+each route's class from the identify report (`verdict identify`) and counts
+`agentic_qualified_by_capacity_class` by that class (`free`, `subscription`,
+`metered`, `unknown`), not by the cache's `capacity_evidence` strings. A route
+the report does not list, or no report at all, has no class: recovery is not
+applied to it (no `recovering` key, today's `qualified`), and a stored recovering
+proof on such a route is counted in `recovery_unclassified`. Status leaves
+`recovery_unclassified` out of its output when the count is zero. The discovery
+funnel's `tool_ok` stage applies the same rule but over a different set: only
+routes that got an HTTP reply, and it also reads FREE evidence in the health
+cache as a class. Its own `recovery_unclassified` count (shown only when
+non-zero) can therefore differ from status's. `verdict prove-at-rest census
+--json --inventory-path FILE` counts the recovering routes in each pool's
+`agentic_recovering`, taking the routes from the inventory file and the
+recovery state from the health cache. A stored entry that has a failed agentic
+check and no recovery fields is read once, at load, as recovering with source
+`legacy_agentic_failure`, unless its failure category is on the ignore list. In
+the identify report's `task_pools`, a SUBSCRIPTION alias whose only fresh proof
+is a recovering FREE alias drops from `eligible` to `fallback`: the alias proof
+is no longer valid, which is the sanctioned loss of cover.
+
+**Reading acceptance.** Acceptance reads the health cache twice: before the
+sample, for `caught_by_acceptance`, and after it, for `held_by_acceptance`. If a
+read fails, the count that needs it is null and `recovery_read_error` names why;
+if both fail, each distinct reason is named once, separated by a comma. A
+malformed `capacity_class` in the eligibility verdicts nulls them and reports
+`recovery_report_error`. The eligibility check's `independent_check` reports
+`caught_by_acceptance`: the sampled listed routes that failed on a model reply
+while their probe proof was still qualified and not recovering when the sample
+was taken. It also reports `held_by_acceptance`: the recovering FREE or unknown
+routes whose latest failure came from acceptance. A route missing from the
+eligibility verdicts counts as unknown. The check's `recovery_trend` sets each
+count beside the same count in the previous stored acceptance result
+(`previous` is null on the first run).
+
+**Expected time to relist.** `verdict identify install-service` installs a
+screen that runs every six hours (00:20, 06:20, 12:20 and 18:20 local time).
+The screen re-probes a recovering route even when its last pass is fresh, so a
+sibling's pass does not stand in for it. Both passes must start after the
+failure, so a route reached by every run is relisted after two runs: between
+six and twelve hours after the failure, which already includes the wait for the
+first run. The screen's usual bounds still apply to a recovering route. One that
+is skipped for a cap, a back-off, a rate limit or the wall budget waits for the
+next run. The screen report counts those as `recovering_not_reached`.
+
+A pass from `verdict prove-at-rest once --allow-live-probe` counts toward the
+streak the same way, but that command only re-probes a FREE route once its last
+agentic check is older than the agentic interval (24 hours by default). In
+practice the screen is what moves the streak.
+
+**Unknown-capacity routes are not relisted by the installed screen.** The
+installed screen runs with `--capacity free,subscription`, so it never probes a
+route whose capacity class is unknown. Such a route that is recovering stays
+unlisted until a screen run without a capacity filter
+(`verdict identify --screen --allow-live-probe`) passes it twice.
+`verdict prove-at-rest once` cannot: it probes agentic routes only for FREE
+capacity. The installed screen's report does not count such a route in
+`recovering_not_reached`.
+
 ## Environment variable overrides
 
 ### Gateway / OmniRoute

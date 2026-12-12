@@ -1219,7 +1219,13 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         )
     elif args.command == "identify":
         if args.service_command:
-            if args.passive or args.screen or args.save_report or args.refresh_health_cache:
+            if (
+                args.passive
+                or args.screen
+                or args.save_report
+                or args.refresh_health_cache
+                or args.report_file is not None
+            ):
                 raise SystemExit("service commands cannot be combined with report modes")
             if args.service_command == "register-webhook":
                 from verdict.credentials_store import (
@@ -1263,6 +1269,8 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             raise SystemExit("--save-report requires --passive")
         if args.refresh_health_cache and not args.passive:
             raise SystemExit("--refresh-health-cache requires --passive")
+        if args.report_file is not None and not args.screen:
+            raise SystemExit("--report-file requires --screen")
         from verdict.identify import cmd_identify
 
         cmd_identify(
@@ -1286,6 +1294,7 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             max_wall_seconds=(
                 args.max_wall_seconds if args.max_wall_seconds is not None else 600.0
             ),
+            report_file=args.report_file,
         )
     elif args.command == "closeout":
         from verdict.closeout.cli import main as closeout_main

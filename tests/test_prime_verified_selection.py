@@ -640,3 +640,19 @@ def test_consume_prime_preview_with_unsafe_row_never_echoes_raw_unsafe_id(tmp_pa
     text = json.dumps(plan.to_dict())
     assert "A-Zovya" not in text
     assert "Inpainting" not in text
+
+
+def test_agentic_recovering_restriction_blocks_selection(tmp_path: Path) -> None:
+    # Prime selection never consults the eligibility gate, so the restriction must block here.
+    settings, deps = inputs(tmp_path)
+    plan = preview_selection(
+        settings,
+        [row(restrictions=["agentic_recovering"])],
+        selected_ids=["cx/gpt-6-sol"],
+        dependencies=deps,
+        now=NOW,
+    )
+    assert "active_restriction" in plan.rows[0].reasons
+    # D4: the reason itself is shown, not only the generic restriction.
+    assert "agentic_recovering" in plan.rows[0].reasons
+    assert not plan.rows[0].selectable

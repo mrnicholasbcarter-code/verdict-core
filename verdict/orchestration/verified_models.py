@@ -48,6 +48,9 @@ from verdict.orchestration.health_cache import (
     CATEGORY_UPSTREAM,
     EVIDENCE_FRESH_SECONDS,
     USABLE_SECONDS,
+    HealthCacheError,
+    HealthEntry,
+    agentic_recovery_applies,
 )
 from verdict.orchestration.provider_catalog import resolve_provider
 from verdict.security import redact_text
@@ -360,6 +363,7 @@ def _bool_or_none(value: Any) -> bool | None:
 _RESTRICTION_CODES: frozenset[str] = frozenset(
     {
         "agentic_not_fresh",
+        "agentic_recovering",
         "availability_blocked",
         "chat_only_not_coding_verified",
         "contradictory_inventory",
@@ -465,6 +469,10 @@ class AtRestHealth:
     agentic_checked_at: datetime | None = None
     last_success_at: datetime | None = None
     pool: str | None = None
+    # The same stored entry as the health cache's own reader sees it (recovery fields
+    # included), so ``agentic_recovery_applies`` can judge recovery on it (#1466).
+    # ``None`` when that reader cannot load it: no agentic proof is then trusted.
+    health: HealthEntry | None = field(default=None, compare=False)
 
     def is_positive_proof(self) -> bool:
         """True only for full chat/identity proof (design section 1)."""
@@ -809,7 +817,15 @@ def _parse_at_rest_entry(key: str, entry: Any, *, now: datetime) -> AtRestHealth
         agentic_checked_at=agentic_checked_at,
         last_success_at=last_success_at,
         pool=pool,
+        health=_health_entry_or_none(entry),
     )
+
+
+def _health_entry_or_none(entry: Mapping[str, Any]) -> HealthEntry | None:
+    try:
+        return HealthEntry.from_dict(entry)
+    except (HealthCacheError, ValueError, TypeError):
+        return None
 
 
 def _parse_scoped_cooldown(
@@ -1576,12 +1592,16 @@ def _classify_row(
         coding_ok = at_rest.tool_ok and tools is not False
         if not coding_ok:
             restrictions.append("chat_only_not_coding_verified")
+        # A recovering FREE or UNKNOWN route is not proven however fresh its last pass
+        # (#1466); every other route keeps the original freshness rule.
         agentic_fresh = (
             at_rest.agentic_ok
             and at_rest.agentic_checked_at is not None
             and (now - at_rest.agentic_checked_at).total_seconds() < AGENTIC_PROBE_TTL_SECONDS
         )
-        if not agentic_fresh:
+        if agentic_recovery_applies(at_rest.health, capacity):
+            restrictions.append("agentic_recovering")
+        elif not agentic_fresh:
             restrictions.append("agentic_not_fresh")
         if age < EVIDENCE_FRESH_SECONDS:
             status = VerifiedStatus.VERIFIED

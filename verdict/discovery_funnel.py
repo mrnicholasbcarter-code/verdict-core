@@ -28,6 +28,7 @@ import inspect
 import json
 from collections import Counter
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ from verdict.orchestration.health_cache import (
     HealthCache,
     HealthCacheError,
     agentic_capability,
+    agentic_recovery_applies,
     default_cache_path,
 )
 from verdict.orchestration.verified_refresh import DEFAULT_MAX_ROUTES as VERIFIED_REFRESH_MAX_ROUTES
@@ -85,8 +87,49 @@ def _load_identify_report(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         return payload if isinstance(payload, dict) else None
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # UnicodeDecodeError is a ValueError
         return None
+
+
+_CAPACITY_VALUES = frozenset(member.value for member in CapacityClass)
+
+
+def identify_route_capacities(report: Mapping[str, Any] | None) -> dict[str, str]:
+    """Route -> capacity class from the identify report's pool items (every pool, any class).
+
+    The first item with a valid capacity wins. An item whose capacity is missing or not a
+    ``CapacityClass`` value is dropped, so its route is absent from the map (and reads as
+    UNKNOWN). An absent or malformed report gives an empty map.
+    """
+    capacities: dict[str, str] = {}
+    pools = report.get("task_pools") if report else None
+    if not isinstance(pools, Mapping):
+        return capacities
+    for pool_data in pools.values():
+        if not isinstance(pool_data, Mapping):
+            continue
+        for key in ("eligible", "fallback"):
+            for item in pool_data.get(key, []):
+                if not isinstance(item, Mapping):
+                    continue
+                route_id, capacity = item.get("route_id"), item.get("capacity")
+                if (
+                    isinstance(route_id, str)
+                    and isinstance(capacity, str)
+                    and capacity in _CAPACITY_VALUES
+                ):
+                    capacities.setdefault(route_id, capacity)
+    return capacities
+
+
+def load_identify_route_capacities(home: Path) -> dict[str, str] | None:
+    """Route capacities from ``<home>/identify-latest.json``; ``None`` when it is unusable.
+
+    ``None`` means the report is missing, unreadable or not a JSON object, so a caller can
+    tell "no report" from "a report that lists no routes".
+    """
+    report = _load_identify_report(home / "identify-latest.json")
+    return None if report is None else identify_route_capacities(report)
 
 
 def _load_admission(path: Path) -> dict[str, Any] | None:
@@ -186,6 +229,9 @@ def build_funnel(
     # Pull capacity facts from the health cache (each entry stores
     # capacity_evidence recorded during the screen probe).
     hc_free: set[str] | None = None
+    # Route -> capacity class, from the identify report's pool items (every class, not
+    # just free), so the agentic gate below judges each route by its own class (#1466).
+    route_capacity = identify_route_capacities(identify_report)
     _free_from_pools: set[str] | None = None  # sentinel: pool_free was the source
     if health_cache is not None:
         hc_routes = health_cache.routes()
@@ -333,20 +379,38 @@ def build_funnel(
     tool_ok_routes: set[str] | None = None
     tool_ok_count: int | None = None
     tool_ok_drops: dict[str, int] = {}
+    recovery_unclassified: int | None = None
 
     if answered_routes is not None and health_cache is not None:
+        recovery_unclassified = 0
         hc_routes = health_cache.routes()
         tool_ok_routes = set()
         tool_drop_reasons: Counter[str] = Counter()
         for route_id in answered_routes:
             if (hce := hc_routes.get(route_id)) is None:
                 continue
-            cap = agentic_capability(hce, now)
+            # Recovery acts only where the identify report supplied the route's class. A
+            # route it does not list (blocked, opaque, non-chat) keeps today's judgement and
+            # is counted, so a recovering SUBSCRIPTION route is never refused by guesswork.
+            # The health cache's own FREE evidence also supplies a class (it names FREE only).
+            route_class = route_capacity.get(route_id)
+            if route_class is None and hc_free is not None and route_id in hc_free:
+                route_class = CapacityClass.FREE.value
+            if route_class is None:
+                if hce.agentic_recovering:
+                    recovery_unclassified += 1
+                judged = replace(hce, agentic_recovering=False)
+                route_class = CapacityClass.UNKNOWN.value
+            else:
+                judged = hce
+            cap = agentic_capability(judged, now, route_class)
             if cap["qualified"]:
                 tool_ok_routes.add(route_id)
             else:
                 # Classify why the route failed the tool check.
-                if not hce.agentic_ok and (
+                if agentic_recovery_applies(judged, route_class):
+                    tool_drop_reasons["agentic_recovering"] += 1
+                elif not hce.agentic_ok and (
                     hce.session_agentic_ok is None or not hce.session_agentic_ok
                 ):
                     tool_drop_reasons["tool_call_failed_or_absent"] += 1
@@ -447,6 +511,7 @@ def build_funnel(
             ),
             "answered": _stage(answered_count, drops=answered_drops),
             "tool_ok": _stage(tool_ok_count, drops=tool_ok_drops)
+            | ({"recovery_unclassified": recovery_unclassified} if recovery_unclassified else {})
             | (
                 {"registry_proof": registry_proof_count} if registry_proof_count is not None else {}
             ),
@@ -581,6 +646,9 @@ def render_plain(funnel: dict[str, Any]) -> str:
             rp = s.get("registry_proof")
             if rp is not None:
                 lines.append(f"    via registry proof: {rp}")
+            unclassified = s.get("recovery_unclassified")
+            if unclassified:
+                lines.append(f"    recovering, class not in identify report: {unclassified}")
 
         # Show free-by-rule breakdown after free_by_fact
         if name == "free_by_fact":

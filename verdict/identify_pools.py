@@ -33,7 +33,11 @@ from verdict.metadata.mapping import IdentityMap
 from verdict.metadata.store import MetadataSnapshot
 from verdict.omniroute_evidence import OmniRouteEvidence
 from verdict.orchestration.credential_pools import backend_model, canonical_route, pool_of
-from verdict.orchestration.health_cache import HealthEntry, agentic_capability
+from verdict.orchestration.health_cache import (
+    HealthEntry,
+    agentic_capability,
+    agentic_recovery_applies,
+)
 
 TASK_FAMILIES: Mapping[str, str] = {
     "research": "research",
@@ -64,8 +68,18 @@ def _free_by_type(evidence: OmniRouteEvidence, routes: list[str]) -> dict[str, i
     return {kind: counts[kind] for kind in ("one_time_initial", "recurring", "unknown")}
 
 
+def _recovering(
+    evidence: OmniRouteEvidence, route: str, cache_routes: Mapping[str, HealthEntry] | None
+) -> bool:
+    """True when the route's own entry is recovering and its capacity class applies recovery."""
+    return agentic_recovery_applies((cache_routes or {}).get(route), _capacity(evidence, route))
+
+
 def _proof_routes(
-    routes: list[str], cache_routes: Mapping[str, HealthEntry] | None, now: datetime
+    evidence: OmniRouteEvidence,
+    routes: list[str],
+    cache_routes: Mapping[str, HealthEntry] | None,
+    now: datetime,
 ) -> dict[str, str]:
     """Route -> the route whose fresh agentic proof covers it (itself first).
 
@@ -78,13 +92,17 @@ def _proof_routes(
     fresh = sorted(
         route
         for route, entry in (cache_routes or {}).items()
-        if agentic_capability(entry, now)["qualified"]
+        if agentic_capability(entry, now, _capacity(evidence, route))["qualified"]
     )
     by_model: dict[str, str] = {}
     for route in fresh:
         by_model.setdefault(canonical_route(route), route)
     covered = {}
     for route in routes:
+        if _recovering(evidence, route, cache_routes):
+            # A recovering FREE or UNKNOWN route needs its own streak; a sibling alias's
+            # fresh pass never makes it proven (the reader shows it as not proven).
+            continue
         if route in fresh:
             covered[route] = route
         elif canonical_route(route) in by_model:
@@ -119,6 +137,7 @@ def _row(
     route: str,
     proof_route: str | None,
     *,
+    recovering: bool = False,
     metadata: MetadataSnapshot | None,
     identity_map: IdentityMap | None,
     task_family: str,
@@ -158,6 +177,8 @@ def _row(
         },
         "aliases": [],
     }
+    if recovering:
+        row["tool_proof_reason"] = "agentic_recovering"
     # Capacity class is a membership filter only (``--capacity``); it never
     # enters the ordering key. Task rating strongest first, then route id.
     return (*rating_key(rated), route), row
@@ -189,7 +210,7 @@ def build_task_pools(
             admitted.append(route)
         else:
             blocked[reason] += 1
-    proof = _proof_routes(admitted, cache_routes, now)
+    proof = _proof_routes(evidence, admitted, cache_routes, now)
     report: dict[str, Any] = {}
     for name, task_family in TASK_FAMILIES.items():
         rows = [
@@ -197,6 +218,7 @@ def build_task_pools(
                 evidence,
                 route,
                 proof.get(route),
+                recovering=_recovering(evidence, route, cache_routes),
                 metadata=metadata,
                 identity_map=identity_map,
                 task_family=task_family,
@@ -239,7 +261,7 @@ def build_supply(
 ) -> dict[str, Any]:
     """Configured supply per provider with every gap named; complete only with none."""
     candidates = evidence.live_candidates
-    tool_proven = set(_proof_routes(list(candidates), cache_routes, now))
+    tool_proven = set(_proof_routes(evidence, list(candidates), cache_routes, now))
     providers = (
         {c.provider for c in evidence.connections}
         | {c.provider for c in candidates.values()}

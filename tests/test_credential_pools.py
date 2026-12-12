@@ -624,3 +624,29 @@ def test_explicit_non_chat_type_and_silent_marker_fallback() -> None:
 )
 def test_no_think_wrapper_uses_inner_credential_pool(wrapped, inner):
     assert pool_of(wrapped) == pool_of(inner)
+
+
+@pytest.mark.parametrize("capacity", ["subscripton", "", 7])
+def test_census_action_rejects_an_unrecognised_capacity_with_exit_2(
+    tmp_path: Path, capacity: object
+) -> None:
+    import json
+
+    from verdict.actions.registry import run_action
+
+    inventory_file = tmp_path / "routes.json"
+    inventory_file.write_text(
+        json.dumps(
+            [{"route_id": "openrouter/model-a", "provider": "openrouter", "capacity": capacity}]
+        )
+    )
+    result = run_action(
+        "prove-at-rest.census",
+        {"inventory_path": str(inventory_file), "state_path": str(tmp_path / "cache.json")},
+    )
+    assert not result.ok
+    assert result.exit_code == 2
+    error = result.data["error"]
+    assert "openrouter/model-a" in error
+    assert "capacity" in error
+    assert all(word in error for word in ("free", "subscription", "metered", "unknown"))

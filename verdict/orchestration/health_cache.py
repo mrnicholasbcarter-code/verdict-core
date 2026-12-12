@@ -48,12 +48,13 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from verdict.orchestration.contracts import CapacityClass
 from verdict.paths import verdict_home
 
 HEALTH_CACHE_SCHEMA_VERSION = "1"
@@ -117,6 +118,29 @@ PERMIT_PROOF_MAX_VALIDITY_SECONDS = 600.0
 # separately at HEALTHY. One constant sets both how long a probe-based agentic
 # PASS qualifies a route and how often the prober re-runs the agentic probe.
 AGENTIC_PROBE_TTL_SECONDS = 24 * 3600.0
+# #1466: a route whose agentic probe failed is unlisted until this many later
+# 3-turn probe passes, each started strictly after the failure.
+AGENTIC_RECOVERY_PASSES = 2
+# Failures that are not the model's tool behaviour. They neither start nor reset
+# recovery; every other category (including unknown ones) counts.
+AGENTIC_RECOVERY_IGNORED_CATEGORIES: frozenset[str] = frozenset(
+    {
+        "rate_limited",
+        "authentication",
+        "payment_required",
+        "permission",
+        "not_found",
+        "gone",
+        "catalog_stale",
+        "model_mismatch",
+    }
+)
+AGENTIC_FAILURE_SOURCE_PROBE = "agentic_probe"
+AGENTIC_FAILURE_SOURCE_ACCEPTANCE = "acceptance_independent_check"
+AGENTIC_FAILURE_SOURCE_LEGACY = "legacy_agentic_failure"
+# The minimal entry for a route with no entry carries this ``checked_at`` (D6): older
+# than any probe, so it cannot supersede one in flight.
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 RATE_LIMIT_SECONDS = 60.0
 TRANSIENT_BASE_SECONDS = 60.0
 TRANSIENT_CAP_SECONDS = 900.0
@@ -300,6 +324,162 @@ def classify_state(*, healthy: bool, checked_at: datetime, until: datetime, now:
 # ---------------------------------------------------------------------------
 
 
+class _FrozenList(tuple):  # type: ignore[type-arg]
+    """A JSON array held as a hashable tuple."""
+
+    __slots__ = ()
+
+
+class _FrozenMap(tuple):  # type: ignore[type-arg]
+    """A JSON object held as a hashable tuple of key and value pairs."""
+
+    __slots__ = ()
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return _FrozenMap((str(key), _freeze(item)) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return _FrozenList(_freeze(item) for item in value)
+    return value
+
+
+def _thaw(value: Any) -> Any:
+    if isinstance(value, _FrozenMap):
+        return {key: _thaw(item) for key, item in value}
+    if isinstance(value, _FrozenList):
+        return [_thaw(item) for item in value]
+    return value
+
+
+_HEALTH_ENTRY_KEYS = frozenset(
+    {
+        "route_id",
+        "write_revision",
+        "category",
+        "checked_at",
+        "until",
+        "consecutive_failures",
+        "chat_ok",
+        "tool_ok",
+        "healthy",
+        "latency_ms",
+        "pool",
+        "capacity_evidence",
+        "http_status",
+        "identity",
+        "probe_class",
+        "agentic_ok",
+        "session_agentic_ok",
+        "session_agentic_at",
+        "agentic_source",
+        "agentic_child_id",
+        "agentic_checked_at",
+        "last_success_at",
+        "last_failure_at",
+        "failure_scope",
+        "feedback_source",
+        "feedback_category",
+        "feedback_turn_count",
+        "feedback_turns_source",
+        "feedback_provenance",
+        "evidence_source",
+        "agentic_recovering",
+        "agentic_pass_streak",
+        "agentic_failure_at",
+        "agentic_failure_source",
+    }
+)
+
+
+def _stored_recovery(
+    value: Mapping[str, Any], agentic_checked_at: datetime | None = None
+) -> tuple[bool, int, datetime | None, str | None] | None:
+    """The stored recovery fields, or ``None`` when absent or not trustworthy.
+
+    A wrongly typed ``agentic_recovering`` is read as if the key were absent, so the
+    caller classifies the entry from its category (D8). A valid stored ``true`` with a
+    malformed sibling field fails CLOSED: the entry stays recovering with streak 0, its
+    failure at the proof's own time (the epoch when there is none) and the legacy source.
+    It is never reclassified by category. Never raises.
+    """
+    recovering = value.get("agentic_recovering")
+    if not isinstance(recovering, bool):
+        return None
+
+    def untrusted() -> tuple[bool, int, datetime | None, str | None] | None:
+        if not recovering:
+            return None
+        return (
+            True,
+            0,
+            agentic_checked_at or datetime(1970, 1, 1, tzinfo=timezone.utc),
+            AGENTIC_FAILURE_SOURCE_LEGACY,
+        )
+
+    streak = value.get("agentic_pass_streak", 0)
+    if isinstance(streak, bool) or not isinstance(streak, int) or streak < 0:
+        return untrusted()
+    failure_at: datetime | None = None
+    raw_at = value.get("agentic_failure_at")
+    if raw_at is not None:
+        try:
+            failure_at = parse_datetime(raw_at, "agentic_failure_at")
+        except HealthCacheError:
+            return untrusted()
+    source = value.get("agentic_failure_source")
+    if source is not None and not isinstance(source, str):
+        return untrusted()
+    if recovering and failure_at is None:
+        return untrusted()
+    return recovering, streak, failure_at, source
+
+
+def _classify_legacy_recovery(
+    *, agentic_ok: bool, agentic_checked_at: datetime | None, category: str
+) -> tuple[bool, int, datetime | None, str | None]:
+    """D8: classify an entry stored without recovery fields, once, at load."""
+    if (
+        not agentic_ok
+        and agentic_checked_at is not None
+        and category not in AGENTIC_RECOVERY_IGNORED_CATEGORIES
+    ):
+        return True, 0, agentic_checked_at, AGENTIC_FAILURE_SOURCE_LEGACY
+    return False, 0, None, None
+
+
+def _recovery_after_probe(
+    previous: HealthEntry | None, result: ProbeResult | None, current: datetime
+) -> dict[str, Any]:
+    """The recovery fields after one probe result (D2, D3).
+
+    Only a 3-turn agentic result moves the state: a pass counts when it started
+    strictly after the recorded failure; a failure whose category is not ignored
+    starts or restarts recovery and only ever moves the failure time forward.
+    """
+    recovering = previous.agentic_recovering if previous else False
+    streak = previous.agentic_pass_streak if previous else 0
+    failure_at = previous.agentic_failure_at if previous else None
+    source = previous.agentic_failure_source if previous else None
+    if result is not None and result.probe_class == "agentic":
+        if result.agentic_ok:
+            if recovering and failure_at is not None and current > failure_at:
+                streak += 1
+                if streak >= AGENTIC_RECOVERY_PASSES:
+                    recovering, streak, failure_at, source = False, 0, None, None
+        elif result.category not in AGENTIC_RECOVERY_IGNORED_CATEGORIES:
+            if failure_at is None or current > failure_at:
+                failure_at = current
+                source = AGENTIC_FAILURE_SOURCE_PROBE
+            recovering, streak = True, 0
+    return {
+        "agentic_recovering": recovering,
+        "agentic_pass_streak": streak,
+        "agentic_failure_at": failure_at,
+        "agentic_failure_source": source,
+    }
+
+
 @dataclass(frozen=True)
 class HealthEntry:
     """One route's stored probe result. ``state`` is derived at read time."""
@@ -349,6 +529,16 @@ class HealthEntry:
     # Passive evidence (OmniRoute traffic or webhook) instead of a Verdict
     # probe; ``None`` for probe and feedback entries.
     evidence_source: str | None = None
+    # #1466 agentic recovery. A failed agentic probe unlists a FREE/UNKNOWN route
+    # until ``AGENTIC_RECOVERY_PASSES`` later probe passes. In memory the flag is a
+    # plain bool; "absent" exists only in a stored file (see ``from_dict``).
+    agentic_recovering: bool = False
+    agentic_pass_streak: int = 0
+    agentic_failure_at: datetime | None = None
+    agentic_failure_source: str | None = None
+    # Keys a newer writer stored that this version does not know, kept so a
+    # round trip does not drop them. A tuple of key and value pairs (hashable).
+    extra_fields: tuple[tuple[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.route_id, str) or not self.route_id.strip():
@@ -363,6 +553,8 @@ class HealthEntry:
             _aware(self.last_success_at, "last_success_at")
         if self.last_failure_at is not None:
             _aware(self.last_failure_at, "last_failure_at")
+        if self.agentic_failure_at is not None:
+            _aware(self.agentic_failure_at, "agentic_failure_at")
 
     def state_at(self, now: datetime) -> str:
         return classify_state(
@@ -416,6 +608,14 @@ class HealthEntry:
             payload["feedback_provenance"] = self.feedback_provenance
         if self.evidence_source is not None:
             payload["evidence_source"] = self.evidence_source
+        payload["agentic_recovering"] = self.agentic_recovering
+        payload["agentic_pass_streak"] = self.agentic_pass_streak
+        if self.agentic_failure_at is not None:
+            payload["agentic_failure_at"] = format_datetime(self.agentic_failure_at)
+        if self.agentic_failure_source is not None:
+            payload["agentic_failure_source"] = self.agentic_failure_source
+        for key, value in self.extra_fields:
+            payload.setdefault(key, _thaw(value))
         return payload
 
     @classmethod
@@ -427,6 +627,22 @@ class HealthEntry:
             raise HealthCacheError("route_id is required")
         http_status = value.get("http_status")
         latency = value.get("latency_ms")
+        agentic_ok = value.get("agentic_ok") is True
+        agentic_checked_at = (
+            parse_datetime(value["agentic_checked_at"], "agentic_checked_at")
+            if value.get("agentic_checked_at")
+            else None
+        )
+        recovery = _stored_recovery(value, agentic_checked_at) or _classify_legacy_recovery(
+            agentic_ok=agentic_ok,
+            agentic_checked_at=agentic_checked_at,
+            category=str(value.get("category") or ""),
+        )
+        extra = tuple(
+            (str(key), _freeze(item))
+            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
+            if key not in _HEALTH_ENTRY_KEYS
+        )
         return cls(
             route_id=route_id,
             write_revision=int(value.get("write_revision") or 0),
@@ -447,7 +663,7 @@ class HealthEntry:
             healthy=value.get("healthy") is True,
             identity=str(value.get("identity") or ""),
             probe_class=str(value.get("probe_class") or "single_call"),
-            agentic_ok=value.get("agentic_ok") is True,
+            agentic_ok=agentic_ok,
             session_agentic_ok=value.get("session_agentic_ok"),
             session_agentic_at=(
                 parse_datetime(value["session_agentic_at"], "session_agentic_at")
@@ -456,11 +672,7 @@ class HealthEntry:
             ),
             agentic_source=value.get("agentic_source"),
             agentic_child_id=value.get("agentic_child_id"),
-            agentic_checked_at=(
-                parse_datetime(value["agentic_checked_at"], "agentic_checked_at")
-                if value.get("agentic_checked_at")
-                else None
-            ),
+            agentic_checked_at=agentic_checked_at,
             last_success_at=(
                 parse_datetime(value["last_success_at"], "last_success_at")
                 if value.get("last_success_at")
@@ -484,11 +696,41 @@ class HealthEntry:
             evidence_source=(
                 value["evidence_source"] if isinstance(value.get("evidence_source"), str) else None
             ),
+            agentic_recovering=recovery[0],
+            agentic_pass_streak=recovery[1],
+            agentic_failure_at=recovery[2],
+            agentic_failure_source=recovery[3],
+            extra_fields=extra,
         )
 
 
-def agentic_capability(entry: HealthEntry | None, now: datetime) -> dict[str, Any]:
-    """Capability is longer-lived session proof or the legacy short probe proof."""
+def agentic_recovery_applies(
+    entry: HealthEntry | None, capacity_class: CapacityClass | str
+) -> bool:
+    """True when ``entry`` is recovering and the route is FREE or UNKNOWN (D4).
+
+    The single decision every reader uses. Recovery is stored data; the agentic
+    gate's own scope (FREE and UNKNOWN) decides whether it acts, so a recovering
+    SUBSCRIPTION or METERED route never changes because of it. Accepts the enum
+    or its string value; an unrecognised string raises ``ValueError`` rather than
+    being read as some class.
+    """
+    capacity = CapacityClass(capacity_class)
+    if entry is None or not entry.agentic_recovering:
+        return False
+    return capacity in {CapacityClass.FREE, CapacityClass.UNKNOWN}
+
+
+def agentic_capability(
+    entry: HealthEntry | None, now: datetime, capacity_class: CapacityClass | str
+) -> dict[str, Any]:
+    """Capability is longer-lived session proof or the legacy short probe proof.
+
+    ``capacity_class`` is required (D1): a recovering FREE or UNKNOWN entry is not
+    qualified and carries its recovery progress; every other route keeps today's
+    keys and ``qualified``. A caller with no capacity class passes UNKNOWN.
+    """
+    recovering = agentic_recovery_applies(entry, capacity_class)
     session = entry is not None and entry.session_agentic_at is not None
     checked = (entry.session_agentic_at if session else entry.agentic_checked_at) if entry else None
     ttl = AGENTIC_PROBE_TTL_SECONDS
@@ -500,8 +742,13 @@ def agentic_capability(entry: HealthEntry | None, now: datetime) -> dict[str, An
         if not math.isfinite(ttl) or ttl <= 0:
             ttl = 0.0
     passed = (entry.session_agentic_ok if session else entry.agentic_ok) if entry else False
-    qualified = bool(passed and checked is not None and 0 <= (now - checked).total_seconds() <= ttl)
-    return {
+    qualified = bool(
+        not recovering
+        and passed
+        and checked is not None
+        and 0 <= (now - checked).total_seconds() <= ttl
+    )
+    capability: dict[str, Any] = {
         "source": "session_evidence" if session else "agentic_probe",
         "child_id": entry.agentic_child_id if session and entry is not None else None,
         "checked_at": format_datetime(checked) if checked else None,
@@ -509,6 +756,17 @@ def agentic_capability(entry: HealthEntry | None, now: datetime) -> dict[str, An
         "ttl_seconds": ttl,
         "ledger": entry.agentic_source if session and entry is not None else None,
     }
+    if recovering and entry is not None:
+        capability.update(
+            recovering=True,
+            pass_streak=entry.agentic_pass_streak,
+            passes_needed=AGENTIC_RECOVERY_PASSES,
+            failure_at=(
+                format_datetime(entry.agentic_failure_at) if entry.agentic_failure_at else None
+            ),
+            failure_source=entry.agentic_failure_source,
+        )
+    return capability
 
 
 @dataclass(frozen=True)
@@ -1522,6 +1780,77 @@ class HealthCache:
 
         self.merge_and_save(mutate)
 
+    def record_agentic_failure(
+        self, routes: Iterable[str], *, at: datetime, source: str
+    ) -> list[str]:
+        """Start or restart agentic recovery on each route; return those recorded (D6).
+
+        Sets recovering, streak 0, ``agentic_failure_at = at`` and
+        ``agentic_failure_source = source``. It touches no proof (``agentic_ok``,
+        ``agentic_checked_at``, session fields), no ``last_failure_at`` and no
+        health state, so it does not arm the fresh-failure block the way a failed
+        probe does. A route whose last failure or agentic probe is strictly newer
+        than ``at`` is left alone and not returned; an equal time is recorded.
+        A route with no entry gets a minimal one: category ``ok``, unprobed, with
+        ``checked_at`` at the epoch so it cannot supersede an in-flight probe.
+
+        Saves through ``merge_and_save`` (like the other writers, a concurrent
+        probe write is kept), so call it on its own, never from inside a
+        ``merge_and_save`` callback.
+        """
+        failed_at = _aware(at, "agentic_failure_at")
+        wanted = list(dict.fromkeys(routes))
+        for route in wanted:
+            if not isinstance(route, str) or not route.strip():
+                raise HealthCacheError("route must be non-empty")
+        if not wanted:
+            return []
+        recorded: list[str] = []
+
+        def mutate(cache: HealthCache) -> None:
+            """Record on the freshly loaded cache; the list is rebuilt per attempt."""
+            recorded.clear()
+            for route in wanted:
+                previous = cache._routes.get(route)
+                newest = max(
+                    (
+                        stamp
+                        for stamp in (
+                            previous.agentic_failure_at if previous else None,
+                            previous.agentic_checked_at if previous else None,
+                        )
+                        if stamp is not None
+                    ),
+                    default=None,
+                )
+                if newest is not None and failed_at < newest:
+                    continue
+                base = previous or HealthEntry(
+                    route_id=route,
+                    category=CATEGORY_OK,
+                    checked_at=_EPOCH,
+                    until=_EPOCH,
+                    consecutive_failures=0,
+                    chat_ok=False,
+                    tool_ok=False,
+                )
+                cache._routes[route] = replace(
+                    base,
+                    agentic_recovering=True,
+                    agentic_pass_streak=0,
+                    agentic_failure_at=failed_at,
+                    # The latest failure's source wins; on an equal time the stored one stays.
+                    agentic_failure_source=(
+                        base.agentic_failure_source
+                        if previous is not None and base.agentic_failure_at == failed_at
+                        else source
+                    ),
+                )
+                recorded.append(route)
+
+        self.merge_and_save(mutate)
+        return list(recorded)
+
     def record_agentic_evidence(
         self, route: str, *, passed: bool, at: datetime, source: str, child_id: str | None = None
     ) -> bool:
@@ -1574,8 +1903,14 @@ class HealthCache:
         *,
         keep_agentic: bool = False,
         keep_tool_ok: bool = False,
+        recovery_only_when_older: bool = False,
     ) -> HealthEntry:
         """Record one probe and return the stored entry. Does not save.
+
+        ``recovery_only_when_older`` is for a result observed before the stored entry's own
+        ``checked_at`` (a probe that started before a newer write landed on disk): the stored
+        entry is kept whole and only its four recovery fields take the probe's effect, so a
+        pass that started after the failure still counts toward recovery (#1466).
 
         ``keep_agentic`` and ``keep_tool_ok`` are for a chat-liveness observation that must
         neither grant nor clear proof: the previous agentic fields, and ``tool_ok`` on a failed
@@ -1586,6 +1921,10 @@ class HealthCache:
             raise HealthCacheError("route must be non-empty")
         current = _aware(now, "now")
         previous = self._routes.get(route)
+        if recovery_only_when_older and previous is not None and previous.checked_at > current:
+            kept = replace(previous, **_recovery_after_probe(previous, result, current))
+            self._routes[route] = kept
+            return kept
         previous_failure_at = (
             previous.last_failure_at or (previous.checked_at if not previous.healthy else None)
             if previous is not None
@@ -1762,6 +2101,11 @@ class HealthCache:
                 agentic_source="agentic_probe",
                 agentic_child_id=None,
             )
+        entry = replace(
+            entry,
+            **_recovery_after_probe(previous, result, current),
+            extra_fields=previous.extra_fields if previous else (),
+        )
         self._routes[route] = entry
         return entry
 
@@ -1823,6 +2167,8 @@ class HealthCache:
                 self._routes[route].agentic_child_id if route in self._routes else None
             ),
             write_revision=(self._routes[route].write_revision if route in self._routes else 0),
+            **_recovery_after_probe(self._routes.get(route), None, current),
+            extra_fields=(self._routes[route].extra_fields if route in self._routes else ()),
         )
         self._routes[route] = entry
         return entry
