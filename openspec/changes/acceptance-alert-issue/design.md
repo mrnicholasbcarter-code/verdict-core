@@ -146,7 +146,7 @@ share the issue); paging; auto-fixing; changing the timer cadence; part (b) of #
     of the `status-*`, `assigned-model`, `priority-*` or `type/story` labels the pipeline
     reads. Its body is untrusted text for any reader, as AGENTS.md says of ticket text.
 13. **Dry-run.** `--issue dry-run` writes `issue-<stamp>-<action>.json` (`0600`) holding the
-    argv lists and the text, in the acceptance directory, and starts neither `gh` nor `git`
+    argv lists and the text, in the acceptance directory, and starts no `gh` process and does not call the resolver
     (so the repo slug is the placeholder `OWNER/REPO`). It stores no issue number. It writes
     one `open` file when the threshold is first reached in a streak (`issue.dry_run_for` holds that streak's `red_since`) and one
     `close` file on recovery after such an `open`, and prunes `issue-*.json` to the newest 10.

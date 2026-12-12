@@ -10,7 +10,7 @@ Tell the operator, in one durable place, that hourly live acceptance has been re
 `verdict acceptance run` SHALL accept `--issue off|dry-run|on` with default `off`. With `off`
 it SHALL NOT start `gh` or the origin resolver and SHALL write no `issue-*.json` file. With `dry-run` it
 SHALL write the intended commands and text to a `0600` file in the acceptance directory and
-SHALL NOT start `gh` or `git`. The acceptance result file and the exit code SHALL NOT depend on
+SHALL NOT start `gh` or call the origin resolver. The acceptance result file and the exit code SHALL NOT depend on
 the value. The unit rendered by `verdict acceptance install-service` SHALL pass `--issue on`.
 
 #### Scenario: Default does nothing
