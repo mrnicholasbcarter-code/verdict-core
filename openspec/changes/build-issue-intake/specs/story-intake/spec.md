@@ -68,7 +68,7 @@ Intake SHALL accept an issue only when all of these hold: the `gh` login has `AD
 
 ### Requirement: Authorization comes before issue text
 
-Intake SHALL read GitHub in stages and SHALL make each stage only if the one before it passed. The first stage (standing) SHALL request only the viewer, the viewer's repository permission and, for the number, its type, state and author; the second (metadata) SHALL request only the viewer, permission, author and state again, labels, label events, blocked-by links, the edit history's editors and deletion marks, `updatedAt` and the state reason; only the third (text) SHALL request the title and body. No stage SHALL request issue comments or the text of any body revision. Intake SHALL reach the text stage only when the standing and metadata stages produced no refusal. Rules SHALL be evaluated in the tiers standing, metadata and text-with-dependencies; reasons of one tier SHALL be reported together in the fixed table order, and a tier with any reason SHALL end the run as `refused` before the next tier is read. The text stage SHALL be one query that returns the title and body together with a fresh copy of what the earlier stages decided on: the viewer's login and id, the viewer's permission, the author, the state and state reason, `updatedAt`, labels, label events, blockers and edit history; the metadata stage SHALL itself request the viewer, permission, author and state again so both sides of the comparison exist, and intake SHALL compare that copy with the metadata stage before it looks at the text. If anything differs the status SHALL be `failed` with `issue_changed_during_read`, naming only the kinds of change (`operator`, `permission`, `author`, `state`, `body_edit`, `labels`, `blockers`); the retrieved text SHALL be discarded unparsed and SHALL NOT be sanitised, recorded, logged or retained, whoever made the change. A change by someone other than the operator that appears only after the metadata stage SHALL be `failed`, not `refused`; a foreign edit already present at the metadata stage SHALL be `refused` with `body_edited_by_other`.
+Intake SHALL read GitHub in stages and SHALL make each stage only if the one before it passed. The first stage (standing) SHALL request only the viewer, the viewer's repository permission and, for the number, its type, state and author; the second (metadata) SHALL request only the viewer, permission, author and state again, labels, label events, blocked-by links, the edit history's editors and deletion marks, `updatedAt` and the state reason; only the third (text) SHALL request the title and body. No stage SHALL request issue comments or the text of any body revision. Intake SHALL reach the text stage only when the standing and metadata stages produced no refusal. Rules SHALL be evaluated in the tiers standing, metadata and text-with-dependencies; reasons of one tier SHALL be reported together in the fixed table order, and a tier with any reason SHALL end the run as `refused` before the next tier is read. Before it applies any provenance or scope rule, intake SHALL compare the metadata stage with the standing stage (the viewer's login and id, the viewer's permission, the author and the state) and re-apply the standing rules to it, so that write authorization is revalidated before the text is requested and not only compared afterwards; a difference SHALL be `failed` with `issue_changed_during_read`, not a refusal. The text stage SHALL be one query that returns the title and body together with a fresh copy of what the earlier stages decided on: the viewer's login and id, the viewer's permission, the author, the state and state reason, `updatedAt`, labels, label events, blockers and edit history; the metadata stage SHALL itself request the viewer, permission, author and state again so both sides of the comparison exist, and intake SHALL compare that copy with the metadata stage and with the standing stage, re-applying the standing rules (write access, authorship, state), before it looks at the text. If anything differs the status SHALL be `failed` with `issue_changed_during_read`, naming only the kinds of change (`operator`, `permission`, `author`, `state`, `body_edit`, `labels`, `blockers`); the retrieved text SHALL be discarded unparsed and SHALL NOT be sanitised, recorded, logged or retained, whoever made the change. A change by someone other than the operator that appears only after the metadata stage SHALL be `failed`, not `refused`; a foreign edit already present at the metadata stage SHALL be `refused` with `body_edited_by_other`.
 
 #### Scenario: A foreign issue's text is never requested
 - **WHEN** the issue was opened by another login
@@ -105,6 +105,18 @@ Intake SHALL read GitHub in stages and SHALL make each stage only if the one bef
 #### Scenario: Identity, permission, author or state changes between reads
 - **WHEN** between the metadata and text stages the `gh` login changes, its permission drops to `READ`, the author changes, or the issue is closed
 - **THEN** the status is `failed` with `issue_changed_during_read`, `changed` names `operator`, `permission`, `author` or `state` respectively, and the text is discarded unparsed
+
+#### Scenario: Write access lost between the standing and metadata reads
+- **WHEN** the standing read shows permission `WRITE`, the metadata read shows `READ`, and the text read would also show `READ`
+- **THEN** the status is `failed` with `issue_changed_during_read`, `changed` names `permission`, and the text stage is never queried
+
+#### Scenario: Metadata and text agree with each other but not with the standing read
+- **WHEN** the metadata and text snapshots are identical and both show a different viewer login than the standing read
+- **THEN** the status is `failed` with `issue_changed_during_read`, and the text is discarded unparsed
+
+#### Scenario: Write, then read, then read
+- **WHEN** a run's reads are write access at standing, write access at metadata and write access at text
+- **THEN** the text is parsed, and the same run with the permission dropped at either later read is `failed` before parsing
 
 #### Scenario: Re-running after a change
 - **WHEN** the operator runs intake again after a `body_edit` failure
@@ -260,7 +272,7 @@ Intake SHALL gather dependencies from each `#N` in the `## Depends on` section a
 
 ### Requirement: Everything unprovable fails closed with a named status
 
-Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `failed`. It SHALL end `failed`, and never `accepted`, when `gh` is missing (`gh_missing`) or not authenticated (`gh_unauthenticated`), a GitHub call times out or exits non-zero (`github_unreachable`), a response is not valid JSON or lacks a required field (`github_response_invalid`), a connection has more entries than were read (`github_response_incomplete`), the issue changed between the metadata and text reads (`issue_changed_during_read`), a newer run took over the issue's log before this one finished (`superseded_by_newer_run`), or the claim, the decision or the completion marker cannot be written and verified (`record_write_failed`). A `failed` run SHALL NOT mix in refusal reasons. It SHALL report every refusal reason found, in the fixed order of the reason table, with the first as `reason`. An uncaught error SHALL exit non-zero and leave no accepted record.
+Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `failed`. It SHALL end `failed`, and never `accepted`, when `gh` is missing (`gh_missing`) or not authenticated (`gh_unauthenticated`), a GitHub call times out or exits non-zero (`github_unreachable`), a response is not valid JSON or lacks a required field (`github_response_invalid`), a connection has more entries than were read (`github_response_incomplete`), the issue changed between the metadata and text reads (`issue_changed_during_read`), a newer run took over the issue's log before this one finished (`superseded_by_newer_run`), or the claim, the decision or the staged completion marker cannot be written and verified before the marker's rename (`record_write_failed`, never reported once the rename has succeeded). A `failed` run SHALL NOT mix in refusal reasons. It SHALL report every refusal reason found, in the fixed order of the reason table, with the first as `reason`. An uncaught error SHALL exit non-zero and leave no accepted record.
 
 #### Scenario: GitHub does not answer
 - **WHEN** the `gh` call times out
@@ -302,20 +314,20 @@ Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `fai
 - **WHEN** the text-stage `updatedAt` differs from the metadata stage
 - **THEN** the status is `failed`, never `accepted`
 
-### Requirement: Decisions form an append-only log, completed by a marker published last
+### Requirement: Decisions form an append-only log, completed by a marker committed last by rename
 
-Intake SHALL keep, per repository and issue, an append-only log of numbered entries under the per-repository Verdict home. A run SHALL, under a per-issue lock held only for this step, claim the next entry with an exclusive create and write a start marker, before any GitHub call; if the claim cannot be written the status SHALL be `failed` with `record_write_failed`. It SHALL then write `decision.json` atomically, then `decision.sha256`, read both back, and then, under the lock, check that no entry with a higher number exists and publish `complete.json` atomically and last, naming the repository, issue, entry number and the digest of `decision.json`. Intake SHALL report a status only after the marker has been written and read back; if a higher entry exists it SHALL write no marker and report `failed` with `superseded_by_newer_run`. An entry without a valid marker SHALL never count as a decision. An existing entry SHALL NOT be modified or removed by intake, and a later run SHALL add a new entry and never replace an older one. Every decision SHALL hold the schema version, entry number, repository, issue number, status, reasons, start and finish times; the repository is known at the claim and SHALL be persisted in the start marker and every decision. A decision SHALL hold the `operator` login and id once the standing stage has answered, and SHALL NOT otherwise. A field that was not established SHALL be absent. Every decision whose sanitiser ran to completion, whether accepted or refused at the text tier, SHALL hold `stripped`, the counts of removed content; a decision refused or failed earlier, or one whose text was discarded unparsed, SHALL NOT. Only an `accepted` decision SHALL hold issue text: `untrusted: true`, the title, the sanitised `goal`, `outcome` and `acceptance_check`, a `content_digest` of those sections and the dependencies with their states. A `refused` or `failed` decision SHALL contain no issue text and no substring of it.
+Intake SHALL keep, per repository and issue, an append-only log of numbered entries under the per-repository Verdict home. A run SHALL, under a per-issue lock held only for this step, claim the next entry with an exclusive create and write a start marker, before any GitHub call; if the claim cannot be written the status SHALL be `failed` with `record_write_failed`. It SHALL then write `decision.json` atomically, then `decision.sha256`, read both back, and then, under the lock, check that no entry with a higher number exists, stage `complete.json.tmp` naming the repository, issue, entry number and the digest of `decision.json`, read the staged file back and verify it **before** renaming it to `complete.json`. The successful rename SHALL be the commit point: intake SHALL then report the decision's own status and SHALL NOT report `record_write_failed`, whatever later fails; a failure of a check after the rename SHALL be a warning that changes neither the status nor the exit code, and `verify_intake` SHALL be the only judge of the entry. A staged `complete.json.tmp` SHALL never count as a marker. If a higher entry exists intake SHALL write no marker and report `failed` with `superseded_by_newer_run`. An entry without a valid marker SHALL never count as a decision. An existing entry SHALL NOT be modified or removed by intake, and a later run SHALL add a new entry and never replace an older one. Every decision SHALL hold the schema version, entry number, repository, issue number, status, reasons, start and finish times; the repository is known at the claim and SHALL be persisted in the start marker and every decision. A decision SHALL hold the `operator` login and id once the standing stage has answered, and SHALL NOT otherwise. A field that was not established SHALL be absent. Every decision whose sanitiser ran to completion, whether accepted or refused at the text tier, SHALL hold `stripped`, the counts of removed content; a decision refused or failed earlier, or one whose text was discarded unparsed, SHALL NOT. Only an `accepted` decision SHALL hold issue text: `untrusted: true`, the title, the sanitised `goal`, `outcome` and `acceptance_check`, a `content_digest` of those sections and the dependencies with their states. A `refused` or `failed` decision SHALL contain no issue text and no substring of it.
 
 #### Scenario: Accepted record verifies
 - **WHEN** an issue is accepted
 - **THEN** `decision.sha256` equals the SHA-256 of `decision.json`, `complete.json` names the same digest, the decision has `untrusted: true`, and `content_digest` matches its sections
 
-#### Scenario: The marker is written last
-- **WHEN** the files of an accepted entry are ordered by write time
-- **THEN** `complete.json` is the last, and it was written after `decision.sha256` was read back
+#### Scenario: The marker is committed last
+- **WHEN** the files of an accepted entry are ordered by commit time
+- **THEN** `complete.json` is the last, and it was renamed into place after `decision.sha256` was read back and after `complete.json.tmp` was read back
 
 #### Scenario: Crash before the marker
-- **WHEN** a run is killed after `decision.sha256` is written and before `complete.json`
+- **WHEN** a run is killed after `decision.sha256` is written and before the rename to `complete.json`
 - **THEN** `verify_intake` returns `intake_incomplete`, and not the decision and not an older acceptance
 
 #### Scenario: A later refusal supersedes an acceptance without rewriting it
@@ -330,9 +342,25 @@ Intake SHALL keep, per repository and issue, an append-only log of numbered entr
 - **WHEN** the next entry cannot be created or its start marker cannot be written
 - **THEN** the status is `failed` with `record_write_failed` and no GitHub call was made
 
-#### Scenario: Decision or marker write failure
-- **WHEN** `decision.json`, `decision.sha256` or `complete.json` cannot be written or does not read back
-- **THEN** the status is `failed` with `record_write_failed`, not `accepted`
+#### Scenario: Decision write failure before the commit point
+- **WHEN** `decision.json` or `decision.sha256` cannot be written or does not read back
+- **THEN** the status is `failed` with `record_write_failed`, not `accepted`, and no marker exists
+
+#### Scenario: Staged marker fails read-back
+- **WHEN** `complete.json.tmp` cannot be written or does not read back correctly
+- **THEN** the staged file is removed, no `complete.json` exists, and the status is `failed` with `record_write_failed`
+
+#### Scenario: The rename is the commit point
+- **WHEN** the staged marker has verified and been renamed to `complete.json`, and a later read-back or directory sync fails
+- **THEN** the status is the decision's own (`accepted` when it was accepted), the exit code is unchanged, the output carries a warning, and `record_write_failed` is not reported
+
+#### Scenario: A staged marker is not a marker
+- **WHEN** an entry holds `complete.json.tmp` and no `complete.json`
+- **THEN** `verify_intake` returns `intake_incomplete`
+
+#### Scenario: The marker is renamed after its read-back
+- **WHEN** the order of operations of a run is recorded
+- **THEN** the read-back of `complete.json.tmp` precedes its rename, and nothing but the post-commit warning check follows the rename
 
 #### Scenario: Concurrent runs
 - **WHEN** two runs start for the same issue at once
@@ -412,7 +440,7 @@ Issue text SHALL enter later stages only through `verify_intake(repository, issu
 
 ### Requirement: Downstream actions recheck eligibility against GitHub, not a timestamp
 
-Every downstream action SHALL act on an acceptance only through the shared `recheck_eligibility(expected, authorize)`, where `expected` is the entry number and `decision.sha256` digest that `verify_intake` returned. It SHALL, in this order: (1) run `verify_intake` and require the newest entry to be an acceptance with the expected number and digest, before any network call; (2) run the same staged reads and rules as intake against GitHub at that moment, through the same code, covering the `gh` login's write permission, the author, the open state, the provenance, the scope labels, the blockers, the fresh sections against the accepted `content_digest` and every dependency resolved again, without holding the per-issue lock; (3) take the per-issue lock, repeat step 1, and only if the newest entry is still the expected one call `authorize` under the lock, then release it. `authorize` SHALL NOT make a network call, and the lock SHALL NOT be held across any network call, in this function or in intake. Any newer entry SHALL refuse, whatever its kind: incomplete, refused, failed or a newer acceptance, which SHALL be `intake_superseded`. It SHALL return `eligible` or the intake reason codes, with `content_changed` when the text differs, and `failed` with a named reason when GitHub cannot answer or the lock cannot be taken. It SHALL append no log entry. A caller that does not get `eligible` SHALL NOT act. A matching `issue_updated_at` or `content_digest` alone SHALL NOT satisfy it.
+Every downstream action SHALL act on an acceptance only through the shared `recheck_eligibility(expected, authorize)`, where `expected` is the entry number and `decision.sha256` digest that `verify_intake` returned. It SHALL, in this order: (1) run `verify_intake` and require the newest entry to be an acceptance with the expected number and digest, before any network call; (2) run the same staged reads and rules as intake against GitHub at that moment, through the same code, covering the `gh` login's write permission, the author, the open state, the provenance, the scope labels, the blockers, the fresh sections against the accepted `content_digest` and every dependency resolved again, without holding the per-issue lock; (3) take the per-issue lock, repeat step 1, and only if the newest entry is still the expected one call `authorize` under the lock, then release it. `authorize` SHALL NOT make a network call, and the lock SHALL NOT be held across any network call, in this function or in intake. Any newest entry other than the expected acceptance SHALL refuse with the single reason `intake_superseded`, whatever its kind: incomplete or without a marker, refused, failed, a newer acceptance, a different digest or one that no longer verifies; the raw `verify_intake` reason SHALL be attached as `detail`. `verify_intake` called alone SHALL still return its specific reason. It SHALL return `eligible` or the intake reason codes, with `content_changed` when the text differs, and `failed` with a named reason when GitHub cannot answer or the lock cannot be taken. It SHALL append no log entry. A caller that does not get `eligible` SHALL NOT act. A matching `issue_updated_at` or `content_digest` alone SHALL NOT satisfy it.
 
 #### Scenario: Unchanged and still eligible
 - **WHEN** the accepted issue, the operator's permission and its dependencies are unchanged and the entry is still the newest
@@ -436,11 +464,19 @@ Every downstream action SHALL act on an acceptance only through the shared `rech
 
 #### Scenario: A newer incomplete claim exists before the read
 - **WHEN** a newer entry has only a start marker when the function begins
-- **THEN** it returns `intake_in_progress`, makes no GitHub call and does not call `authorize`
+- **THEN** it returns `intake_superseded` with `detail` `intake_in_progress`, makes no GitHub call and does not call `authorize`, while `verify_intake` called alone returns `intake_in_progress`
 
 #### Scenario: A newer acceptance exists
 - **WHEN** entry 4 is a complete acceptance and the caller expected entry 3
-- **THEN** it returns `intake_superseded`, makes no GitHub call and does not call `authorize`
+- **THEN** it returns `intake_superseded` with `detail` `newer_acceptance`, makes no GitHub call and does not call `authorize`
+
+#### Scenario: A newer entry without a marker
+- **WHEN** a newer entry has a decision but no `complete.json`
+- **THEN** it returns `intake_superseded` with `detail` `intake_incomplete` and does not call `authorize`
+
+#### Scenario: Newest entry is a refusal or tampered
+- **WHEN** the newest entry is a refusal, a failure or fails its digest check
+- **THEN** it returns `intake_superseded` with `detail` `intake_not_accepted` or `intake_digest_mismatch`
 
 #### Scenario: Same sequence, different digest
 - **WHEN** the newest entry has the expected number but a different decision digest
