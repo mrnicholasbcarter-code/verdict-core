@@ -28,6 +28,13 @@ S04 (#1436) lists CI repair among its guards: bounded by the existing two-attemp
 - `ci-repair-loop`: a bounded (2 fix attempts, 2 reruns) repair of a red required check on Verdict's own delivered pull request, behind a fail-closed fence, ending READY or in a named stop.
 - `pr-watch-github`: `verdict pr-watch` reports transitions as GitHub comments (PR, and the issue for a blocked hand-over) instead of Linear, with a marker-bound comment write as its only added capability.
 
+## Dependencies and ownership
+
+- #1434 owns the durable `(repository, issue, content_digest)` run binding, its stages, reconciliation and closeout. This change reads its run through it and starts nothing without it.
+- The delivery module owns the shared origin resolver (repository and `Refs #N`); the loop and pr-watch call it.
+- State is per repository, in its Verdict home, never the current directory.
+- The merged design declares its risk (design.md Decision 16).
+
 ## Non-goals
 
 - Merging, approving, closing, labelling. The loop never calls them, and a test enforces it (as it does for the gate).
@@ -62,10 +69,10 @@ S04 (#1436) lists CI repair among its guards: bounded by the existing two-attemp
 ## Acceptance criteria
 
 - A seeded lint failure on a delivered PR is repaired by one fix commit pushed through the gate, reviewed by another family, and the PR is marked ready.
-- A seeded unfixable failure stops after exactly 2 fix attempts at a named status, the PR stays draft, one evidence comment is on the PR and the command exits with a distinct non-zero code.
+- A seeded unfixable failure stops after exactly 2 fix attempts at a named status, the PR stays draft, one evidence comment is on the PR and the command exits with 5.
 - A repair that deletes or skips a test, weakens an assertion, or touches a workflow or gate configuration is stopped by the fence and nothing is pushed.
 - A failure that does not reproduce locally costs one rerun and no fix attempt.
-- The loop never merges, approves, closes or labels.
+- The loop never merges, approves, closes or labels, creates a label or applies `merge:auto`.
 - `verdict pr-watch` writes at most one PR comment per PR per run (edited in place), one issue comment per blocked head, and nothing on an idle run; no Linear code remains.
 - `openspec validate red-ci-fix-loop --strict` and the vendored validator pass; every requirement has scenarios.
 

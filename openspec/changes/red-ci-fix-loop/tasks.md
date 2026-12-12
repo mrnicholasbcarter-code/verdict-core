@@ -4,8 +4,12 @@ Spec PR only: nothing below is started. Implementation begins after the operator
 
 ## 1. Operator approval
 
-- [ ] 1.1 The operator answers the seven questions in `design.md` ("Decisions needing the operator"), or accepts the recommended defaults. Verify: operator comment on the spec PR; this change is updated to match.
+- [ ] 1.1 The operator answers the open questions (exit code 5, the two-attempt bound and the exclusion of every fixer family are already decided) in `design.md` ("Decisions needing the operator"), or accepts the recommended defaults. Verify: operator comment on the spec PR; this change is updated to match.
 - [ ] 1.2 If question 3 is approved, the operator adds the `ci.repair` rule to `verdict/operator_policy/v1/rules.json` and the manifest digest in its own PR. Verify: `evaluate_action` allows `ci.repair` with that rule and denies it without (`no_rule_authorizes_action`).
+
+## 1b. Dependencies
+
+- [ ] 1.3 #1434 provides the durable `(repository, issue, content_digest)` run binding and the delivery module exposes the shared origin resolver. This change consumes both and adds neither. Verify: the loop and the watcher call them; with no binding the loop does not start (tests in 3.1 and 7.2).
 
 ## 2. Evidence and classification (spec: ci-repair-loop, "A red required check is read…", "Only test, lint and type failures…")
 
@@ -15,11 +19,11 @@ Spec PR only: nothing below is started. Implementation begins after the operator
 
 ## 3. Bounded loop (spec: "Attempts are bounded…", "A failure is reproduced locally…", "Only one loop runs per delivery", "admitted through operator policy")
 
-- [ ] 3.1 `ci_repair.json` with digest, attempt counted before launch, durable across a crash, rerun and fix budgets, deadline, `--ci-repair-attempts` capped at 2. Verify: crash-resume test, tamper test, bound-raise refusal, property test that no input yields more than 2 pushes and 2 reruns.
+- [ ] 3.1 `ci_repair.json` in the bound repository's Verdict home (never the cwd) with digest, attempt counted before launch, durable across a crash, rerun and fix budgets, deadline, `--ci-repair-attempts` capped at 2. Verify: crash-resume test, tamper test, bound-raise refusal, property test that no input yields more than 2 pushes and 2 reruns.
 - [ ] 3.2 Rerun of failed infra and flake jobs on the same head. Verify: unit tests for green-after-rerun, `rerun_exhausted`, and that no review repeats on an unchanged head.
 - [ ] 3.3 Local reproduction on the unmodified head before an attempt is recorded. Verify: a flake that passes locally causes one rerun, no model call and attempt count 0; `not_reproducible` for a red rerun and for an unrunnable id.
 - [ ] 3.4 Exclusive non-blocking lock on `ci_repair.lock`. Verify: a second loop exits `loop_locked` and changes no file; a killed holder releases the lock and the spent attempts still count.
-- [ ] 3.5 Repair run in a clean worktree at the failing head, with fenced prompt template, constraints and routed selection; `ci.repair` policy admission. Verify: tests for `policy_denied` (no rule and explicit deny), `budget_exhausted`, and that no model id is hardcoded.
+- [ ] 3.5 Separate repair worktree at the recorded head, removed at the end and swept after a crash. Repair run with with fenced prompt template, constraints and routed selection; `ci.repair` policy admission. Verify: tests for `policy_denied` (no rule and explicit deny), `budget_exhausted`, and that no model id is hardcoded.
 
 ## 4. Fence (spec: "A fix is verified locally and fenced before it is pushed")
 
@@ -29,19 +33,19 @@ Spec PR only: nothing below is started. Implementation begins after the operator
 
 ## 5. Push and review (spec: "Fixes are pushed…", "Every fix head is reviewed again…", "Pipeline autofix commits are re-entered…")
 
-- [ ] 5.1 `push_fix`: fast-forward commit, remote-head check, vgate through the real hook, refuse on `VERDICT_PREPUSH_SKIP`. Verify: argv test (no force, no `--no-verify`, no `+`), `vgate_rejected` leaves the remote unchanged, `branch_moved`.
-- [ ] 5.2 `review_required` keyword on `run_pr_ready_gate`, plus the fixer's family in the exclusion set. Verify: with a family-level in-run review a fix head is still reviewed; a review of one head never readies another.
-- [ ] 5.3 Pipeline autofix head re-entry, at most twice. Verify: autofix commit re-enters without spending an attempt; a human commit stops.
+- [ ] 5.1 `push_fix` (never `push_branch`, which stays create-only) and the head lineage (`ci_repair_lineage.py`): record `intended` before the push, fast-forward `<sha>:refs/heads/<branch>`, vgate through the real hook, refuse on `VERDICT_PREPUSH_SKIP`, recover from the remote head and the recorded chain only. Verify: argv test (no force, no `--no-verify`, no `+`); kill before the push (abandoned, attempt spent) and after it (recovered, not repeated); an unrecorded head with the loop's author, subject and trailer is `head_unrecorded`; `vgate_rejected` leaves the remote unchanged; `branch_moved`; `push_branch` tests unchanged.
+- [ ] 5.2 `review_required` keyword on `run_pr_ready_gate`; excluded families are the implementers plus every recorded repair route (abandoned and rejected attempts too); READY needs green checks and an approval of the same exact head. Verify: a family-level in-run review still reviews a fix head; both fixer families excluded; `no_cross_family_reviewer`; a stale approval or stale green never readies a later head; no review repeated on an unchanged head.
+- [ ] 5.3 Pipeline autofix re-entry only with proven origin: single commit on the recorded head, deterministic tree reproduction with the pinned commands, Actions API corroboration, no protected path; at most twice. First confirm the step name and API fields on a real `lint` run and fall back to `head_moved` if absent. Verify: lookalike by name, right tree with no workflow proof, two commits, human commit, API unavailable and a third autofix are each `head_moved`; a proven autofix spends no attempt.
 
 ## 6. Ending and GitHub writes from the loop (spec: "The loop ends in READY…", "The loop writes to GitHub only a bounded set of things")
 
-- [ ] 6.1 One evidence comment per delivery, marker `<!-- verdict-ci-repair:<run_id> -->`, created once and edited in place at the terminal state; `delivery.json` mirror; stderr and `--json` stop line; `EXIT_CI_STOPPED`. Verify: 2 attempts and 2 reruns leave one comment; a re-run edits it; none on the issue; hostile log text is absent; a failed comment write keeps the stop and the exit code.
+- [ ] 6.1 One evidence comment per delivery, marker `<!-- verdict-ci-repair:<run_id> -->`, created once and edited in place at the terminal state; `delivery.json` mirror; stderr and `--json` stop line; `EXIT_CI_STOPPED` = 5. Verify: 2 attempts and 2 reruns leave one comment; a re-run edits it; none on the issue; hostile log text is absent; a failed comment write keeps the stop and the exit code.
 - [ ] 6.2 Wire the loop into `deliver_run` and `verdict deliver`. Verify: `tests/test_deliver_ready_wiring.py` extended; `--ci-repair-attempts 0` reproduces today's `ci_red` stop byte for byte.
-- [ ] 6.3 Static test that the loop contains no merge, approve, close, label, request-review or `--admin` call. Verify: the test.
+- [ ] 6.3 Static test that the loop and the watcher contain no merge, approve, close, label, label-create, `merge:auto`, request-review or `--admin` call. Verify: the test.
 
 ## 7. pr-watch on GitHub (spec: pr-watch-github, all requirements)
 
-- [ ] 7.1 `upsert_comment` on the watcher client, bound to the watcher marker, and `issue_for_pr` from the single `Refs #N`. Verify: tests for create, edit in place, refusal to edit a foreign comment, no other write method (enumeration test), hostile check name.
+- [ ] 7.1 `upsert_comment` on the watcher client, bound to the watcher marker; repository and `Refs #N` from the delivery resolver and checked against the #1434 binding; state in the repository's Verdict home. Verify also: no second parser (grep test), mismatched `Refs` goes to the PR only, same state from another cwd. Verify: tests for create, edit in place, refusal to edit a foreign comment, no other write method (enumeration test), hostile check name.
 - [ ] 7.2 Comment events from the existing transitions, one write per PR per run, handover on the issue once per blocked head, nothing on an idle run. Verify: tests for first, later, repeated and double transitions; blocked once per head; RETRY and REPAIR never reach the issue; no `Refs #N`.
 - [ ] 7.3 Durable queue with retry count and cap, kept after the cap. Verify: fail-once, cap-reached, killed-before-send and GitHub-unreachable tests; the digest file has each event once.
 - [ ] 7.4 Remove Linear from the watcher modules, keep `--linear-team` as a deprecated no-op, discard stored Linear events on load. Verify: warning test, old-state-file test, a grep test that no Linear client, import or environment variable remains; update `tests/test_pr_watch_cli.py` and the watcher tests that set `linear_team_keys`.
@@ -50,6 +54,7 @@ Spec PR only: nothing below is started. Implementation begins after the operator
 
 ## 8. Definition of done (AGENTS.md)
 
+- [ ] 8.0 The merged design declares its risk (design.md Decision 16) and the PR says so. Verify: the section exists and matches the diff.
 - [ ] 8.1 Wired: every new symbol has a production caller. Verify: `python scripts/check_reachability.py --ratchet-base origin/main` shows nothing new.
 - [ ] 8.2 Docs match: `docs/CONFIGURATION.md` pr-watch section (around `pr-watch.env`) gains what the watcher writes to GitHub and how often, `CHANGELOG.md` records the Linear removal and the deprecation, `docs/` describes only what runs. Verify: `python scripts/check_doc_links.py`.
 - [ ] 8.3 Gates and suite. Verify: `uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy verdict --strict`, `python scripts/check_lint_gates.py`, `python scripts/verify_proof_matrix.py`, full suite green on CI.
@@ -62,6 +67,7 @@ Spec PR only: nothing below is started. Implementation begins after the operator
 - [ ] (post-merge) 9.2 Seeded unfixable test failure stops after 2 attempts, the PR stays draft, the command exits `EXIT_CI_STOPPED`, and one evidence comment is on the PR. Verify: proof bundle with the comment link and `ci_repair.json`.
 - [ ] (post-merge) 9.3 Seeded flaky failure that passes locally gets one rerun and no model spend. Verify: `ci_repair.json` with attempts 0 and one rerun.
 - [ ] (post-merge) 9.4 Seeded weakening repair (delete or skip the failing test) is stopped by the fence and nothing is pushed. Verify: the stop code and the unchanged remote head in the proof bundle.
+- [ ] (post-merge) 9.4b A lookalike head (autofix author and subject, different tree) pushed to a seeded PR stops the loop with `head_moved`, and a real pipeline autofix on a seeded formatting failure re-enters without spending an attempt. Verify: `ci_repair.json` lineage and the workflow run link in the proof bundle.
 - [ ] (post-merge) 9.5 `verdict pr-watch` on the real repo against a red delivered PR writes one comment on the PR, a second run on the same head writes nothing, and a blocked PR gets one handover comment on its issue. Verify: comment links and two raw run outputs.
 - [ ] (post-merge) 9.6 The installed `verdict-pr-watch.timer` fires and `verdict doctor` is green. Verify: `systemctl --user cat verdict-pr-watch.service` and the doctor output.
 - [ ] (post-merge) 9.7 Stays true: the next scheduled pr-watch run after the freshness window is idle and writes no comment, with no manual action. Verify: digest file and run log.

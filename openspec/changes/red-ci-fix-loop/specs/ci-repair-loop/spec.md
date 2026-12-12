@@ -6,9 +6,23 @@
 
 The CI repair loop SHALL start only from a delivery record of `verdict deliver` whose ready gate stopped with `ci_red`, and SHALL act only on the pull request and branch that record names. It SHALL NOT repair a pull request Verdict did not open, and SHALL NOT act on a pull request that is already ready. It SHALL run from the installed Verdict checkout, not from the candidate branch.
 
+It SHALL find its run only through the durable `(repository, issue, content_digest)` binding owned by #1434, never from the current directory, the branch name or the PR title, and SHALL read and write its state in the Verdict home of the bound repository. It SHALL take the repository and issue from the delivery module's shared origin resolver and SHALL NOT parse remotes or PR bodies itself. Without a binding it SHALL NOT start and the delivery keeps its `ci_red` stop.
+
 #### Scenario: A pull request Verdict did not open
 - **WHEN** the loop is asked to repair a pull request with no matching delivery record
 - **THEN** it refuses and nothing is fetched, rerun or pushed
+
+#### Scenario: No binding
+- **WHEN** the #1434 binding for the delivery cannot be found
+- **THEN** the loop does not start, nothing is fetched, rerun or pushed, and the delivery keeps its `ci_red` stop
+
+#### Scenario: Another working directory
+- **WHEN** `verdict deliver` is run from a directory that is not the repository
+- **THEN** the loop reads and writes the same `ci_repair.json` in the repository's Verdict home
+
+#### Scenario: Mismatched issue reference
+- **WHEN** the PR body's `Refs #N` differs from the bound issue
+- **THEN** the reference is ignored and reports go to the PR only
 
 #### Scenario: The story edits the loop itself
 - **WHEN** the candidate branch changes `ci_repair*.py` or `ready_gate.py`
@@ -146,67 +160,117 @@ Weakening is any of: deleting or renaming a test function, class or file; reduci
 - **WHEN** the repair run produces no diff
 - **THEN** the loop stops with `empty_fix`
 
-### Requirement: Fixes are pushed as fast-forward commits through the pre-push gate
+### Requirement: A repair push is recorded before it happens and recovered from the recorded chain
 
-The loop SHALL push each fix as one new commit on top of the failing head, with a plain push that runs the pre-push hook. It SHALL NOT force-push (no `--force`, `--force-with-lease` or `+` refspec), SHALL NOT pass `--no-verify`, SHALL NOT set `VERDICT_PREPUSH_SKIP` and SHALL refuse to start when that variable is set, and SHALL NOT push to the base or default branch. It SHALL confirm the remote head is still the failing head immediately before pushing.
+The loop SHALL push a fix with its own `push_fix`, never with `push_branch`, which stays create-only. A fix SHALL be one new commit on the current recorded head, built in a separate repair worktree, pushed as a fast-forward (`<sha>:refs/heads/<branch>`) through the real pre-push hook. It SHALL NOT use `--force`, `--force-with-lease`, a `+` refspec or `--no-verify`, SHALL refuse to start when `VERDICT_PREPUSH_SKIP` is set, and SHALL NOT push the base or default branch.
 
-#### Scenario: Pre-push gate rejects
-- **WHEN** the hook rejects the push
-- **THEN** the loop records `vgate_rejected`, the remote is unchanged and the attempt stays spent
+The loop SHALL keep an append-only head lineage in `ci_repair.json`, each record `{head, parent, origin, tree_digest, attempt, state}` with origin `delivery`, `loop_fix` or `pipeline_autofix` and state `intended`, `pushed`, `observed` or `abandoned`. It SHALL save the `intended` record durably **before** the push, and SHALL decide what to do after an interruption only from the remote head and this recorded chain. A remote head that is in no record SHALL stop the loop with `head_unrecorded`, whatever its author, subject or trailer says.
 
-#### Scenario: Someone pushed meanwhile
-- **WHEN** the remote head is no longer the head the attempt started from
+#### Scenario: Intent recorded first
+- **WHEN** a fix is about to be pushed
+- **THEN** its `intended` record is on disk before the push starts
+
+#### Scenario: Killed before the push
+- **WHEN** the process dies after the `intended` record and before the push, and the remote is still at the parent
+- **THEN** the next run marks the record `abandoned`, counts the attempt as spent and does not push that commit blindly
+
+#### Scenario: Killed after the push
+- **WHEN** the process dies after the push and before it is recorded, and the remote is at the intended head
+- **THEN** the next run marks it `pushed`, continues, and does not push again
+
+#### Scenario: Unrecorded remote head
+- **WHEN** the remote head is in no record, including a commit with the loop's author, subject and trailer
+- **THEN** the loop stops with `head_unrecorded` and pushes nothing
+
+#### Scenario: Branch moved before the push
+- **WHEN** the PR head is not the recorded current head at push time
 - **THEN** the loop stops with `branch_moved` and pushes nothing
 
-#### Scenario: Skip variable present
-- **WHEN** `VERDICT_PREPUSH_SKIP` is set in the environment
-- **THEN** the loop stops with `prepush_skip_set` before any attempt
+#### Scenario: Gate refuses the push
+- **WHEN** the pre-push hook rejects the push
+- **THEN** the loop stops with `vgate_rejected`, the remote is unchanged, and the attempt stays spent
 
-#### Scenario: Push arguments
-- **WHEN** a fix is pushed
-- **THEN** the argument list contains no `--force*`, no `--no-verify` and no `+` refspec
+#### Scenario: Bypass refused
+- **WHEN** `VERDICT_PREPUSH_SKIP` is set
+- **THEN** the loop refuses to start
 
-### Requirement: Every fix head is reviewed again by another model family
+#### Scenario: Delivery push unchanged
+- **WHEN** `push_branch` is given a branch that already exists
+- **THEN** it still refuses, as it does today
 
-For each head produced by a fix, the ready gate SHALL run the cross-family review on that head whatever the in-run review level was, excluding the implementer families and the family of the repair run's route, over the whole pull request diff against the base. It SHALL mark the pull request ready only when that review has passed and every required check is green on that same head, and SHALL verify the head again immediately before marking it ready. A failed review, or no available reviewer, SHALL stop the loop and SHALL NOT be treated as a CI failure to repair.
+### Requirement: READY needs green checks and an independent review of the exact head
 
-#### Scenario: In-run review was family level
-- **WHEN** the original review was already cross-family and a fix is pushed
-- **THEN** the gate still runs a new cross-family review on the fix head
+After a fix push the loop SHALL enter the ready gate for the new head with `review_required=True`, which runs the cross-family review whatever the in-run review level was. The pull request SHALL be marked ready only when every required check is green on that exact head and an independent review approved that exact head, and the PR head SHALL be re-read immediately before `gh pr ready`. A green run or an approval of an earlier head SHALL NOT count.
 
-#### Scenario: Fixer's family cannot review
-- **WHEN** the only available reviewer is from the family that made the repair
+The reviewer SHALL exclude the implementer families and the family of **every** repair route recorded in the chain, including an abandoned or rejected attempt. If none is left the loop SHALL stop with `no_cross_family_reviewer`. A failing review SHALL stop the loop with `review_failed`, SHALL NOT be repaired by the loop, and SHALL leave the pull request a draft.
+
+#### Scenario: Fix head is reviewed though the in-run review was family level
+- **WHEN** the in-run review level was `family` and a fix is pushed
+- **THEN** the cross-family review still runs for the fix head
+
+#### Scenario: Both fixer families excluded
+- **WHEN** attempt 1 used one family and attempt 2 another
+- **THEN** the reviewer is from neither
+
+#### Scenario: Only fixer families remain
+- **WHEN** no family is left after the exclusions
 - **THEN** the loop stops with `no_cross_family_reviewer`
 
-#### Scenario: Review rejects the fix
-- **WHEN** the review of the fix head reports a blocking finding
-- **THEN** the loop stops with `review_failed`, the pull request stays draft and the comment says the head was rejected
+#### Scenario: Review fails
+- **WHEN** the review of the fix head fails
+- **THEN** the loop stops with `review_failed`, the PR stays draft and nothing else is pushed
 
-#### Scenario: Head moves after the review
-- **WHEN** the head changes between the review and `gh pr ready`
-- **THEN** the pull request is not marked ready
+#### Scenario: Stale approval
+- **WHEN** a review approved an earlier head and the PR head has since changed
+- **THEN** the PR is not marked ready
 
-#### Scenario: Rerun with no new commit
-- **WHEN** a job is rerun on an unchanged head
-- **THEN** the review is not repeated
+#### Scenario: Checks green but no review
+- **WHEN** every required check is green on the head and no review of it exists
+- **THEN** the PR is not marked ready
 
-### Requirement: Pipeline autofix commits are re-entered without spending an attempt
+#### Scenario: Rerun on an unchanged head
+- **WHEN** a rerun makes the checks green with no new commit
+- **THEN** the existing review of that head is used and no review is repeated
 
-When the head moves only by commits authored by `verdict-autofix` with the subject `style: ruff autofix (pipeline)` on top of the previous head, the loop SHALL re-enter the ready gate for the new head with a new review and SHALL NOT spend a fix attempt. This SHALL happen at most twice. Any other head movement SHALL stop the loop with `branch_moved`.
+### Requirement: Only a proven pipeline autofix re-enters without spending an attempt
 
-#### Scenario: Lint job commits a format fix
-- **WHEN** the pipeline pushes an autofix commit onto the branch
-- **THEN** the gate re-enters on the new head with a review and no attempt is spent
+When the PR head moves without the loop, the loop SHALL treat the new head as a pipeline autofix only when **all** hold: it is a single commit whose parent is the current recorded head; in the separate worktree at that parent, the pinned autofix commands of the `lint` job (`ruff check --fix-only --exit-zero .` then `ruff format .`) produce a tree identical to the new commit's; the Actions API shows the successful autofix step of a `ci.yml` run for that parent; and no changed path is protected. The pinned commands SHALL come from the loop's own constants, not from the branch's workflow file. Author, subject and trailers SHALL NOT be used as proof.
 
-#### Scenario: A person pushes
-- **WHEN** the head moves by a commit from anyone else
-- **THEN** the loop stops with `branch_moved`
+A proven autofix SHALL be recorded with origin `pipeline_autofix`, spend no attempt, re-enter the gate for the new head (new review, new green run), and happen at most twice. Anything else, and any proof that cannot be obtained, SHALL stop the loop with `head_moved`.
+
+#### Scenario: A real autofix
+- **WHEN** the pipeline pushes an autofix commit that passes all four proofs
+- **THEN** it is recorded as `pipeline_autofix`, no attempt is spent and the gate is entered for it
+
+#### Scenario: Lookalike by name
+- **WHEN** a commit has the autofix author and subject but its tree differs from the reproduction
+- **THEN** the loop stops with `head_moved`
+
+#### Scenario: Right tree, wrong pusher
+- **WHEN** the tree matches but the Actions API shows no successful autofix step for the parent
+- **THEN** the loop stops with `head_moved`
+
+#### Scenario: Two commits
+- **WHEN** the head moved by two commits
+- **THEN** the loop stops with `head_moved`
+
+#### Scenario: Human commit
+- **WHEN** a person pushes to the branch
+- **THEN** the loop stops with `head_moved`
+
+#### Scenario: Proof unavailable
+- **WHEN** the Actions API cannot be read
+- **THEN** the loop stops with `head_moved`
+
+#### Scenario: Re-entry bounded
+- **WHEN** a third autofix commit arrives
+- **THEN** the loop stops with `head_moved`
 
 ### Requirement: The loop ends in READY or a stop the operator is told about
 
-The loop SHALL end in exactly one of two states. It ends READY when the gate marks the pull request ready on a reviewed, green head. Otherwise the pull request SHALL stay a draft with a named stop code, and `verdict deliver` SHALL print the stop and exit with a distinct non-zero code (`EXIT_CI_STOPPED`). No state SHALL wait without a deadline.
+The loop SHALL end in exactly one of two states. It ends READY when the gate marks the pull request ready on a reviewed, green head. Otherwise the pull request SHALL stay a draft with a named stop code, and `verdict deliver` SHALL print the stop and exit with code 5 (`EXIT_CI_STOPPED`). No state SHALL wait without a deadline.
 
-The loop SHALL NOT merge, approve, close or label a pull request or issue, request reviewers, change the draft state except through the gate, or use `--admin`.
+The loop SHALL NOT merge, approve, close or label a pull request or issue, create or edit a label, apply `merge:auto`, request reviewers, change the draft state except through the gate, or use `--admin`.
 
 #### Scenario: Seeded lint failure is repaired
 - **WHEN** a delivered PR has a seeded lint failure in a touched file and the repair, review and CI all pass
@@ -214,7 +278,7 @@ The loop SHALL NOT merge, approve, close or label a pull request or issue, reque
 
 #### Scenario: Seeded test failure that cannot be fixed
 - **WHEN** a seeded test failure survives 2 attempts
-- **THEN** the PR stays draft, the stop is `attempts_exhausted`, and the command exits with the CI-stopped code
+- **THEN** the PR stays draft, the stop is `attempts_exhausted`, and the command exits with 5 (`EXIT_CI_STOPPED`)
 
 #### Scenario: Loop deadline
 - **WHEN** the loop wall-clock deadline passes while it waits for CI or review
@@ -222,7 +286,7 @@ The loop SHALL NOT merge, approve, close or label a pull request or issue, reque
 
 #### Scenario: No merge path
 - **WHEN** the loop's modules are inspected
-- **THEN** no call to merge, approve, close, label, request review or `--admin` exists, and a test enforces this
+- **THEN** no call to merge, approve, close, label, create a label, apply `merge:auto`, request review or `--admin` exists, and a test enforces this
 
 ### Requirement: The loop writes to GitHub only a bounded set of things
 

@@ -48,6 +48,30 @@ When a transition is BLOCKED, the watcher SHALL also post one comment on the iss
 - **WHEN** a transition is RETRY or REPAIR
 - **THEN** no issue comment is posted
 
+### Requirement: pr-watch takes the issue and repository from the delivery resolver and keeps its state per repository
+
+The watcher SHALL take the repository and the `Refs #N` issue from the shared origin resolver owned by the delivery module, and SHALL NOT parse remotes or PR bodies itself. A `Refs #N` that does not match the issue bound to the PR by #1434's durable `(repository, issue, content_digest)` binding SHALL be ignored, and the report SHALL go to the PR only. Its state and digest SHALL live in the Verdict home of the watched repository, never in a location derived from the current directory.
+
+#### Scenario: Resolver is shared
+- **WHEN** the watcher modules are searched for their own remote-URL or `Refs` parsing
+- **THEN** none exists and a test enforces it
+
+#### Scenario: Reference does not match the binding
+- **WHEN** a PR body says `Refs #99` and the binding names issue 1272
+- **THEN** no issue comment is written and the PR comment is
+
+#### Scenario: Run from another directory
+- **WHEN** `verdict pr-watch` runs from a directory outside the repository
+- **THEN** it reads and writes the same state and digest as from inside it
+
+### Requirement: The watcher creates no labels and applies no merge authority
+
+The watcher SHALL NOT create or edit a label, apply any label (including `merge:auto`), merge, approve or close. The only labels this work may touch are the fixed ones the operator allows, `wip` on a design PR it opens itself and `acceptance-red` on an alert it creates itself, and the watcher creates no such alert.
+
+#### Scenario: No label call
+- **WHEN** the watcher's client methods and call sites are enumerated
+- **THEN** no label, `merge:auto` or merge call exists and a test enforces it
+
 ### Requirement: The watcher's only added write is a marker-bound comment
 
 The watcher's GitHub client SHALL remain an allow-list. It SHALL gain exactly one write capability, `upsert_comment`, which creates or edits a comment carrying the watcher's own marker and SHALL refuse to edit any comment that lacks the marker. It SHALL have no method to merge, approve, close, label, push, request review or change draft state. The existing bounded rerun is unchanged. Comment text SHALL be built only from escaped fields (names, classification, counts, a link to the failing job): no raw log, no `@mention`, no closing keyword.
