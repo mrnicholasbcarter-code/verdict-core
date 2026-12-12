@@ -1,0 +1,21 @@
+# parent confirmation for #1412: re-run of the lint step's command outside GitHub Actions
+# started: 2026-12-12T06:24:52Z
+# checkout: git rev-parse HEAD = b22d6f5fd6e80393cba7ef6baef878a64d86a047 (the commit #1469 pushed to main)
+# environment set before the command, as GitHub Actions sets it on that push:
+#   GITHUB_EVENT_NAME=push PR_WIP=false GITHUB_REPOSITORY=mrnicholasbcarter-code/verdict-core GITHUB_SHA=b22d6f5fd6e80393cba7ef6baef878a64d86a047 GITHUB_REF_NAME=main BASE_SHA=b8ef2b5d8484d76589da9731d9ab02c24790af1c
+#   GH_TOKEN is not set: gh uses this container's own GitHub login. stdout and stderr are both captured.
+# python: Python 3.13.18
+$ wip=$(python scripts/ci_wip_label.py --event "$GITHUB_EVENT_NAME" --event-wip "$PR_WIP" --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --branch "$GITHUB_REF_NAME") || wip=false; if [ "$wip" = true ]; then python scripts/check_openspec_tasks.py --base "$BASE_SHA" --wip; else python scripts/check_openspec_tasks.py --base "$BASE_SHA"; fi
+pull request #1469 produced b22d6f5f and carries the wip label
+openspec change agentic-recovery-streak: 8 post-merge task(s) open until after the merge
+  - [ ] (post-merge) 6.0 `contested-proof-rescreen` is archived before this change. Its post-merge task 4.5 is an independent live check, so it archives first. This change's MODIFIED delta for "Acceptance queues rescreen hints for failing listed routes" needs that spec in `openspec/specs`. Archiving this change first aborts with "MODIFIED and RENAMED operations require an existing spec" and changes no file. Do not archive this change until 6.0 is ticked, and do not edit the other change's files.
+  - [ ] (post-merge) 6.1 Every cache writer runs the new code, checked by source revision.
+  - [ ] (post-merge) 6.2 The FREE listing is identical at install, compared between old and new code on a copy of the state. The copy takes only the state the listing reads (the JSON files, session evidence and four directories), not the whole `~/.verdict`, so it is small and fast.
+  - [ ] (post-merge) 6.3 After the first screen that sees a failed FREE route, `verdict eligibility --json | jq '.verdicts[] | select(.agentic_capability.recovering == true) | {route_id, capacity_class, agentic_capability}'` shows `recovering` true with `pass_streak`, `passes_needed` and `failure_at`. A route in liveness backoff shows its liveness reason, not `agentic_recovering`.
+  - [ ] (post-merge) 6.4 SUBSCRIPTION and METERED routes are not changed.
+  - [ ] (post-merge) 6.5 After two screens in which a recovering FREE route passes (about 12 hours), the command in 6.3 no longer shows it and it is listed again. A route with a pass and no failure stays listed throughout.
+  - [ ] (post-merge) 6.6 Over a full day of hourly acceptance runs: every listed route that acceptance failed on a real model reply is recovering with source `acceptance_independent_check`; `eligible_free` is never 0; no precision failure that day hit a route that had a counted failure in the preceding 12 hours. Read `caught_by_acceptance` and `held_by_acceptance` and their trend from the acceptance detail. A gateway outage during the day appears as `recording_suppressed: "gateway_suspect"`, not as recovering routes.
+  - [ ] (post-merge) 6.7 Record the FREE tool-capable listing size each hour for a day (`jq` over `verdict eligibility --json`). Compare it with the 15-19 listed on 12-07. The proposal estimates about 9-13. Record the real number.
+check_openspec_tasks: 1 touched change(s) (wip)
+# exit code: 0
+# finished: 2026-12-12T06:24:52Z
