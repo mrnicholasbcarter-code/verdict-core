@@ -27,6 +27,7 @@ remove a route.
 - **GIVEN** two routes in one alias family and one other route
 - **WHEN** the plan is printed and then executed
 - **THEN** the plan lists the same routes the transport sees, with one member of the family
+- **AND** the plan lists no route the coordinator will not probe
 
 #### Scenario: The route cap applies before alias collapse and does not back-fill
 - **GIVEN** a route cap of 2 and three eligible routes, two of them in one alias family and ranked ahead of the third
