@@ -2,9 +2,38 @@
 
 ## ADDED Requirements
 
+### Requirement: Drafting starts only from a verified, immutable intake
+
+`draft_spec` SHALL take a repository and an issue number, resolve the repository with delivery's shared origin resolver and never from the current directory, and read `intake.json` and `intake.sha256` from the per-repository Verdict home. It SHALL refuse with `intake_unverified` unless the status is `accepted`, the SHA-256 of the file bytes equals `intake.sha256`, the schema version is known, the SHA-256 of the canonical `sections` equals `content_digest`, `untrusted` is true, and `operator.login` and `operator.id` are present, and with `repository_mismatch` when the intake names another repository. Size, operator and title SHALL be taken from that record only. `draft_spec` SHALL NOT write to the intake record.
+
+#### Scenario: Intake digest does not match
+
+- **WHEN** `intake.json` was edited so its bytes no longer match `intake.sha256`
+- **THEN** the outcome is `intake_unverified` and no model call is made
+
+#### Scenario: Refused intake
+
+- **WHEN** the intake status is `refused`
+- **THEN** the outcome is `intake_unverified` and nothing is drafted
+
+#### Scenario: Another repository
+
+- **WHEN** the checkout's origin resolves to `a/b` and the intake names `c/d`
+- **THEN** the outcome is `repository_mismatch` and nothing is pushed
+
+#### Scenario: Working directory does not decide the repository
+
+- **WHEN** `draft_spec` runs from a directory that is not a checkout of the repository
+- **THEN** the repository, remote and Verdict home come from the resolver and the issue number, not from that directory
+
+#### Scenario: The intake is left untouched
+
+- **WHEN** a draft completes or fails
+- **THEN** the bytes of `intake.json` and `intake.sha256` are unchanged and every stage change is in `spec-draft.json`
+
 ### Requirement: Issue text is data and reaches a model only as a fenced, parsed subset
 
-`draft_spec` SHALL send a model only the intake's Goal, Outcome and Acceptance check sections, the size label value and the sanitised title. It SHALL strip HTML comments, zero-width, bidirectional-control and other Unicode `Cf` characters from that text again before sending, and SHALL place it between delimiters built from a random nonce that does not occur in the text. No model call SHALL have tools, a shell, git or disk access, and no model SHALL name a path. No issue-derived or model-derived string SHALL be passed to a shell.
+`draft_spec` SHALL send a model only the intake's Goal, Outcome and Acceptance check sections, the `size:` label value from the intake's `labels` and the sanitised title. It SHALL strip HTML comments, zero-width, bidirectional-control and other Unicode `Cf` characters from that text again before sending, and SHALL place it between delimiters built from a random nonce that does not occur in the text. No model call SHALL have tools, a shell, git or disk access, and no model SHALL name a path. No issue-derived or model-derived string SHALL be passed to a shell.
 
 #### Scenario: Hidden content in an intake section is not sent
 
@@ -37,7 +66,7 @@ The drafter SHALL be selected through the planner band (ADR-051) with no route n
 
 ### Requirement: A draft is published only after four gates pass, in order
 
-Gates SHALL run in this order: size and shape, both validators, builder check, independent review. A draft SHALL be published only when all four pass. A failing gate SHALL return the draft with the failure text for revision; at most two revision rounds SHALL be spent per attempt across all gates. The shape gate SHALL require the issue's acceptance check to be quoted verbatim in `proposal.md` and a task marked `(post-merge)`. The validators SHALL be `openspec validate --all --strict --no-interactive` at the version pinned by `scripts/check_lint_gates.py`, the vendored validator, and the open-task check with `--wip`.
+Gates SHALL run in this order: size and shape, both validators, builder check, independent review. A draft SHALL be published only when all four pass. A failing gate SHALL return the draft with the failure text for revision; at most two revision rounds SHALL be spent per attempt across all gates. The shape gate SHALL require the intake's acceptance check to be quoted verbatim in `proposal.md`, a `Risk tier: low|medium|high` line in `proposal.md`, and a task marked `(post-merge)`. The validators SHALL be `openspec validate --all --strict --no-interactive` at the version pinned by `scripts/check_lint_gates.py`, the vendored validator, and the open-task check with `--wip`.
 
 #### Scenario: A validator failure is revised once and then passes
 
@@ -59,9 +88,14 @@ Gates SHALL run in this order: size and shape, both validators, builder check, i
 - **WHEN** the draft does not quote the issue's acceptance check
 - **THEN** the outcome is `shape_invalid`
 
+#### Scenario: Risk tier line missing
+
+- **WHEN** `proposal.md` has no `Risk tier:` line
+- **THEN** the outcome is `shape_invalid`
+
 ### Requirement: Drafts are bounded in size, calls, time and attempts
 
-The size gate SHALL enforce fixed ceilings: `proposal.md` 12 KB, `design.md` 30 KB, `tasks.md` 16 KB and 30 task lines, each `spec.md` 20 KB, at most 3 capabilities, 80 KB for the whole change, and at most 12 decisions in `design.md`. An attempt SHALL make at most 8 model calls, each with a 600-second timeout, within 40 minutes. At most 3 attempts SHALL be made per issue digest. An attempt SHALL be recorded as started before its first model call. Only `size:S` and `size:M` stories SHALL be drafted.
+The size gate SHALL enforce fixed ceilings: `proposal.md` 12 KB, `design.md` 30 KB, `tasks.md` 16 KB and 30 task lines, each `spec.md` 20 KB, at most 3 capabilities, 80 KB for the whole change, and at most 12 decisions in `design.md`. An attempt SHALL make at most 8 model calls, each with a 600-second timeout, within 40 minutes. At most 3 attempts SHALL be made per `(repository, issue, content_digest)`. An attempt SHALL be recorded as started before its first model call. Only `size:S` and `size:M` stories SHALL be drafted.
 
 #### Scenario: Oversized artifact
 
@@ -70,12 +104,12 @@ The size gate SHALL enforce fixed ceilings: `proposal.md` 12 KB, `design.md` 30 
 
 #### Scenario: Fourth attempt on the same issue text
 
-- **WHEN** three attempts failed for an issue digest and `draft_spec` is called again with the same digest
+- **WHEN** three attempts failed for a content digest and `draft_spec` is called again with the same digest
 - **THEN** the outcome is `attempts_exhausted` and no model call is made
 
 #### Scenario: Changed issue text resets the count
 
-- **WHEN** the intake's parsed sections change so the issue digest differs
+- **WHEN** a newer verified intake has a different `content_digest`
 - **THEN** a new attempt is allowed with a fresh count
 
 #### Scenario: A crash does not refund an attempt
@@ -109,12 +143,27 @@ Before any file is written, Verdict SHALL reject output that is not the expected
 
 ### Requirement: The design PR is a draft, labelled wip, scoped to one change directory
 
-Verdict SHALL write the change in a detached scratch worktree of `origin/main`, commit only `openspec/changes/<id>/`, and push `verdict/spec-issue-<N>-<slug>` (or `-r<k>` for a redraft) with the create-only push through the pre-push hook. It SHALL open a draft pull request against `main` titled `spec: <title>` with the label `wip`, a Verdict-written body containing `Refs #N` and no closing keyword and no model text. It SHALL refuse to push if the diff leaves the change directory, and SHALL verify after creation that the PR is a draft with the expected head, base, files and label. It SHALL NOT mark the PR ready, comment, edit labels after creation, edit the issue, approve or merge.
+Verdict SHALL confirm the label `wip` exists (read-only) and otherwise stop with `label_missing`, never creating a label. It SHALL record a push intent (branch, commit SHA, content digest, create token) before pushing, name the resolver's repository and remote in every `git` and `gh` call, write the change in a detached scratch worktree of `origin/main`, commit only `openspec/changes/<id>/`, and push `verdict/spec-issue-<N>-<slug>` (or `-r<k>` for a redraft) with the create-only push through the pre-push hook. It SHALL open a draft pull request against `main` titled `spec: <title>` with the label `wip`, a Verdict-written body containing `Refs #N` and no closing keyword and no model text. It SHALL refuse to push if the diff leaves the change directory, and SHALL verify after creation that the PR is a draft with the expected head, base, files and label. It SHALL NOT mark the PR ready, comment, create, edit or remove any label, apply `merge:auto`, edit the issue, approve or merge.
 
 #### Scenario: Happy path
 
 - **WHEN** all gates pass
 - **THEN** one branch is pushed create-only, one draft PR titled `spec: <title>` with label `wip` and `Refs #N` exists, its files are all under `openspec/changes/<id>/`, and the outcome is `awaiting_approval` with the PR URL
+
+#### Scenario: The wip label does not exist
+
+- **WHEN** `gh label list` shows no `wip` label
+- **THEN** the outcome is `label_missing`, no label is created and nothing is pushed
+
+#### Scenario: Crash between push and PR creation
+
+- **WHEN** the process dies after the push and before the PR is recorded
+- **THEN** the next call finds the recorded push intent, adopts the remote branch only if it is at the intended SHA and its PR carries the token, and otherwise reports `creation_unconfirmed` without pushing again
+
+#### Scenario: A stored draft that does not verify
+
+- **WHEN** `spec-draft.json` fails its checksum or the PR head SHA differs from the recorded one
+- **THEN** the stored draft is not reused and no approval is derived from it
 
 #### Scenario: The branch already exists
 
@@ -148,12 +197,12 @@ Verdict SHALL write the change in a detached scratch worktree of `origin/main`, 
 
 #### Scenario: A re-run reuses the open draft
 
-- **WHEN** `draft_spec` is called again and an open draft PR exists for the same issue digest
+- **WHEN** `draft_spec` is called again and an open draft PR exists for the same content digest and its head SHA equals the recorded one
 - **THEN** it returns `awaiting_approval` with that PR and makes no model call
 
 ### Requirement: Approval is the operator's merge of the design PR and nothing else
 
-`design_status` SHALL read GitHub and git on every call and SHALL report `approved` only when a pull request from a `verdict/spec-issue-<N>-*` branch for this issue is merged into `main`, `mergedBy` is the operator login from the intake, the merge commit is an ancestor of `origin/main`, and the change at that commit passes both validators. A comment, a review of any state, a reaction, a label, marking the PR ready, a push, a merge by another login, a closed unmerged PR, or an unreadable response SHALL NOT be approval.
+`design_status` SHALL read GitHub and git on every call and SHALL report `approved` only when a pull request from a `verdict/spec-issue-<N>-*` branch for this issue is merged into `main`, `mergedBy` is `operator.login` from the verified intake, the merge commit is an ancestor of `origin/main`, and the change at that commit passes both validators. A comment, a review of any state, a reaction, a label, marking the PR ready, a push, a merge by another login, a closed unmerged PR, or an unreadable response SHALL NOT be approval.
 
 #### Scenario: Operator merges
 
@@ -192,12 +241,17 @@ Verdict SHALL write the change in a detached scratch worktree of `origin/main`, 
 
 ### Requirement: Approval is recorded once with the digests the build checks
 
-On first sight of a valid merge, Verdict SHALL write a `DesignApproval` holding change id, issue, PR number and URL, merge SHA, merging login, merge time, `spec_revision_digest` of the change at the merge SHA, a digest over `proposal.md`, `design.md` and `specs/**`, a fingerprint of task numbers and `(post-merge)` flags, the issue digest, and any files in the PR outside the change directory. It SHALL write the record atomically with a checksum and SHALL return the same record for the same merge SHA.
+On first sight of a valid merge, Verdict SHALL write a `DesignApproval` holding change id, issue, PR number and URL, merge SHA, merging login, merge time, `spec_revision_digest` of the change at the merge SHA, a digest over `proposal.md`, `design.md` and `specs/**`, a fingerprint of task numbers, `(post-merge)` flags and a hash of each task's substantive text (the task text without checkbox state or trailing `Evidence:` text), the content digest, the risk tier from the merged `proposal.md` (`high` if missing or unparseable), and any files in the PR outside the change directory. It SHALL write the record atomically with a checksum into `spec-draft.json`, never into the intake record, and SHALL return the same record for the same merge SHA.
 
 #### Scenario: First sight records, second returns the same
 
 - **WHEN** `design_status` finds a valid merge twice
 - **THEN** one record exists, and the second call returns it unchanged
+
+#### Scenario: Risk tier is the merged one
+
+- **WHEN** the merged `proposal.md` says `Risk tier: low`, or has no such line
+- **THEN** the record holds `low`, or `high` respectively
 
 #### Scenario: Extra files are shown
 
@@ -206,7 +260,7 @@ On first sight of a valid merge, Verdict SHALL write a `DesignApproval` holding 
 
 ### Requirement: Edits after approval are classified, and only an operator merge changes the approved design
 
-After approval, a change to `tasks.md` that keeps the task fingerprint SHALL leave the status `approved`. A later pull request merged by the operator that changes `proposal.md`, `design.md` or `specs/**` SHALL supersede the record with a new one, if it validates. A change to those files that did not arrive through a merged operator PR SHALL give `design_changed`. A change to the issue's parsed sections after drafting SHALL give `issue_changed`. Deleting or archiving the change SHALL give `design_missing`. `require_approved_design` SHALL return the approval only when the status is `approved` and the issue digest still matches.
+After approval, a change to `tasks.md` that keeps the task fingerprint (checkbox state and `Evidence:` text only) SHALL leave the status `approved`. A later pull request merged by the operator that changes `proposal.md`, `design.md` or `specs/**` SHALL supersede the record with a new one, if it validates. A change to those files that did not arrive through a merged operator PR SHALL give `design_changed`. A newer verified intake with a different `content_digest` SHALL give `issue_changed`. Deleting or archiving the change SHALL give `design_missing`. `require_approved_design` SHALL return the approval only when the status is `approved` and the latest verified intake's `content_digest` still equals the approved one.
 
 #### Scenario: The build ticks tasks
 
@@ -228,9 +282,14 @@ After approval, a change to `tasks.md` that keeps the task fingerprint SHALL lea
 - **WHEN** a task is added to `tasks.md` outside an operator-merged PR
 - **THEN** `design_status` is `design_changed`
 
+#### Scenario: A task is reworded under the same number
+
+- **WHEN** task 2.3 keeps its number and checkbox state but its wording changes outside an operator-merged PR
+- **THEN** `design_status` is `design_changed`
+
 #### Scenario: The issue is edited after the draft
 
-- **WHEN** the intake's issue digest differs from the one the approved draft recorded
+- **WHEN** a newer verified intake's `content_digest` differs from the one the approved draft recorded
 - **THEN** `design_status` is `issue_changed` and `require_approved_design` refuses
 
 ### Requirement: Nothing is built before approval, and drafting never starts a build

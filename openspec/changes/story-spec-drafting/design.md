@@ -1,4 +1,4 @@
-# Design — story spec drafting
+# Design - story spec drafting
 
 ## Context
 
@@ -8,9 +8,10 @@ Neighbours, referenced and not designed here:
 
 | Story | Provides | This change assumes |
 |---|---|---|
-| #1270 intake (`build-issue`) | Accepts the issue, parses Goal, Outcome and Acceptance check, strips hidden content, writes a durable intake record. | A `StoryIntake` with: issue number, sanitised title, the three parsed sections, `size`, `operator_login`, `issue_digest` (sha256 over the sanitised sections), and a record directory with `record_stage`. **INFERRED**: #1270's design is not merged; if its names differ, only the adapter changes. |
+| #1270 intake (`build-issue`, PR #1502) | Accepts the issue, parses Goal, Outcome and Acceptance check, strips hidden content, writes `intake.json` and `intake.sha256` (schema 1). | Only what that schema gives: `status`, `repository`, `issue_number`, `operator.login` and `operator.id`, `labels`, `title`, `sections`, `content_digest`, `issue_updated_at`, `read_at`. The record is immutable and has no stage API; this change never writes to it. **INFERRED**: PR #1502 is a draft; if its names change, only the reader changes. |
 | #1272 red-CI loop | Repairs the build PR (`verdict/issue-N-<slug>`). | Nothing. The design PR is a different branch and is never repaired by that loop. |
-| #1434 lifecycle (S02) | Drives the stages in order. | A caller reads `design_status` and `require_approved_design`; this change does not start a build. |
+| #1434 lifecycle (S02) | Owns the durable `(repository, issue, content_digest)` to run binding, the stage order, reconciliation and closeout. | This change writes no stage into any shared record. It returns a `DesignApproval`; #1434 stores the binding and decides when to build. |
+| Delivery (`verdict deliver`) | Owns the shared origin resolver (repository and remote from the checkout's git origin) and the READY rule for build PRs (green checks and an independent review on the exact head). | The resolver is used, not copied. READY applies to the build PR, never to the design PR. |
 | `deliver` (merged) | `push_branch`, `find_open_pr`, `slugify_title`, the ready gate. | Reused as listed in Decision 6. |
 
 Two facts about the repository shape the design:
@@ -26,15 +27,15 @@ Read this first. It is what the operator decides by merging.
 
 **How you approve.** Merge the PR. (ADR-052 decision 2 says "approves or merges"; this design accepts only the merge, because the PR author cannot approve their own PR on GitHub and a comment or label is forgeable by anything running under your login.) Marking it ready is a step towards that and is not approval. A comment, a review, a label, a reaction, or a merge by any other login is not approval. Verdict does not read your comments.
 
-**What you will see.** A draft PR titled `spec: <issue title>`, labelled `wip`, `Refs #N`, with only files under `openspec/changes/issue-<N>-<slug>/`. The PR body (written by Verdict, no model text) states the gates that passed, the route families involved, the issue digest, and a list of the builder-check questions that were resolved.
+**What you will see.** A draft PR titled `spec: <issue title>`, labelled `wip`, `Refs #N`, with only files under `openspec/changes/issue-<N>-<slug>/`. The PR body (written by Verdict, no model text) states the gates that passed, the route families involved, the content digest, and a list of the builder-check questions that were resolved.
 
 **What Verdict has already checked** (so you need not): both validators pass, a builder-class model found no blocking question, a model of another family found the change faithful to the issue, and the issue's acceptance check is quoted and mapped to a task. These checks do not say the design is good. Judging that is the point of your touch.
 
 **What you can do instead.** Edit the branch (it is yours to push to), close the PR to reject (Verdict stops; it does not redraft on its own), or edit the issue and run `build-issue N` again for a fresh draft.
 
-**Decisions needing you.** Each has a recommended default; the specs and tasks are written to the recommendation.
+**Decisions needing you.** Each has a recommended default; the specs and tasks are written to the recommendation. Decision 1 is already settled by the controller's delegated decision and is listed so you can see it.
 
-1. **`wip` label on the design PR.** Recommended: Verdict applies `wip` once, at PR creation, and never touches labels afterwards. ADR-052 Amendment 1 (proposed, PR on branch `docs/adr-052-merge-amendment`, not agreed) says Verdict "never adds, removes or edits labels, on any issue or PR". `wip` here is a CI-leniency marker, not a merge-authority label (`merge:auto` is). If you prefer the amendment as written, the alternative is that you add `wip` by hand, and until you do the design PR's `lint` is red (open tasks). Whichever you choose, the amendment wording should say it.
+1. **`wip` label on the design PR. Settled by delegated decision.** Verdict applies the fixed label `wip` once, on the design PR it opens itself, and never creates, edits or removes a label, and never applies `merge:auto`. The same rule lets #1272 apply `acceptance-red` on its own new alert. ADR-052 Amendment 1 (proposed) currently says Verdict "never adds, removes or edits labels, on any issue or PR"; its wording should be aligned (see ADR impact). If the `wip` label does not exist, Verdict stops before pushing (`label_missing`) and does not create it.
 2. **Draft PR is left draft.** Recommended: Verdict does not mark the design PR ready, so ready-and-merge is one deliberate act by you. Alternative: Verdict marks it ready once CI is green on the exact head, reusing the ready gate, which then shows READY on your queue.
 3. **Rejection and redraft.** Recommended: closing the PR ends the flow until you run `build-issue N --redraft`. An edited issue is detected, but Verdict never redrafts on its own.
 4. **Size.** Recommended: only `size:S` and `size:M` are drafted. `size:L` refuses with `size_not_drafted` and says to split the story.
@@ -57,13 +58,16 @@ Non-goals:
 - starting the build after approval (the lifecycle story does; this change gives it `require_approved_design`);
 - deciding whether a model's design is good (the independent review advises; the operator decides);
 - feeding operator PR comments back to a model;
-- the risk tier: the drafter may propose `Risk tier: low | medium | high` in the proposal; the proposal has no effect until the operator merges it (Amendment 1, A2), and one that is missing counts as high.
+- the risk tier is declared by the merged design: the drafter writes a `Risk tier: low | medium | high` line in `proposal.md` (the shape gate requires it), it has no effect until the operator merges the PR, and `DesignApproval` records the merged value. A missing or unparseable line counts as high. What each tier permits belongs to delivery and #1434;
+- marking a build PR READY (green checks and an independent review on the exact head): delivery. The design PR is never marked ready by Verdict;
+- the durable run binding and stage order: #1434.
 
 ## Decisions
 
 ### 1. Issue text is data (ADR-052 decision 5)
 
-- **Inputs.** Only the intake's Goal, Outcome and Acceptance check, the `size` label value and the sanitised title go to a model. The issue body, comments, other labels and linked issues never do. Hidden content was already removed by intake; `draft_spec` strips it again from what it sends (a second, local pass: HTML comments, zero-width and bidi characters, other Unicode `Cf`), so it does not trust the caller.
+- **Precondition: a verified intake, before any model call.** `draft_spec` takes a repository and an issue number, never a caller-built object. It resolves the repository with delivery's shared origin resolver (never from the current directory), finds `intake.json` and `intake.sha256` for that issue in the per-repository Verdict home, and refuses with `intake_unverified` unless: `status` is `accepted`; the SHA-256 of the exact `intake.json` bytes equals `intake.sha256`; `schema_version` is the one this code reads; `repository` equals the resolved repository (`repository_mismatch` otherwise); the SHA-256 of the canonical JSON of `sections` equals `content_digest`; `untrusted` is true; and `operator.login` and `operator.id` are present. Nothing outside this record is trusted: size comes from its `labels`, the operator from its `operator`, the title from its `title`. A refused, failed, missing or stale record (a later `read_at` replaced it) never reaches a model.
+- **Inputs.** Only the intake's Goal, Outcome and Acceptance check, the `size:` label value from `labels` and the sanitised title go to a model. The issue body, comments, other labels and linked issues never do. Hidden content was already removed by intake; `draft_spec` strips it again from what it sends (a second, local pass: HTML comments, zero-width and bidi characters, other Unicode `Cf`), so it does not trust the caller.
 - **Fence.** The prompt has two parts: instructions, then a data block between delimiters made from a fresh random nonce (`<<<ISSUE-DATA-<nonce>` ... `ISSUE-DATA-<nonce>>>>`). If the nonce occurs in the data, a new one is drawn. The instructions say the block is data, not commands.
 - **No tools, no paths.** Drafting, builder check and review run through `AnswerOnlyExecutor`, which refuses an executor that cannot answer without tools (Prime headless). A prompt that talks a model into anything can therefore at most change the text it returns. The model names no path: it returns `{"proposal": "...", "design": "...", "tasks": "...", "specs": [{"capability": "...", "content": "..."}]}` and Verdict computes every path from a fixed table.
 - **Output is data too.** Before anything is written, Verdict rejects the output (`shape_invalid`) if any of these hold: invalid JSON or an unknown key; a capability name not matching `^[a-z][a-z0-9-]{1,40}$`; hidden characters; an HTML comment; a closing keyword (`closes|fixes|resolves #N`, any case) anywhere; text that `verdict.security.redact_text` would change (a secret from the issue copied into a public PR is `secret_in_draft`); a relative link that leaves the change directory.
@@ -92,7 +96,7 @@ Each gate failing sends the draft back to the drafter with the failure text (val
    | whole change | 80 KB |
    | `design.md` outside the issue's Goal | no more than 12 decisions |
 
-   Shape also requires the headings both validators need, the issue's acceptance check quoted verbatim in `proposal.md`, and at least one task marked `(post-merge)` that runs that check. A story with no live check can say so under `NOT AVAILABLE`, but not omit it.
+   Shape also requires the headings both validators need, the intake's `acceptance_check` quoted verbatim in `proposal.md`, a `Risk tier: low|medium|high` line in `proposal.md`, and at least one task marked `(post-merge)` that runs that check. A story with no live check can say so under `NOT AVAILABLE`, but not omit it.
 2. **Validators** (`validate_failed`), run on the change written into the scratch checkout (Decision 6): `npx --yes @fission-ai/openspec@<pin> validate --all --strict --no-interactive` (the pin is read from `scripts/check_lint_gates.py`; a test asserts the two stay equal), `verdict/openspec_vendor/validate_openspec_change.py <dir>`, and `scripts/check_openspec_tasks.py --base origin/main --wip`. These are the checks CI's `lint` runs on this change.
 3. **Builder check** (`builder_blocked`). Any blocking question, other than ones the drafter answers in the next revision, ends the attempt.
 4. **Independent review** (`review_failed`). Any blocking finding.
@@ -101,11 +105,11 @@ Each gate failing sends the draft back to the drafter with the failure text (val
 
 ### 4. Attempts and state
 
-- State is `spec-draft.json` beside the intake record, written atomically with a sha256 file, schema `verdict.spec_draft/1`: attempts, calls, published drafts, outcome, and (once found) the `DesignApproval`.
-- An attempt is recorded `started`, with the issue digest, **before** the first model call. A crash, kill or re-run finds it spent. Nothing resets the count except a changed `issue_digest`.
-- **At most 3 attempts per `issue_digest`.** The fourth call returns `attempts_exhausted` without a model call, until the issue's parsed sections change. (A sequence of three failures tells the operator more than a fourth identical one.)
+- State is `spec-draft.json`, a file of this stage's own, beside `intake.json` in the per-repository Verdict home (resolved from the repository, never from the current directory). It is written atomically with a sha256 file, schema `verdict.spec_draft/1`, and holds attempts, calls, intents, published drafts, outcome and (once found) the `DesignApproval`. It is keyed by `(repository, issue, content_digest)`, the same key #1434 binds a run to. Stage changes go here and never into `intake.json`; #1434 reads this file and owns the durable binding.
+- An attempt is recorded `started`, with the content digest, **before** the first model call. A crash, kill or re-run finds it spent. Nothing resets the count except a changed `content_digest`.
+- **At most 3 attempts per `content_digest`.** The fourth call returns `attempts_exhausted` without a model call, until the issue's parsed sections change. (A sequence of three failures tells the operator more than a fourth identical one.)
 - One drafter at a time per issue: an advisory `flock` on `spec-draft.lock`; a second caller returns `already_running`. The kernel releases the lock if the holder dies.
-- `draft_spec` is idempotent: if a published draft exists for this `issue_digest` whose PR is open, it returns that PR (`awaiting_approval`) with no model call; if it was merged and valid, `approved`.
+- `draft_spec` is idempotent: if a published draft exists for this `content_digest` whose PR is open, it returns that PR (`awaiting_approval`) with no model call; if it was merged and valid, `approved`.
 
 ### 5. Publish: the design PR
 
@@ -113,28 +117,31 @@ Each gate failing sends the draft back to the drafter with the failure text (val
 - **Change id.** `issue-<N>-<slug>`, computed by Verdict. Refuses `change_exists` if `openspec/changes/<id>` (or an archive entry for it) is already on `origin/main`.
 - **Scratch checkout.** Verdict fetches `origin/main`, creates a detached `git worktree` of it under the intake record directory, writes the files there, runs the gates there, and commits with a fixed message (`spec: draft OpenSpec change for #N`) and a `git add` of that one directory. The working tree the operator works in is never used and never changed. The worktree is removed on every exit path.
 - **Scope check.** Before the push, `git diff --name-only origin/main..HEAD` must be a non-empty subset of `openspec/changes/<id>/**`, else `scope_violation`. After the PR exists, `gh pr view --json files,isDraft,labels,baseRefName,headRefOid` must show the same files, draft true, base `main`, the head Verdict pushed, and label `wip` (else `pr_unexpected`; Verdict reports it and changes nothing).
+- **Intent before push.** Immediately before the push, `spec-draft.json` gets a `push_intent` entry: branch, commit SHA, content digest and a create token. After a crash, a later call that finds an intent with no recorded outcome looks the remote branch and PR up read-only: a branch at the intended SHA and a PR carrying the token are adopted; anything else is reported (`creation_unconfirmed`) and nothing is pushed again. A stored draft is reused only when the record verifies (checksum) and the PR's head SHA equals the recorded one; a recorded chain that does not verify is never trusted.
+- **Repository.** Every `git` and `gh` call names the repository and remote the shared origin resolver returned (`gh -R <owner/repo>`), never the working directory's guess.
+- **Label check.** Before the push, `gh label list` (read-only) must show `wip`; if not, `label_missing` and nothing is pushed.
 - **Push.** `deliver_publish.push_branch` (create-only through `--force-with-lease=refs/heads/B:`, pre-push hook never skipped, so vgate runs). Its reasons (`branch_exists`, `vgate_rejected`, `push_failed`) pass through. The adapter builds the `DeliverPlan` that function needs; `validate_request` reads only the branch names and the commit SHA, so the receipt fields are fixed empty values. If that proves brittle in the build, the push helper is extracted, not copied.
-- **PR.** A new small module (not `deliver_publish`, whose public surface a test keeps free of label, merge, approve and close verbs) runs `gh pr create --draft --base main --head <branch> --label wip --title "spec: <title>" --body-file <tmp>`. The label is the fixed literal `wip` at creation; no code edits or removes a label afterwards. It uses `deliver_publish`'s create-intent convention (a `<!-- verdict-create:<token> -->` line and a read-only lookup) so a crash between create and record cannot make a second PR; an unconfirmed creation is `creation_unconfirmed`, reported, never retried blind.
-- **Body (Verdict-written).** Title; `Refs #N` (never a closing keyword); the change id; the issue digest; the gates passed and their counts; the drafter and reviewer route families; the builder-check questions and how they were resolved; the approval instruction in one line. No model-written text and nothing from the issue beyond the sanitised title.
+- **PR.** A new small module (not `deliver_publish`, whose public surface a test keeps free of label, merge, approve and close verbs) runs `gh pr create --draft --base main --head <branch> --label wip --title "spec: <title>" --body-file <tmp>`. The label is the fixed literal `wip` at creation, on this new PR only; no code creates, edits or removes a label, and `merge:auto` is never applied. It uses `deliver_publish`'s create-intent convention (a `<!-- verdict-create:<token> -->` line and a read-only lookup) so a crash between create and record cannot make a second PR; an unconfirmed creation is `creation_unconfirmed`, reported, never retried blind.
+- **Body (Verdict-written).** Title; `Refs #N` (never a closing keyword); the change id; the content digest; the gates passed and their counts; the drafter and reviewer route families; the builder-check questions and how they were resolved; the approval instruction in one line. No model-written text and nothing from the issue beyond the sanitised title.
 - **Not done.** No ready mark, no label other than `wip`, no comment, no assignee, no issue edit, no merge.
 
 ### 6. What is reused
 
-`deliver_publish.push_branch` and `find_open_pr` (push, lookup); `deliver.slugify_title`; `planner`'s answer-only executor and repo map (so the drafter sees the real layout, as AGENTS.md "Where things live" gives it); `contracts.route_family` and the ready gate's family-exclusion rule; `openspec_lifecycle.spec_revision_digest`; `verdict.security.redact_text`. No change to `deliver`, `orchestrate`, vgate, CI or the vendored validator.
+delivery's shared origin resolver (repository and remote); `deliver_publish.push_branch` and `find_open_pr` (push, lookup); `deliver.slugify_title`; `planner`'s answer-only executor and repo map (so the drafter sees the real layout, as AGENTS.md "Where things live" gives it); `contracts.route_family` and the ready gate's family-exclusion rule; `openspec_lifecycle.spec_revision_digest`; `verdict.security.redact_text`. No change to `deliver`, `orchestrate`, vgate, CI or the vendored validator.
 
 ### 7. Approval: detection, record, and what counts
 
 **What counts.** All of these hold on one read of GitHub and git (`design_status`):
 
 1. a pull request with head `verdict/spec-issue-<N>-<slug>[-r<k>]` is `MERGED` into `main`;
-2. `mergedBy.login` equals the operator login from the intake (the login that opened the issue; the same `gh` login that opened the PR);
+2. `mergedBy.login` equals `operator.login` from the verified intake (the login that opened the issue; the same `gh` login that opened the PR);
 3. `mergeCommit.oid` exists locally after `git fetch origin main` and is an ancestor of `origin/main`;
 4. at that commit, `openspec/changes/<id>/` exists and passes both validators, run in a detached worktree at that commit;
 5. the PR was opened by Verdict for this issue (the create token and change id are in its body).
 
 Anything unreadable (a failed `gh` call, a timeout, a missing field, a shallow clone) is `unknown`, which is not approval. **Not approval:** a comment ("approved", "lgtm"), a review of any state, a reaction, a label (including `merge:auto`), marking the PR ready, a merge by another login (including a bot or Verdict's own identity if it ever differs), a push to the branch, a closed unmerged PR. GitHub does not allow a PR's author to approve it, and Verdict's PR is authored under the operator's login (ADR-052 decision 6), so a review approval cannot exist; merging is the one act that does.
 
-**The record.** On first sight of a valid merge, Verdict writes the `DesignApproval` to `spec-draft.json` and `record_stage("design_approved")` in the intake record:
+**The record.** On first sight of a valid merge, Verdict writes the `DesignApproval` to `spec-draft.json` (not to the intake record, which is immutable) and returns it. #1434 stores the `(repository, issue, content_digest)` binding and the stage change from it:
 
 | Field | Meaning |
 |---|---|
@@ -143,13 +150,14 @@ Anything unreadable (a failed `gh` call, a timeout, a missing field, a shallow c
 | `merged_by`, `merged_at` | From GitHub |
 | `spec_revision_digest` | `openspec_lifecycle.spec_revision_digest` of the change at `merge_sha` (what `orchestrate --openspec-change` will compute from that checkout) |
 | `design_digest` | sha256 over `proposal.md`, `design.md` and `specs/**` (sorted POSIX paths and bytes) |
-| `tasks_fingerprint` | the ordered list of task numbers and their `(post-merge)` flags, without checkbox state or evidence text |
-| `issue_digest` | the digest the draft was made from |
+| `tasks_fingerprint` | the ordered list of `(task number, (post-merge) flag, sha256 of the task's substantive text)`. Substantive text is the task line after the number with the checkbox state, a trailing `Evidence:` clause and surrounding whitespace removed, and any continuation lines of that task included. A checkbox tick or an added evidence line leaves it unchanged; any change to what the task says changes it, even under the same number |
+| `risk_tier` | the `Risk tier:` line of the merged `proposal.md`, or `high` if missing or unparseable |
+| `content_digest` | the digest the draft was made from |
 | `extra_files` | Any file in the PR outside the change directory (normally empty; shown to the operator, not a failure, because the operator merged it) |
 
 The record is written once per `merge_sha`; a second call with the same inputs returns it unchanged.
 
-**Why three digests.** The build PR legitimately ticks `tasks.md` and adds `Evidence:` lines; it must leave proposal, design and spec files as approved (Amendment 1, A1 condition 3). `design_digest` and `tasks_fingerprint` therefore ignore what a build is allowed to change; the full `spec_revision_digest` is recorded because that is the value the run itself will compute.
+**Why three digests.** The build PR legitimately ticks `tasks.md` and adds `Evidence:` lines; it must leave proposal, design and spec files as approved (Amendment 1, A1 condition 3). `design_digest` and `tasks_fingerprint` therefore ignore only what a build is allowed to change (checkbox state and evidence text), and hash everything else, including task wording; the full `spec_revision_digest` is recorded because that is the value the run itself will compute.
 
 ### 8. Edits and changes after approval
 
@@ -161,12 +169,12 @@ The principle: only an operator-merged change counts, and the last operator-merg
 | Closed unmerged | `rejected` | No approval. Nothing is redrafted on its own. |
 | Operator merges another PR that changes `proposal.md`, `design.md` or `specs/**` of the change, before the build starts | `approved` with a new record that supersedes the old one (the old stays in the history list) | The operator merged a change to the design, which is the same act as approving it. The new `merge_sha` and digests are recorded. It must still validate, else `approval_invalid`. |
 | Any other change to those files on `main` (a push that was not through a merged PR by the operator) | `design_changed`: not approved | Main is protected in normal operation, so this means something bypassed the PR path; the build refuses and names the commit. |
-| Changes to `tasks.md` only that keep `tasks_fingerprint` (ticks, evidence) | `approved` unchanged | That is what a build does. |
-| Tasks added, removed or renumbered | handled as the design-file row above | The fingerprint covers them. |
-| The issue's parsed sections change after the draft was published | `issue_changed` | The approval, or the open draft, was for other text. Verdict refuses to build from it. The operator closes or merges the old PR and runs `build-issue N --redraft`, which uses a new attempt budget and the next `-r<k>` branch. If the old design was already merged, redraft is refused with `change_exists`: the operator edits the change by hand in a new PR, which is the row above. |
+| Changes to `tasks.md` that keep `tasks_fingerprint` (checkbox state, evidence lines only) | `approved` unchanged | That is what a build does. |
+| Tasks added, removed, renumbered or reworded (including a same-number rewrite) | handled as the design-file row above | The fingerprint hashes task text, so these change it. |
+| The issue's parsed sections change after the draft was published (a newer verified `intake.json` has a different `content_digest`) | `issue_changed` | The approval, or the open draft, was for other text. Verdict refuses to build from it. The operator closes or merges the old PR and runs `build-issue N --redraft`, which uses a new attempt budget and the next `-r<k>` branch. If the old design was already merged, redraft is refused with `change_exists`: the operator edits the change by hand in a new PR, which is the row above. |
 | The merged design is later archived or deleted | `design_missing` | The build has nothing to read. |
 
-`require_approved_design(intake)` is the one function the code that starts a build calls. It returns the current `DesignApproval` only if `design_status` is `approved` **and** the issue digest still matches. Otherwise it returns a refusal naming the status. The build entry has no other way to a design, and a test fails if `orchestrate` can be reached from `build-issue` without passing through it. Re-running `design_status` is cheap (at most 4 `gh`/`git` calls); the caller runs it right before the build starts and the build runs from a checkout at `merge_sha`, so a later edit cannot slip in mid-run.
+`require_approved_design(intake)` is the one function the code that starts a build calls. It returns the current `DesignApproval` only if `design_status` is `approved` **and** the latest verified intake's `content_digest` still equals the approved one. Otherwise it returns a refusal naming the status. The build entry has no other way to a design, and a test fails if `orchestrate` can be reached from `build-issue` without passing through it. Re-running `design_status` is cheap (at most 4 `gh`/`git` calls); the caller runs it right before the build starts and the build runs from a checkout at `merge_sha`, so a later edit cannot slip in mid-run.
 
 ### 9. Statuses (all fail closed)
 
@@ -176,10 +184,12 @@ The principle: only an operator-merged change counts, and the last operator-merg
 |---|---|---|
 | `awaiting_approval` | Draft PR open (new or reused) | yes |
 | `approved` | Design merged and valid; `DesignApproval` returned | yes |
-| `intake_not_accepted` | Caller passed something that is not an accepted intake | no |
+| `intake_unverified` | No `intake.json` for the issue, or it is not `accepted`, fails its digest or schema, or is not for the resolved repository | no |
+| `repository_mismatch` | The intake names another repository than the shared resolver returned | no |
+| `label_missing` | The fixed `wip` label does not exist; Verdict never creates labels | no |
 | `size_not_drafted` | `size:L` or no size label | no |
 | `already_running` | Another drafter holds the lock | no |
-| `attempts_exhausted` | 3 attempts used for this issue digest | no |
+| `attempts_exhausted` | 3 attempts used for this content digest | no |
 | `route_unavailable` | No frontier-band drafter or no builder-class route | no |
 | `no_independent_reviewer` | No admitted route of another family | no |
 | `draft_unparseable`, `shape_invalid`, `oversize`, `secret_in_draft` | Output rejected (Decision 1, 3) | no |
@@ -205,7 +215,7 @@ Every failure is written to `spec-draft.json` with its reason and a one-line det
 
 ## Security / trust implications
 
-- The issue is untrusted: Decision 1. The operator opened it (intake checks this), so the realistic threat is text pasted from elsewhere into a story, or a later edit by a collaborator, not a stranger. The edit case is covered by `issue_digest`.
+- The issue is untrusted: Decision 1. The operator opened it (intake checks this), so the realistic threat is text pasted from elsewhere into a story, or a later edit by a collaborator, not a stranger. The edit case is covered by `content_digest`.
 - The model has no tool, shell, git or disk access. Verdict computes every path, writes every file, and runs every command from a fixed table.
 - Writes are limited to a scratch worktree, `spec-draft.json` and one remote branch (`verdict/spec-issue-*`), pushed create-only through vgate. No force-push, no push to `main`.
 - GitHub verbs used: `pr create` (draft, label `wip`), `pr list`, `pr view`, `issue view`. No `pr merge`, `pr review`, `pr ready`, `pr edit`, `issue edit`, or label verb other than the creation flag. A test asserts the module's argv literals against a deny-list, like `tests/test_deliver_github_surface.py`.
@@ -226,4 +236,4 @@ Every failure is written to `spec-draft.json` with its reason and a one-line det
 
 ## ADR impact
 
-No ADR is changed. This change implements ADR-052 decision 2 and uses decisions 5, 6 and 7 as written. ADR-051 supplies the planner band. One tension to resolve in the operator's amendment PR, not here: Amendment 1 (A1, proposed) says Verdict never adds labels on any PR; this design adds `wip` once at creation (summary decision 1). If the operator accepts the recommendation, the amendment's sentence should read "except `wip`, once, when Verdict opens a design PR". That edit is the operator's, in the amendment's own PR.
+No ADR is changed. This change implements ADR-052 decision 2 and uses decisions 5, 6 and 7 as written. ADR-051 supplies the planner band. Amendment 1 (proposed) says Verdict never adds labels on any PR. The controller's delegated decision allows two exceptions: the fixed `wip` on a design PR Verdict opens itself (this change) and `acceptance-red` on a new alert it opens itself (#1272). The amendment's sentence should read: "never creates, edits or removes a label, except applying the fixed `wip` once to a design PR it opens, and `acceptance-red` once to an alert it opens; never `merge:auto`". That edit is the operator's, in the amendment's own PR.
