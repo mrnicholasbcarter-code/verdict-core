@@ -232,39 +232,71 @@ The reviewer SHALL exclude the implementer families and the family of **every** 
 - **WHEN** a rerun makes the checks green with no new commit
 - **THEN** the existing review of that head is used and no review is repeated
 
-### Requirement: Only a proven pipeline autofix re-enters without spending an attempt
+### Requirement: A moved head is adopted only with trusted proof that the pipeline pushed that exact SHA
 
-When the PR head moves without the loop, the loop SHALL treat the new head as a pipeline autofix only when **all** hold: it is a single commit whose parent is the current recorded head; in the separate worktree at that parent, the pinned autofix commands of the `lint` job (`ruff check --fix-only --exit-zero .` then `ruff format .`) produce a tree identical to the new commit's; the Actions API shows the successful autofix step of a `ci.yml` run for that parent; and no changed path is protected. The pinned commands SHALL come from the loop's own constants, not from the branch's workflow file. Author, subject and trailers SHALL NOT be used as proof.
+When the PR head moves without the loop, the loop SHALL stop with `head_moved`, except that it MAY adopt the new head `A` as a `pipeline_autofix` when **both** a trusted source and the content checks hold. A trusted source is a record whose author cannot be a person with push access and that names `A`: a check run created by the `github-actions` app for a `ci.yml` run of the parent head, whose output records `A` as the SHA it pushed. A commit status, comment, commit message, author, subject or trailer SHALL NOT qualify. The content checks are: `A` is a single commit whose parent is the current recorded head; the pinned autofix commands (`ruff check --fix-only --exit-zero .` then `ruff format .`, from the loop's own constants) reproduce `A`'s tree exactly in the separate worktree; and no changed path is protected. A tree that matches SHALL NOT substitute for the trusted source.
 
-A proven autofix SHALL be recorded with origin `pipeline_autofix`, spend no attempt, re-enter the gate for the new head (new review, new green run), and happen at most twice. Anything else, and any proof that cannot be obtained, SHALL stop the loop with `head_moved`.
+Adoption SHALL be disabled in this change, and SHALL stay disabled until a trusted source meeting this contract exists and is verified on a real run. While disabled, every moved head SHALL stop the loop with `head_moved`. An adopted head SHALL be recorded with origin `pipeline_autofix`, spend no attempt, re-enter the gate for `A`, and happen at most twice.
 
-#### Scenario: A real autofix
-- **WHEN** the pipeline pushes an autofix commit that passes all four proofs
-- **THEN** it is recorded as `pipeline_autofix`, no attempt is spent and the gate is entered for it
+#### Scenario: Adoption is off
+- **WHEN** the PR head moves to any commit, including a correct autofix
+- **THEN** the loop stops with `head_moved`
+
+#### Scenario: Same tree, different authority
+- **WHEN** adoption is on and a person pushes a commit whose tree equals the autofix output while the autofix step for the parent was a no-op
+- **THEN** the loop stops with `head_moved`
+
+#### Scenario: Right tree, no trusted source
+- **WHEN** adoption is on and the tree matches but no check run of the `github-actions` app names that SHA
+- **THEN** the loop stops with `head_moved`
+
+#### Scenario: Source from another app or kind
+- **WHEN** the only record naming the SHA is a commit status, a comment, or a check run from another app
+- **THEN** the loop stops with `head_moved`
+
+#### Scenario: Source names a different commit
+- **WHEN** a trusted check run names another SHA or another parent
+- **THEN** the loop stops with `head_moved`
 
 #### Scenario: Lookalike by name
 - **WHEN** a commit has the autofix author and subject but its tree differs from the reproduction
 - **THEN** the loop stops with `head_moved`
 
-#### Scenario: Right tree, wrong pusher
-- **WHEN** the tree matches but the Actions API shows no successful autofix step for the parent
+#### Scenario: Two commits or human commit
+- **WHEN** the head moved by two commits, or a person pushed a commit that fails the content checks
 - **THEN** the loop stops with `head_moved`
 
-#### Scenario: Two commits
-- **WHEN** the head moved by two commits
-- **THEN** the loop stops with `head_moved`
-
-#### Scenario: Human commit
-- **WHEN** a person pushes to the branch
-- **THEN** the loop stops with `head_moved`
-
-#### Scenario: Proof unavailable
-- **WHEN** the Actions API cannot be read
-- **THEN** the loop stops with `head_moved`
+#### Scenario: Proven autofix, once enabled
+- **WHEN** adoption is enabled, a trusted source names `A`, and every content check passes
+- **THEN** `A` is recorded as `pipeline_autofix`, no attempt is spent and the gate is entered for it
 
 #### Scenario: Re-entry bounded
-- **WHEN** a third autofix commit arrives
+- **WHEN** a third autofix commit arrives with adoption enabled
 - **THEN** the loop stops with `head_moved`
+
+### Requirement: A remote head is classified once, by the recorded chain first
+
+The loop SHALL classify a remote head `R` with one function in this order, and the first match wins: a recorded head recovers as the push recovery rules say; a head that is not a descendant of the recorded current head, or whose ancestry cannot be determined, SHALL stop with `head_unrecorded`; a descendant of the current head SHALL stop with `head_moved` unless adopted under the requirement above. A commit that carries the loop's own author, subject or trailer but is in no record SHALL be `head_unrecorded` and SHALL never be evaluated for adoption. Every classification SHALL yield exactly one result.
+
+#### Scenario: Recorded head wins
+- **WHEN** `R` equals a recorded `intended` head
+- **THEN** it is recovered as `pushed` and neither `head_moved` nor `head_unrecorded` is reported
+
+#### Scenario: Descendant of the current head
+- **WHEN** `R` descends from the recorded current head and is not adopted
+- **THEN** the result is `head_moved`
+
+#### Scenario: Rewritten history
+- **WHEN** `R` is not a descendant of the recorded current head
+- **THEN** the result is `head_unrecorded`
+
+#### Scenario: Ancestry unknown
+- **WHEN** the fetch or the ancestry check fails
+- **THEN** the result is `head_unrecorded`
+
+#### Scenario: Loop lookalike
+- **WHEN** `R` carries the loop's author, subject and trailer but is in no record
+- **THEN** the result is `head_unrecorded` and adoption is not evaluated
 
 ### Requirement: The loop ends in READY or a stop the operator is told about
 
@@ -287,6 +319,30 @@ The loop SHALL NOT merge, approve, close or label a pull request or issue, creat
 #### Scenario: No merge path
 - **WHEN** the loop's modules are inspected
 - **THEN** no call to merge, approve, close, label, create a label, apply `merge:auto`, request review or `--admin` exists, and a test enforces this
+
+### Requirement: The delivery record is changed only by compare-and-set on `ready` and `ready_reason`
+
+The loop SHALL change `delivery.json` only in its `ready` and `ready_reason` fields, under the run lock, and only when the record belongs to the bound run and still holds the values the loop saw at its start (`ready` false and the delivery's own `ci_red` reason). Otherwise it SHALL write nothing, record `delivery_record_conflict` in `ci_repair.json`, and report it. Every other field SHALL stay byte-identical, the digest file SHALL be rewritten with the record, and READY SHALL be projected only when `ci_repair.json` holds the exact-head green and review evidence.
+
+#### Scenario: Stop projected
+- **WHEN** the loop stops and the record still holds its original `ci_red` state
+- **THEN** only `ready_reason` changes, every other field is unchanged and the digest matches
+
+#### Scenario: Later READY is not overwritten
+- **WHEN** the record already has `ready` true when a stale loop tries to record a stop
+- **THEN** nothing is written and `delivery_record_conflict` is recorded
+
+#### Scenario: Different reason
+- **WHEN** the record's `ready_reason` is not the delivery's own `ci_red` stop
+- **THEN** nothing is written and `delivery_record_conflict` is recorded
+
+#### Scenario: Record of another run
+- **WHEN** the record's run, issue, PR or branch does not match the binding
+- **THEN** nothing is written and `delivery_record_conflict` is recorded
+
+#### Scenario: READY without evidence
+- **WHEN** `ci_repair.json` lacks green checks and a review for the PR's current head
+- **THEN** `ready` is not set to true
 
 ### Requirement: The loop writes to GitHub only a bounded set of things
 
