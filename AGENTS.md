@@ -143,7 +143,14 @@ How stories are sliced, reviewed and measured is in the
    matrix on it, and open one PR from that branch to `main`.
 6. Wait for every required check to pass on the exact head SHA.
 7. Squash-merge pinned to that SHA:
-   `gh pr merge <n> --squash --match-head-commit <sha>`.
+   `gh pr merge <n> --squash --match-head-commit <sha>`. The operator runs
+   it. The one exception is [ADR-052 Amendment 1](docs/adr/ADR-052-github-issue-to-ready-pr.md#amendment-1-narrow-automatic-merge-option-b):
+   Verdict may run it for a story labelled `merge:auto` that is low or medium
+   risk with no unresolved tier raise, has an operator-approved merged design (the label follows the
+   approval), a passing cross-family review on that SHA and green required
+   checks on it. That exception is off until the
+   amendment is approved and the S04 guards (#1436) are built and enabled;
+   until then Verdict never merges.
 
 ## Definition of done
 
