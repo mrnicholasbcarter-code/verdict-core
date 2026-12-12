@@ -146,7 +146,11 @@ Ambiguity is refused before any mutation (`origin_ambiguous`): more than one eff
 
 Push by name, not by URL. The first revision pushed to the resolved URL. A chained rewrite breaks that: with `alias:` rewritten to `https://github.com/owner/`, itself rewritten to `https://github.com/other/` by a second `insteadOf` rule, `git remote get-url --push origin` prints the `owner` URL and a push by the remote name reaches `owner` (confirmed with `GIT_TRACE`), but passing the printed URL back to `git push` is rewritten again and reaches `other`. So delivery always runs `git push origin ...` (the name), never a URL it was handed; a URL that is not a fixed point under the rewrite rules is not a destination. The identity used for `gh --repo` is the one git uses for the named remote, so the push and the `gh` calls agree.
 
-Verify the actual target. Resolution and push are separated in time, and git configuration can change between them. Delivery therefore resolves the effective fetch and push URLs again in the same step that starts the push and ends `origin_changed` when the identity differs, and after the push it lists the branch through the same named remote and ends `push_failed` unless it sits at the integration commit (the existing create-only check already lists `origin`). Together these establish that the repository `gh` is told about is the repository that received the branch.
+Verify the actual target, from where the push runs. Resolution and push are separated in time and in place, and git's answer depends on both. Conditional configuration such as `includeIf "onbranch:main"` or `gitdir:` applies in the root checkout and not in a detached worktree, and the environment (`GIT_CONFIG_COUNT`, `GIT_CONFIG_GLOBAL`, `GIT_DIR`) can add rewrites. Reproduced offline: with `includeIf.onbranch:main` rewriting `https://github.com/A/` to `https://github.com/B/`, the root checkout on `main` resolves and pushes to `B/proj`, while the detached push worktree resolves and pushes to `A/proj` (confirmed with `GIT_TRACE`); an environment rewrite also changes the answer. A resolution made from the root, such as the one the resolver does before any run exists, is therefore only an initial identity, and is advisory for the push.
+
+So the resolution that decides is made immediately before the push, in the step that starts it, by running `git remote get-url --all origin` and `git remote get-url --push --all origin` with the exact push worktree as the working directory and the same environment, user and system configuration as the `git push origin` that follows (the same environment object is passed to both). Its fetch and push identities are compared with the initial identity and with the identity in the trusted binding; any difference ends `origin_changed` before any mutation, an ambiguous result ends `origin_ambiguous`, and only a match lets the push start. After the push the branch is listed through the same named remote from the same directory and environment and must sit at the integration commit (the existing create-only check already lists `origin`). The identity used for `gh --repo` is the one resolved there, so the repository `gh` is told about is the repository that received the branch.
+
+What this cannot cover: configuration that changes between this resolution and the process `git push` forks, or a `pre-push` hook that rewrites the destination. The window is a single step; a hook that rewrites the destination would be caught by the post-push listing but not prevented, and the hook is operator-owned.
 
 Reason codes. `origin_unresolved` is reserved for an origin that is absent or whose URLs cannot be read. Anything that resolves to something other than a single github.com repository (another host, a non-GitHub URL, several URLs, divergent fetch and push) is `origin_ambiguous`, in every scenario.
 
@@ -179,7 +183,7 @@ This change defines only the acceptance rule delivery applies. The record format
 ## Risks / Trade-offs
 
 - Cold gate time on every delivery (D4). Accepted; measured and re-checked post-merge.
-- `SIGKILL` leaves a retained worktree until an operator removes it (D2). Accepted: it costs disk and a reported line, and automatic removal cannot be made safe without whole-tree evidence.
+- `SIGKILL` leaves a retained worktree until an operator removes it (D2), so #1383's "no worktree after interruption" is not met for a hard kill (see Acceptance not met). Accepted: it costs disk and a reported line, and automatic removal cannot be made safe without whole-tree evidence.
 - A second state file (D5). Accepted to avoid a record whose digest can disagree with it.
 - Adoption never trusts identity for readiness: it needs recorded evidence for the exact head or a fresh revalidation (D5). The cost is one more review and CI collection on a retry that has no evidence, which is also the safe path when someone readied the PR by hand.
 - Three transient files instead of one (D5). Accepted: each says one thing and none can be half-written.
@@ -200,6 +204,10 @@ No migration. Runs delivered before this change have a `delivery.json` and no tr
 ## ADR impact
 
 Implements ADR-052 decision 3 (push through vgate, draft PR, ready only when green and cross-family reviewed) and decision 6 (the existing `gh` login) more strictly: the gate now tests exactly the pushed commit, and `gh` targets the repository the push targets. No ADR changes. The ADR is silent on where delivery pushes from, so D1 to D3 add detail without contradicting a decision.
+
+## Acceptance not met by this design
+
+#1383 asks that an interrupted delivery leave no worktree. This design meets that for `SIGINT`, `SIGTERM`, a push timeout and every in-process failure, where delivery is alive to end the push and prove the worktree unused (D2). It does NOT meet it for a hard kill (`SIGKILL`, an out-of-memory kill, power loss). There, safe behaviour requires retention: a gate grandchild can drop the inherited lock descriptor and keep running inside the worktree, so no automatic removal is provably safe (D2), and a retained worktree is reported for manual cleanup rather than removed. That acceptance line therefore stays unresolved for the hard-kill case and must not be ticked as met on the strength of this change. Closing it needs whole-tree evidence that this design does not rely on (for example cgroup-scoped execution of the push), or an operator decision to accept removal with the residual risk.
 
 ## Open Questions
 
