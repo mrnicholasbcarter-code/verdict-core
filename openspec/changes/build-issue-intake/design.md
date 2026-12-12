@@ -7,7 +7,8 @@ See [ADR-052](../../../docs/adr/ADR-052-github-issue-to-ready-pr.md), decisions 
 Siblings, referenced and not designed here:
 - #1271 (SB3) drafts the OpenSpec change from the accepted record and opens the design PR.
 - #1272 (SB4) repairs red CI after delivery.
-- #1434 (S02) owns the durable lifecycle. It calls this intake as its INTAKE step.
+- #1434 (S02) owns the durable lifecycle: the `(repository, issue, content_digest)` to run binding, the stages, reconciliation and closeout. It calls `verify_intake` as its INTAKE step.
+- Delivery owns the shared origin resolver and the per-repository Verdict home that intake consumes (D1).
 
 The issue text of #1270 lists five accept rules. ADR-052 decision 1 lists the same four plus the section rule, and decision 5 makes issue text untrusted data. This design keeps all of them and adds three stricter rules, each flagged for approval (A, B and C in the proposal).
 
@@ -17,7 +18,9 @@ Goals:
 - one command, one named issue, one decision;
 - every refusal and failure has a stable, named reason, and nothing unprovable is accepted;
 - issue text reaches the next stage only as parsed, sanitised sections inside a digest-bound record;
-- a read-only GitHub surface that tests pin.
+- a read-only GitHub surface that tests pin;
+- authorization before text: issue text is requested only after the operator's standing and the issue's provenance and scope are established;
+- an accepted record that is immutable and can never be consumed once a newer decision exists.
 
 Non-goals:
 - picking, listing, ranking or searching issues (the epic forbids automatic backlog selection);
@@ -36,38 +39,44 @@ Non-goals:
 `verdict build-issue N [--intake-dir DIR] [--json]`.
 
 - `N` is a positive integer: the issue number in the repository of the current checkout. argparse rejects a non-integer with its own usage error (exit 2). A zero or negative value is refused as `invalid_request`.
-- The repository is parsed from the checkout's `origin` remote, host `github.com` only, the same parse as the doctor's `github_delivery` row. There is no `--repo` flag: the operator names an issue of this repository. No remote, or a remote on another host, ends `failed` with `repository_unknown`.
-- `--intake-dir` defaults to `.verdict/intake`. `--json` prints the record as JSON; without it a short text report is printed: status, reason codes with a one-line explanation each, the record path, and a "stopped here" line (D9).
+- The repository comes from the shared origin resolver that delivery owns (the `deliver-hands-off` design; #1434 consumes the same one). Intake does not parse remotes of its own. The resolver's contract, which intake relies on, is: `github.com` only, an owner and name that match `^[A-Za-z0-9._-]+$`, and one named failure when it cannot answer. That failure is `failed` with `repository_unknown`. There is no `--repo` flag: the operator names an issue of this repository.
+- The record directory is under the per-repository Verdict home that the same shared resolver names, never under the current working directory. `--intake-dir DIR` overrides the base directory (tests and operators with a different layout); the per-issue layout below it is fixed (D9).
+- `--json` prints the decision as JSON; without it a short text report is printed: status, reason codes with a one-line explanation each, the record path, and a "stopped here" line (D9).
 - Exit codes follow `verdict deliver`: `0` accepted, `3` refused, `4` failed.
 - There is no `--force`, `--skip-check` or `--accept` flag. No flag turns a refusal into an acceptance.
-- The command is registered in `verdict/actions/registry.py` with an entry that says it makes read-only GitHub calls and writes one local record.
+- The command is registered in `verdict/actions/registry.py` with an entry that says it makes read-only GitHub calls and writes local records.
 
-### D2. The GitHub surface is read-only and argument-list only
+### D2. The GitHub surface is read-only, argument-list only, and staged so authorization comes before issue text
 
 Intake reads GitHub with `gh api graphql`, through the injectable argument-list `CommandRunner` that `deliver_publish.py` already provides. It does not use a shell.
 
-- The query text is a constant in the module. `owner`, `name` and the issue number go in as separate arguments (`-f owner=…`, `-f name=…`, `-F n=…`). `owner` and `name` must match `^[A-Za-z0-9._-]+$` before use. No issue text is ever an argument.
+- Each query text is a constant in the module. `owner`, `name` and the issue number go in as separate arguments (`-f owner=…`, `-f name=…`, `-F n=…`). No issue text is ever an argument.
 - The only verb is a GraphQL `query`. The module has no function whose name contains `merge`, `approve`, `close`, `label`, `comment`, `assign`, `edit`, `create`, `push` or `mutation`, and no `mutation` literal. A test inspects the module like `tests/test_deliver_github_surface.py` does.
 - Credential: the existing `gh` login (ADR-052 decision 6). Intake reads no token, prints none and stores none.
 - Each `gh` call has the command timeout of the runner (120 s default). A timeout, a non-zero exit or output that is not JSON ends `failed` with `github_unreachable` or `github_response_invalid`.
 
-Two reads, at most:
+Four reads at most, each made only if the one before it passed. None of the first two requests the issue's `title` or `body`, or any comment:
 
-1. **The issue read.** One query returns `viewer { login databaseId }`, `repository { viewerPermission }`, and for the issue: `__typename`, `state`, `stateReason`, `title`, `body`, `updatedAt`, `author { login __typename ... on User { databaseId } }`, `labels(first:100)`, `blockedBy(first:50)`, `userContentEdits(first:100)` (editor, `deletedAt`) and `timelineItems(first:100, itemTypes:[LABELED_EVENT, UNLABELED_EVENT])` (label name, actor).
-2. **The dependency read.** One query with one alias per distinct dependency number (at most 25) asking `__typename`, `state`, `stateReason` and, for a pull request, `merged`.
+1. **Standing read.** `viewer { login databaseId }`, `repository { viewerPermission }`, and for the number only `__typename`, `state` and `author { login __typename ... on User { databaseId } }`. This decides `operator_not_authorised`, `issue_not_found`, `not_an_issue` and `not_operator_authored`. If any of them holds, intake stops: no further read is made, so no issue text, label or edit history is retrieved for an issue the operator is not entitled to name.
+2. **Metadata read.** For the same issue: `stateReason`, `updatedAt`, `labels(first:100)`, `blockedBy(first:50)`, `userContentEdits(first:100)` (editor and `deletedAt` only, not the revision text) and `timelineItems(first:100, itemTypes:[LABELED_EVENT, UNLABELED_EVENT])` (label name and actor). This decides the provenance and scope reasons of D4 and D5. If any holds, intake stops: the text of an issue that is `operator-only`, an epic, too large or edited by someone else is never retrieved.
+3. **Text read.** `title`, `body`, `updatedAt` and the count of `userContentEdits`. The `updatedAt` and edit count must equal what the metadata read returned; if either differs the issue changed between reads and the status is `failed` with `issue_changed_during_read`. The text is then parsed (D6).
+4. **Dependency read.** One query with one alias per distinct dependency number (at most 25) asking `__typename`, `state`, `stateReason` and, for a pull request, `merged`.
 
 Any connection that reports `hasNextPage` (or a `totalCount` above the nodes returned) means the answer is incomplete, so the status is `failed` with `github_response_incomplete`. An incomplete answer is never read as "nothing there". The live backlog is far inside these windows: the largest label and event lists seen are under 10.
 
 `issueOrPullRequest(number:)` is used so that a pull request number is reported as `not_an_issue` and not as "not found". A GraphQL `NOT_FOUND` error for that number is the one error that means `issue_not_found`. Every other GraphQL error is `failed`.
 
-### D3. Order of evaluation and reasons
+### D3. Evaluation tiers and reasons
 
-Intake evaluates every rule it can evaluate from what it read and reports all reasons found, in a fixed order, so the operator fixes an issue once. `reason` is the first of `reasons`. The fixed order is the order of the table in D8. Two things short-circuit:
+Rules are evaluated in three tiers, matching the reads of D2. Within a tier intake evaluates every rule and reports all reasons found, in the fixed order of the table in D8, so the operator fixes an issue once. `reason` is the first of `reasons`. A tier that produces any reason ends the run as `refused`; the next tier is not read.
 
-- A `failed` outcome (D8, failures) stops everything; no partial refusal is mixed in.
-- Rules that need the issue (everything but `invalid_request` and the failures) are skipped when the issue is not found, is not an issue, or the viewer lacks write access, because no issue text is read in those cases.
+- **Tier 1, standing** (standing read): `invalid_request`, `issue_not_found`, `not_an_issue`, `operator_not_authorised`, `not_operator_authored`. If `N` is invalid, no GitHub call is made at all.
+- **Tier 2, metadata** (metadata read): `body_edited_by_other`, `issue_closed`, `missing_story_label`, `label_applied_by_other`, `operator_only`, `epic_issue`, `needs_splitting`.
+- **Tier 3, text and dependencies** (text read, then dependency read): `unsafe_markup`, `section_ambiguous`, `goal_missing`, `acceptance_missing`, `section_too_large`, `dependency_open`, `dependency_not_completed`, `dependency_unverifiable`. The dependency read is made even when a text reason was found, provided the Depends on section could be parsed, so one run reports both; it is skipped only when the section is ambiguous.
 
-An issue text is parsed only after the provenance and state checks pass (D4 and D5), so the text of an issue the operator did not write is never even sanitised.
+So a combined refusal can mix reasons only within a tier. An `operator-only` story is reported as `operator_only` (with any other tier 2 reasons) and its text is never retrieved, so it is never also reported as `goal_missing`.
+
+A `failed` outcome (D8, failures) stops everything; no partial refusal is mixed in. Text is parsed only after tiers 1 and 2 pass, so the text of an issue the operator did not write or may not name is never retrieved, let alone sanitised.
 
 ### D4. Who may name an issue, and whose text it is
 
@@ -129,7 +138,7 @@ The second read then resolves each distinct reference (at most 25; more is `depe
 
 Direct dependencies only: a met dependency's own dependencies were checked when it was built.
 
-On the live backlog, counting every reason a story trips, 13 of the 75 open stories have an open dependency and 12 have a prose-only line that cannot be checked. Among those 12 are #1271 and #1272, whose `## Depends on` lines say "SB2 (build-issue) merged" and "SB1 (deliver) merged" with no number. They are refused until their lines name `#1270` or `#1269`. #1270 itself says the same about SB1 ("SB1 (deliver) merged"), so intake would refuse it until its line is fixed too; #1214, the trial story, has no such section and is accepted.
+On the live backlog (the prototype ignored the tiers of D3 and counted every reason a story trips), 13 of the 75 open stories have an open dependency and 12 have a prose-only line that cannot be checked. Among those 12 are #1271 and #1272, whose `## Depends on` lines say "SB2 (build-issue) merged" and "SB1 (deliver) merged" with no number. They are refused until their lines name `#1270` or `#1269`. #1270 itself says the same about SB1 ("SB1 (deliver) merged"), so intake would refuse it until its line is fixed too; #1214, the trial story, has no such section and is accepted.
 
 ### D8. Statuses and reason codes
 
@@ -137,7 +146,7 @@ Three statuses, no others. Reason codes are stable strings; a new code needs a s
 
 **`accepted`** (exit 0): every rule held and the record is durable (D9). `reasons` is empty.
 
-**`refused`** (exit 3): the issue, or the operator's standing in the repository, does not meet a rule, and the GitHub answer was complete. In the fixed evaluation order:
+**`refused`** (exit 3): the issue, or the operator's standing in the repository, does not meet a rule, and the GitHub answer was complete. In the fixed evaluation order (the tiers of D3 are, top to bottom: the first five rows, the next seven, and the rest):
 
 | Code | Meaning |
 |---|---|
@@ -162,56 +171,70 @@ Three statuses, no others. Reason codes are stable strings; a new code needs a s
 | `dependency_not_completed` | a dependency was closed without completing |
 | `dependency_unverifiable` | prose with no reference, a cross-repository reference, more than 25, or one that does not resolve |
 
-**`failed`** (exit 4): intake could not establish the facts, so it decides nothing. The operator retries; nothing about the issue is implied.
+**`failed`** (exit 4): intake could not establish the facts, so it decides nothing. The operator retries; nothing about the issue is implied. A `failed` record, where one can be written, holds no issue text.
 
 | Code | Meaning |
 |---|---|
-| `repository_unknown` | no usable `github.com` `origin` remote |
+| `repository_unknown` | the shared origin resolver found no usable `github.com` repository |
 | `gh_missing` | `gh` is not installed |
 | `gh_unauthenticated` | `gh auth status` fails |
 | `github_unreachable` | timeout, non-zero exit or network error |
 | `github_response_invalid` | not JSON, a missing field or an unexpected type |
 | `github_response_incomplete` | a connection has more pages than were read |
-| `record_write_failed` | the record could not be written and verified |
+| `issue_changed_during_read` | the issue's `updatedAt` or edit count differs between the metadata read and the text read |
+| `record_write_failed` | the claim or the decision record could not be written and verified |
 
-A run that crashes, is interrupted or hits an exception not listed here exits non-zero with no `accepted` record. `accepted` exists only as the written, verified record.
+A run that crashes, is interrupted or hits an exception not listed here exits non-zero with no `accepted` record. `accepted` exists only as the written, verified record, and only while it is the newest entry of the log (D9).
 
-### D9. The record and what it hands over
+### D9. The decision log, the record, and what it hands over
 
-For every decision intake writes `<intake-dir>/issue-<N>/intake.json` and `intake.sha256` (the SHA-256 of the exact bytes), atomically (temp file, fsync, rename; the digest file last), and reads them back before it reports `accepted`. The newest decision replaces the previous one: a later refusal replaces an earlier acceptance, so a consumer can never pick up an acceptance the issue no longer earns.
+Records are an append-only, per-issue decision log. An accepted record is never rewritten, replaced or deleted. A newer decision does not touch an older one: it supersedes it, and the consumer rule below makes "newest" the only decision that counts.
 
-Fields (schema version 1):
-- always: `schema_version`, `status`, `reasons` (codes in the fixed order), `issue_number`, `repository`, `read_at` (UTC), `operator` (`login`, `id`);
-- when the issue was read: `issue_updated_at`, `issue_url`, `labels`, `title` (sanitised, single line);
-- only when `accepted`: `untrusted: true`; `sections` (`goal`, `outcome` or null, `acceptance_check`); `content_digest` (SHA-256 of the canonical JSON of `sections`); `dependencies` (each reference with its state and how it was found); `stripped` (counts of removed HTML comments, invisible or control characters and link-definition lines; never their content).
+**Where.** `<intake-base>/<owner>__<name>/issue-<N>/<seq>/`, where `<intake-base>` is `intake/` under the per-repository Verdict home named by the shared resolver (D1), never the current directory, and `<seq>` is a zero-padded integer starting at `000001`.
 
-A refused or failed record carries no issue text at all. The `reasons` and counts are enough to act on.
+**Writing a decision, in this order:**
+1. **Claim.** Create the next `<seq>` directory with an exclusive `mkdir` (a concurrent run loses the race and takes the next number) and write `started.json` into it atomically: schema version, `seq`, `issue_number`, `repository`, `started_at`. Nothing is read from GitHub before this succeeds; if it cannot be written the status is `failed` with `record_write_failed` and no GitHub call has been made.
+2. **Decide.** Run the reads and rules of D2 to D8.
+3. **Record.** Write `decision.json` atomically (temp file, fsync, rename), then `decision.sha256` (SHA-256 of the exact bytes of `decision.json`), then read both back and verify. Only then does intake report `accepted`. If writing the outcome fails, intake reports `failed` with `record_write_failed`; the claim of step 1 stays, with no `decision.json`.
 
-What the next stage must do, and what intake guarantees, are separate:
-- Intake guarantees that an `accepted` record exists only if every rule held at `read_at`, that the sections are the sanitised text, and that `intake.sha256` matches the file.
-- A consumer (#1271 first) must verify the digest and refuse a record that is not `accepted`, fails the digest, or whose `content_digest` does not match its `sections`. It must treat `sections` as untrusted data and never as instructions, and never place them in a shell, a path or a branch name. How it re-checks the live issue before opening the design PR is #1271's design: the record gives it `issue_updated_at` and `content_digest` to compare.
-- The title and number go to `verdict deliver --issue N --issue-title …` unchanged in meaning: the slug is built from the sanitised title by deliver's own rules. Wiring intake to deliver is the lifecycle's work (#1434).
+**What the claim does for staleness.** The moment a new run starts, a previous acceptance stops being the newest entry, so it can no longer be consumed, whatever happens next: a refusal, a failure, a crash, a kill, a full disk or an interrupted write all leave the newest entry as "started without a decision". An older acceptance can never again become the newest entry.
+
+**Consumer rule.** `verify_intake(repository, issue, home)` returns the newest `<seq>` entry only if it holds a `decision.json` whose digest verifies, whose `status` is `accepted`, and whose `content_digest` matches its `sections`. Otherwise it returns a named non-acceptance and never an older record: `no_intake`, `intake_in_progress` (newest has only `started.json`), `intake_not_accepted` (newest is refused or failed), `intake_digest_mismatch`, `intake_malformed`. A consumer must call it, not read files itself. It must then treat `sections` as untrusted data and never place them in a shell, a path or a branch name. Whether the live issue still matches (`issue_updated_at`, `content_digest`) is checked again by the consumer before it opens the design PR; that is #1271's design.
+
+**Fields (schema version 1).** Every `decision.json` has `schema_version`, `seq`, `issue_number`, `status`, `reasons` (codes in the fixed order, empty when accepted), `started_at` and `finished_at` (UTC). What else it has depends on how far intake got, and a field that was not established is absent, not guessed:
+- `repository` and `operator` (`login`, `id`): present once the repository was resolved and the standing read answered.
+- after the metadata read: `issue_updated_at`, `issue_url`, `labels`.
+- only when `accepted`: `untrusted: true`; `title` (sanitised, single line, at most 200 characters); `sections` (`goal`, `outcome` or null, `acceptance_check`); `content_digest` (SHA-256 of the canonical JSON of `sections`); `dependencies` (each reference with its state and how it was found); `stripped` (counts of removed HTML comments, invisible or control characters and link-definition lines; never their content).
+
+A refused or failed record carries no issue text at all: the title and sections are never in it. The reasons and counts are enough to act on. Early outcomes therefore have small records by construction: an `operator_not_authorised`, `not_operator_authored`, `issue_not_found` or `not_an_issue` record has no labels, no `issue_updated_at` and no URL, because that data was never requested (D2).
+
+**When no record can be written.** If the repository cannot be resolved (`repository_unknown`) there is no Verdict home to write to, and for `invalid_request` there is no issue to name. Those two outcomes are reported on the command output only, with exit code 3 or 4, and say that no record was written. This cannot leave a stale acceptance: the consumer resolves the repository through the same resolver and fails the same way, and an invalid number names no log.
+
+**What intake guarantees.** An `accepted` decision exists only if every rule held at `finished_at`, the sections are the sanitised text, `decision.sha256` matches `decision.json`, and the entry was the newest when written. It does not guarantee the issue is unchanged afterwards.
+
+**Hand-off.** The title and number go to `verdict deliver --issue N --issue-title …` unchanged in meaning: the slug is built from the sanitised title by deliver's own rules. Binding an accepted intake to a run, the stages after it, reconciliation and closeout belong to #1434: it owns the durable `(repository, issue, content_digest)` to run binding, and calls `verify_intake` as its INTAKE step. Intake keeps no run state and does not know about runs. Intake also never reads, assigns or implies a risk tier: the merged design declares risk, and merge authority is #1436's.
 
 Until #1271 exists, the command stops after the record. Its text output says so ("accepted; next stage (spec drafting) is not installed") and the exit code is still 0, because intake itself succeeded. It does not start a run, and `verdict orchestrate` is not changed.
 
 ### D10. What intake never does
 
-Intake never merges, approves, closes, labels, comments, assigns, edits, pushes, opens a pull request, creates a branch or a worktree, starts `verdict orchestrate` or `verdict deliver`, calls a model, or reaches any host except GitHub through `gh`. Its only write is the record under `--intake-dir`. Merging stays with the operator (ADR-052 decision 3); nothing here depends on whatever merge authority #1436 later grants, and intake never reads or decides a risk tier.
+Intake never merges, approves, closes, labels, comments, assigns, edits, pushes, opens a pull request, creates a branch or a worktree, starts `verdict orchestrate` or `verdict deliver`, calls a model, or reaches any host except GitHub through `gh`. Its only writes are the decision-log entries of D9 under the per-repository Verdict home (or `--intake-dir`). Merging stays with the operator (ADR-052 decision 3); nothing here depends on whatever merge authority #1436 later grants, and intake never reads or decides a risk tier (the merged design declares risk).
 
 ### D11. Installed, wired, and stays true
 
 - **Installed:** intake needs only the `gh` login and a GitHub checkout. The `github_delivery` doctor row already reports both, and its permission check is the same one D4.1 reads. No service, timer or `verdict setup` step is added, and no doctor row.
-- **Wired:** the command is a CLI subcommand with a production caller (the operator). #1434's INTAKE step will call the same service function; until it lands the function's reachability comes from the CLI.
+- **Wired:** the command is a CLI subcommand with a production caller (the operator). #1434's INTAKE step will call `verify_intake`; until it lands, the CLI is the production caller of the decision path and `verify_intake` is reached from the CLI's own read-back check.
 - **Stays true:** the deterministic tests (fixtures recorded from the real GraphQL answers listed under "Evidence boundary") run in CI, including the nightly 03:00 UTC schedule. They are the DoD part 4 job. The live checks (tasks, section 8) are not added to the hourly acceptance run: they would read the live backlog every hour and go red when #1214 is built and closed, for no change in Verdict.
 
 ## Risks / Trade-offs
 
 - **Strictness.** 42 of 75 open stories would be refused today. By first reason: `dependency_open` 12, `dependency_unverifiable` 10, `goal_missing` 7, `needs_splitting` 6, `operator_only` 4, `acceptance_missing` 3. The refusals name the fix. If the operator disagrees on B or C, each is one rule to drop, and the others stand.
 - **Edit-history completeness.** D4.3 trusts GitHub's `userContentEdits`. It cannot be exercised live with a second collaborator (only the operator account exists), so the foreign-editor and deleted-revision paths are covered by recorded-shape fixture tests, and the live checks cover only the operator-only path. If GitHub changes the shape, the status is `failed` (`github_response_invalid`), not `accepted`.
-- **Race.** The issue can change after the read. The record's `issue_updated_at` and `content_digest` let a consumer detect that; intake does not hold a lock on GitHub.
+- **Race.** The issue can change after the read. Between the metadata and text reads intake detects it (`issue_changed_during_read`). After the decision, the record's `issue_updated_at` and `content_digest` let a consumer detect it; intake does not hold a lock on GitHub.
 - **Plain-words injection** is not detectable (D6). It is bounded by provenance (D4) and by the operator's approval of the design PR.
 - **Over-stripping.** Removing `Cf` characters changes emoji sequences and some scripts that need joiners. The goal text is English engineering prose; the cost is cosmetic, and the counts show when it happened.
-- **No claim on the issue.** Two `build-issue` runs on one issue both succeed. Nothing is built from intake alone, and run-level idempotency is the lifecycle's (#1434).
+- **No claim on the issue.** Two `build-issue` runs on one issue each take their own log entry and both can succeed; the newest wins. Nothing is built from intake alone, and run-level idempotency is the lifecycle's (#1434).
+- **Log growth.** The log is append-only, so entries accumulate: a few hundred bytes per decision and a few kilobytes per acceptance. Pruning is not part of intake; deleting an old entry is safe only while a newer entry exists, and #1434's closeout owns it.
 
 ## Security / trust implications
 
@@ -219,7 +242,8 @@ Intake never merges, approves, closes, labels, comments, assigns, edits, pushes,
 - No shell; argument lists only; fixed query text; validated owner and name; integer issue number.
 - No GitHub write verb exists in the module, and a test fails the build if one appears.
 - No token is read, printed or stored. No new credential.
-- A refused or failed record contains no issue text.
+- A refused or failed record contains no issue text, and for an unauthorised or foreign issue none was ever requested from GitHub (D2).
+- An accepted record is immutable and cannot be superseded into an acceptance by a failed or interrupted run (D9).
 - No model sees any text at this stage.
 
 ## Routing / context / memory implications
@@ -228,7 +252,7 @@ None. Intake makes no model call, so there is no routing, admission or cost to d
 
 ## Migration / rollback
 
-Additive: one new subcommand, one new module, one new ignored directory. Removing the command returns the controller to writing goals by hand. Existing runs, receipts, delivery records and `verdict orchestrate` are unaffected. Stale records under `.verdict/intake/` are inert and safe to delete.
+Additive: one new subcommand, one new module and an `intake/` directory under the per-repository Verdict home, so nothing is written inside the checkout and no `.gitignore` entry is needed. Removing the command returns the controller to writing goals by hand. Existing runs, receipts, delivery records and `verdict orchestrate` are unaffected. The log is inert without the command.
 
 ## ADR impact
 

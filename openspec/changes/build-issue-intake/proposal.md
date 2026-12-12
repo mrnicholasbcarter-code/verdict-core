@@ -11,7 +11,7 @@ This is a slow-lane change. It sets who and what Verdict will act on, and it is 
 ## What Changes
 
 - New `verdict build-issue N` command. `N` is one issue number in the repository of the current checkout. Verdict never picks an issue, lists issues or searches the backlog.
-- A read-only GitHub check (GraphQL queries through the existing `gh` login, argument lists only). It accepts the issue only if all of these hold:
+- A read-only, staged GitHub check (GraphQL queries through the existing `gh` login, argument lists only). Authorization comes before text: the operator's standing and the issue's provenance and scope are read first and the title and body are requested only after they pass, so the text of an issue the operator may not name is never retrieved. It accepts the issue only if all of these hold:
   - it exists, is an issue (not a pull request) and is open;
   - the `gh` login opened it, and that login has write access to the repository;
   - it is labelled `type/story`, and is not labelled `operator-only`, `epic`, `size:L` or `size:XL`;
@@ -20,9 +20,9 @@ This is a slow-lane change. It sets who and what Verdict will act on, and it is 
   - every dependency it declares (`## Depends on` references and GitHub's own blocked-by links) is a completed issue or a merged pull request, and every declared dependency can be checked.
 - Issue text is data. Hidden content (HTML comments, invisible and control characters, link-definition lines) is stripped before anything is parsed. Other angle-bracket text such as `<run>` stays, as plain data. Only the `Goal`, `Outcome` and `Acceptance check` sections are kept. Nothing is placed in a shell command, a file name or a branch name. Comments on the issue are never read.
 - Three named statuses: `accepted` (exit 0), `refused` (exit 3) and `failed` (exit 4). Every refusal and failure carries stable reason codes. Anything the check cannot prove ends `failed` or `refused`, never `accepted`.
-- A digest-bound intake record (`intake.json` and `intake.sha256`) is written for every decision. Only an accepted record holds issue text: the sanitised sections. Accepted means the record is durable.
-- The accepted record is the hand-off to spec drafting (#1271). Until that stage exists, the command stops after writing the record and says so.
-- Intake never builds, pushes, opens a PR, writes to GitHub (no label, comment, close or assignment), calls a model, approves or merges.
+- An append-only decision log per issue under the per-repository Verdict home (never the working directory). A run claims its entry before it calls GitHub, then writes a digest-bound `decision.json`. An accepted decision is immutable and can never be consumed once a newer entry exists: a later refusal, failure, crash or interrupted run supersedes it. Only an accepted decision holds issue text: the sanitised sections.
+- `verify_intake` is the one way a consumer reads the log. It is the hand-off to spec drafting (#1271) and to the lifecycle (#1434), which owns the `(repository, issue, content_digest)` to run binding, stages, reconciliation and closeout. Until spec drafting exists, the command stops after the decision and says so.
+- Intake never builds, pushes, opens a PR, writes to GitHub (no label, comment, close or assignment), calls a model, approves or merges. It never reads, assigns or implies a risk tier: the merged design declares risk, and merge authority is #1436's.
 
 ## Capabilities
 
@@ -35,8 +35,8 @@ This is a slow-lane change. It sets who and what Verdict will act on, and it is 
 Affected:
 - a new intake module under `verdict/orchestration/` and a `build-issue` subcommand (`verdict/commands/parsers_*.py`, `dispatch.py`, `cli.py`);
 - a `build-issue` entry in `verdict/actions/registry.py`;
-- reuse of the argument-list command runner from `verdict/orchestration/deliver_publish.py` and the `github.com` remote parsing in `verdict/doctor_diagnostics.py`;
-- `.gitignore` (`.verdict/intake/`);
+- reuse of the argument-list command runner from `verdict/orchestration/deliver_publish.py`, and of the shared origin resolver and per-repository Verdict home that delivery owns (`deliver-hands-off`). The build of intake waits for that resolver; intake writes no remote parser of its own;
+- no `.gitignore` change: the log lives under the Verdict home, not in the checkout;
 - docs/CLI_REFERENCE.md; a decision entry in docs/decisions/LOG.md after approval.
 
 No change to orchestrate, receipts, deliver, vgate, eligibility, spend or merge policy. No new dependency, no model call, no service or timer, so no new `verdict setup` step. The existing `github_delivery` doctor row already checks the `gh` login and repository permission that intake needs.
@@ -44,7 +44,7 @@ No change to orchestrate, receipts, deliver, vgate, eligibility, spend or merge 
 Related stories, not designed here:
 - #1271 (SB3, spec drafting) consumes the accepted intake record. Its depends-on line already names SB2.
 - #1272 (SB4, red-CI loop) comes after delivery and does not touch intake.
-- #1434 (S02, lifecycle) calls the intake service function as its INTAKE step and maps the three statuses to its states.
+- #1434 (S02, lifecycle) calls `verify_intake` as its INTAKE step, maps the three statuses to its states and owns the run binding.
 - #1436 (S04, merge authority) is independent: intake never merges and never decides risk tier.
 
 ## Evidence boundary
@@ -63,10 +63,12 @@ Related stories, not designed here:
 
 ## Acceptance criteria
 
-- `verdict build-issue 1214` on installed main exits 0 with status `accepted`, and writes an intake record whose digest verifies.
+- `verdict build-issue 1214` on installed main exits 0 with status `accepted`, and writes a decision whose digest verifies and which `verify_intake` returns.
 - An `operator-only` issue, an issue missing its Goal section and an issue with an open dependency are each refused with exit 3 and the named reason `operator_only`, `goal_missing` and `dependency_open`.
 - An issue whose Goal hides an instruction in an HTML comment or in zero-width characters is accepted or refused on its visible text only, and the hidden text appears nowhere in the record, the output or any command.
-- When GitHub cannot be read, or its answer is incomplete, the status is `failed` with exit 4. It is never `accepted`.
+- When GitHub cannot be read, or its answer is incomplete or changes mid-read, the status is `failed` with exit 4. It is never `accepted`.
+- A refused, failed or interrupted later run leaves the earlier acceptance unchanged on disk, but `verify_intake` no longer returns it.
+- For a foreign, `operator-only`, epic, oversized or foreign-edited issue, no query ever selects the issue's title or body.
 - No GitHub write, no model call and no push happens in any outcome. A test pins this on the code, and the live checks confirm it on the real account.
 - `openspec validate build-issue-intake --strict` and the vendored validator both pass.
 

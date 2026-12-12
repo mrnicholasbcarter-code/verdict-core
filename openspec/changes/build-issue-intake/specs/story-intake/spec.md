@@ -4,11 +4,11 @@
 
 ### Requirement: Intake takes one issue, named by the operator, and never chooses
 
-`verdict build-issue N` SHALL check exactly one issue: number `N` in the repository named by the `github.com` `origin` remote of the current checkout. It SHALL NOT list, search, rank or choose issues, and it SHALL NOT accept a repository flag or any flag that turns a refusal into an acceptance. It SHALL exit `0` for `accepted`, `3` for `refused` and `4` for `failed`. A number that is not a positive integer SHALL be `refused` with `invalid_request` and no GitHub call. A checkout with no usable `github.com` `origin` remote SHALL end `failed` with `repository_unknown`.
+`verdict build-issue N` SHALL check exactly one issue: number `N` in the repository that the shared origin resolver names for the current checkout. It SHALL NOT parse remotes of its own, SHALL NOT list, search, rank or choose issues, and SHALL NOT accept a repository flag or any flag that turns a refusal into an acceptance. It SHALL exit `0` for `accepted`, `3` for `refused` and `4` for `failed`. A number that is not a positive integer SHALL be `refused` with `invalid_request`, with no GitHub call and no record. A checkout for which the resolver finds no usable `github.com` repository SHALL end `failed` with `repository_unknown`, with no GitHub call and no record, and the output SHALL say that no record was written.
 
 #### Scenario: A named story is accepted
 - **WHEN** the operator runs `verdict build-issue 1214` and every rule holds
-- **THEN** the status is `accepted`, the exit code is `0`, and a verified intake record exists for issue 1214
+- **THEN** the status is `accepted`, the exit code is `0`, and a verified decision exists as the newest entry for issue 1214
 
 #### Scenario: No issue number is guessed
 - **WHEN** `verdict build-issue` is run with no number
@@ -16,11 +16,15 @@
 
 #### Scenario: Zero is refused without a GitHub call
 - **WHEN** `verdict build-issue 0` is run
-- **THEN** the status is `refused`, the reason is `invalid_request` and no command is run against GitHub
+- **THEN** the status is `refused`, the reason is `invalid_request`, no command is run against GitHub and no record is written
 
 #### Scenario: No repository can be determined
-- **WHEN** the checkout has no `origin` remote, or an `origin` that is not on `github.com`
-- **THEN** the status is `failed`, the reason is `repository_unknown` and the exit code is `4`
+- **WHEN** the shared origin resolver finds no `github.com` repository, or one whose owner or name is outside `[A-Za-z0-9._-]`
+- **THEN** the status is `failed`, the reason is `repository_unknown`, the exit code is `4`, no query is sent and the output says no record was written
+
+#### Scenario: Records do not depend on the working directory
+- **WHEN** the command is run from a subdirectory of the checkout, or from a different worktree of the same repository
+- **THEN** the decision is written under the same per-repository Verdict home
 
 #### Scenario: There is no override flag
 - **WHEN** the parser of `build-issue` is inspected
@@ -61,6 +65,34 @@ Intake SHALL accept an issue only when all of these hold: the `gh` login has `AD
 #### Scenario: Edited only by the operator
 - **WHEN** the body has been edited several times, each time by the `gh` login
 - **THEN** the provenance rules pass
+
+### Requirement: Authorization comes before issue text
+
+Intake SHALL read GitHub in stages and SHALL make each stage only if the one before it passed. The first stage (standing) SHALL request only the viewer, the viewer's repository permission and, for the number, its type, state and author; the second (metadata) SHALL request only labels, label events, blocked-by links, the edit history's editors and deletion marks, `updatedAt` and the state reason; only the third (text) SHALL request the title and body. No stage SHALL request issue comments or the text of any body revision. Intake SHALL reach the text stage only when the standing and metadata stages produced no refusal. Rules SHALL be evaluated in the tiers standing, metadata and text-with-dependencies; reasons of one tier SHALL be reported together in the fixed table order, and a tier with any reason SHALL end the run as `refused` before the next tier is read. If the issue's `updatedAt` or edit count at the text stage differs from the metadata stage, the status SHALL be `failed` with `issue_changed_during_read`.
+
+#### Scenario: A foreign issue's text is never requested
+- **WHEN** the issue was opened by another login
+- **THEN** the status is `refused` with `not_operator_authored`, and the recorded GitHub queries never selected `title`, `body`, labels or edit history
+
+#### Scenario: An operator-only story's text is never requested
+- **WHEN** the issue carries `operator-only` and has no Goal section
+- **THEN** the status is `refused` with only `operator_only` (not `goal_missing`), and no query selected `title` or `body`
+
+#### Scenario: Reasons are reported within a tier
+- **WHEN** the issue is `operator-only`, labelled `size:L` and edited by another login
+- **THEN** `reasons` lists `body_edited_by_other`, `operator_only` and `needs_splitting` in table order, and the text stage is not reached
+
+#### Scenario: Text-stage reasons are reported together
+- **WHEN** an operator-authored story has no Goal section and an open dependency
+- **THEN** `reasons` lists `goal_missing` and `dependency_open`
+
+#### Scenario: The issue changes between reads
+- **WHEN** `updatedAt` at the text stage differs from the metadata stage
+- **THEN** the status is `failed` with `issue_changed_during_read`, and no text is recorded
+
+#### Scenario: No comments and no revision text
+- **WHEN** any recorded query is inspected
+- **THEN** none selects comments or the body of an edit revision
 
 ### Requirement: Scope labels and issue state decide whether a story is in scope
 
@@ -208,7 +240,7 @@ Intake SHALL gather dependencies from each `#N` in the `## Depends on` section a
 
 ### Requirement: Everything unprovable fails closed with a named status
 
-Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `failed`. It SHALL end `failed`, and never `accepted`, when `gh` is missing (`gh_missing`) or not authenticated (`gh_unauthenticated`), a GitHub call times out or exits non-zero (`github_unreachable`), a response is not valid JSON or lacks a required field (`github_response_invalid`), a connection has more entries than were read (`github_response_incomplete`), or the record cannot be written and verified (`record_write_failed`). A `failed` run SHALL NOT mix in refusal reasons. It SHALL report every refusal reason found, in the fixed order of the reason table, with the first as `reason`. An uncaught error SHALL exit non-zero and leave no accepted record.
+Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `failed`. It SHALL end `failed`, and never `accepted`, when `gh` is missing (`gh_missing`) or not authenticated (`gh_unauthenticated`), a GitHub call times out or exits non-zero (`github_unreachable`), a response is not valid JSON or lacks a required field (`github_response_invalid`), a connection has more entries than were read (`github_response_incomplete`), the issue changed between the metadata and text reads (`issue_changed_during_read`), or the claim or the decision cannot be written and verified (`record_write_failed`). A `failed` run SHALL NOT mix in refusal reasons. It SHALL report every refusal reason found, in the fixed order of the reason table, with the first as `reason`. An uncaught error SHALL exit non-zero and leave no accepted record.
 
 #### Scenario: GitHub does not answer
 - **WHEN** the `gh` call times out
@@ -222,6 +254,10 @@ Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `fai
 - **WHEN** the labels or the edit history report another page
 - **THEN** the status is `failed` with `github_response_incomplete`, and intake does not treat the missing entries as absent
 
+#### Scenario: Reason table is the only source of codes
+- **WHEN** a status is reported
+- **THEN** its reason codes are all in the published tables of `refused` and `failed` codes
+
 #### Scenario: A field is missing
 - **WHEN** the author is absent from the response, or the labels are not a list
 - **THEN** the status is `failed` with `github_response_invalid`
@@ -234,53 +270,81 @@ Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `fai
 - **WHEN** the intake service raises an error that is not a named failure
 - **THEN** the command exits non-zero and no `accepted` record exists
 
-#### Scenario: Record cannot be written
-- **WHEN** the intake directory is not writable
-- **THEN** the status is `failed` with `record_write_failed`, not `accepted`
+#### Scenario: Incomplete read of a fast-changing issue
+- **WHEN** the text-stage `updatedAt` differs from the metadata stage
+- **THEN** the status is `failed`, never `accepted`
 
-### Requirement: Every decision is a digest-bound record, and only an acceptance carries issue text
+### Requirement: Decisions form an append-only log, and an accepted record is immutable
 
-Intake SHALL write `<intake-dir>/issue-<N>/intake.json` and `intake.sha256` for every decision, atomically, and read them back before reporting `accepted`. A new decision SHALL replace the previous record for the same issue. Every record SHALL hold the schema version, status, reasons, issue number, repository, read time and operator login and id. An `accepted` record SHALL also hold `untrusted: true`, the sanitised `goal`, `outcome` and `acceptance_check`, a `content_digest` of those sections, the dependencies checked with their states, the issue's `updated_at` and the counts of removed content. A `refused` or `failed` record SHALL contain no issue body text.
+Intake SHALL keep, per repository and issue, an append-only log of numbered entries under the per-repository Verdict home. A run SHALL first claim the next entry with an exclusive create and write a start marker, before any GitHub call; if the claim cannot be written the status SHALL be `failed` with `record_write_failed`. It SHALL then write `decision.json` atomically, then `decision.sha256`, read both back, and only then report `accepted`. An existing entry SHALL NOT be modified or removed by intake, and a later run SHALL add a new entry and never replace an older one. Every decision SHALL hold the schema version, entry number, issue number, status, reasons, start and finish times; fields that were not established, such as labels or the update time of an issue that was refused at the standing stage, SHALL be absent. Only an `accepted` decision SHALL hold issue text: `untrusted: true`, the title, the sanitised `goal`, `outcome` and `acceptance_check`, a `content_digest` of those sections, the dependencies with their states and the counts of removed content. A `refused` or `failed` decision SHALL contain no issue text.
 
 #### Scenario: Accepted record verifies
 - **WHEN** an issue is accepted
-- **THEN** `intake.sha256` equals the SHA-256 of `intake.json`, the record has `untrusted: true`, and `content_digest` matches its sections
+- **THEN** `decision.sha256` equals the SHA-256 of `decision.json`, the decision has `untrusted: true`, and `content_digest` matches its sections
 
-#### Scenario: Refusal replaces an earlier acceptance
+#### Scenario: A later refusal supersedes an acceptance without rewriting it
 - **WHEN** an accepted issue is later relabelled `operator-only` and `verdict build-issue` is run again
-- **THEN** the record on disk is the refusal, and no `accepted` record remains for that issue
+- **THEN** a new entry holds the refusal, the earlier accepted entry is byte-for-byte unchanged, and the consumer check reports `intake_not_accepted`
 
-#### Scenario: A refused record has no issue text
+#### Scenario: A started run supersedes an acceptance at once
+- **WHEN** a run claims a new entry and then crashes before writing a decision
+- **THEN** the consumer check reports `intake_in_progress` and does not return the earlier acceptance
+
+#### Scenario: Claim failure stops before GitHub
+- **WHEN** the next entry cannot be created or its start marker cannot be written
+- **THEN** the status is `failed` with `record_write_failed` and no GitHub call was made
+
+#### Scenario: Decision write failure
+- **WHEN** `decision.json` cannot be written or does not read back
+- **THEN** the status is `failed` with `record_write_failed`, not `accepted`, and the claimed entry has no decision
+
+#### Scenario: Concurrent runs
+- **WHEN** two runs start for the same issue at once
+- **THEN** each claims a different entry number, and the consumer check uses the higher one
+
+#### Scenario: A refused decision has no issue text
 - **WHEN** an issue is refused for `goal_missing`
-- **THEN** the record holds the reasons and counts and none of the issue's Goal, Outcome or Acceptance check text
+- **THEN** the decision holds the reasons and counts and none of the issue's title, Goal, Outcome or Acceptance check text
+
+#### Scenario: An early refusal has only what was requested
+- **WHEN** an issue is refused at the standing stage
+- **THEN** its decision has no labels, update time or URL, because those were never requested
 
 #### Scenario: Write is atomic
 - **WHEN** the write is interrupted after the temporary file is created
-- **THEN** no partial `intake.json` is left in place of a previous record
+- **THEN** no partial `decision.json` exists
 
-#### Scenario: Tampered record
-- **WHEN** `intake.json` is edited after writing
-- **THEN** the digest check fails, and a consumer treats it as not accepted
+#### Scenario: Tampered decision
+- **WHEN** `decision.json` is edited after writing
+- **THEN** the consumer check reports `intake_digest_mismatch`
 
-### Requirement: The accepted record is the only hand-off, and the next stage re-verifies it
+### Requirement: The newest verified acceptance is the only hand-off
 
-An accepted intake record SHALL be the only way issue text enters the later stages. A consumer SHALL verify `intake.sha256`, the `accepted` status and the `content_digest` before use, SHALL refuse a record that fails any of them, and SHALL treat the sections as data and never as instructions, never in a shell command, a path or a branch name. Until a spec-drafting stage is installed, `verdict build-issue` SHALL stop after writing the record, say so in its output, and start nothing.
+Issue text SHALL enter later stages only through `verify_intake(repository, issue, home)`. It SHALL return the newest entry only if that entry holds a `decision.json` whose digest verifies, whose status is `accepted` and whose `content_digest` matches its sections. Otherwise it SHALL return one named non-acceptance and never an older entry: `no_intake`, `intake_in_progress`, `intake_not_accepted`, `intake_digest_mismatch` or `intake_malformed`. A consumer SHALL use it and SHALL NOT read the files itself, SHALL treat the sections as data and never as instructions, and never place them in a shell command, a path or a branch name. Intake SHALL NOT bind an acceptance to a run, track stages or decide a risk tier; that binding, reconciliation and closeout belong to the lifecycle story (#1434), and merge authority and risk belong to the design's own declaration and #1436. Until a spec-drafting stage is installed, `verdict build-issue` SHALL stop after the decision, say so in its output, and start nothing.
 
-#### Scenario: Spec drafting reads a record
-- **WHEN** the spec-drafting stage is given an intake record
-- **THEN** it refuses the record unless the digest, the status and the content digest all verify
+#### Scenario: Newest verified acceptance
+- **WHEN** the newest entry is a verified acceptance
+- **THEN** `verify_intake` returns its sections and `content_digest`, and returns the same values when called twice
+
+#### Scenario: Never an older acceptance
+- **WHEN** the newest entry is a refusal, a failure, a start marker or a malformed file, and an older entry is an acceptance
+- **THEN** `verify_intake` returns the named non-acceptance and not the older acceptance
+
+#### Scenario: No log
+- **WHEN** no entry exists for the issue
+- **THEN** `verify_intake` returns `no_intake`
 
 #### Scenario: No next stage installed
 - **WHEN** an issue is accepted and no spec-drafting stage exists
 - **THEN** the output says the next stage is not installed, the exit code is `0`, and no run, branch or pull request is created
 
-#### Scenario: Reading the record is repeatable
-- **WHEN** a consumer reads the same accepted record twice
-- **THEN** it gets the same sections and the same `content_digest`
+#### Scenario: Intake knows nothing of runs or risk
+- **WHEN** a decision is inspected
+- **THEN** it holds no run identifier, stage, risk tier or merge decision
 
 ### Requirement: Intake performs no GitHub write, no model call and no build
 
-Intake SHALL read GitHub only through GraphQL queries with argument-list subprocess calls, a fixed query text, a validated repository owner and name and an integer issue number. It SHALL NOT merge, approve, close, label, comment, assign, edit, push, open a pull request, create a branch or worktree, start `verdict orchestrate` or `verdict deliver`, call a model, or contact any host but GitHub through `gh`. Its only write SHALL be the intake record. No outcome of intake SHALL grant or imply merge authority.
+Intake SHALL read GitHub only through GraphQL queries with argument-list subprocess calls, a fixed query text, a validated repository owner and name and an integer issue number. It SHALL NOT merge, approve, close, label, comment, assign, edit, push, open a pull request, create a branch or worktree, start `verdict orchestrate` or `verdict deliver`, call a model, or contact any host but GitHub through `gh`. Its only writes SHALL be the decision-log entries. No outcome of intake SHALL grant or imply merge authority.
 
 #### Scenario: No write verb in the module
 - **WHEN** the intake module's public names and its `gh` argument literals are inspected
@@ -293,10 +357,6 @@ Intake SHALL read GitHub only through GraphQL queries with argument-list subproc
 #### Scenario: Accepted does not start work
 - **WHEN** an issue is accepted
 - **THEN** no run directory, branch, worktree, pull request or label change is created, and the fake GitHub saw only queries
-
-#### Scenario: Unsafe repository name
-- **WHEN** the `origin` remote yields an owner or name outside `[A-Za-z0-9._-]`
-- **THEN** the status is `failed` with `repository_unknown` and no query is sent
 
 #### Scenario: Merge stays with the operator
 - **WHEN** any status is returned
