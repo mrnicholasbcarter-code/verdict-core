@@ -1,0 +1,306 @@
+# Design — bounded red-CI fix loop
+
+## Context
+
+ADR-052 decision 4: "Red CI gets a bounded fix loop, 2 tries. Verdict reruns known-flaky jobs. For a real failure, it feeds the failing log to a repair run and pushes the fix. It stops after 2 fix attempts and hands over with the evidence." Decisions 3, 6 and 7 still apply to every push and every ready mark: push through vgate, existing `gh` login, cross-family review before ready. Verdict never merges.
+
+What exists today, and what this change adds:
+
+| Piece | Today | This change |
+|---|---|---|
+| `run_pr_ready_gate` (`ready_gate.py`) | Optional extra cross-family review, poll check runs on the exact head, `gh pr ready`. A red check stops with `ci_red`. | Unchanged on red. One new keyword, `review_required`, so a fix head is always reviewed. |
+| `deliver_run` (`deliver_service.py`) | Publishes the draft, runs the gate once, records the outcome in `delivery.json`. | Calls the loop when the gate stopped with `ci_red`. |
+| `push_branch` (`deliver_publish.py`) | Create-only push (`--force-with-lease=refs/heads/B:`), so an existing remote branch is never moved. `vgate_rejected` is classified. | Reused for classification. A fix is a new fast-forward push, so it gets its own `push_fix` beside it. |
+| `ci_policy.py` | `classify_ci` and `ci_recovery_action` (infra retry, corrective work, `BLOCKED` when exhausted). Used by `prime_state` and `pr_watcher`. | Reused for the infra/code split. The loop owns its own, stricter counters. |
+| `pr_watcher*.py` | Reruns infra failures, reports `REPAIR`, never pushes. | Linear removed, comments to GitHub (Decision 14). |
+| `ci.yml` | Single required check `ci-ok` aggregating the jobs. The `lint` job auto-commits `ruff` fixes to same-repo PR branches as `verdict-autofix`. | Read-only. No workflow changes. |
+
+## Goals / Non-Goals
+
+Goals:
+- A red PR reaches READY within 2 fix attempts, or stays draft with the evidence attached.
+- Every attempt, push and review is bounded, durable and attributable to an exact SHA.
+- The loop can only make CI pass by making the code pass, never by weakening the check.
+
+Non-goals: see `proposal.md` (no merge, approve, close or label; no repair of review findings; no repair of a PR Verdict did not open; no change to vgate, workflows or branch protection).
+
+## Decisions
+
+### 1. Where it runs and what it may touch
+
+The loop is a function in installed Verdict (`run_ci_repair_loop`), called by `deliver_run` after the gate returns `ci_red`, or by `verdict deliver` re-entry on a run whose `delivery.json` records `ready_reason == "ci_red"`. It takes a `DeliveryRecord` and a `DeliverPlan`, so it can only act on a PR Verdict opened (`verdict/issue-N-<slug>`, create-intent marker in the body). It never runs against an arbitrary PR number.
+
+It executes from the installed Verdict checkout, not from the candidate branch. A story that edits the loop, the gate or the policy cannot change how its own CI is judged (S04: "trusted runtime outside candidate checkout").
+
+### 2. Detecting a red required check and fetching logs
+
+Trigger. `run_pr_ready_gate` returns `PrReadyOutcome(ready=False, reason=CI_RED)` for head `H`. The gate already reads every check run on `H` (`_read_check_runs`, paged) plus legacy statuses. The loop does not re-implement detection. It re-reads the same endpoint once and keeps the runs whose conclusion is not in `_CHECK_GREEN`.
+
+Branch protection on `main` requires two checks: `ci-ok` and `osv-security / osv-scan`. `ci-ok` only aggregates, so its failure carries no log worth reading. The loop therefore takes the failing underlying job runs (`test`, `test-shard`, `shard-union`, `coverage`, `lint`, `security`, `type-check`, ...) from the same list. A red `ci-ok` with no failing underlying run is `gh_failed` ("red aggregate without evidence"), a stop.
+
+Logs. For each failing job run, by check-run id (equal to the Actions job id):
+
+```
+gh api repos/{owner}/{repo}/actions/jobs/{id}/logs      # argv list, no shell
+```
+
+- Capped at the last 256 KiB per job, then reduced to the failing steps using the job's step list (`gh api .../actions/jobs/{id}` gives each step's conclusion).
+- Passed through `redact_text`, then stripped of control and zero-width/format (`Cf`) characters. Same rule ADR-052 decision 5 sets for issue text.
+- Log text is untrusted data. It reaches the repair run only inside a fenced data block of a fixed prompt template, and is never interpolated into a shell command, argv, branch name or commit subject. Any text derived from a log (paths, test ids) is validated against a strict allowlist regex before it is used as an argument.
+- Unavailable or expired logs (404/410) stop the loop with `log_unavailable`, not a guess.
+
+### 3. Classification: what is in scope
+
+Deterministic code, no model. For each failing job, the first matching rule wins. The loop then combines the per-job verdicts: **any stop-class job stops the whole loop** (no half-repairs); otherwise any repair-class job means repair; otherwise rerun.
+
+| Order | Class | Rule | Action |
+|---|---|---|---|
+| 1 | Secret or permission | Job is `security`, the required `osv-security / osv-scan` check (dependency advisories are not fixable by editing touched code; fixing them means `uv.lock`, a protected path), or the log matches secret-scan, credential, token or `Resource not accessible by integration`/403/401 patterns, or a required secret is empty. | STOP `secret_class`. The log is not fetched into the evidence, not shown to a model, and not quoted in the PR comment; only the job name and conclusion are. |
+| 2 | Protected path | The failure locations or the needed edit fall in a protected path (below). | STOP `protected_path` |
+| 3 | Infra or known flake | `ci_policy` infra conclusion (`TIMED_OUT`, `STARTUP_FAILURE`, infra name pattern), or the failure signature matches `config/known_flaky_checks.json` (job + test id + issue ref, e.g. #1475). | RERUN (Decision 4) |
+| 4 | Base is red | The latest completed `ci.yml` push run on the base branch has the same job red. | STOP `base_red` ("unrelated `main` breakage") |
+| 5 | Repairable | Job kind is **lint** (ruff steps in `lint`), **type** (`type-check`, mypy), or **test** (`test`, `test-shard`, pytest steps), AND every parsed failure location is in the story's touched set. | REPAIR |
+| 6 | Anything else | Process gates in `lint` (definition of done, OpenSpec, proof-path, reachability, claims), `coverage`/`shard-union` arithmetic, `build`, `install-smoke`, TypeScript jobs, `uv lock --check`, conflicts, BEHIND/DIRTY, unparseable logs. | STOP `out_of_scope` or `unattributable` |
+
+Touched set. `git diff --name-only <base>...<H>` for the PR, taken from the API (`gh pr view --json files`) and cross-checked against the local worktree. It is the files the story changed, including the fix commits already pushed by this loop.
+
+Failure locations. Parsed from logs with three small, tested parsers: ruff (`path:line:col: CODE`), mypy (`path:line: error:`), pytest (`FAILED path::test` and short-traceback `path:line:` frames). A test failure is attributable if any reported frame, or the test file, is in the touched set. That covers a touched source file that breaks an untouched test; the repair may then edit the touched source file. A failure with no parseable location is `unattributable`, a stop. The parsers fail closed: they never guess a path.
+
+Protected paths (never repairable, never editable by a repair):
+`.github/**`, `scripts/check_*`, `scripts/ci_*`, the vgate and hook files, `pyproject.toml`, `uv.lock`, `config/**` (including baselines and the flaky registry), `verdict/openspec_vendor/**`, `docs/proof/**`, `openspec/**`, `verdict/operator_policy/**`, `verdict/orchestration/ready_gate.py`, `deliver_*.py`, `ci_repair*.py`, `verdict/ci_policy.py`.
+
+### 4. Reruns of infra failures and known flakes
+
+- Only on the **same head**, only the failed jobs: `POST repos/{owner}/{repo}/actions/jobs/{id}/rerun` (the call `pr_watcher_github.rerun_check` already uses), never a new commit.
+- Budget: 2 reruns per delivery, counted in `ci_repair.json` before the call. Separate from the 2 fix attempts, because a rerun changes nothing and costs nothing in model spend.
+- If the same job goes red a third time on infra or flake grounds, STOP `rerun_exhausted`. A "flake" that fails three times is not treated as one.
+- A rerun that turns green proceeds to the normal gate on the same head. No review is repeated, because the head did not change.
+
+### 5. The attempt bound and the stop conditions
+
+Constants, not configuration beyond lowering:
+
+```python
+MAX_FIX_ATTEMPTS = 2  # ADR-052 decision 4; --ci-repair-attempts may lower it (0..2), never raise it
+MAX_RERUNS = 2
+MAX_HEAD_REENTRIES = 2  # Decision 9
+DEFAULT_LOOP_DEADLINE_S = 10800.0  # 3 h wall clock for the whole loop
+```
+
+Durable counting. `ci_repair.json` sits beside `delivery.json` in the run directory, written atomically with a digest, like the delivery record. An attempt is recorded as `started` **before** the repair run is launched and before any model spend. A crash, a kill or a re-run of `verdict deliver` therefore finds the attempt already spent, and cannot restart the count. Nothing resets the count. Only the operator can delete the record, deliberately.
+
+Each attempt is: classify, reproduce on `H` (Decision 11, not counted), record `started`, repair run, local reproduction of the failing command, fence check, commit, push, review, CI wait on the new head. An attempt ends `green`, `red_again`, or a stop.
+
+Stop codes (`CiRepairReason`, all leave the PR draft):
+
+| Code | When |
+|---|---|
+| `attempts_exhausted` | 2 attempts spent and CI is still red |
+| `rerun_exhausted` | 2 reruns spent and CI is still red on infra/flake grounds |
+| `secret_class`, `protected_path`, `base_red`, `out_of_scope`, `unattributable` | Decision 3 |
+| `log_unavailable`, `gh_failed` | Evidence cannot be read |
+| `empty_fix` | The repair run produced no diff |
+| `fence_violation` | The fix edits outside the touched set, edits a protected path, or weakens a check (Decision 6) |
+| `local_repro_failed` | The failing command still fails locally on the fix; nothing is pushed |
+| `not_reproducible` | The failure does not fail locally on the unmodified head and the one allowed rerun was red again, or it cannot be run (Decision 11). No attempt is spent |
+| `loop_locked` | Another `verdict deliver` holds the run's lock (Decision 12). Nothing is changed |
+| `vgate_rejected` | The pre-push gate refused the push |
+| `branch_moved` | The remote head is not the head the loop started from (someone pushed) |
+| `review_failed`, `no_cross_family_reviewer` | Decision 8; passed through from the gate |
+| `policy_denied`, `policy_unavailable` | `admit_action` for `ci.repair` refused, or could not be read |
+| `budget_exhausted` | Route budget or quota for the repair run is spent, or no route is admissible |
+| `deadline` | The loop deadline passed |
+| `prepush_skip_set` | `VERDICT_PREPUSH_SKIP` is set in the environment at start |
+| `record_invalid` | `ci_repair.json` fails its digest |
+
+Every stop, and READY, is a terminal state. There is no state in which the loop waits without a deadline.
+
+### 6. The repair run and its fence
+
+The repair is one orchestrate-style node, run in a fresh worktree at exactly head `H`. The loop checks that the worktree is clean and at `H`, using the same check delivery uses (`check_worktree_at_commit`). Its goal text is a fixed template. Its data block holds the redacted, fenced log excerpt, the failing locations, the touched-file list and, on attempt 2, the attempt-1 diff and its outcome. Its execution constraints allow edits only to the touched set, and its verification command is the reproducible failing command: `ruff check <files>`, `mypy <files> --strict`, or `pytest -q <node ids>`. It selects its route through the existing selector and budget. No model is hardcoded.
+
+Before anything is committed, deterministic checks on the repair's diff. They are code, not a prompt, and any hit is `fence_violation` with the rule named. The attempt is spent and nothing is pushed.
+
+**Fence (paths).** Every changed path is in the touched set and none is protected. Protected paths, always, regardless of the touched set: `.github/**` (workflow files), the gate and lint tooling (`scripts/check_*`, `scripts/verify_*`, `config/**`, `verdict/operator_policy/**`), the project's test and lint configuration (`pyproject.toml`, `pytest.ini`, `tox.ini`, `setup.cfg`, `ruff.toml`, `mypy.ini`, `conftest.py` and `tests/conftest*.py`), lockfiles, and everything the delivery push gate already protects. New files are allowed only under `tests/` and only for a failing test's own module (operator question 2). Renames and mode changes count as changes to both paths. Symlinks are resolved before the check.
+
+**No weakening (content).** Computed on the parsed diff (Python AST for `.py`, line rules otherwise), so reformatting does not hide a hit. The diff must not:
+- delete or rename a test function, test class or test file, or reduce the number of collected tests (the loop compares `pytest --collect-only -q` counts on `H` and on the fix);
+- delete, comment out or weaken an assertion (an `assert`, `pytest.raises`, `assertEqual` family or a `mock.assert_*` call), or turn one into a bare `pass`, or widen an expected value to a wildcard or `ANY`;
+- add `pytest.mark.skip`, `skipif`, `xfail`, `pytest.skip(...)`, `importorskip`, `# pragma: no cover`, `# noqa`, `# type: ignore`, `# fmt: off`, `# ruff: noqa`, `typing.TYPE_CHECKING` guards that hide a symbol, or per-file or global lint/type ignores;
+- add `--no-verify`, `continue-on-error`, `|| true`, `-k`/`--deselect`/`--ignore` selection, or lower a threshold or a retry count of a check;
+- raise a timeout or add a retry to hide a failing test (the failure must be fixed, not outwaited).
+
+Reading the rule from the other side: a fix may change production code, or change a test so that it states the same requirement correctly. When the honest fix is "the test is wrong", the fence cannot tell, so that case is the operator's: the loop ends `fence_violation` or `out_of_scope` and says so, and does not decide it.
+
+**Fail-closed.** An unparseable file, a diff the checker cannot classify and a checker exception are all `fence_violation`. There is no "unknown, allow" branch. The checker is a pure function of (base tree, fix tree) and is tested with a mutation corpus (tasks 3.x): every weakening above must be caught.
+
+**Local reproduction.** The failing command passes locally on the fix. If not, `local_repro_failed` and nothing is pushed. The attempt is still spent.
+
+### 7. Pushing a fix
+
+- The fix is **one new commit on top of `H`**, a fast-forward. Subject `fix(ci): <check> on #N (attempt k/2)`, with a trailer naming the loop and the repair run id. History is never rewritten.
+- Before pushing, `gh pr view --json headRefOid` must equal `H`. Otherwise STOP `branch_moved`.
+- The push is a plain `git push origin <sha>:refs/heads/<branch>` through the real pre-push hook, so vgate runs. **No** `--force`, `--force-with-lease` or `+refspec`. A non-fast-forward rejection is `branch_moved`. **No** `--no-verify` on the commit or the push. The loop refuses to start when `VERDICT_PREPUSH_SKIP` is in its environment, and it never sets or passes it.
+- Before the push the loop runs `scripts/check_lint_gates.py` locally (AGENTS.md: vgate does not run the CI `lint` job's gates). A failure there is `local_repro_failed`, with no push.
+- A `vgate_rejected` push leaves nothing on the remote. It consumes the attempt. Its output, redacted, is given to the next attempt, if one is left.
+- The base and default branch are never pushed to. The loop reuses the same `PROTECTED_BRANCHES` check as `push_branch`.
+
+### 8. Every fix re-requires the cross-family review
+
+The in-run review (`plan.review`) judged the integration commit, not this fix. After a push the gate is entered for the new head `H'` with a new keyword:
+
+```python
+run_pr_ready_gate(plan, pr_ref=..., head_sha=H', reviewer=..., review_required=True)
+```
+
+`review_required=True` makes the gate run the cross-family review whatever `plan.review.level` says. Today it skips the review when the in-run level was already `family`. The excluded families are the plan's implementer families **plus the family of the repair run's route**, because the fixer is also an implementer. The review runs against `base...H'`, so it sees the whole PR diff including the fix. The head is re-verified (`_verify_head`) before `gh pr ready`, so a review of `H'` can never mark a different head ready.
+
+Outcomes:
+- review passes and CI green on `H'` → READY.
+- `review_failed` or `no_cross_family_reviewer` → STOP. A failing review of a fix is not a CI failure and is not repaired by the loop. The fix commit stays on the branch, the PR stays draft, and the evidence comment says the head is unreviewed or rejected.
+- A rerun with no new commit does not repeat the review, because the head is the same.
+
+### 9. Heads that move without the loop
+
+The `lint` job commits `style: ruff autofix (pipeline)` as `verdict-autofix` onto same-repo PR branches. Today that moves the head under the gate. The loop handles it deliberately. When the gate stops with `head_moved` and the new head is a descendant of the old one whose added commits are all authored by `verdict-autofix` with that exact subject, the loop re-enters the gate for the new head with `review_required=True`, and spends no fix attempt. This is capped at `MAX_HEAD_REENTRIES`. Any other head movement (a human push, a rewrite) is `branch_moved`.
+
+### 10. How it ends
+
+Exactly one of two outcomes, recorded in `ci_repair.json` and mirrored into `delivery.json` (`ready`, `ready_reason`):
+
+**READY.** The gate marks the PR ready only when review on the final head and every required check on that exact head are green. `ci_repair.json` records, for each attempt, the old and new head, the commit, the repair route, the reviewer route and review status, and the CI result. Nothing merges, approves, closes or labels.
+
+**STOP and tell the operator.**
+1. The PR stays draft.
+2. One evidence comment on the PR, created or edited in place through a hidden marker `<!-- verdict-ci-repair:<run_id> -->`, so a re-run never posts twice. It contains: the stop code and one-line reason, the attempts used (n/2) and reruns used, the failing jobs with links to their check runs, a redacted excerpt of at most 4 KiB per failing job (omitted for `secret_class`), each fix commit and its review status, and what the operator can do next.
+3. `verdict deliver` prints the same stop line on stderr, includes it in `--json`, and exits with `EXIT_CI_STOPPED = 5`. The gate's stop is exit 0 today. See the operator list.
+
+### 11. Reproduce before spending: the failure must fail locally on the unmodified head
+
+Before an attempt is recorded as started, the loop runs the failing command (`ruff check <files>`, `mypy <files> --strict`, `pytest -q <node ids>`) in a clean worktree at `H`, with no model call. The ids and paths come from the validated parsers only.
+
+- Fails locally: a real failure, go on to the attempt.
+- Passes locally: CI saw something this machine does not (a flake, an environment slip). One rerun of the failed job on the same head, from the rerun budget. If it is red again the loop stops with `not_reproducible`. **No fix attempt is spent and no model is called**, because a repair of a failure nobody can see would only invent a diff.
+- Cannot be run (missing dependency, unparseable id): `not_reproducible`, a stop.
+
+This is what keeps a flake from being "repaired" into a weaker test, and it is the cheap half of the flaky-versus-real split. The other half is the registry (Decision 3 row 3) and the third-red rule (Decision 4).
+
+### 12. One writer per delivery
+
+`run_ci_repair_loop` takes an exclusive, non-blocking `flock` on `ci_repair.lock` in the run directory before it reads `ci_repair.json`, and holds it until the loop ends. A second `verdict deliver` on the same run exits at once with `loop_locked` and changes nothing. The lock is advisory, local, and released by the kernel on a crash; the durable counters (Decision 5) are what survive it.
+
+### 13. What the loop writes to GitHub, and how often
+
+The loop writes to GitHub in exactly three ways, all through `gh` with an argument list.
+
+| Write | When | How often |
+|---|---|---|
+| `git push` of one fix commit | After the fence and local reproduction pass | At most 2 per delivery, via the pre-push gate |
+| `POST .../actions/jobs/{id}/rerun` | Infra failure, registry flake, or a failure that does not reproduce locally | At most 2 per delivery, same head |
+| One PR comment, marker `<!-- verdict-ci-repair:<run_id> -->`, created once and edited in place | When the loop reaches a terminal state: READY after at least one fix or rerun, or any stop | One comment per delivery. A re-run edits it. No per-attempt, per-poll or per-rerun comment |
+
+It never comments on the issue (the PR body already says `Refs #N`; the operator reads the PR). It never merges, approves, closes, labels, requests reviewers or changes the draft state except through `gh pr ready` in the gate. The comment is built from the same escaping helpers as the PR body (`deliver_render`: no `@mentions`, no closing keywords, issue references only as `Refs #N`), is length-bounded, and for `secret_class` names only the job and conclusion.
+
+### 14. pr-watch reports to GitHub, not Linear (second half of #1272, ADR-052 decision 11)
+
+Today `verdict pr-watch` extracts a Linear story from the branch or PR body (`linear_issue_for`, `--linear-team`), queues a Linear comment per transition (`pending_events`, `deliver_linear_events`) and its CLI always passes `linear=None`, so in practice it writes only to the local digest file. This change moves the report to GitHub and removes the Linear path.
+
+**Where.** The target is the PR itself, and for a hand-over also its issue. The issue number is the single `Refs #N` in the PR body that `deliver` wrote (`deliver_render`); a PR without one gets the PR comment only.
+
+**What and how often.** Only transitions the watcher already emits (`new_failure` for RETRY and REPAIR, `blocked` for BLOCKED), keyed as today by `repo`, PR, exact head and classification, so the durable idempotency key still makes it transition-only.
+
+| Write | When | How often |
+|---|---|---|
+| PR comment, marker `<!-- verdict-pr-watch:<repo>#<pr> -->`, edited in place | A new transition on a head | One comment per PR for its whole life. It lists the latest status per head and is edited, never appended to. At most one write per PR per run |
+| Issue comment, marker `<!-- verdict-pr-watch:<repo>#<pr>:handover -->` | Only on `blocked`, once per (PR, head) | At most one per head, never edited by a later transition. Gives the operator the hand-over where the backlog lives |
+| Nothing | READY, NO_ACTION, PENDING, an idle run | Idle runs write nothing and call no model |
+
+**Capability.** The watcher's GitHub client stays an allow-list (`assert_no_mutation`). It gains exactly one write capability, `upsert_comment(repo, number, marker, body)`, which can create or edit a comment carrying the watcher's own marker and nothing else: no merge, approve, close, label, push, or edit of a comment that lacks the marker. The existing rerun call stays as it is. The `LinearClient` Protocol, `build_linear_event`, `deliver_linear_events`, `assert_no_mutation` for Linear, `MAX_LINEAR_RETRY`, `linear_issue_for`, `--linear-team` and the `linear_*` result keys are removed.
+
+**Durability.** A comment is sent only from a durable queue written before the call, as the Linear one was: a failed send stays queued with a raised retry count and is retried by the next run, up to a cap, and is kept (never dropped) after the cap, visible in the `--json` result and the digest file. The local digest file stays the source of truth if GitHub is unreachable.
+
+**`--linear-team`.** Accepted for one release as a deprecated no-op that prints a one-line warning on stderr, so a unit file or script that passes it does not break; the installed timer unit does not pass it. It is removed in the release after (see operator question 5). The state file keeps loading: stored `pending_events` with a `linear_issue_id` are discarded with a recorded count, not sent anywhere.
+
+**Interaction with the repair loop.** While `ci_repair.json` is `active` for a PR, the loop is the only actor on it: pr-watch may report but must not rerun. A test also checks that no `REPAIR` action pushes. Text in the comments is built from escaped fields only (names, classification, counts, a link to the failing job), never from raw logs.
+
+### Code structure
+
+```
+verdict/orchestration/ci_repair.py          run_ci_repair_loop(), CiRepairReason, CiRepairRecord, counters
+verdict/orchestration/ci_repair_classify.py classify_failures(), parsers (ruff, mypy, pytest), protected paths
+verdict/orchestration/ci_repair_evidence.py fetch_failure_logs(), sanitise(), evidence comment render/post
+verdict/orchestration/ready_gate.py         + review_required keyword (only change)
+verdict/orchestration/deliver_publish.py    + push_fix() (fast-forward, no force, no skip)
+verdict/orchestration/deliver_service.py    call the loop after a ci_red stop; mirror result in delivery.json
+verdict/commands/parsers_deliver.py         + --ci-repair-attempts N, + EXIT_CI_STOPPED
+config/known_flaky_checks.json              [{job, test, issue, added}]
+verdict/orchestration/ci_repair_fence.py    check_fence(base_tree, fix_tree) pure; mutation corpus in tests
+verdict/pr_watcher_github.py                - linear_issue_for, + issue_for_pr (Refs #N), + upsert_comment (marker only)
+verdict/pr_watcher_notifications.py         - Linear client/queue; + github comment events, durable queue, retry cap
+verdict/pr_watcher.py, pr_watcher_state.py  - linear_* keys and MAX_LINEAR_RETRY; discard stored Linear events on load
+verdict/commands/parsers_pr_watcher.py      --linear-team kept one release as a deprecated no-op
+docs/CONFIGURATION.md, CHANGELOG.md         pr-watch section, removal notice
+```
+
+Everything external goes through the existing injectable `CommandRunner`, `clock` and `sleep`, so tests run no process, network or model call.
+
+## Test strategy
+
+- **Unit, classification:** one test per row of the Decision 3 table, including a mixed set (one repair job plus one secret job stops the whole loop), the unparseable-log case, and a touched source file breaking an untouched test.
+- **Unit, counters:** the attempt is durable before launch; a simulated crash mid-attempt resumes with the attempt spent; `--ci-repair-attempts 3` is rejected; a tampered `ci_repair.json` is `record_invalid`.
+- **Unit, push:** the argv of every push has no `--force*`, no `+`, no `--no-verify`; the environment has no `VERDICT_PREPUSH_SKIP`; start is refused when it is set; a non-fast-forward is `branch_moved`; a hook rejection is `vgate_rejected` and the remote is unchanged.
+- **Unit, review:** with `plan.review.level == "family"`, a fix head still triggers the reviewer; the fixer's family is excluded; a pass on `H'` cannot ready head `H''`.
+- **Unit, fence (mutation corpus):** one fixture per forbidden form in Decision 6, each a pair (base, fix) that must be `fence_violation` with the rule named: deleted test function, deleted test file, deleted `assert`, assertion turned into `pass`, expected value widened to `ANY`, added `skip`/`skipif`/`xfail`/`importorskip`, `noqa`, `type: ignore`, `pragma: no cover`, `fmt: off`, a per-file ignore in `pyproject.toml`, `continue-on-error` in a workflow, a touched `.github/**`, `conftest.py`, `uv.lock`, `config/**`, a rename of a test file, a symlink pointing into a protected path, and a drop in the collected-test count. Plus the allowed side: an honest production fix and a test edit that keeps every assertion pass. An unparseable file and a checker exception are `fence_violation`.
+- **Unit, reproduction:** a failure that passes on `H` causes one rerun and no model call, then `not_reproducible` with no attempt spent; a failure that fails on `H` proceeds.
+- **Unit, lock:** a second loop on the same run exits `loop_locked` and changes no file.
+- **Unit, GitHub writes (loop):** exactly one evidence comment per delivery however many attempts, reruns and re-runs happen; the second run edits it; no write to the issue; the body has no `@mention`, no closing keyword and no raw log text.
+- **Unit, pr-watch:** a transition writes one PR comment and edits it on the next transition; `blocked` writes one issue comment per head and no more; an idle run writes nothing; a failed send is queued and retried, and kept after the cap; a PR with no `Refs #N` gets the PR comment only; the writer cannot create or edit a comment without its marker and has no merge, approve, close, label or push method; `--linear-team` warns and does nothing; a state file with Linear `pending_events` loads and the events are discarded and counted; no Linear client, import or environment variable remains (grep test).
+- **Unit, safety:** a log with an injected instruction and a log with a token-shaped string; the instruction stays inside the data block, the token is redacted, the log reaches no shell, branch name or commit subject.
+- **Property:** from any starting state, the sequence of loop actions has at most 2 fix pushes and 2 reruns, and always ends in READY or a named stop.
+- **Static:** no code path in the loop calls merge, approve, close, label or `--admin` (the same enforced-by-test rule the gate has).
+- **Acceptance (from #1272), on installed main, recorded as proof:** (a) a PR with a seeded ruff error that `ruff --fix` cannot fix is repaired and marked ready; (b) a PR with a seeded test failure that cannot be fixed stops after 2 attempts with the evidence comment on the PR. Both need a live run and are the first gate of the #1214 trial; the unit tests above run first.
+
+## Risks / Trade-offs
+
+- A repair that satisfies CI by changing what the test asserts. The fence and the no-weakening check catch the mechanical forms; the cross-family review of the whole diff is the backstop for the rest. This is the main reason review is mandatory per head.
+- Log parsing is brittle. It fails closed (`unattributable`), which costs a repair, never safety.
+- A repair run spends model quota. The bound is 2 attempts per delivery, inside the existing route budget, with `budget_exhausted` as a stop.
+- Two actors on one PR (loop and pr-watch). Handled by the active-state rule in Decision 14, and tested.
+- Comment noise. Bounded by construction: one loop comment per delivery, one pr-watch comment per PR plus one issue comment per blocked head; all edited in place.
+- A loop-written or watcher-written comment is untrusted input on the next read. Neither reads its own comments back as instructions; the markers are used only to find the comment to edit.
+- Removing the Linear path loses a notification channel for operators who relied on it. It never worked from the CLI (`linear=None`), the digest file is unchanged, and the one-release deprecation covers scripts.
+
+## Security / trust implications
+
+- CI logs, check names, PR titles and PR bodies are untrusted. Logs are redacted, sanitised, fenced and capped before any model sees them, and are never copied raw into a comment. A `secret_class` failure names the job and conclusion only and is a stop.
+- The repair is a model run whose output is untrusted code. It runs in a clean worktree at the failing head, with no network beyond the routed model call, and nothing leaves it except a diff that has passed the deterministic fence, local reproduction, the lint gates, the pre-push gate and a cross-family review of the exact head.
+- No shell interpolation: every `gh` and `git` call takes an argument list. No token is read, printed or stored by this code.
+- The loop never has merge, approve, close, label, request-review or `--admin` authority, and a static test enforces it. The watcher's only added write is a comment that carries its own marker; it cannot edit anyone else's comment.
+- Comments are built from escaped fields: no `@mention`, no closing keyword, issue references only as `Refs #N`. The markers are used to find a comment to edit, and neither the loop nor the watcher reads a comment back as an instruction.
+- Admission is fail-closed: with no operator policy rule for `ci.repair`, the loop does not run.
+
+## Routing / context / memory implications
+
+Each attempt makes one routed repair call, with the existing selector and budget, plus one cross-family review call (decision 8). Nothing else in the loop calls a model. Repair context is the fenced log excerpt and touched files only. It reads no Hindsight or memory, and writes none.
+
+## Migration / rollback
+
+Additive. `--ci-repair-attempts 0` restores today's behaviour exactly (a `ci_red` stop). Removing the call in `deliver_service.py` removes the loop. Existing runs, records and receipts are unaffected. `delivery.json` gains optional fields only.
+
+## ADR impact
+
+Implements ADR-052 decision 4 and applies decisions 3, 6 and 7 to each fix push. No ADR text changes. Implements ADR-052 decision 11 (pr-watch reports to GitHub, Linear removed). It does not enable merge authority; that stays with the merge amendment tracked in #1436.
+
+The bod358 pr-watcher change is not archived, so its requirement "Watcher capability excludes mutations" is narrowed here by a new spec (`pr-watch-github`) rather than a MODIFIED delta: the watcher still cannot merge, approve, close, label or push, and gains one marker-bound comment write. Archiving must carry both.
+
+## Decisions needing the operator
+
+Each has a recommended default; the specs and tasks are written to the recommendation.
+
+1. **Exit code on a stop.** Today a `ci_red` gate stop exits 0. Recommended: exit 5 (`EXIT_CI_STOPPED`) when the loop ran and stopped, so a script or controller can't mistake "needs the operator" for success. Alternative: keep 0 and rely on the comment.
+2. **Fix scope.** Recommended: edits only to files the story touched, plus new files under `tests/` matching a failing test module. Stricter: no new files. Looser: any file outside the protected paths. The looser option invites the repair to "fix" an unrelated area.
+3. **Policy action.** The loop admits each attempt through `admit_action` with a new action `ci.repair`. `evaluate_action` already denies an action no rule authorizes (`no_rule_authorizes_action`), so until the operator adds a rule to `verdict/operator_policy/v1/rules.json` (and the manifest digest) the loop fails closed with `policy_denied`. That file is operator-owned, so the build PR proposes the rule and the operator must approve it. Approve adding it, scoped to `ci.repair` only?
+4. **Flaky registry.** Recommended: `config/known_flaky_checks.json`, a protected path, seeded with #1475 only, edited by the operator in its own PR. Without an entry, a flake is just a failure; the local reproduction check (Decision 11) then sends it to one rerun and `not_reproducible`, with no model spend.
+5. **pr-watch to GitHub (second half of #1272).** This change now includes it (Decision 14), because #1272 and ADR-052 decision 11 name it in this story and the draft split left #1272 unclosable. This makes the build larger than the loop alone. Open points: (a) report on the PR and, for `blocked` only, on the issue: approve? Alternative: PR only. (b) keep `--linear-team` as a deprecated no-op for one release (recommended) or remove it now. (c) discard stored Linear `pending_events` on load (recommended) rather than try to send them.
+6. **Autofix head re-entry (Decision 9).** Recommended: handle it here, because without it the first lint autofix commit ends the loop with `head_moved`. Alternative: leave the gate as it is today and document the limit.
+7. **Evidence comment on READY.** Recommended: when the loop spent at least one fix or rerun, the single comment is edited to say what was done, so the operator can see why the PR changed after review. Alternative: comment on a stop only.
