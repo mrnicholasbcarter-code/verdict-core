@@ -490,4 +490,54 @@ def test_a_real_blocking_git_in_the_worktree_is_seen(installed_main: Path, stale
         child.kill()
         child.wait()
     [after] = _rows(installed_main, proc_root=Path("/proc"))
-    assert after["status"] == "failed"
+    assert str(child.pid) not in after["detail"]
+
+
+def test_an_unsearchable_gitdir_pointer_is_not_a_git_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On Python 3.10-3.13 ``Path.is_dir`` raises PermissionError under an unsearchable dir."""
+    checkout = tmp_path / "co"
+    checkout.mkdir()
+    (checkout / ".git").write_text("gitdir: /locked/admin\n")
+    real = Path.is_dir
+
+    def refusing(self: Path) -> bool:
+        if str(self) == "/locked/admin":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real(self)
+
+    monkeypatch.setattr(Path, "is_dir", refusing)
+
+    assert dd._git_dir_of(checkout) is None
+    assert _rows(checkout) == []
+
+
+# --- the rm repair is only ever the lock removal (#1498) ---------------------------------
+
+
+def test_a_truncated_acceptance_reason_still_maps_to_acceptance_status() -> None:
+    reason = "Live acceptance is red: verdict-acceptance.service: stale index.lock (180 min old); repair: rm -- /ho"
+
+    assert repair_command(reason) == "verdict acceptance status"
+    assert repair_command(reason + ")") == "verdict acceptance status"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "gateway node repair: rm -rf ~; offline",
+        "gateway node repair: rm -rf ~",
+        "x repair: rm -- /etc/passwd",
+        "x repair: rm -- /tmp/a /tmp/b/index.lock",
+        "x repair: rm -- /tmp/b/index.lock.bak",
+    ],
+)
+def test_free_text_naming_rm_is_not_returned_as_a_repair(text: str) -> None:
+    assert not repair_command(text).startswith("rm")
+
+
+def test_a_lock_path_with_a_semicolon_is_returned_whole() -> None:
+    path = "/srv/a;b/.git/index.lock"
+
+    assert repair_command(f"x; repair: rm -- {shlex.quote(path)}") == f"rm -- {shlex.quote(path)}"

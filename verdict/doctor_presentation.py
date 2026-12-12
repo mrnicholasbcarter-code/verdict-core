@@ -30,12 +30,19 @@ PROBLEM_STATES = frozenset(
 
 
 #: A row that names its own repair (``...; repair: <command>``) gets exactly that command.
-_EXPLICIT_REPAIR = re.compile(r"\brepair: ((?:verdict|systemctl|journalctl|export|cp|rm) [^;]+)")
+_EXPLICIT_REPAIR = re.compile(r"\brepair: ((?:verdict|systemctl|journalctl|export|cp) [^;]+)")
+
+#: The one ``rm`` a row may name: ``rm -- <path to an index.lock>``, one token, quoted as
+#: ``shlex.quote`` writes it (single quotes) or bare. Anything else, including a
+#: truncated path or free text such as ``repair: rm -rf ~``, is not a repair.
+_LOCK_REPAIR = re.compile(
+    r"\brepair: (rm -- (?:'(?:[^']|'\"'\"')*/index\.lock'|[^\s;'\"]+/index\.lock))(?=\s|$)"
+)
 
 
 def repair_command(finding: str) -> str:
     """Return a safe, registered next-step command for a reported finding."""
-    explicit = _EXPLICIT_REPAIR.search(finding)
+    explicit = _EXPLICIT_REPAIR.search(finding) or _LOCK_REPAIR.search(finding)
     if explicit:
         return explicit.group(1).strip().rstrip(".")
     lowered = finding.lower()

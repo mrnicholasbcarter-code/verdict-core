@@ -2579,7 +2579,9 @@ def _git_dir_of(checkout: Path) -> Path | None:
     target = Path(text.removeprefix("gitdir:").strip())
     if not target.is_absolute():
         target = checkout / target
-    return target if target.is_dir() else None
+    # os.path.isdir, not Path.is_dir: on Python 3.10-3.13 the latter raises PermissionError
+    # for a path under a directory that cannot be searched.
+    return target if os.path.isdir(target) else None
 
 
 @dataclass(frozen=True)

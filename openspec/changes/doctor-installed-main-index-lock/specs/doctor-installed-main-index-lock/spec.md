@@ -60,10 +60,11 @@ doctor SHALL add no row.
 - **WHEN** the lock is 3 h old and a `git` process runs in the installed-main worktree
 - **THEN** the row is a `note` naming the pid, not `failed`; git in an unrelated or nested checkout leaves the row `failed`
 - **TEST** `tests/test_doctor_installed_main_index_lock.py::test_an_old_lock_with_a_live_git_process_in_the_worktree_is_a_note`,
-  `::test_a_live_git_process_named_by_dash_c_counts`,
-  `::test_unrelated_processes_do_not_hide_a_stale_lock`,
-  `::test_an_unreadable_process_table_still_reports_the_stale_lock`,
-  `::test_a_real_git_process_in_the_worktree_is_seen`
+  `::test_a_git_in_a_subdirectory_of_the_worktree_counts`,
+  `::test_dash_c_absolute_counts_even_when_the_cwd_is_unreadable`,
+  `::test_a_git_pointed_at_the_lock_git_dir_counts_wherever_it_runs`,
+  `::test_a_git_in_the_main_repository_does_not_count`,
+  `::test_a_real_blocking_git_in_the_worktree_is_seen`
 
 #### Scenario: Process table or a git process cannot be inspected
 - **WHEN** the lock is 3 h old and `/proc` cannot be read, or a `git` process cannot be inspected
