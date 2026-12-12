@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "story": "bod-1412",
+  "kind": "repo-tooling",
+  "author": "builder of PR #1417 (branch story/1412-main-lint-wip, commits authored as Nick Carter, mrnicholasbcarter-code); not the Claude Duet session that assembled this file",
+  "merged_sha": "79c5b76b43805a14a7679a3012555ba1f133927e",
+  "pr": 1417,
+  "on_main": {
+    "at": "2026-12-12T06:25:20Z",
+    "sha": "79c5b76b43805a14a7679a3012555ba1f133927e",
+    "environment": "github-actions",
+    "command": "gh api repos/mrnicholasbcarter-code/verdict-core/branches/main/protection/required_status_checks --jq '.contexts[]' && gh api 'repos/mrnicholasbcarter-code/verdict-core/commits/79c5b76b43805a14a7679a3012555ba1f133927e/check-runs?per_page=100' --jq '.total_count, (.check_runs[] | select(.name == \"ci-ok\" or .name == \"osv-security / osv-scan\" or .name == \"osv-scan\") | [.name,.status,.conclusion,.head_sha,.html_url]|@tsv)' && gh api 'repos/mrnicholasbcarter-code/verdict-core/actions/workflows/ci.yml/runs?head_sha=79c5b76b43805a14a7679a3012555ba1f133927e' --jq '.workflow_runs[] | [.id,.event,.head_branch,.head_sha,.run_attempt,.conclusion,.html_url]|@tsv'",
+    "real_state_marker": "https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46099370951",
+    "exit_code": 0,
+    "raw_output": {
+      "path": "docs/proof/dod/bod-1412/on_main.txt",
+      "sha256": "0a9fb24d39242d620d2885fb08fc8e0c109dfd62566f19dc69c038d8bbf0e10c"
+    }
+  },
+  "acceptance": [
+    {
+      "criterion": "On a push to main that merges a pull request labelled wip whose OpenSpec change still has open tasks, the lint step 'Touched OpenSpec changes have no open tasks (label wip skips)' takes wip from that pull request although PR_WIP is false on a push, runs the check in wip mode and passes, and the ci.yml push run on main succeeds. Limit: the two wip merges since the fix (#1454, #1469) had only (post-merge) tasks open, which the strict check also allows; the before/after replay of the red push 871c0271 (docs/proof/dod/bod-1412/supplement-pre-fix-871c0271.txt) shows the strict check failing and the wip check passing on real open tasks.",
+      "expect": "check_openspec_tasks: 1 touched change(s) (wip)",
+      "expect_exit_code": 0,
+      "first_run": {
+        "at": "2026-12-07T11:56:50Z",
+        "sha": "60d4eab79f6c07229014005d781be0ff83774bb3",
+        "environment": "github-actions",
+        "command": "wip=$(python scripts/ci_wip_label.py --event \"$GITHUB_EVENT_NAME\" --event-wip \"$PR_WIP\" --repo \"$GITHUB_REPOSITORY\" --sha \"$GITHUB_SHA\" --branch \"$GITHUB_REF_NAME\") || wip=false; if [ \"$wip\" = true ]; then python scripts/check_openspec_tasks.py --base \"$BASE_SHA\" --wip; else python scripts/check_openspec_tasks.py --base \"$BASE_SHA\"; fi",
+        "real_state_marker": "https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/47814841234",
+        "exit_code": 0,
+        "raw_output": {
+          "path": "docs/proof/dod/bod-1412/first_run-47814841234.txt",
+          "sha256": "2ce2e515e665e95acc783a685831b9fd8ace583148e358a054141206ae6e68e7"
+        }
+      },
+      "fresh_run": {
+        "at": "2026-12-10T13:35:29Z",
+        "sha": "b22d6f5fd6e80393cba7ef6baef878a64d86a047",
+        "environment": "github-actions",
+        "command": "wip=$(python scripts/ci_wip_label.py --event \"$GITHUB_EVENT_NAME\" --event-wip \"$PR_WIP\" --repo \"$GITHUB_REPOSITORY\" --sha \"$GITHUB_SHA\" --branch \"$GITHUB_REF_NAME\") || wip=false; if [ \"$wip\" = true ]; then python scripts/check_openspec_tasks.py --base \"$BASE_SHA\" --wip; else python scripts/check_openspec_tasks.py --base \"$BASE_SHA\"; fi",
+        "real_state_marker": "https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/48557624810",
+        "exit_code": 0,
+        "raw_output": {
+          "path": "docs/proof/dod/bod-1412/fresh_run-48557624810.txt",
+          "sha256": "6db4ed098c05275baafc42a1e6abc7482a1729b96a47d1f257ba9837d4926a9e"
+        }
+      }
+    }
+  ],
+  "freshness_window_hours": 24,
+  "stays_true_job": "ci.yml lint job runs this step on every pull request and every push to main that has a base SHA; the wip lookup is exercised live only by pushes that merge a wip pull request (none on the nightly schedule, which has no base SHA). Standing cover: tests/test_ci_wip_label.py and tests/test_ci_workflow.py in the ci.yml test job on every pull request and push to main.",
+  "setup_doctor": {
+    "status": "not_applicable",
+    "reason": "Repo tooling (.github/workflows/ci.yml, scripts/ci_wip_label.py, CONTRIBUTING.md, tests): nothing for verdict setup to install or verdict doctor to check."
+  },
+  "openspec": {
+    "status": "not_applicable",
+    "reason": "CI tooling only; the merged commit changed nothing under verdict/ or openspec/, so there is no OpenSpec change (AGENTS.md Workflow step 1; PR #1417 says so)."
+  },
+  "parent_confirmation": {
+    "by": "Claude Duet thread session (Claude Opus 5.5, in an Anthropic cloud container, not on the operator host and not in GitHub Actions), working for Nick; not the builder of PR #1417",
+    "at": "2026-12-12T06:24:52Z",
+    "command": "wip=$(python scripts/ci_wip_label.py --event \"$GITHUB_EVENT_NAME\" --event-wip \"$PR_WIP\" --repo \"$GITHUB_REPOSITORY\" --sha \"$GITHUB_SHA\" --branch \"$GITHUB_REF_NAME\") || wip=false; if [ \"$wip\" = true ]; then python scripts/check_openspec_tasks.py --base \"$BASE_SHA\" --wip; else python scripts/check_openspec_tasks.py --base \"$BASE_SHA\"; fi",
+    "raw_output": {
+      "path": "docs/proof/dod/bod-1412/parent_confirmation.txt",
+      "sha256": "ae99d2bd4d9af8447b6f4a4d5e87a5d0904f6e40033d168b405e7303acd2f2ae"
+    }
+  }
+}

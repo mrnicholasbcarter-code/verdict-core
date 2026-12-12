@@ -113,6 +113,18 @@ publication.
   `verdict quickstart --non-interactive --dry-run` then exits 0 with three
   refusals. The on-main capture filters to branch main. Raw transcripts are in
   `dod/bod-1413/`.
+- [DoD evidence bod-1412](dod/bod-1412.json) (GitHub Actions, 2026-12-07 and
+  2026-12-10; repo tooling, merged in #1417 as `79c5b76b`). The first and fresh
+  runs are the lint step on the push runs of main after the two `wip` merges
+  since the fix (#1454 at `60d4eab7`, #1469 at `b22d6f5f`): the step finds the
+  merged pull request, sees `wip` although the push event carries no label, and
+  passes in wip mode. Both merges had only `(post-merge)` tasks open, which the
+  strict check also allows, so `dod/bod-1412/supplement-pre-fix-871c0271.txt`
+  replays the red push `871c0271` (#1386): the old strict check exits 1 on four
+  open tasks, and the new lookup prints `true` and the wip check exits 0. The
+  parent confirmation is a re-run of the step's command by a Claude Duet session
+  in a cloud container, not on the operator host. Raw transcripts are in
+  `dod/bod-1412/`.
 
 ## Explicitly not approved
 

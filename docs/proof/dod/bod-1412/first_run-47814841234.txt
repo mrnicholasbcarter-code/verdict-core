@@ -1,0 +1,33 @@
+$ gh api repos/mrnicholasbcarter-code/verdict-core/actions/runs/47814841234 --jq '[.id,.name,.event,.head_branch,.head_sha,.run_attempt,.conclusion,.html_url]|@tsv'
+47814841234	CI	push	main	60d4eab79f6c07229014005d781be0ff83774bb3	1	success	https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/47814841234
+$ gh api repos/mrnicholasbcarter-code/verdict-core/actions/jobs/146614246166 --jq '.name, .conclusion, .html_url, (.steps[] | select(.name == "Touched OpenSpec changes have no open tasks (label wip skips)") | [.name,.status,.conclusion,.started_at,.completed_at]|@tsv)'
+lint
+success
+https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/47814841234/job/146614246166
+Touched OpenSpec changes have no open tasks (label wip skips)	completed	success	2026-12-07T11:56:50Z	2026-12-07T11:56:51Z
+$ gh api repos/mrnicholasbcarter-code/verdict-core/actions/jobs/146614246166/logs  (lint job log; only the lines of the step above, from its '##[group]Run wip=' line to its 'check_openspec_tasks:' line; the one env line that holds the masked job token is left out)
+2026-12-07T11:56:50.9178673Z ##[group]Run wip=$(python scripts/ci_wip_label.py --event "$GITHUB_EVENT_NAME" --event-wip "$PR_WIP" --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --branch "$GITHUB_REF_NAME") || wip=false
+2026-12-07T11:56:50.9179365Z [36;1mwip=$(python scripts/ci_wip_label.py --event "$GITHUB_EVENT_NAME" --event-wip "$PR_WIP" --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --branch "$GITHUB_REF_NAME") || wip=false[0m
+2026-12-07T11:56:50.9179759Z [36;1mif [ "$wip" = true ]; then[0m
+2026-12-07T11:56:50.9179979Z [36;1m  python scripts/check_openspec_tasks.py --base "$BASE_SHA" --wip[0m
+2026-12-07T11:56:50.9180197Z [36;1melse[0m
+2026-12-07T11:56:50.9180366Z [36;1m  python scripts/check_openspec_tasks.py --base "$BASE_SHA"[0m
+2026-12-07T11:56:50.9180561Z [36;1mfi[0m
+2026-12-07T11:56:50.9207763Z shell: /usr/bin/bash -e {0}
+2026-12-07T11:56:50.9207913Z env:
+2026-12-07T11:56:50.9208029Z   AUTOFIX: false
+2026-12-07T11:56:50.9208153Z   OPENSPEC_TELEMETRY: 0
+2026-12-07T11:56:50.9208368Z   pythonLocation: /opt/hostedtoolcache/Python/3.13.18/x64
+2026-12-07T11:56:50.9208625Z   PKG_CONFIG_PATH: /opt/hostedtoolcache/Python/3.13.18/x64/lib/pkgconfig
+2026-12-07T11:56:50.9208868Z   Python_ROOT_DIR: /opt/hostedtoolcache/Python/3.13.18/x64
+2026-12-07T11:56:50.9209097Z   Python2_ROOT_DIR: /opt/hostedtoolcache/Python/3.13.18/x64
+2026-12-07T11:56:50.9209316Z   Python3_ROOT_DIR: /opt/hostedtoolcache/Python/3.13.18/x64
+2026-12-07T11:56:50.9209536Z   LD_LIBRARY_PATH: /opt/hostedtoolcache/Python/3.13.18/x64/lib
+2026-12-07T11:56:50.9209749Z   BASE_SHA: dba6a382b9d29a7b9a1f2f7a6f30f32562baebac
+2026-12-07T11:56:50.9209922Z   PR_WIP: false
+2026-12-07T11:56:50.9211675Z ##[endgroup]
+2026-12-07T11:56:51.5265463Z pull request #1454 produced 60d4eab7 and carries the wip label
+2026-12-07T11:56:51.5566710Z openspec change acp-worker-containment: 2 post-merge task(s) open until after the merge
+2026-12-07T11:56:51.5567813Z   - [ ] (post-merge) 4.1 On installed main, run one opt-in ACP attempt whose agent starts a `setsid` helper that outlives it. Record the command, the head SHA, `contained` true in the turn result, the unit read absent by `systemctl --user show`, and a process listing taken after the attempt that shows no helper left. Record also whether `verdict orchestrate` reached the user manager under the installed services.
+2026-12-07T11:56:51.5568805Z   - [ ] (post-merge) 4.2 Write the DoD evidence file for #1452 and run `scripts/check_dod.py` on it before archiving this change.
+2026-12-07T11:56:51.5569181Z check_openspec_tasks: 1 touched change(s) (wip)
