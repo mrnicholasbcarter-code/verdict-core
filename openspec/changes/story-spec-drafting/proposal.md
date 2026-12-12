@@ -8,7 +8,7 @@ Refs #1271 (SB3), epic #1432. Implements [ADR-052](../../../docs/adr/ADR-052-git
 
 ## What Changes
 
-- New function `draft_spec(repository, issue_number) -> DraftOutcome`, called by `build-issue` after intake. It reads and verifies the immutable `intake.json` (digest, schema, repository, accepted status) from the per-repository Verdict home and refuses on anything unverified; it never accepts a caller-built intake and never writes to the intake record. Repository and remote come from delivery's shared origin resolver, never from the current directory. It drafts `proposal.md`, `design.md`, `tasks.md` and one to three `specs/<capability>/spec.md` under `openspec/changes/issue-<N>-<slug>/`.
+- New function `draft_spec(repository, issue_number) -> DraftOutcome`, called by `build-issue` after intake. It gets its input only from `verify_intake(repository, issue, home)` (#1270), which reads the append-only intake log and refuses unless the newest claim is accepted and verified; it never opens an intake file, implements no verifier, never accepts a caller-built intake and never writes to the log. A newer incomplete or refused claim blocks drafting even if an older accepted record verifies. Repository and remote come from delivery's shared origin resolver, never from the current directory. It drafts `proposal.md`, `design.md`, `tasks.md` and one to three `specs/<capability>/spec.md` under `openspec/changes/issue-<N>-<slug>/`.
 - **Issue text is data.** Only the parsed sections Goal, Outcome and Acceptance check, plus the `size:` label from the intake's `labels` and the sanitised title, reach a model. They sit in a fenced data block. The model has no tools, so no instruction in the issue can run anything. Verdict writes every file, at paths Verdict computes.
 - **Who drafts.** One frontier-band route (ADR-051; no metered route, none hardcoded) returns the artifacts as JSON.
 - **How quality is checked, in this order.** Each step is a gate. A failure sends the draft back for at most two revision rounds, or ends the attempt:
@@ -41,8 +41,8 @@ None. The intake contract belongs to #1270; this change reads it and adds only t
 - New modules under `verdict/orchestration/` for drafting, the gates, publishing and approval polling, reached from `build-issue` so the reachability ratchet passes.
 - Reuses delivery's shared origin resolver, `deliver_publish.push_branch` (create-only push through vgate), `planner` (answer-only executor, repo map), `ready_gate` family exclusion and `route_family`, `openspec_lifecycle.spec_revision_digest`, `deliver.slugify_title` and `verdict.security.redact_text`.
 - No change to `deliver`'s behaviour, `orchestrate`, vgate, CI or the vendored validator. Model calls use the existing selection under three new purposes: `spec_drafting`, `spec_builder_check`, `spec_review`.
-- Depends on SB2 (#1270, PR #1502) for the immutable `intake.json` / `intake.sha256` schema (`status`, `repository`, `issue_number`, `operator.login`, `labels`, `title`, `sections`, `content_digest`). #1434 owns run binding and stages; #1272 is untouched.
-- ADR-052 Amendment 1 (proposed) says Verdict never adds labels; the delegated decision allows the fixed `wip` on a design PR Verdict opens, and `design.md` ADR impact gives the one-line wording for the operator's amendment PR.
+- Depends on SB2 (#1270, PR #1502) for `verify_intake(repository, issue, home)` and the fields it returns (`repository`, `issue_number`, `operator.login`, `labels`, `title`, `sections`, `content_digest`, `issue_updated_at`). #1434 owns run binding and stages; #1272 is untouched.
+- ADR-052 already allows the fixed `wip` on a design PR Verdict opens; no amendment edit is needed.
 
 ## Evidence boundary
 
@@ -53,11 +53,10 @@ None. The intake contract belongs to #1270; this change reads it and adds only t
   - ADR-052 decisions 2, 5, 6 and 7 are agreed. The `wip` label exists in the repository.
 - **INFERRED:**
   - The ceilings (artifact sizes, 30 tasks, 3 attempts, 2 revision rounds) come from the sizes of the 126 changes under `openspec/changes/` (p90 proposal 5.5 KB, design 14.7 KB, spec 10.8 KB, 24 tasks) and need tuning on real runs.
-  - The `intake.json` field names are read from PR #1502, which is a draft and not merged; if they change, only the reader changes.
+  - The fields `verify_intake` returns are read from PR #1502's design, which is a draft and not merged; if they change, only the call site changes.
 - **NOT AVAILABLE:**
   - Whether a real frontier route drafts a change for #1214 that passes both validators. This is proven only by the post-merge task.
   - Whether a model's draft is a good design. That is judged by the independent review and the operator, not by a test.
-  - ADR-052 Amendment 1's final wording on labels.
 
 ## Acceptance criteria
 

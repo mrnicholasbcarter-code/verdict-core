@@ -2,23 +2,33 @@
 
 ## ADDED Requirements
 
-### Requirement: Drafting starts only from a verified, immutable intake
+### Requirement: Drafting starts only from what `verify_intake` returns
 
-`draft_spec` SHALL take a repository and an issue number, resolve the repository with delivery's shared origin resolver and never from the current directory, and read `intake.json` and `intake.sha256` from the per-repository Verdict home. It SHALL refuse with `intake_unverified` unless the status is `accepted`, the SHA-256 of the file bytes equals `intake.sha256`, the schema version is known, the SHA-256 of the canonical `sections` equals `content_digest`, `untrusted` is true, and `operator.login` and `operator.id` are present, and with `repository_mismatch` when the intake names another repository. Size, operator and title SHALL be taken from that record only. `draft_spec` SHALL NOT write to the intake record.
+`draft_spec` SHALL take a repository and an issue number, resolve the repository with delivery's shared origin resolver and never from the current directory, and obtain its input only by calling `verify_intake(repository, issue, home)` with the per-repository Verdict home. It SHALL NOT open, parse or digest any intake file and SHALL NOT implement its own verifier. When the helper returns a named non-acceptance (`no_intake`, `intake_in_progress`, `intake_not_accepted`, `intake_digest_mismatch`, `intake_malformed`) the outcome SHALL be `intake_unverified` carrying that name, and no model SHALL be called. A newer incomplete or refused claim SHALL block drafting even if an older accepted record still verifies. When the returned record names a repository other than the resolved one the outcome SHALL be `repository_mismatch`. Size, operator and title SHALL be taken from the returned record only. `draft_spec` SHALL NOT write to the intake log, and its own state file SHALL live outside it.
 
-#### Scenario: Intake digest does not match
+#### Scenario: A newer claim is incomplete
 
-- **WHEN** `intake.json` was edited so its bytes no longer match `intake.sha256`
+- **WHEN** an older accepted record verifies and a newer entry has only a start marker, so `verify_intake` returns `intake_in_progress`
 - **THEN** the outcome is `intake_unverified` and no model call is made
 
-#### Scenario: Refused intake
+#### Scenario: A newer claim is refused
 
-- **WHEN** the intake status is `refused`
+- **WHEN** an older accepted record verifies and the newest entry is refused, so `verify_intake` returns `intake_not_accepted`
+- **THEN** the outcome is `intake_unverified`, no model call is made, and the older acceptance is not used
+
+#### Scenario: The helper reports a digest mismatch or a malformed record
+
+- **WHEN** `verify_intake` returns `intake_digest_mismatch` or `intake_malformed`
+- **THEN** the outcome is `intake_unverified` with that name and nothing is drafted
+
+#### Scenario: No intake
+
+- **WHEN** `verify_intake` returns `no_intake`
 - **THEN** the outcome is `intake_unverified` and nothing is drafted
 
 #### Scenario: Another repository
 
-- **WHEN** the checkout's origin resolves to `a/b` and the intake names `c/d`
+- **WHEN** the checkout's origin resolves to `a/b` and the returned record names `c/d`
 - **THEN** the outcome is `repository_mismatch` and nothing is pushed
 
 #### Scenario: Working directory does not decide the repository
@@ -26,10 +36,15 @@
 - **WHEN** `draft_spec` runs from a directory that is not a checkout of the repository
 - **THEN** the repository, remote and Verdict home come from the resolver and the issue number, not from that directory
 
-#### Scenario: The intake is left untouched
+#### Scenario: No second verifier
+
+- **WHEN** the modules of this change are inspected
+- **THEN** none reads an intake file, a start marker or an intake digest file, and the only intake call is `verify_intake`
+
+#### Scenario: The intake log is left untouched
 
 - **WHEN** a draft completes or fails
-- **THEN** the bytes of `intake.json` and `intake.sha256` are unchanged and every stage change is in `spec-draft.json`
+- **THEN** every file under the intake log is byte-identical to before, and every stage change is in `spec-draft.json` outside it
 
 ### Requirement: Issue text is data and reaches a model only as a fenced, parsed subset
 
@@ -241,7 +256,7 @@ Verdict SHALL confirm the label `wip` exists (read-only) and otherwise stop with
 
 ### Requirement: Approval is recorded once with the digests the build checks
 
-On first sight of a valid merge, Verdict SHALL write a `DesignApproval` holding change id, issue, PR number and URL, merge SHA, merging login, merge time, `spec_revision_digest` of the change at the merge SHA, a digest over `proposal.md`, `design.md` and `specs/**`, a fingerprint of task numbers, `(post-merge)` flags and a hash of each task's substantive text (the task text without checkbox state or trailing `Evidence:` text), the content digest, the risk tier from the merged `proposal.md` (`high` if missing or unparseable), and any files in the PR outside the change directory. It SHALL write the record atomically with a checksum into `spec-draft.json`, never into the intake record, and SHALL return the same record for the same merge SHA.
+On first sight of a valid merge, Verdict SHALL write a `DesignApproval` holding change id, issue, PR number and URL, merge SHA, merging login, merge time, `spec_revision_digest` of the change at the merge SHA, a digest over `proposal.md`, `design.md` and `specs/**`, a fingerprint of task numbers, `(post-merge)` flags and a hash of each task's substantive text (the task text without checkbox state or trailing `Evidence:` text), the content digest, the risk tier from the merged `proposal.md` (`high` if missing or unparseable), and any files in the PR outside the change directory. It SHALL write the record atomically with a checksum into `spec-draft.json`, never into the intake log, and SHALL return the same record for the same merge SHA.
 
 #### Scenario: First sight records, second returns the same
 
