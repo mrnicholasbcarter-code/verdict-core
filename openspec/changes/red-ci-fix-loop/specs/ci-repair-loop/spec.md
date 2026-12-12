@@ -176,14 +176,18 @@ The loop SHALL keep an append-only head lineage in `ci_repair.json`, each record
 
 #### Scenario: Branch moves between the read and the receive
 - **WHEN** the branch is advanced after the loop read it and before the remote receives the push
-- **THEN** the remote refuses, the loop stops with `branch_moved`, and nothing is overwritten
+- **THEN** the remote refuses, the loop re-reads the branch, stops with `branch_moved` because it exists at a changed tip, and nothing is overwritten
+
+#### Scenario: Branch deleted after the read
+- **WHEN** the branch is deleted after the loop read it and before the remote receives the push
+- **THEN** the push is refused, nothing is created, and the loop stops with `branch_missing`, not `branch_moved`
 
 #### Scenario: Fix is not a direct child
 - **WHEN** the fix commit has two parents, or its parent is not the current head, or the current head is not its ancestor
 - **THEN** the loop pushes nothing and stops
 
 #### Scenario: Branch absent
-- **WHEN** the remote branch does not exist at the read or at the receive
+- **WHEN** the remote branch does not exist at the read, at the receive, or when a refused push is reconciled
 - **THEN** the loop stops with `branch_missing` and creates nothing
 
 #### Scenario: Lease prohibited or ineffective
@@ -230,7 +234,7 @@ The loop SHALL keep an append-only head lineage in `ci_repair.json`, each record
 
 After a fix push the loop SHALL enter the ready gate for the new head with `review_required=True`, which runs the cross-family review whatever the in-run review level was. The pull request SHALL be marked ready only when every required check is green on that exact head and an independent review approved that exact head, and the PR head SHALL be re-read immediately before `gh pr ready`. A green run or an approval of an earlier head SHALL NOT count.
 
-The loop SHALL save each repair route and its family to `ci_repair.json` **before** dispatching the repair to it, and each fallback route inside an attempt SHALL be saved before it is dispatched. The reviewer SHALL exclude the implementer families and the family of **every** route recorded as dispatched, including a fallback, a failed, a rejected and an abandoned one. A family that cannot be resolved SHALL count as its own unknown family. If none is left the loop SHALL stop with `no_cross_family_reviewer`. A failing review SHALL stop the loop with `review_failed`, SHALL NOT be repaired by the loop, and SHALL leave the pull request a draft.
+The loop SHALL save each repair route and its family to `ci_repair.json` **before** dispatching the repair to it, and each fallback route inside an attempt SHALL be saved before it is dispatched. The reviewer SHALL exclude the implementer families and the family of **every** route recorded as dispatched, including a fallback, a failed, a rejected and an abandoned one. A route whose family cannot be resolved SHALL NOT be given an invented family: it SHALL block readiness with `no_cross_family_reviewer` unless its family is independently established before the reviewer is chosen. If no allowed reviewer family is left the loop SHALL stop with `no_cross_family_reviewer`. A failing review SHALL stop the loop with `review_failed`, SHALL NOT be repaired by the loop, and SHALL leave the pull request a draft.
 
 #### Scenario: Fix head is reviewed though the in-run review was family level
 - **WHEN** the in-run review level was `family` and a fix is pushed
@@ -250,7 +254,11 @@ The loop SHALL save each repair route and its family to `ci_repair.json` **befor
 
 #### Scenario: Unresolvable family
 - **WHEN** a dispatched route's family cannot be resolved
-- **THEN** it counts as its own unknown family and is not treated as an allowed reviewer
+- **THEN** no family is invented for it, readiness is blocked with `no_cross_family_reviewer`, and a review is not started
+
+#### Scenario: Family independently established
+- **WHEN** an unresolved route's family is established from an operator-owned inventory entry or the route's own recorded model-family fact before the reviewer is chosen
+- **THEN** that family is excluded and the review may proceed
 
 #### Scenario: Only fixer families remain
 - **WHEN** no family is left after the exclusions
@@ -330,33 +338,41 @@ Adoption SHALL be disabled in this change, and SHALL stay disabled until a trust
 - **WHEN** a third autofix commit arrives with adoption enabled
 - **THEN** the loop stops with `head_moved`
 
-### Requirement: A remote head is classified once, by the recorded chain first
+### Requirement: A remote head is classified once, by graph position and the recorded chain, never by commit text
 
-The loop SHALL classify a remote head `R` with one function, evaluating the design's table top to bottom with the first match winning: an absent branch is `branch_missing`; the current head continues (or abandons an unlanded intent); the intended head is recovered as pushed; any other recorded head is `head_not_current`; an unknown ancestry or a head that is not a descendant of the current head is `head_unrecorded`; a descendant of the intended head first makes it current; a descendant of the current head is `head_moved` unless adopted under the autofix requirement. A commit that carries the loop's own author, subject or trailer but is in no record SHALL be `head_unrecorded` and SHALL never be evaluated for adoption. Every classification SHALL yield exactly one result.
+The loop SHALL classify a remote head `R` with one function, evaluating the design's table top to bottom with the first match winning: an absent branch is `branch_missing`; the current head continues (or abandons an unlanded intent); the intended head is recovered as pushed; any other recorded head is `head_not_current`; an existing head whose ancestry cannot be determined, or that is not a descendant of the current head and is in no record, is `head_unrecorded`; a descendant of the intended head first makes it current; an unrecorded **descendant** of the current head is `head_moved`, whatever its author, subject or trailer, including a copied loop trailer, and including when adoption is enabled but any adoption proof fails or cannot be obtained; only a descendant for which every adoption proof holds is adopted. Commit text SHALL NOT change the result. A branch found deleted, before the push or when a refused push is reconciled, SHALL be `branch_missing`; a branch that exists at a changed tip SHALL be `branch_moved`. Every classification SHALL yield exactly one result.
 
 #### Scenario: Recorded intended head wins
 - **WHEN** `R` equals the single intended head
 - **THEN** it is recovered as `pushed` and neither `head_moved` nor `head_unrecorded` is reported
 
-#### Scenario: Descendant of the current head
-- **WHEN** `R` descends from the current head and is not adopted
+#### Scenario: Unrecorded descendant
+- **WHEN** `R` descends from the current head, is in no record and is not adopted
+- **THEN** the result is `head_moved`
+
+#### Scenario: Descendant with a copied loop trailer
+- **WHEN** `R` descends from the current head, carries the loop's author, subject and trailer, and is in no record
+- **THEN** the result is `head_moved` and adoption is not granted by the text
+
+#### Scenario: Adoption enabled but proof fails
+- **WHEN** adoption is enabled, `R` descends from the current head, and the trusted source is missing or any content check fails
 - **THEN** the result is `head_moved`
 
 #### Scenario: Descendant of the intended head
 - **WHEN** the intended push landed and the branch then advanced
 - **THEN** the intended head is marked `pushed` and made current, and the result is `head_moved` (adoption off)
 
-#### Scenario: Rewritten history
-- **WHEN** `R` is not a descendant of the current head and is in no record
-- **THEN** the result is `head_unrecorded`
+#### Scenario: Unrelated or rewritten history
+- **WHEN** `R` exists, is in no record and is not a descendant of the current head
+- **THEN** the result is `head_unrecorded`, whatever its author, subject or trailer
 
 #### Scenario: Ancestry unknown
-- **WHEN** the fetch or the ancestry check fails
+- **WHEN** the fetch or the ancestry check fails for an existing `R`
 - **THEN** the result is `head_unrecorded`
 
-#### Scenario: Loop lookalike
-- **WHEN** `R` carries the loop's author, subject and trailer but is in no record
-- **THEN** the result is `head_unrecorded` and adoption is not evaluated
+#### Scenario: Deleted branch
+- **WHEN** the branch is found absent before the push or when a refused push is reconciled
+- **THEN** the result is `branch_missing` and not `branch_moved`
 
 ### Requirement: The delivery record is changed only by compare-and-set on `ready` and `ready_reason`
 
