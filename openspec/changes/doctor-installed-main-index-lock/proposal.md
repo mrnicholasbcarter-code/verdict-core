@@ -1,56 +1,58 @@
-# Doctor flags a stale index.lock in the installed-main worktree
+# Doctor flags an index.lock in the installed-main worktree
 
 ## Why
 
-Refs #1444. A reinstall runs `git` in the installed-main worktree (the acceptance
-unit's `WorkingDirectory`). A lock left by a killed git command blocks every later
-git command there, so the reinstall fails or does nothing and nothing says why. The
-operator decided on 2026-12-11 that `verdict doctor` must flag it.
+Refs #1444. A reinstall runs `git` in the installed-main worktree (the acceptance unit's
+`WorkingDirectory`). A lock left by a killed git command blocks every later git command there, so the
+reinstall fails or does nothing and nothing says why. The operator decided on 2026-12-11 that
+`verdict doctor` must flag it, so a blocked reinstall is not silent.
+
+Six review rounds each found another way a scan of `/proc` from outside could conclude that no process
+holds the lock (a thread with a private file table, a leader that exited before its threads, hidden
+descriptor tables, a filtered `/proc`). Nothing outside the kernel can prove that no process holds a
+file, so doctor no longer tries to certify a lock as unused.
 
 ## What Changes
 
-- `verdict doctor` gains an "Installed main index.lock" row. It finds the installed-main
-  worktree from `verdict-acceptance.service`'s `WorkingDirectory`, resolves that
-  checkout's own git directory (a linked worktree keeps its lock in its own admin
-  directory, not beside the main repository's) and looks for `index.lock`.
-- A lock at least 10 minutes old, with no running `git` command on that git directory (a
-  read-only scan of `/proc`), is `failed`: doctor lists it as an issue and exits
-  non-zero. The detail names the lock path, its age and the `rm` command.
-- A younger lock, or an older one while a live `git` process runs in the checkout, is a
-  `note`: git may be running. When `/proc` or a `git` process cannot be inspected the row is a
-  `note` that says it could not check (unknown is never stale).
-- Doctor only reports. It never removes the lock.
-- No row when the unit is not loaded, has no `WorkingDirectory`, the directory is not
-  a git checkout, or there is no lock.
+- `verdict doctor` gains an "Installed main index.lock" row. It finds the installed-main worktree from
+  `verdict-acceptance.service`'s `WorkingDirectory`, resolves that checkout's own git directory and looks
+  for `index.lock`.
+- The row states the lock path, its age and which holders were found, if any. A lock at least 10 minutes
+  old is `failed` (an issue, non-zero exit); a younger one is a `note`. A holder found changes the wording
+  ("held by pid P tid T (command)"), never the severity.
+- The row always says that Verdict cannot prove that no process holds the lock, names
+  `fuser <path>` and `lsof <path>` as the check, and says to remove the lock only after it.
+- Doctor never claims a lock is stale, never emits a `repair_path` or `repair:` text and never prints a
+  removal command. It never removes the lock.
+- No row when the unit is not loaded, has no `WorkingDirectory`, the directory is not a git checkout, or
+  there is no lock.
 
-This is fast lane: a revert undoes it, and it touches no eligibility, spend,
-credentials or invariant.
+This is fast lane: a revert undoes it, and it touches no eligibility, spend, credentials or invariant.
 
 ## Evidence boundary
 
-- KNOWN: the operator decided on 2026-12-11 (issue #1444 comment) that `verdict doctor`
-  flags a stale `index.lock` in the installed-main worktree; the behaviour above is covered
-  by `tests/test_doctor_installed_main_index_lock.py` on real git layouts.
-- INFERRED: that a lock older than 600 s with no live `git` process in the checkout is
-  stale. Git offers no owner record in `index.lock`, so this is a heuristic and the row
-  says "if no git command is running".
+- KNOWN: the operator decided on 2026-12-11 (issue #1444 comment) that `verdict doctor` flags the lock;
+  the behaviour above is covered by `tests/test_doctor_installed_main_index_lock.py` on real git layouts.
+- NOT CLAIMED: that any lock is unused. Holder detection is a best-effort hint.
 - NOT AVAILABLE: the host's installed-main state before merge. The live check is task 2.1.
 
 ## Acceptance criteria
 
-- A 3 h old lock in a linked worktree with no git process: `failed` row, one doctor issue,
-  detail names path, `3.0 h` and `rm <path>`.
-- A fresh lock, no lock, or an old lock held by a live `git` process: no failure.
+- A 3 h old lock in a linked worktree: `failed` row, one doctor issue, detail names path, `180 min`,
+  `fuser` and `lsof`, and contains no `rm`, `repair` or "stale".
+- A younger lock: `note` with the same wording.
+- A lock held by a thread with a private file table is reported as held by that thread.
+- With `/proc` unreadable, empty or filtered the row still flags the lock.
 - The lock file is never removed by doctor.
-- `openspec validate doctor-installed-main-index-lock --strict` and the vendored validator pass.
+- `openspec validate doctor-installed-main-index-lock --strict` passes.
 
 ## Capabilities
 
 ### New Capabilities
-- `doctor-installed-main-index-lock`: the doctor row for a stale installed-main `index.lock`.
+- `doctor-installed-main-index-lock`: the doctor row for an installed-main `index.lock`.
 
 ### Modified Capabilities
 
 ## Impact
 
-`verdict/doctor_diagnostics.py`, `tests/test_doctor_installed_main_index_lock.py`.
+`verdict/doctor_diagnostics.py`, `tests/test_doctor_installed_main_index_lock.py`, `docs/CLI_REFERENCE.md`.

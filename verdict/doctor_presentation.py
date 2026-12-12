@@ -6,10 +6,7 @@ setup review, rather than a guessed provider install or a claimed repair.
 
 from __future__ import annotations
 
-import posixpath
 import re
-import shlex
-from collections.abc import Mapping, Sequence
 
 PROBLEM_STATES = frozenset(
     {
@@ -34,39 +31,6 @@ PROBLEM_STATES = frozenset(
 
 #: A row that names its own repair (``...; repair: <command>``) gets exactly that command.
 _EXPLICIT_REPAIR = re.compile(r"\brepair: ((?:verdict|systemctl|journalctl|export|cp) [^;]+)")
-
-#: A structured repair the collector attached to a finding (never parsed out of free text).
-REMOVE_INDEX_LOCK = "remove_index_lock"
-
-
-def index_lock_removal_command(path: object) -> str | None:
-    """``rm -- <path>`` for an ``index.lock`` path, or None when the path is not trusted.
-
-    The path must be a normalized absolute POSIX path of a file named ``index.lock`` with
-    no control characters. Anything else, such as a relative path, ``..`` or a name with a
-    newline, gets no command. The path is quoted with ``shlex.quote``.
-    """
-    if not isinstance(path, str) or not path.startswith("/"):
-        return None
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
-        return None
-    if posixpath.normpath(path) != path or posixpath.basename(path) != "index.lock":
-        return None
-    return f"rm -- {shlex.quote(path)}"
-
-
-def structured_repair(finding: str, repairs: Sequence[Mapping[str, object]] | None) -> str | None:
-    """The command for ``finding`` from a repair record the collector attached, else None.
-
-    ``repairs`` come from the doctor collector, never from finding text. A removal command
-    is built only from a record that names this exact finding, from a validated path.
-    """
-    for repair in repairs or ():
-        if repair.get("kind") == REMOVE_INDEX_LOCK and repair.get("finding") == finding:
-            command = index_lock_removal_command(repair.get("path"))
-            if command is not None:
-                return command
-    return None
 
 
 def repair_command(finding: str) -> str:

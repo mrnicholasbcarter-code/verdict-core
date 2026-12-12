@@ -91,7 +91,6 @@ class FakeDiagnostics:
     shared_memory: dict[str, Any] = field(default_factory=dict)
     capability_report: dict[str, Any] = field(default_factory=dict)
     acceptance: dict[str, Any] = field(default_factory=dict)
-    repairs: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass

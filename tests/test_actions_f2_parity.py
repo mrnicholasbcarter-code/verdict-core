@@ -84,7 +84,6 @@ class TestDoctorParity:
         d.shared_memory = {}
         d.capability_report = {}
         d.acceptance = {}
-        d.repairs = []
         return d
 
     def test_cli_calls_run_action(self) -> None:
