@@ -511,8 +511,17 @@ weakened test. Reversible.
   check is green on that exact head; and the merge is pinned with `--match-head-commit`.
   Everything else stops at READY and the operator merges. High risk always stays an
   operator merge.
-* **Label:** only the operator applies `merge:auto`, by hand, per story. Verdict never edits
-  labels.
+* **Label:** only the operator applies `merge:auto`, by hand, per story, and only after
+  approving the design: a label that predates the approval or a tier change counts as absent.
+  Verdict never applies `merge:auto` and never creates or edits label definitions. Its only
+  label additions are `wip` on a design PR it opened and `acceptance-red` on an alert issue it
+  opened.
+* **Risk:** the merged design declares the tier. A raised or high tier stops automation at
+  READY; the operator merges. READY itself needs green checks and an independent review on the
+  exact head. CI repair intent is recorded before the push; only a verified recorded chain counts.
+* **Owners:** #1434 owns the (repository, issue, content digest) -> run binding, stages,
+  reconciliation and closeout. The Verdict home is per repository, never the working
+  directory; the shared origin resolver belongs to delivery.
 * **Status:** disabled until the amendment is approved (the operator merges the pull request
   that carries it) and the S04 guards of #1436 are built and enabled.
 * **Process:** operator decision recorded on #1436, 2026-12-11. Risk-tier wording awaits
