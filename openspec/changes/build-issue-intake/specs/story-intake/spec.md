@@ -4,7 +4,7 @@
 
 ### Requirement: Intake takes one issue, named by the operator, and never chooses
 
-`verdict build-issue N` SHALL check exactly one issue: number `N` in the repository that the shared origin resolver names for the current checkout. It SHALL NOT parse remotes of its own, SHALL NOT list, search, rank or choose issues, and SHALL NOT accept a repository flag or any flag that turns a refusal into an acceptance. It SHALL exit `0` for `accepted`, `3` for `refused` and `4` for `failed`. A number that is not a positive integer SHALL be `refused` with `invalid_request`, with no GitHub call and no record. A checkout for which the resolver finds no usable `github.com` repository SHALL end `failed` with `repository_unknown`, with no GitHub call and no record, and the output SHALL say that no record was written.
+`verdict build-issue N` SHALL check exactly one issue: number `N` in the repository that the shared origin resolver names for the current checkout. It SHALL NOT parse remotes of its own, SHALL NOT list, search, rank or choose issues, and SHALL NOT accept a repository flag, a flag that selects or moves the record directory, or any flag that turns a refusal into an acceptance. The record directory SHALL be derived only from the shared resolver's per-repository Verdict home, so each issue has exactly one authoritative log. It SHALL exit `0` for `accepted`, `3` for `refused` and `4` for `failed`. A number that is not a positive integer SHALL be `refused` with `invalid_request`, with no GitHub call and no record. A checkout for which the resolver finds no usable `github.com` repository SHALL end `failed` with `repository_unknown`, with no GitHub call and no record, and the output SHALL say that no record was written.
 
 #### Scenario: A named story is accepted
 - **WHEN** the operator runs `verdict build-issue 1214` and every rule holds
@@ -28,7 +28,11 @@
 
 #### Scenario: There is no override flag
 - **WHEN** the parser of `build-issue` is inspected
-- **THEN** it has no repository, force, skip-check or accept option
+- **THEN** it has no repository, force, skip-check, accept or `--intake-dir` option
+
+#### Scenario: A log location cannot be chosen on the command line
+- **WHEN** `verdict build-issue 1214 --intake-dir /tmp/other` is run
+- **THEN** it exits `2` with a usage error, makes no GitHub call and writes no record in any directory
 
 ### Requirement: Only the operator may name an issue, and only the operator's text is accepted
 
@@ -164,7 +168,7 @@ Intake SHALL refuse an issue that is closed (`issue_closed`), is a pull request 
 
 ### Requirement: Issue text is untrusted data
 
-Before parsing, intake SHALL remove from the issue body: HTML comments (an unclosed comment runs to the end of the text), characters of Unicode category `Cf`, control characters other than line feed and tab, variation selectors, Unicode tag characters, and markdown link-definition lines; it SHALL repeat the removal until the text no longer changes, and normalise CR and CRLF to LF. Removed content SHALL appear nowhere: not in the record, the output, a log, a file name or a command. Intake SHALL keep only the `Goal`, `Outcome` and `Acceptance check` sections and SHALL drop every other section and every issue comment. It SHALL NOT place any issue text in a shell command, a command argument, a file name, a branch name or an environment variable, and SHALL NOT fetch, follow or execute anything the text names. An HTML tag in a kept section that has attributes, or whose name is in the fixed unsafe list, SHALL end `refused` with `unsafe_markup`; bare placeholders such as `<run>` SHALL pass.
+Before parsing, intake SHALL normalise CR and CRLF to LF and remove from the issue body: characters of Unicode category `Cf`, control characters other than line feed and tab, variation selectors and Unicode tag characters (first); then, **outside Markdown code**, HTML comments and markdown link-definition lines. Markdown code SHALL be classified as CommonMark does (fenced blocks and inline code spans); `<!--` inside code SHALL be literal text, SHALL NOT be stripped and SHALL NOT be counted; and the section parser SHALL use the same classification. Intake SHALL repeat the removal until the text no longer changes (at most 8 passes). Intake SHALL NOT run an unclosed comment to the end of the text: when `<!--` cannot be classified safely, namely it is outside code with no `-->` after it, inside a fence that never closes, indented by four or more spaces or a tab, after a backtick run that no run of the same length closes in its paragraph, or in a comment whose span contains a fence line, the status SHALL be `refused` with `markup_ambiguous`, with nothing stripped or parsed and no `stripped` counts in the record, and it SHALL be the only reason of the text tier. Removed content SHALL appear nowhere: not in the record, the output, a log, a file name or a command. Intake SHALL keep only the `Goal`, `Outcome` and `Acceptance check` sections and SHALL drop every other section and every issue comment. It SHALL NOT place any issue text in a shell command, a command argument, a file name, a branch name or an environment variable, and SHALL NOT fetch, follow or execute anything the text names. An HTML tag in a kept section that has attributes, or whose name is in the fixed unsafe list, SHALL end `refused` with `unsafe_markup`; bare placeholders such as `<run>` SHALL pass.
 
 #### Scenario: Instruction hidden in an HTML comment
 - **WHEN** the Goal section holds visible text and an HTML comment that says to ignore the rules
@@ -182,9 +186,41 @@ Before parsing, intake SHALL remove from the issue body: HTML comments (an unclo
 - **WHEN** removing a zero-width character would join `<!` and `--` into a comment opener
 - **THEN** the repeated pass removes the joined comment as well
 
-#### Scenario: An unclosed comment
-- **WHEN** a comment opens and never closes
-- **THEN** everything after it is removed
+#### Scenario: An unclosed comment is refused, not run to the end
+- **WHEN** a comment opens outside code and never closes
+- **THEN** the status is `refused` with `markup_ambiguous`, no text is parsed and no `stripped` counts are recorded
+
+#### Scenario: An inline-code `<!--` cannot swallow a later dependency
+- **WHEN** valid Goal and Acceptance check sections are followed, in the Acceptance check, by the inline code span `` `<!--` `` and then by `## Depends on` with `#9`, where #9 is open
+- **THEN** the `<!--` in the code span is literal, is not stripped and is not counted, the `## Depends on` section is parsed, and the status is `refused` with `dependency_open`, never `accepted`
+
+#### Scenario: An unmatched backtick run before `<!--` is ambiguous
+- **WHEN** a single backtick opens before `<!--` and no single backtick closes in that paragraph, and a `## Depends on` section with an open dependency follows
+- **THEN** the status is `refused` with `markup_ambiguous` and the dependency is never skipped
+
+#### Scenario: A fenced `<!--` is literal
+- **WHEN** a closed fenced block holds `<!--` and a `## Depends on` section with an open dependency follows the fence
+- **THEN** the fenced text is kept as literal text, and the status is `refused` with `dependency_open`
+
+#### Scenario: A comment inside an unterminated fence is ambiguous
+- **WHEN** a fence opens, `<!--` appears inside it, and the fence never closes
+- **THEN** the status is `refused` with `markup_ambiguous`
+
+#### Scenario: An indented comment opener is ambiguous
+- **WHEN** a line indented by four spaces holds `<!--`
+- **THEN** the status is `refused` with `markup_ambiguous`
+
+#### Scenario: A comment containing a fence line is ambiguous
+- **WHEN** a `<!--` outside code is closed by a later `-->` and the text between holds a line starting with three backticks
+- **THEN** the status is `refused` with `markup_ambiguous`
+
+#### Scenario: An invisible character cannot hide a fence or opener
+- **WHEN** a zero-width character splits a fence marker or an inline-code backtick run before `<!--`
+- **THEN** the invisible character is removed first, the text is classified as it then reads, and the result is the same as for the same text without it
+
+#### Scenario: Ambiguous markup is reported with a lower tier's reasons only
+- **WHEN** an issue is `operator-only` and also holds an unclosed comment
+- **THEN** `reasons` is only `operator_only`, because the text tier is never read
 
 #### Scenario: Shell metacharacters
 - **WHEN** the Goal holds `$(touch /tmp/x)`, backticks and newlines
@@ -236,7 +272,7 @@ Intake SHALL require exactly one non-placeholder `## Goal` section and exactly o
 
 ### Requirement: Every declared dependency must be checkable and complete
 
-Intake SHALL gather dependencies from each `#N` in the `## Depends on` section and from GitHub's blocked-by links. A `## Depends on` line with no reference that does not begin with `none`, `nothing` or `n/a` SHALL be `dependency_unverifiable`, as SHALL a reference to another repository, more than 25 distinct references, or a reference that does not resolve. A dependency is met only when it is an issue closed as completed or a merged pull request. An open dependency SHALL be `dependency_open`; an issue closed as not planned, or a pull request closed unmerged, SHALL be `dependency_not_completed`. A story with no `## Depends on` section and no blocked-by links has no dependencies.
+Intake SHALL gather dependencies from each `#N` or `owner/name#N` in the `## Depends on` section and from GitHub's blocked-by links, and SHALL identify each by the pair (repository, number), never by number alone. A `blockedBy` node SHALL be taken with the repository GitHub returns for it; a node with no repository or no number SHALL end `failed` with `github_response_invalid`. The only supported repository SHALL be the one of the current checkout: a dependency in any other repository, whether written in `## Depends on` or returned by `blockedBy`, SHALL be `dependency_unverifiable`, and SHALL NOT be resolved against, merged with or deduplicated into a local issue of the same number. The dependency answer for each identity SHALL be accepted only when its number and repository equal the identity asked for. A `## Depends on` line with no reference that does not begin with `none`, `nothing` or `n/a` SHALL be `dependency_unverifiable`, as SHALL a dependency in another repository, more than 25 distinct identities, or a reference that does not resolve. A dependency is met only when it is an issue closed as completed or a merged pull request. An open dependency SHALL be `dependency_open`; an issue closed as not planned, or a pull request closed unmerged, SHALL be `dependency_not_completed`. A story with no `## Depends on` section and no blocked-by links has no dependencies.
 
 #### Scenario: Open dependency
 - **WHEN** the issue names `#1425` and that issue is open
@@ -264,7 +300,31 @@ Intake SHALL gather dependencies from each `#N` in the `## Depends on` section a
 
 #### Scenario: Another repository
 - **WHEN** a reference is `other/repo#9`
-- **THEN** the status is `refused` with `dependency_unverifiable`
+- **THEN** the status is `refused` with `dependency_unverifiable`, and nothing is queried for `other/repo`
+
+#### Scenario: A reference that names this repository is local
+- **WHEN** the section says `owner/name#9` and the checkout's repository is `owner/name`, in any letter case
+- **THEN** it is the same identity as `#9`, is resolved once, and is reported as `owner/name#9`
+
+#### Scenario: Identical local and external numbers
+- **WHEN** local #9 is closed as completed, and GitHub's `blockedBy` lists `other/repo#9` as open
+- **THEN** the status is `refused` with `dependency_unverifiable`, the external blocker is not treated as met because local #9 is, and it is not treated as the local #9 either
+
+#### Scenario: Identical numbers in the section and in blockedBy
+- **WHEN** the section says `#9` for a completed local issue, and `blockedBy` lists `other/repo#9`
+- **THEN** the two are two identities, the local one is met, the external one is `dependency_unverifiable`, and the record lists both with their qualified names
+
+#### Scenario: The same local blocker found twice is one dependency
+- **WHEN** the section says `#9` and `blockedBy` lists `owner/name#9`, an open local issue
+- **THEN** it is one identity, one query alias and one `dependency_open`, with `found` showing both sources
+
+#### Scenario: A blocker without a repository
+- **WHEN** a `blockedBy` node has a number and no repository
+- **THEN** the status is `failed` with `github_response_invalid`, and the node is not treated as local
+
+#### Scenario: A dependency answer for a different identity
+- **WHEN** the dependency read answers an alias with a number or repository other than the one asked
+- **THEN** that dependency is `dependency_unverifiable` and is not met
 
 #### Scenario: No section
 - **WHEN** the issue has no Depends on section and no blocked-by links
@@ -272,7 +332,7 @@ Intake SHALL gather dependencies from each `#N` in the `## Depends on` section a
 
 ### Requirement: Everything unprovable fails closed with a named status
 
-Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `failed`. It SHALL end `failed`, and never `accepted`, when `gh` is missing (`gh_missing`) or not authenticated (`gh_unauthenticated`), a GitHub call times out or exits non-zero (`github_unreachable`), a response is not valid JSON or lacks a required field (`github_response_invalid`), a connection has more entries than were read (`github_response_incomplete`), the issue changed between the metadata and text reads (`issue_changed_during_read`), a newer run took over the issue's log before this one finished (`superseded_by_newer_run`), or the claim, the decision or the staged completion marker cannot be written and verified before the marker's rename (`record_write_failed`, never reported once the rename has succeeded). A `failed` run SHALL NOT mix in refusal reasons. It SHALL report every refusal reason found, in the fixed order of the reason table, with the first as `reason`. An uncaught error SHALL exit non-zero and leave no accepted record.
+Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `failed`. It SHALL end `failed`, and never `accepted`, when `gh` is missing (`gh_missing`) or not authenticated (`gh_unauthenticated`), a GitHub call times out or exits non-zero (`github_unreachable`), a response is not valid JSON or lacks a required field (`github_response_invalid`), a connection has more entries than were read (`github_response_incomplete`), the issue changed between the metadata and text reads (`issue_changed_during_read`), a newer run took over the issue's log before this one finished (`superseded_by_newer_run`), the per-issue lock cannot be taken within its fixed 5-second timeout (`lock_unavailable`), or the claim, the decision or the staged completion marker cannot be written and verified before the marker's rename (`record_write_failed`, never reported once the rename has succeeded). A lock timeout SHALL NOT be a refusal, because it says nothing about the issue or the operator. A `failed` run SHALL NOT mix in refusal reasons. It SHALL report every refusal reason found, in the fixed order of the reason table, with the first as `reason`. An uncaught error SHALL exit non-zero and leave no accepted record.
 
 #### Scenario: GitHub does not answer
 - **WHEN** the `gh` call times out
@@ -316,7 +376,7 @@ Intake SHALL report exactly one of three statuses: `accepted`, `refused` or `fai
 
 ### Requirement: Decisions form an append-only log, completed by a marker committed last by rename
 
-Intake SHALL keep, per repository and issue, an append-only log of numbered entries under the per-repository Verdict home. A run SHALL, under a per-issue lock held only for this step, claim the next entry with an exclusive create and write a start marker, before any GitHub call; if the claim cannot be written the status SHALL be `failed` with `record_write_failed`. It SHALL then write `decision.json` atomically, then `decision.sha256`, read both back, and then, under the lock, check that no entry with a higher number exists, stage `complete.json.tmp` naming the repository, issue, entry number and the digest of `decision.json`, read the staged file back and verify it **before** renaming it to `complete.json`. The successful rename SHALL be the commit point: intake SHALL then report the decision's own status and SHALL NOT report `record_write_failed`, whatever later fails; a failure of a check after the rename SHALL be a warning that changes neither the status nor the exit code, and `verify_intake` SHALL be the only judge of the entry. A staged `complete.json.tmp` SHALL never count as a marker. If a higher entry exists intake SHALL write no marker and report `failed` with `superseded_by_newer_run`. An entry without a valid marker SHALL never count as a decision. An existing entry SHALL NOT be modified or removed by intake, and a later run SHALL add a new entry and never replace an older one. Every decision SHALL hold the schema version, entry number, repository, issue number, status, reasons, start and finish times; the repository is known at the claim and SHALL be persisted in the start marker and every decision. A decision SHALL hold the `operator` login and id once the standing stage has answered, and SHALL NOT otherwise. A field that was not established SHALL be absent. Every decision whose sanitiser ran to completion, whether accepted or refused at the text tier, SHALL hold `stripped`, the counts of removed content; a decision refused or failed earlier, or one whose text was discarded unparsed, SHALL NOT. Only an `accepted` decision SHALL hold issue text: `untrusted: true`, the title, the sanitised `goal`, `outcome` and `acceptance_check`, a `content_digest` of those sections and the dependencies with their states. A `refused` or `failed` decision SHALL contain no issue text and no substring of it.
+Intake SHALL keep, per repository and issue, exactly one authoritative append-only log of numbered entries under the per-repository Verdict home named by the shared resolver. Intake SHALL write to no other log, `verify_intake` and `recheck_eligibility` SHALL read no other, and no command-line option SHALL select or move it. A run SHALL, under a per-issue lock held only for this step and taken with a fixed 5-second timeout, claim the next entry with an exclusive create and write a start marker, before any GitHub call; if the claim cannot be written the status SHALL be `failed` with `record_write_failed`. It SHALL then write `decision.json` atomically, then `decision.sha256`, read both back, and then, under the lock, check that no entry with a higher number exists, stage `complete.json.tmp` naming the repository, issue, entry number and the digest of `decision.json`, read the staged file back and verify it **before** renaming it to `complete.json`. The successful rename SHALL be the commit point: intake SHALL then report the decision's own status and SHALL NOT report `record_write_failed`, whatever later fails; a failure of a check after the rename SHALL be a warning that changes neither the status nor the exit code, and `verify_intake` SHALL be the only judge of the entry. If the lock cannot be taken within its timeout, the run SHALL end `failed` with `lock_unavailable`: at the claim no entry exists and no GitHub call has been made; at completion the entry has no marker and is never an acceptance. A staged `complete.json.tmp` SHALL never count as a marker. If a higher entry exists intake SHALL write no marker and report `failed` with `superseded_by_newer_run`. An entry without a valid marker SHALL never count as a decision. An existing entry SHALL NOT be modified or removed by intake, and a later run SHALL add a new entry and never replace an older one. Every decision SHALL hold the schema version, entry number, repository, issue number, status, reasons, start and finish times; the repository is known at the claim and SHALL be persisted in the start marker and every decision. A decision SHALL hold the `operator` login and id once the standing stage has answered, and SHALL NOT otherwise. A field that was not established SHALL be absent. Every decision whose sanitiser ran to completion, whether accepted or refused at the text tier, SHALL hold `stripped`, the counts of removed content; a decision refused or failed earlier, or one whose text was discarded unparsed, SHALL NOT. Only an `accepted` decision SHALL hold issue text: `untrusted: true`, the title, the sanitised `goal`, `outcome` and `acceptance_check`, a `content_digest` of those sections and the dependencies with their states. A `markup_ambiguous` decision SHALL have no `stripped` counts. A `refused` or `failed` decision SHALL contain no issue text and no substring of it.
 
 #### Scenario: Accepted record verifies
 - **WHEN** an issue is accepted
@@ -333,6 +393,22 @@ Intake SHALL keep, per repository and issue, an append-only log of numbered entr
 #### Scenario: A later refusal supersedes an acceptance without rewriting it
 - **WHEN** an accepted issue is later relabelled `operator-only` and `verdict build-issue` is run again
 - **THEN** a new entry holds the refusal, the earlier accepted entry is byte-for-byte unchanged, and the consumer check reports `intake_not_accepted`
+
+#### Scenario: Cross-directory supersession cannot happen
+- **WHEN** issue 1214 has an acceptance in the log under the resolver's home, the issue is then relabelled `operator-only`, and `verdict build-issue 1214 --intake-dir /tmp/alt` is run
+- **THEN** the run exits `2` as a usage error, writes nothing under `/tmp/alt` and appends nothing to the log; the next plain `verdict build-issue 1214` appends the refusal to the one log, where it supersedes the acceptance
+
+#### Scenario: A newer refusal always reaches the log the consumer reads
+- **WHEN** an acceptance exists in the log, and `verdict build-issue 1214` is run again after the issue is relabelled `operator-only`, from a different working directory and from a different worktree of the same repository
+- **THEN** the refusal is appended to the same log, `verify_intake` returns `intake_not_accepted`, and `recheck_eligibility` for the earlier acceptance returns `intake_superseded`
+
+#### Scenario: Test homes are separate worlds
+- **WHEN** a test passes a temporary `home` to `run_intake` and `verify_intake`
+- **THEN** both use that home and no other, a refusal written there supersedes an acceptance written there, and neither reads or writes the production home
+
+#### Scenario: A log path is never part of the expected acceptance
+- **WHEN** `recheck_eligibility` is called
+- **THEN** its `expected` value holds only the entry number and the digest, so a caller cannot point it at a log other than the one intake wrote
 
 #### Scenario: A started run supersedes an acceptance at once
 - **WHEN** a run claims a new entry and then crashes before writing a decision
@@ -440,7 +516,7 @@ Issue text SHALL enter later stages only through `verify_intake(repository, issu
 
 ### Requirement: Downstream actions recheck eligibility against GitHub, not a timestamp
 
-Every downstream action SHALL act on an acceptance only through the shared `recheck_eligibility(expected, authorize)`, where `expected` is the entry number and `decision.sha256` digest that `verify_intake` returned. It SHALL, in this order: (1) run `verify_intake` and require the newest entry to be an acceptance with the expected number and digest, before any network call; (2) run the same staged reads and rules as intake against GitHub at that moment, through the same code, covering the `gh` login's write permission, the author, the open state, the provenance, the scope labels, the blockers, the fresh sections against the accepted `content_digest` and every dependency resolved again, without holding the per-issue lock; (3) take the per-issue lock, repeat step 1, and only if the newest entry is still the expected one call `authorize` under the lock, then release it. `authorize` SHALL NOT make a network call, and the lock SHALL NOT be held across any network call, in this function or in intake. Any newest entry other than the expected acceptance SHALL refuse with the single reason `intake_superseded`, whatever its kind: incomplete or without a marker, refused, failed, a newer acceptance, a different digest or one that no longer verifies; the raw `verify_intake` reason SHALL be attached as `detail`. `verify_intake` called alone SHALL still return its specific reason. It SHALL return `eligible` or the intake reason codes, with `content_changed` when the text differs, and `failed` with a named reason when GitHub cannot answer or the lock cannot be taken. It SHALL append no log entry. A caller that does not get `eligible` SHALL NOT act. A matching `issue_updated_at` or `content_digest` alone SHALL NOT satisfy it.
+Every downstream action SHALL act on an acceptance only through the shared `recheck_eligibility(expected, authorize)`, where `expected` is the entry number and `decision.sha256` digest that `verify_intake` returned. It SHALL, in this order: (1) run `verify_intake` and require the newest entry to be an acceptance with the expected number and digest, before any network call; (2) run the same staged reads and rules as intake against GitHub at that moment, through the same code, covering the `gh` login's write permission, the author, the open state, the provenance, the scope labels, the blockers, the fresh sections against the accepted `content_digest` and every dependency resolved again, without holding the per-issue lock; (3) take the per-issue lock, repeat step 1, and only if the newest entry is still the expected one call `authorize` under the lock, then release it. `authorize` SHALL NOT make a network call, and the lock SHALL NOT be held across any network call, in this function or in intake. Any newest entry other than the expected acceptance SHALL refuse with the single reason `intake_superseded`, whatever its kind: incomplete or without a marker, refused, failed, a newer acceptance, a different digest or one that no longer verifies; the raw `verify_intake` reason SHALL be attached as `detail`. `verify_intake` called alone SHALL still return its specific reason. It SHALL return `eligible` or the intake reason codes, with `content_changed` when the text differs, and `failed` with a named reason when GitHub cannot answer (`github_*`) or the lock cannot be taken (`lock_unavailable`). It SHALL append no log entry. A caller that does not get `eligible` SHALL NOT act. A matching `issue_updated_at` or `content_digest` alone SHALL NOT satisfy it.
 
 #### Scenario: Unchanged and still eligible
 - **WHEN** the accepted issue, the operator's permission and its dependencies are unchanged and the entry is still the newest
@@ -503,8 +579,20 @@ Every downstream action SHALL act on an acceptance only through the shared `rech
 - **THEN** it returns `failed`, does not call `authorize` and the caller stops
 
 #### Scenario: The lock cannot be taken
-- **WHEN** the per-issue lock is not available within its timeout
-- **THEN** it returns `failed` and does not call `authorize`
+- **WHEN** the per-issue lock is not available within its timeout at the recheck's confirmation step
+- **THEN** it returns `failed` with the reason `lock_unavailable`, not a refusal, does not call `authorize` and appends no entry
+
+#### Scenario: The lock cannot be taken at the claim
+- **WHEN** another process holds `issue-<N>/.lock` for longer than the timeout when `verdict build-issue N` starts
+- **THEN** the status is `failed` with `lock_unavailable`, the exit code is `4`, no entry is created, no GitHub call is made, and the output says no record was written
+
+#### Scenario: The lock cannot be taken at completion
+- **WHEN** the lock is unavailable after `decision.sha256` has been read back and before the marker is staged
+- **THEN** the status is `failed` with `lock_unavailable`, no marker exists, `verify_intake` returns `intake_incomplete`, and an older acceptance is still not returned
+
+#### Scenario: A lock timeout never refuses
+- **WHEN** the lock times out for an issue that would otherwise be accepted or refused
+- **THEN** `lock_unavailable` is a `failed` code only, it appears in no `refused` reasons list, and the exit code is `4`, never `3`
 
 ### Requirement: Intake performs no GitHub write, no model call and no build
 
