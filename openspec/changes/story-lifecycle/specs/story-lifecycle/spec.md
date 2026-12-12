@@ -20,7 +20,11 @@ The lifecycle controller SHALL obtain the accepted intake only through the intak
 
 #### Scenario: Crash after publishing, before the ledger entry
 - **WHEN** a verified binding is published and no `story_bound` entry exists
-- **THEN** the next invocation rechecks intake and appends the entry, and creates no second binding; if the recheck fails the story is `BLOCKED` `intake_superseded` and no run starts
+- **THEN** the next invocation rechecks intake and appends the entry, and creates no second binding; if the recheck fails no run starts and the story is `BLOCKED` with the recheck's own code (`intake_in_progress`, `intake_lock_timeout`, an intake refusal or malformed code, or `intake_superseded` for a newer accepted decision), never a generic one
+
+#### Scenario: Recovery recheck refused or timed out
+- **WHEN** a published binding has no `story_bound` entry and the recheck returns a refusal, `intake_in_progress` or `intake_lock_timeout`
+- **THEN** the story ends `BLOCKED` with exactly that code, not `intake_superseded`, and no run starts
 
 #### Scenario: Corrupt or misfiled binding
 - **WHEN** a published binding fails its digest or disagrees with the repository, issue or digest it is filed under
@@ -156,10 +160,10 @@ An invocation SHALL hold a non-blocking exclusive lock for the story for its who
 
 ### Requirement: Durable recovery intent precedes every external effect, and absence never licenses an unsafe retry
 
-Before any external effect, the controller SHALL pass the intake gate and append and flush an `intent` entry with a deterministic effect id, the effect kind, and the exact identity the effect will touch: repository, issue, branch, base, expected head, pull request when known, correlation marker, and fence. The effect id SHALL be embedded in the effect where the owning service allows, so a late completion is recognizable by a read. After the effect it SHALL append an `outcome`. On restart, an intent with no outcome SHALL put the story in `RECOVERING` and the controller SHALL read the exact identity read-only before any retry. A match SHALL be adopted without a second effect. A read that finds an effect absent SHALL NOT be treated as proof that an earlier request did not execute. A remote effect SHALL be retried only when its class declares that a repeat cannot create a second effect whatever the first request does: server-enforced uniqueness, a content-addressed compare-and-swap, or an idempotent state set. A class that declares none SHALL never be retried and SHALL end `effect_unconfirmed` unless adopted. A retry SHALL happen at most once under the same effect id, and a refusal of the kind "already exists" SHALL cause a re-read and adoption, not another attempt. Any ambiguity, failed read, multiple candidates, or candidate with a different head or marker SHALL end `BLOCKED` with `effect_unconfirmed` and repeat nothing.
+Before any external effect, the controller SHALL pass the intake gate and append and flush an `intent` entry with a deterministic effect id, the effect kind, and the exact identity the effect will touch: repository, issue, branch, base, expected head, pull request when known, correlation marker, and fence. The effect id SHALL be embedded in the effect where the owning service allows, so a late completion is recognizable by a read. After the effect it SHALL append an `outcome`. On restart, an intent with no outcome SHALL put the story in `RECOVERING` and the controller SHALL read the exact identity read-only, across all pull request states, before any retry. A match SHALL be adopted without a second effect, including a match that has since been closed or merged. A read that finds an effect absent SHALL NOT be treated as proof that an earlier request did not execute. GitHub's refusal of a second open pull request for the same head and base is a property of the open state and SHALL NOT be treated as durable idempotency. A remote effect SHALL be retried only when its class declares that a repeat cannot create a second effect whatever the first request does (a content-addressed compare-and-swap, an idempotent state set, or a create-only name that embeds the effect id), or when non-execution is definitive because the owning service's durable intent records the request as never sent or a durable deduplication marker is proven searchable across all states. A pull request create that meets neither SHALL NOT be retried or recreated and SHALL end `BLOCKED` with `effect_unconfirmed` until positively reconciled. A retry SHALL happen at most once under the same effect id. Any ambiguity, failed read, multiple candidates, or candidate with a different head or marker SHALL end `BLOCKED` with `effect_unconfirmed` and repeat nothing.
 
 #### Scenario: Crash after intent, before effect
-- **WHEN** the controller stops after the intent and the read shows the effect absent for a retry-safe class
+- **WHEN** the controller stops after the intent, the owning service's intent records the request as never sent, and the read shows nothing
 - **THEN** the effect is performed once on restart
 
 #### Scenario: Crash after effect, before outcome
@@ -168,10 +172,14 @@ Before any external effect, the controller SHALL pass the intake gate and append
 
 #### Scenario: Delayed completion across restart
 - **WHEN** a first create request completes after the restart's absence read
-- **THEN** the retry is refused as already existing, the object is adopted by a re-read, and exactly one object exists
+- **THEN** no second create is issued from the absence read, the object is adopted by a re-read, and exactly one object exists
+
+#### Scenario: Intervening closure
+- **WHEN** the first pull request is closed or merged before the delayed first request would complete, and the restart's read of open pull requests shows none
+- **THEN** the story adopts the closed or merged match by marker, or ends `BLOCKED` with `effect_unconfirmed`, and no second pull request is created
 
 #### Scenario: Class with no retry safety
-- **WHEN** an intent of a class that declares no retry safety has no outcome and the read finds nothing
+- **WHEN** an intent of a class that declares no retry safety and no definitive non-execution has no outcome and the read finds nothing
 - **THEN** the story ends `BLOCKED` with `effect_unconfirmed` and no second effect is issued
 
 #### Scenario: Ambiguous read
@@ -188,7 +196,7 @@ Before any external effect, the controller SHALL pass the intake gate and append
 
 ### Requirement: Readiness requires exact-head evidence bound to the receipt, the lineage and the review
 
-The controller SHALL enter `READY` only when one recorded evidence record for an exact 40-hex head SHA and pull request is confirmed by recomputation from its sources: the sealed integration receipt and events digest equal to the story's `run_sealed` pair and to the delivery record; the head reached from the delivery head through the repair loop's append-only head lineage with every link recorded and observed; required checks green on that head; and an independent cross-family review whose start head and end head equal that head, whose diff digest equals the recomputed diff of that head against the base, and whose route families are disjoint from every family that produced the integration commit or a repair. A receipt, delivery record or run id of another story SHALL be refused `receipt_mismatch`. A creation marker or pending record establishes identity only and SHALL NOT count as review or CI evidence. A head change SHALL invalidate the review and checks and SHALL return the story to verification, and a review that ran while the head moved SHALL NOT be promoted to the new head. A new head SHALL be accepted only as the next link of the recorded lineage, in which each repair is one fast-forward commit whose intent was recorded before its push and no pipeline-autofix head is adopted until its output SHA is provable; author, subject, branch tip and pull request body SHALL NOT establish provenance.
+The controller SHALL enter `READY` only when one recorded evidence record for an exact 40-hex head SHA and pull request is confirmed by recomputation from its sources: the sealed integration receipt and events digest equal to the story's `run_sealed` pair and to the delivery record; the head reached from the delivery head through the repair loop's append-only head lineage with every link recorded and observed; required checks green on that head; and an independent cross-family review that is a verified PASS (the review gate's passing status, a digest matching the persisted result and the run's events, no unresolved finding, no lost findings, and complete coverage) whose start head and end head equal that head, whose diff digest equals the recomputed diff of that head against the base, and whose route families are disjoint from every family that produced the integration commit or a repair. A receipt, delivery record or run id of another story SHALL be refused `receipt_mismatch`. A creation marker or pending record establishes identity only and SHALL NOT count as review or CI evidence. A head change SHALL invalidate the review and checks and SHALL return the story to verification, and a review that ran while the head moved SHALL NOT be promoted to the new head. A new head SHALL be accepted only as the next link of the recorded lineage, in which each repair is one fast-forward commit whose intent was recorded before its push and no pipeline-autofix head is adopted until its output SHA is provable; author, subject, branch tip and pull request body SHALL NOT establish provenance.
 
 #### Scenario: Pull request readied by hand after failed checks
 - **WHEN** a pull request is not draft on GitHub but the ledger holds no green evidence for its head
@@ -197,6 +205,10 @@ The controller SHALL enter `READY` only when one recorded evidence record for an
 #### Scenario: Receipt substitution
 - **WHEN** the evidence cites a receipt or delivery record whose digests differ from the story's sealed pair, or from another run
 - **THEN** the story ends `BLOCKED` with `receipt_mismatch` and is not `READY`
+
+#### Scenario: Valid-identity review that did not pass
+- **WHEN** a review has the right head, diff digest and independent families but its status is not a passing one, or it has an unresolved finding, lost findings or incomplete coverage
+- **THEN** the story ends `BLOCKED` with `review_not_passed` and is not `READY`
 
 #### Scenario: Reviewer also repaired
 - **WHEN** a reviewer route family also produced the integration commit or a repair
@@ -346,14 +358,27 @@ The story SHALL NOT be reported done on fixture results alone. Post-merge tasks 
 - **WHEN** the change is merged and installed
 - **THEN** the `(post-merge)` tasks stay open until each live check has been run and its raw output recorded
 
-### Requirement: Research is deterministic and installed
+### Requirement: Research is deterministic, installed, and independent of the approved design
 
-The RESEARCH stage SHALL be installed in production as a deterministic recorder that calls no model: it resolves the base revision and the source revisions from the explicit repository root read-only and records them in a `research_basis` ledger entry with the bound intake decision, and the execution stage SHALL pass them to the runtime that derives per-node research packs from them. The stage SHALL NOT bypass a design or review gate. An unreadable repository SHALL end `BLOCKED` with `research_basis_unreadable`.
+The RESEARCH stage SHALL be installed in production as a deterministic recorder that calls no model. Before SPECIFY it SHALL record only the base revision read from the explicit repository root, in a `research_basis` ledger entry with the bound intake decision, and it SHALL NOT require an approved design. After approval and before execution it SHALL pin the base again as `execution_base`. The execution stage SHALL let the runtime derive each node's source revisions from that node's actual `evidence.sources` path and revision pairs and SHALL pass `execution_base` as the research pack's repository revision; the lifecycle SHALL NOT derive revisions from task names or paths of the design. A named source that does not yet exist SHALL NOT be an error. The stage SHALL NOT bypass a design or review gate. An unreadable repository SHALL end `BLOCKED` with `research_basis_unreadable`.
 
-#### Scenario: Research without a model
-- **WHEN** a story reaches RESEARCH
-- **THEN** `research_basis` is recorded from git reads alone and no model route is called
+#### Scenario: Fresh story with no design
+- **WHEN** a story with no design reaches RESEARCH
+- **THEN** `research_basis` holds the base revision only, from git reads alone, no model route is called, and the story proceeds to SPECIFY
+
+#### Scenario: Per-node revisions from evidence
+- **WHEN** a node starts after approval
+- **THEN** its source revisions are exactly the path and revision pairs of its `evidence.sources` and its pack's repository revision is `execution_base`
+
+#### Scenario: New file in a node's sources
+- **WHEN** a node's evidence names a source file that does not exist yet
+- **THEN** the pack records no revision for it and no error occurs
+
+#### Scenario: Base moves before execution
+- **WHEN** the base read before execution differs from the base recorded before SPECIFY
+- **THEN** the change is recorded and the story is re-verified under the design-drift rule rather than using the stale base
 
 #### Scenario: Unreadable repository
 - **WHEN** the base revision cannot be read
 - **THEN** the story ends `BLOCKED` with `research_basis_unreadable`
+
