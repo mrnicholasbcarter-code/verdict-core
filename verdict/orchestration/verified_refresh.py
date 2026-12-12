@@ -590,6 +590,24 @@ def _rank_hint(row: RowInput) -> tuple[int, str]:
     return (hint if hint is not None else 1_000_000_000, row.route_id)
 
 
+def order_candidates(rows: Sequence[RowInput]) -> list[RowInput]:
+    """The coordinator's probe order: priority band, then round-robin by provider.
+
+    Within a band, providers take turns and each provider's routes run in rank
+    order with the route id as the stable tie-break (unknown rank last). This is
+    the single definition of probe order: ``select_candidates`` uses it to pick
+    what runs, and the manual plan uses it to print routes in the order they
+    will actually be probed. It only orders; it never adds or drops a row.
+    """
+    banded: dict[int, list[RowInput]] = {}
+    for row in rows:
+        banded.setdefault(_priority(row), []).append(row)
+    ordered: list[RowInput] = []
+    for band in sorted(banded):
+        ordered.extend(_round_robin_by_provider(banded[band]))
+    return ordered
+
+
 def select_candidates(
     snapshot: RefreshSnapshot,
     *,
@@ -616,25 +634,28 @@ def select_candidates(
     # model on one credential, so probing both mints two independent proofs of
     # the same capability. Keep the highest-priority member per family; effort
     # variants stay distinct -- a no-think proof never qualifies another effort.
-    candidates = _one_per_alias_family(candidates)
-    if explicit:
-        # Explicit ids are their own top band; preserve priority then rank
-        # inside it but keep all supplied refreshable ids ahead of nothing.
-        banded: dict[int, list[RowInput]] = {}
-        for row in candidates:
-            banded.setdefault(_priority(row), []).append(row)
-    else:
-        banded = {}
-        for row in candidates:
-            banded.setdefault(_priority(row), []).append(row)
-    ordered: list[RowInput] = []
-    for band in sorted(banded):
-        ordered.extend(_round_robin_by_provider(banded[band]))
+    return shape_candidates(candidates, config)[: config.max_routes]
+
+
+def shape_candidates(candidates: list[RowInput], config: RefreshConfig) -> list[RowInput]:
+    """Collapse alias families, put routes in probe order, apply the fairness cap.
+
+    The one definition of which of these routes the coordinator probes, and in
+    what order. It does NOT apply the route cap: ``select_candidates`` slices to
+    ``max_routes`` after this, and the manual plan slices by capacity group
+    first and then calls this, so a plan lists exactly what execution probes.
+    Nothing is back-filled when a slot is freed by collapsing an alias family.
+    """
+    # One probe per alias family: agy/x and antigravity/x reach one backend
+    # model on one credential, so probing both mints two independent proofs of
+    # the same capability. Keep the highest-priority member per family; effort
+    # variants stay distinct -- a no-think proof never qualifies another effort.
+    ordered = order_candidates(_one_per_alias_family(candidates))
     # Fairness cap: one provider may contribute at most ``max_per_provider``
     # routes per cycle, so a large single-provider pool cannot crowd out the
     # rest of the plan before the route cap is even reached.
     if config.max_per_provider is None:
-        return ordered[: config.max_routes]
+        return ordered
     per_provider: dict[str, int] = {}
     fair: list[RowInput] = []
     for row in ordered:
@@ -644,7 +665,7 @@ def select_candidates(
             continue
         per_provider[key] = taken + 1
         fair.append(row)
-    return fair[: config.max_routes]
+    return fair
 
 
 def _one_per_alias_family(candidates: list[RowInput]) -> list[RowInput]:
@@ -2326,6 +2347,8 @@ __all__ = [
     "capacity_group",
     "config_from_env",
     "maintenance_from_env",
+    "order_candidates",
     "refresh_for_consumer",
     "select_candidates",
+    "shape_candidates",
 ]

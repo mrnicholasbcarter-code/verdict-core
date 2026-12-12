@@ -625,7 +625,9 @@ def test_plan_route_cap_keeps_prepaid_routes_before_costly_ones() -> None:
         caps={"max_routes": 2},
         now=NOW,
     ).data
-    assert [r["route_id"] for r in plan["routes"]] == ["fr/free", "cc/sub"]
+    # Capacity order decides which routes survive the cap; the survivors are listed
+    # in probe order (#1481), so assert the set, not the capacity order.
+    assert sorted(r["route_id"] for r in plan["routes"]) == ["cc/sub", "fr/free"]
     assert plan["omitted_count"] == 2
 
 
