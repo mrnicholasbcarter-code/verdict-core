@@ -1,0 +1,32 @@
+# supplement for #1412 (not a schema run): the push that went red before the fix, replayed with the old and the new step logic
+# started: 2026-12-12T06:25:14Z
+# pushed commit: 871c0271ae6268991cee9e7ee3eb287ff53205e9 (pull request #1386, merged 2026-11-27T19:17:55Z); red push run https://github.com/mrnicholasbcarter-code/verdict-core/actions/runs/46055699217
+# checkout for check_openspec_tasks.py: git rev-parse HEAD = 871c0271ae6268991cee9e7ee3eb287ff53205e9; BASE_SHA=8e163edfcc5185c3da053ad428c3953745107d8d (the BASE_SHA that run's lint log shows)
+# ci_wip_label.py is taken from main at 4c7b9502bb436e8d610f3e97f4484bdfe25a6f31, the helper #1417 added
+# python: Python 3.13.18
+
+## 1. Old step on a push: PR_WIP is empty on a push event, so it ran the strict check
+$ python scripts/check_openspec_tasks.py --base 8e163edfcc5185c3da053ad428c3953745107d8d
+openspec change serve-denial-recovery: 4 open task(s)
+  - [ ] 1.1 `FailureIntelligence.classify` returns `route_denied` (`REROUTE`, scope `none`, cooldown 0, code in the evidence) for a 503 terminal whose error is serve's denial of its own route; a 5xx without the text, and a denial text naming another route, stay `upstream_temporary`. Verify: unit tests in `tests/test_orch_recovery.py`.
+  - [ ] 1.2 An attempt that failed with `route_denied` has the ledger class `other`, not `provider_5xx`. Verify: a test on `run_attempt_records`.
+  - [ ] 2.1 The ladder excludes a route for the run by narrowing its admitted set with reason `serve_denied:<code>`, and holds run-scoped cooldowns (route or id prefix) in memory. Verify: unit tests that a later `select` skips the route and reports the reason, that a prefix cooldown skips `claude/X` and not `cc/X`, that the cooldown expires, and that the health state file is byte-identical before and after.
+  - [ ] 3.1 On `route_denied` the runtime excludes (permanent code), cools the prefix for 300 s (`provider_unhealthy`) or cools the route for 60 s (any other code), and emits the `controller` event. Verify: runtime tests with a fake executor returning the denial terminal: a second node never selects a permanently refused route; no `cooldown` event, no session-feedback record and no persisted cooldown for a denial; a real 503 still produces them.
+openspec change serve-denial-recovery: 1 post-merge task(s) open until after the merge
+  - [ ] (post-merge) 4.1 On installed main, an unscoped `verdict orchestrate` run in which a refused route is selected loses under 60 s to each refusal and never selects a permanently refused route twice. Verify: the run's events and receipt.
+check_openspec_tasks: 1 touched change(s)
+# exit code: 1
+
+## 2. New step's lookup for the same push (event push, event label false)
+$ python ../wt-main/scripts/ci_wip_label.py --event push --event-wip false --repo mrnicholasbcarter-code/verdict-core --sha 871c0271ae6268991cee9e7ee3eb287ff53205e9 --branch main
+pull request #1386 produced 871c0271 and carries the wip label
+true
+# exit code: 0
+
+## 3. New step's check, which runs with --wip because the lookup printed true
+$ python scripts/check_openspec_tasks.py --base 8e163edfcc5185c3da053ad428c3953745107d8d --wip
+openspec change serve-denial-recovery: 1 post-merge task(s) open until after the merge
+  - [ ] (post-merge) 4.1 On installed main, an unscoped `verdict orchestrate` run in which a refused route is selected loses under 60 s to each refusal and never selects a permanently refused route twice. Verify: the run's events and receipt.
+check_openspec_tasks: 1 touched change(s) (wip)
+# exit code: 0
+# finished: 2026-12-12T06:25:15Z
