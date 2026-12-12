@@ -34,7 +34,7 @@ It executes from the installed Verdict checkout, not from the candidate branch. 
 
 ### 2. Detecting a red required check and fetching logs
 
-Trigger. `run_pr_ready_gate` returns `PrReadyOutcome(ready=False, reason=CI_RED)` for head `H`. The gate already reads every check run on `H` (`_read_check_runs`, paged) plus legacy statuses. The loop does not re-implement detection. It re-reads the same endpoint once and keeps the runs whose conclusion is not in `_CHECK_GREEN`.
+Trigger. `run_pr_ready_gate` returns `PrReadyOutcome(ready=False, reason=CI_RED)` for head `H` (the delivery head `H0`, which becomes the current head `C`). The gate already reads every check run on `H` (`_read_check_runs`, paged) plus legacy statuses. The loop does not re-implement detection. It re-reads the same endpoint once and keeps the runs whose conclusion is not in `_CHECK_GREEN`.
 
 Branch protection on `main` requires two checks: `ci-ok` and `osv-security / osv-scan`. `ci-ok` only aggregates, so its failure carries no log worth reading. The loop therefore takes the failing underlying job runs (`test`, `test-shard`, `shard-union`, `coverage`, `lint`, `security`, `type-check`, ...) from the same list. A red `ci-ok` with no failing underlying run is `gh_failed` ("red aggregate without evidence"), a stop.
 
@@ -89,7 +89,7 @@ DEFAULT_LOOP_DEADLINE_S = 10800.0  # 3 h wall clock for the whole loop
 
 Durable counting. `ci_repair.json` sits beside `delivery.json` in the run directory, written atomically with a digest, like the delivery record. An attempt is recorded as `started` **before** the repair run is launched and before any model spend. A crash, a kill or a re-run of `verdict deliver` therefore finds the attempt already spent, and cannot restart the count. Nothing resets the count. Only the operator can delete the record, deliberately.
 
-Each attempt is: classify, reproduce on `H` (Decision 11, not counted), record `started`, repair run, local reproduction of the failing command, fence check, commit, push, review, CI wait on the new head. An attempt ends `green`, `red_again`, or a stop.
+Each attempt is: classify, reproduce on `C` (Decision 11, not counted), record `started`, repair run, local reproduction of the failing command, fence check, commit, push, review, CI wait on the new head. An attempt ends `green`, `red_again`, or a stop.
 
 Stop codes (`CiRepairReason`, all leave the PR draft):
 
@@ -105,7 +105,11 @@ Stop codes (`CiRepairReason`, all leave the PR draft):
 | `not_reproducible` | The failure does not fail locally on the unmodified head and the one allowed rerun was red again, or it cannot be run (Decision 11). No attempt is spent |
 | `loop_locked` | Another `verdict deliver` holds the run's lock (Decision 12). Nothing is changed |
 | `vgate_rejected` | The pre-push gate refused the push |
-| `branch_moved` | The remote head is not the head the loop started from (someone pushed) |
+| `branch_moved` | The branch was not exactly the current head when the remote received the push (the lease was refused) |
+| `branch_missing`, `push_cas_unavailable` | The remote branch is absent (never created), or the compare-and-set on push cannot be relied on (Decision 7) |
+| `head_unrecorded`, `head_not_current`, `head_moved` | The remote head is not explained by the recorded chain, is a historic (superseded or abandoned) head, or advanced from the current head and was not adopted (Decision 7 table) |
+| `ready_unproven` | The PR is ready but the exact-head ready evidence does not match (Decision 8) |
+| `delivery_record_conflict` | The `delivery.json` compare-and-set found other values (Decision 10) |
 | `review_failed`, `no_cross_family_reviewer` | Decision 8; passed through from the gate |
 | `policy_denied`, `policy_unavailable` | `admit_action` for `ci.repair` refused, or could not be read |
 | `budget_exhausted` | Route budget or quota for the repair run is spent, or no route is admissible |
@@ -117,14 +121,14 @@ Every stop, and READY, is a terminal state. There is no state in which the loop 
 
 ### 6. The repair run and its fence
 
-The repair is one orchestrate-style node, run in the separate repair worktree (Decision 17) at exactly the current recorded head. The loop checks that the worktree is clean and at `H`, using the same check delivery uses (`check_worktree_at_commit`). Its goal text is a fixed template. Its data block holds the redacted, fenced log excerpt, the failing locations, the touched-file list and, on attempt 2, the attempt-1 diff and its outcome. Its execution constraints allow edits only to the touched set, and its verification command is the reproducible failing command: `ruff check <files>`, `mypy <files> --strict`, or `pytest -q <node ids>`. It selects its route through the existing selector and budget. No model is hardcoded.
+The repair is one orchestrate-style node, run in the separate repair worktree (Decision 17) at exactly the current head `C`. The loop checks that the worktree is clean and at `C`, using the same check delivery uses (`check_worktree_at_commit`). Its goal text is a fixed template. Its data block holds the redacted, fenced log excerpt, the failing locations, the touched-file list and, on attempt 2, the attempt-1 diff and its outcome. Its execution constraints allow edits only to the touched set, and its verification command is the reproducible failing command: `ruff check <files>`, `mypy <files> --strict`, or `pytest -q <node ids>`. It selects its route through the existing selector and budget. No model is hardcoded.
 
 Before anything is committed, deterministic checks on the repair's diff. They are code, not a prompt, and any hit is `fence_violation` with the rule named. The attempt is spent and nothing is pushed.
 
 **Fence (paths).** Every changed path is in the touched set and none is protected. Protected paths, always, regardless of the touched set: `.github/**` (workflow files), the gate and lint tooling (`scripts/check_*`, `scripts/verify_*`, `config/**`, `verdict/operator_policy/**`), the project's test and lint configuration (`pyproject.toml`, `pytest.ini`, `tox.ini`, `setup.cfg`, `ruff.toml`, `mypy.ini`, `conftest.py` and `tests/conftest*.py`), lockfiles, and everything the delivery push gate already protects. New files are allowed only under `tests/` and only for a failing test's own module (operator question 2). Renames and mode changes count as changes to both paths. Symlinks are resolved before the check.
 
 **No weakening (content).** Computed on the parsed diff (Python AST for `.py`, line rules otherwise), so reformatting does not hide a hit. The diff must not:
-- delete or rename a test function, test class or test file, or reduce the number of collected tests (the loop compares `pytest --collect-only -q` counts on `H` and on the fix);
+- delete or rename a test function, test class or test file, or reduce the number of collected tests (the loop compares `pytest --collect-only -q` counts on `C` and on the fix);
 - delete, comment out or weaken an assertion (an `assert`, `pytest.raises`, `assertEqual` family or a `mock.assert_*` call), or turn one into a bare `pass`, or widen an expected value to a wildcard or `ANY`;
 - add `pytest.mark.skip`, `skipif`, `xfail`, `pytest.skip(...)`, `importorskip`, `# pragma: no cover`, `# noqa`, `# type: ignore`, `# fmt: off`, `# ruff: noqa`, `typing.TYPE_CHECKING` guards that hide a symbol, or per-file or global lint/type ignores;
 - add `--no-verify`, `continue-on-error`, `|| true`, `-k`/`--deselect`/`--ignore` selection, or lower a threshold or a retry count of a check;
@@ -140,26 +144,41 @@ Reading the rule from the other side: a fix may change production code, or chang
 
 `push_branch` in `deliver_publish.py` is create-only: it refuses a branch that already exists. It is **not** changed and not reused. The loop has its own function, `push_fix`, with its own tests, because "update a branch the delivery created" is a different authority from "create a branch".
 
-**Intent before push, recorded chain only.** The head lineage lives in `ci_repair.json` as an append-only list of records, each `{head, parent, origin, tree_digest, attempt, state}` with `origin` one of `delivery`, `loop_fix`, `pipeline_autofix` and `state` one of `intended`, `pushed`, `observed`. The first record is the head the delivery pushed (`H0`, from `delivery.json`).
+**Intent before push, recorded chain only.** The head lineage lives in `ci_repair.json` as an append-only list of records, each `{head, parent, origin, tree_digest, attempt, state}` with `origin` one of `delivery`, `loop_fix`, `pipeline_autofix` and `state` one of `intended`, `pushed`, `observed`, `superseded`, `abandoned`. The first record is the head the delivery pushed (`H0`, from `delivery.json`).
 
-1. The fix is built as **one new commit on top of the current head `H`**, in the separate repair worktree (Decision 17). Subject `fix(ci): <check> on #N (attempt k/2)`, with a trailer naming the loop and the repair run id.
-2. **Before any network write**, the loop appends `{head: <fix sha>, parent: H, origin: loop_fix, tree_digest, attempt: k, state: intended}` and saves the file atomically. Only then does it push.
-3. Before pushing, `gh pr view --json headRefOid` must equal `H`, else `branch_moved`.
-4. The push is `git push origin <sha>:refs/heads/<branch>` through the real pre-push hook, so vgate runs. **No** `--force`, `--force-with-lease` or `+refspec`, **no** `--no-verify`. The loop refuses to start when `VERDICT_PREPUSH_SKIP` is set and never sets it. A non-fast-forward rejection is `branch_moved`.
-5. On success the record becomes `pushed`; when the PR's head is read back as that sha it becomes `observed`.
+Three words are used with one meaning throughout this change and in the specs:
+- **Current head `C`**: the single most recent record in state `pushed` or `observed` (initially `H0`). The loop only ever builds on `C`.
+- **Intended head `I`**: at most one record in state `intended`, whose parent is `C`. It is the push in flight.
+- **Historic head**: every other record: older `observed` heads (once a newer head is current they become `superseded`) and `abandoned` heads. A historic head is **never** a valid remote head.
 
-**Recovery after an interruption.** On the next run the loop reads the remote head `R` and decides only from the recorded chain:
-- `R` equals the last `observed` or `pushed` head: continue from it.
-- `R` equals an `intended` head: the push landed and the process died before recording it. Mark it `pushed` and continue. The attempt stays spent.
-- `R` equals `H` (the parent of an `intended` head): the push never landed. The attempt stays spent, the `intended` record is marked `abandoned`, and the loop does not retry that commit blindly; if an attempt is left it makes a fresh one.
-- `R` is in no record: it is classified once, by the single function in "Precedence" below, never by author, subject or trailer.
+1. The fix is built as **one new commit on top of `C`**, in the separate repair worktree (Decision 17). Subject `fix(ci): <check> on #N (attempt k/2)`, with a trailer naming the loop and the repair run id.
+2. **Before any network write**, the loop appends `{head: <fix sha>, parent: C, origin: loop_fix, tree_digest, attempt: k, state: intended}` and saves the file atomically. Only then does it push.
+3. **Compare-and-set against the exact old SHA.** The push names the expected old value explicitly:
+   `git push --force-with-lease=refs/heads/<branch>:<C> origin <sha>:refs/heads/<branch>`
+   so the remote applies the update only if the branch is still at exactly `C` at the moment it receives the push, not merely when the loop last looked. This is the same explicit-expected form `push_branch` already uses (there with an empty expected value, create-only). It is not a force-push, because the loop also checks, before the push and in the repair worktree, that `<sha>` is a **direct child** of `C` (`git rev-parse <sha>^ == C`, exactly one parent) and that `C` is an ancestor of `<sha>`, so the update can only be a fast-forward. The loop also reads the remote branch first: if it does not exist the loop stops with `branch_missing` and never creates it (a lease with a non-empty expectation also fails on an absent ref, so a creation cannot happen even if the branch vanishes after the check). A stale lease, a moved branch or a deleted branch is `branch_moved`.
+4. The push goes through the real pre-push hook, so vgate runs, **unchanged**: the loop neither edits nor wraps vgate and sets no skip variable. It refuses to start when `VERDICT_PREPUSH_SKIP` is set. The loop treats the lease as the only force-like option and refuses any other (`--force`, `+refspec`, `--no-verify`, `--mirror`, `--delete`).
+5. On success the record becomes `pushed`; when the PR's head is read back as that sha it becomes `observed`, and the previous current head becomes `superseded`.
 
-**Precedence for a remote head `R` (one function, one answer).** `classify_remote_head(R, chain)` fetches `R` and evaluates in this order, and the first match wins:
-1. `R` equals a recorded head: Decision 7 recovery above. Decision 9 is never consulted.
-2. `R` is not a descendant of the recorded current head `C` (history was rewritten, or it is unrelated), or the loop cannot determine that (fetch or ancestry check fails): `head_unrecorded`. This also covers a commit that merely carries the loop's author, subject or trailer: it is not in the chain, so it is never adopted.
-3. `R` descends from `C` (the branch was advanced by someone else): `head_moved`, unless Decision 9 adoption is enabled and proves every check for a single commit, in which case it is adopted as `pipeline_autofix`.
+**Policy and fail-closed.** The operator policy has no rule against `--force-with-lease` (it has no rule on push flags at all), and the delivery already depends on it. But if the operator policy or the hook environment of an installation prohibits any `--force*` option, the loop does **not** fall back to a plain push: a plain push cannot assert the remote's old value at receive time, so the loop stops with `push_cas_unavailable` and pushes nothing until an equivalent compare-and-set exists. Question 8 records this.
 
-So `head_unrecorded` means "the branch is not in a state this loop's records can explain", and `head_moved` means "the branch was advanced from a head we recorded, and not adopted". Both stop the loop, push nothing and spend no attempt; they differ only in the evidence comment's advice. A test table pins every (R, chain, adoption) combination to exactly one result.
+**What the lease does and does not prove.** It proves the remote branch was exactly `C` when the remote applied the update. Whether `git` sends the expected value as the old value in the update command (so the check is made on the remote and not only on the client's earlier advertisement) is the documented git behaviour, but it is NOT verified here: build task 5.1 proves it against a bare repository whose branch is moved between the loop's read and its push, and fails closed (`push_cas_unavailable`) if the race is not caught.
+
+**Recovery after an interruption: one table, one answer.** `classify_remote_head(R, chain)` decides from the remote head `R` and the recorded chain only. Rows are evaluated top to bottom and the first match wins. `R` is "absent" when the branch does not exist; "descendant of X" means X is a proper ancestor of R; an ancestry check that fails (fetch error, shallow, unknown object) counts as "unknown".
+
+| # | `R` | Result |
+|---|---|---|
+| 1 | absent | `branch_missing`: stop, nothing created |
+| 2 | equals `C`, and no `intended` record | continue from `C` |
+| 3 | equals `C`, and an `intended` record exists | the push never landed: mark it `abandoned`, the attempt stays spent, no blind retry of that commit |
+| 4 | equals `I` | the push landed and the process died before recording: mark `I` `pushed`, make it current, continue; the attempt stays spent |
+| 5 | equals any other recorded head: `superseded`, `abandoned`, or an `intended` record that is not the single current `I` | `head_not_current`: stop. This is a rollback (a force-push back to an old head) or an abandoned push that landed late. It is never "recovered", and a commit that is recorded but historic is never adopted |
+| 6 | ancestry between `R` and `C` is unknown | `head_unrecorded`: stop |
+| 7 | not a descendant of `C` (and not recorded): unrelated or rewritten history, including a commit that only carries the loop's own author, subject or trailer | `head_unrecorded`: stop |
+| 8 | descends from `I` (the in-flight push landed and then the branch advanced) | mark `I` `pushed`, make it current, then evaluate `R` against it as row 9 or 10 |
+| 9 | descends from `C`, adoption disabled (the shipped state, Decision 9) | `head_moved`: stop |
+| 10 | descends from `C`, adoption enabled and Decision 9's trusted source and content checks all hold for a single commit | adopted as `pipeline_autofix`, recorded as current |
+
+Every row stops the loop, pushes nothing and spends no attempt unless it says otherwise. The sets are disjoint and exhaustive: a test table pins one row per case, including a rollback to each kind of historic head and a late-landing abandoned head, and asserts no input matches two rows with different results. `head_unrecorded`, `head_not_current` and `head_moved` differ only in the advice the evidence comment gives.
 
 Other rules:
 - Before the push the loop runs `scripts/check_lint_gates.py` locally (vgate does not run the CI `lint` job's gates). A failure is `local_repro_failed`, with no push.
@@ -178,10 +197,14 @@ run_pr_ready_gate(plan, pr_ref=..., head_sha=H', reviewer=..., review_required=T
 
 **READY needs both, on the same head.** The PR is marked ready only when (a) every required check is green on `H'` and (b) an independent review approved `H'`, read back from the recorded review, not from a review of an earlier head. `_verify_head` re-checks the PR head immediately before `gh pr ready`, so a review or a green run for `H'` can never mark a different head ready, and a stale green or a stale approval never counts.
 
-**All fixer families are excluded.** The reviewer's excluded set is the plan's implementer families plus the family of **every repair route recorded in the chain**, taken from `ci_repair.json` (attempt 1 and attempt 2, including an attempt that was abandoned or rejected), not only the current one. If nothing is left, STOP `no_cross_family_reviewer`. The pipeline autofix is deterministic tooling, not a model, and adds no family.
+**All fixer families are excluded, and are recorded before they can run.** The reviewer's excluded set is the plan's implementer families plus the family of **every route the loop dispatched for a repair**, read from `ci_repair.json`. A route is written to `fixer_routes` (`{attempt, route, family, state: dispatching}`) and saved atomically **before** the repair run is dispatched to it, so a crash during or right after the dispatch cannot lose it. The same holds for a **fallback**: when the routed selection falls back to another route inside an attempt (unavailable, rate limited, policy retry), each fallback route is appended and saved before it is dispatched, and every one stays in the set whether it produced a diff, failed, was rejected by the fence or was abandoned. A route's family is resolved from the inventory when it is recorded; if the family cannot be resolved the route counts as its own unknown family and the loop does not guess. If nothing is left for the reviewer, STOP `no_cross_family_reviewer`. The pipeline autofix is deterministic tooling, not a model, and adds no family.
+
+**Durable ready evidence, before `gh pr ready`.** When the green checks and the approval for `H'` are both read, the loop first saves a `ready_evidence` record to `ci_repair.json`: `{head: H', checks: [{name, conclusion, run_id}], review: {route, family, verdict, reviewed_head}, recorded_at}` and only then calls `gh pr ready`. The projection into `delivery.json` (Decision 10) is a third step, after the PR reads back as ready on `H'`.
+
+**Interrupted after `gh pr ready` and before the projection.** The next run does not repair again. It reads the PR: if the PR is open and ready (not draft), its head equals `ready_evidence.head`, and the evidence still names that head, the loop adopts it: it projects READY into `delivery.json`, spends no attempt and no review, and ends READY. This reuses the exact-head ready evidence and adoption pattern of #1503 (`deliver-hands-off`, `delivery-pending.json` with an `adopted_ready` outcome); the two share one reconcile function, and until #1503 lands the loop carries the same check as its own stage. If the PR is ready but its head differs from the evidence, or no evidence exists, the loop stops with `ready_unproven` and changes nothing: it never marks a PR ready, never un-readies one, and never repairs a PR that is already ready.
 
 Outcomes:
-- review passes and required checks green on `H'` -> READY.
+- review passes and required checks green on `H'` -> evidence saved, then READY.
 - `review_failed` or `no_cross_family_reviewer` -> STOP. A failing review of a fix is not a CI failure and is not repaired by the loop. The fix commit stays on the branch, the PR stays draft, and the evidence comment says the head is unreviewed or rejected.
 - A rerun with no new commit does not repeat the review, because the head is the same.
 
@@ -191,11 +214,11 @@ The `lint` job commits `style: ruff autofix (pipeline)` as `verdict-autofix` ont
 
 **Rule.** A moved head is adopted as `pipeline_autofix` only when a trusted source links an authorized workflow run to the exact output SHA `A`, **and** the content checks below pass. With no such source the loop does not adopt: every moved head stops with `head_moved` (precedence in Decision 7). **Adoption is disabled in this change** because that source does not exist today (see Evidence below). Question 6 asks the operator to fund the prerequisite.
 
-**Trusted source (the contract a future workflow must meet).** Evidence is trusted only if the GitHub-side author of it cannot be a person with push access, and it names `A`. Concretely, a check run created by the `github-actions` app (a person's token cannot create check runs) belonging to a `ci.yml` run of the parent head `H`, whose output records `A` as the SHA it pushed, and `A`'s parent is `H`. A commit status, a PR comment, a commit message or a trailer does not qualify: a person with write access can create or copy each. The loop reads the check run through the API, matches the app, the workflow run id, `head_sha == H` and the recorded `A` byte for byte.
+**Trusted source (the contract a future workflow must meet).** Evidence is trusted only if the GitHub-side author of it cannot be a person with push access, and it names `A`. Concretely, a check run created by the `github-actions` app (a person's token cannot create check runs) belonging to a `ci.yml` run of the parent head `C`, whose output records `A` as the SHA it pushed, and `A`'s parent is `C`. A commit status, a PR comment, a commit message or a trailer does not qualify: a person with write access can create or copy each. The loop reads the check run through the API, matches the app, the workflow run id, `head_sha == C` and the recorded `A` byte for byte.
 
 **Content checks (all required, in addition, never instead).**
-1. `A` is a single commit whose parent is the current recorded head `H`.
-2. In the separate repair worktree at `H`, the pinned autofix commands (`ruff check --fix-only --exit-zero .` then `ruff format .`, from the loop's own constants, not the branch's workflow file) produce a tree identical to `A`'s.
+1. `A` is a single commit whose parent is the current head `C`.
+2. In the separate repair worktree at `C`, the pinned autofix commands (`ruff check --fix-only --exit-zero .` then `ruff format .`, from the loop's own constants, not the branch's workflow file) produce a tree identical to `A`'s.
 3. No changed path is protected (Decision 6).
 4. At most `MAX_HEAD_REENTRIES` (2) adoptions, none spending a fix attempt; each re-enters the gate for `A` (new review, new green run).
 
@@ -222,7 +245,7 @@ Exactly one of two outcomes, recorded in `ci_repair.json` (the source of truth f
 
 ### 11. Reproduce before spending: the failure must fail locally on the unmodified head
 
-Before an attempt is recorded as started, the loop runs the failing command (`ruff check <files>`, `mypy <files> --strict`, `pytest -q <node ids>`) in a clean worktree at `H`, with no model call. The ids and paths come from the validated parsers only.
+Before an attempt is recorded as started, the loop runs the failing command (`ruff check <files>`, `mypy <files> --strict`, `pytest -q <node ids>`) in a clean worktree at the current head `C`, with no model call. The ids and paths come from the validated parsers only.
 
 - Fails locally: a real failure, go on to the attempt.
 - Passes locally: CI saw something this machine does not (a flake, an environment slip). One rerun of the failed job on the same head, from the rerun budget. If it is red again the loop stops with `not_reproducible`. **No fix attempt is spent and no model is called**, because a repair of a failure nobody can see would only invent a diff.
@@ -257,10 +280,14 @@ Today `verdict pr-watch` extracts a Linear story from the branch or PR body (`li
 | Write | When | How often |
 |---|---|---|
 | PR comment, marker `<!-- verdict-pr-watch:<repo>#<pr> -->`, edited in place | A new transition on a head | One comment per PR for its whole life. It lists the latest status per head and is edited, never appended to. At most one write per PR per run |
-| Issue comment, marker `<!-- verdict-pr-watch:<repo>#<pr>:handover -->` | Only on `blocked`, once per (PR, head) | At most one per head, never edited by a later transition. Gives the operator the hand-over where the backlog lives |
+| Issue comment, marker `<!-- verdict-pr-watch:<repo>#<pr>:<head>:handover -->` where `<head>` is the full 40-character head SHA | Only on `blocked`, once per (PR, head) | At most one per head, never edited by a later transition. Gives the operator the hand-over where the backlog lives |
 | Nothing | READY, NO_ACTION, PENDING, an idle run | Idle runs write nothing and call no model |
 
 **Capability.** The watcher's GitHub client stays an allow-list (`assert_no_mutation`). It gains exactly one write capability, `upsert_comment(repo, number, marker, body)`, which can create or edit a comment carrying the watcher's own marker and nothing else: no merge, approve, close, label, push, or edit of a comment that lacks the marker. The existing rerun call stays as it is. The `LinearClient` Protocol, `build_linear_event`, `deliver_linear_events`, `assert_no_mutation` for Linear, `MAX_LINEAR_RETRY`, `linear_issue_for`, `--linear-team` and the `linear_*` result keys are removed.
+
+**The marker carries the head, so one head is handed over exactly once.** The handover marker names the exact head, and the watcher searches the issue's comments for that exact marker before it creates one: a head that already has its handover comment is never given a second, and a new head gets its own. The PR comment marker stays per PR (it is edited in place). A marker is looked up, never trusted for content: a comment carrying a marker is the watcher's only if its author is the watcher's own identity.
+
+**Interruption after GitHub accepts the comment and before the queue records it.** The queue entry is acknowledged only after the send, so a crash between the two leaves an entry that looks unsent. The next run therefore does a **lookup before every create**: it lists the target's comments, and if one already carries the entry's marker it records the entry as sent (with that comment's id) and creates nothing. The PR comment is edited in place, so repeating the edit is idempotent, and the handover is created only after the lookup finds no marker for that head. The result is that a crash at any point yields at most one handover comment per head.
 
 **Durability.** A comment is sent only from a durable queue written before the call, as the Linear one was: a failed send stays queued with a raised retry count and is retried by the next run, up to a cap, and is kept (never dropped) after the cap, visible in the `--json` result and the digest file. The local digest file stays the source of truth if GitHub is unreachable.
 
@@ -320,14 +347,16 @@ Everything external goes through the existing injectable `CommandRunner`, `clock
 
 - **Unit, classification:** one test per row of the Decision 3 table, including a mixed set (one repair job plus one secret job stops the whole loop), the unparseable-log case, and a touched source file breaking an untouched test.
 - **Unit, counters:** the attempt is durable before launch; a simulated crash mid-attempt resumes with the attempt spent; `--ci-repair-attempts 3` is rejected; a tampered `ci_repair.json` is `record_invalid`.
-- **Unit, push:** the argv of every push has no `--force*`, no `+`, no `--no-verify`; the environment has no `VERDICT_PREPUSH_SKIP`; start is refused when it is set; a non-fast-forward is `branch_moved`; a hook rejection is `vgate_rejected` and the remote is unchanged.
+- **Unit, push:** the argv of every push is exactly `--force-with-lease=refs/heads/<branch>:<C>` plus `<sha>:refs/heads/<branch>` and no other force-like option (`--force`, `+`, `--no-verify`, `--mirror`, `--delete`); the fix is a direct child of `C`; the environment has no `VERDICT_PREPUSH_SKIP` and start is refused when it is set; an absent branch is `branch_missing` and is never created; a prohibited lease is `push_cas_unavailable` with no plain-push fallback; a hook rejection is `vgate_rejected` and the remote is unchanged. **Race test against a real bare repository:** the branch is advanced between the loop's read and its push, the push is refused by the remote, nothing is overwritten and the result is `branch_moved`; if the remote accepts it the build fails (this proves the lease is checked at receive time).
 - **Unit, review:** with `plan.review.level == "family"`, a fix head still triggers the reviewer; the fixer's family is excluded; a pass on `H'` cannot ready head `H''`.
 - **Unit, fence (mutation corpus):** one fixture per forbidden form in Decision 6, each a pair (base, fix) that must be `fence_violation` with the rule named: deleted test function, deleted test file, deleted `assert`, assertion turned into `pass`, expected value widened to `ANY`, added `skip`/`skipif`/`xfail`/`importorskip`, `noqa`, `type: ignore`, `pragma: no cover`, `fmt: off`, a per-file ignore in `pyproject.toml`, `continue-on-error` in a workflow, a touched `.github/**`, `conftest.py`, `uv.lock`, `config/**`, a rename of a test file, a symlink pointing into a protected path, and a drop in the collected-test count. Plus the allowed side: an honest production fix and a test edit that keeps every assertion pass. An unparseable file and a checker exception are `fence_violation`.
-- **Unit, reproduction:** a failure that passes on `H` causes one rerun and no model call, then `not_reproducible` with no attempt spent; a failure that fails on `H` proceeds.
-- **Unit, push and lineage (interrupted pushes):** kill after `intended` and before the push (remote at `H`: attempt stays spent, record `abandoned`, no blind retry); kill after the push and before `pushed` (remote at the intended head: recovered, not repeated); a remote head that is in no record stops with `head_unrecorded`; `push_fix` never uses `push_branch` and `push_branch` stays create-only (existing tests unchanged); no `--force`, `+refspec` or `--no-verify`.
+- **Unit, reproduction:** a failure that passes on `C` causes one rerun and no model call, then `not_reproducible` with no attempt spent; a failure that fails on `H` proceeds.
+- **Unit, push and lineage (interrupted pushes):** kill after `intended` and before the push (remote at `C`: attempt stays spent, record `abandoned`, no blind retry); kill after the push and before `pushed` (remote at the intended head: recovered, not repeated); a remote head that is in no record stops with `head_unrecorded`; a rollback to a superseded head and a late-landing abandoned head are `head_not_current`; `push_fix` never uses `push_branch` and `push_branch` stays create-only (existing tests unchanged); no `--force`, `+refspec` or `--no-verify`.
 - **Unit, lookalike and adoption:** with adoption off (the shipped state) every moved head is `head_moved`, asserted by a test. With adoption forced on in a test: a commit with the autofix author and subject but a different tree; **the identical tree pushed by a person while the step for the parent was a no-op (same tree, different authority)**; a check run from a non-`github-actions` app; a check run naming a different SHA or a different parent; a commit status or a comment naming `A`; two commits; and a parent that is not the recorded head are each `head_moved`. Only a commit that passes the trusted-source match and every content check is adopted. Provenance is never read from author, subject or trailer.
-- **Unit, precedence table:** one test row per (R, chain, adoption) combination: recorded head (recovery); descendant of the current head (`head_moved`); not a descendant, rewritten history, ancestry unknown, or a commit carrying the loop's own author, subject and trailer but not recorded (`head_unrecorded`); each yields exactly one result and never both.
+- **Unit, remote-head table:** one test row per row of the Decision 7 table, plus a generated cross product of (R in {absent, current, intended, superseded, abandoned, descendant of current, descendant of intended, unrelated, ancestry unknown, loop lookalike}) x (adoption off, on); each combination yields exactly one result and the results match the table.
 - **Unit, delivery.json projection:** only `ready` and `ready_reason` change and every other field is byte-identical; a record whose `ready` is already true, whose reason differs, or that belongs to another run is not written and yields `delivery_record_conflict`; a stale stop never overwrites a later READY; the digest file matches after the write.
+- **Unit, fixer families persisted first:** a crash injected after a route is dispatched and before it returns leaves the route and its family in `ci_repair.json`; each fallback route is saved before its dispatch; the reviewer exclusion on resume includes every dispatched route (diff-producing, failed, rejected, abandoned and fallback); an unresolvable family is not an allowed reviewer.
+- **Unit, interrupted ready:** kill after the evidence save and before `gh pr ready` (re-checks and proceeds, no second repair); kill after `gh pr ready` and before the projection (adopted, READY projected, no attempt, no review, no repair); a PR ready on another head or with no evidence is `ready_unproven` with nothing changed; a PR already ready at start is never repaired.
 - **Unit, review families:** the excluded set contains the family of every recorded repair route, including an abandoned attempt; with none left the stop is `no_cross_family_reviewer`; a review or a green run of an earlier head never readies a later one.
 - **Unit, binding and home:** the loop finds its run only through the #1434 binding; from another cwd it reads and writes the same files in the repository's Verdict home; a missing binding means no loop and today's `ci_red` stop; pr-watch and the loop call the delivery resolver (no second remote or `Refs` parser; a grep test).
 - **Unit, labels:** no label or `merge:auto` call exists in the loop or watcher modules (static test).
@@ -383,3 +412,4 @@ Each has a recommended default; the specs and tasks are written to the recommend
 5. **pr-watch to GitHub (second half of #1272).** This change now includes it (Decision 14), because #1272 and ADR-052 decision 11 name it in this story and the draft split left #1272 unclosable. This makes the build larger than the loop alone. Open points: (a) report on the PR and, for `blocked` only, on the issue: approve? Alternative: PR only. (b) keep `--linear-team` as a deprecated no-op for one release (recommended) or remove it now. (c) discard stored Linear `pending_events` on load (recommended) rather than try to send them.
 6. **Autofix head re-entry (Decision 9).** Recommended: ship with adoption **off**, so every moved head stops with `head_moved`, and open a separate operator-owned story that makes the `lint` job emit a check run naming the SHA it pushed. Only then does a follow-up enable adoption. Alternative: do nothing more, and accept that the first autofix commit ends the loop.
 7. **Evidence comment on READY.** Recommended: when the loop spent at least one fix or rerun, the single comment is edited to say what was done, so the operator can see why the PR changed after review. Alternative: comment on a stop only.
+8. **Compare-and-set on push (Decision 7).** Recommended: `--force-with-lease=<ref>:<C>`, explicit expected old SHA, direct child only, never on an absent branch, vgate unchanged. If the operator's policy or a host prohibits every `--force*` option, the loop does not run (`push_cas_unavailable`) until an equivalent compare-and-set exists. Approve? Alternative: a plain fast-forward push, which cannot assert the remote's value at receive time and which this design does not accept.

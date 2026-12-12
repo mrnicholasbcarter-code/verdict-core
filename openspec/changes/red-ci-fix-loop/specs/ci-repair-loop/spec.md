@@ -160,31 +160,59 @@ Weakening is any of: deleting or renaming a test function, class or file; reduci
 - **WHEN** the repair run produces no diff
 - **THEN** the loop stops with `empty_fix`
 
-### Requirement: A repair push is recorded before it happens and recovered from the recorded chain
+### Requirement: A repair push is recorded before it happens, asserts the exact old head at receive, and is recovered from the recorded chain
 
-The loop SHALL push a fix with its own `push_fix`, never with `push_branch`, which stays create-only. A fix SHALL be one new commit on the current recorded head, built in a separate repair worktree, pushed as a fast-forward (`<sha>:refs/heads/<branch>`) through the real pre-push hook. It SHALL NOT use `--force`, `--force-with-lease`, a `+` refspec or `--no-verify`, SHALL refuse to start when `VERDICT_PREPUSH_SKIP` is set, and SHALL NOT push the base or default branch.
+The loop SHALL push a fix with its own `push_fix`, never with `push_branch`, which stays create-only. A fix SHALL be one new commit that is a **direct child** of the current head `C`, built in a separate repair worktree. It SHALL be pushed through the real pre-push hook, which SHALL be unchanged, with an explicit expected old value, `--force-with-lease=refs/heads/<branch>:<C>` and `<sha>:refs/heads/<branch>`, so the remote applies the update only when the branch is exactly `C` at receive time. The lease SHALL be the only force-like option: the loop SHALL NOT use `--force`, a `+` refspec, `--no-verify`, `--mirror` or `--delete`, SHALL refuse to start when `VERDICT_PREPUSH_SKIP` is set, SHALL NOT push the base or default branch, and SHALL NOT create an absent branch. If the lease is prohibited, or a test of the compare-and-set against a moved branch does not detect the move, the loop SHALL stop with `push_cas_unavailable` and push nothing; it SHALL NOT fall back to a plain push.
 
-The loop SHALL keep an append-only head lineage in `ci_repair.json`, each record `{head, parent, origin, tree_digest, attempt, state}` with origin `delivery`, `loop_fix` or `pipeline_autofix` and state `intended`, `pushed`, `observed` or `abandoned`. It SHALL save the `intended` record durably **before** the push, and SHALL decide what to do after an interruption only from the remote head and this recorded chain. A remote head that is in no record SHALL stop the loop with `head_unrecorded`, whatever its author, subject or trailer says.
+The loop SHALL keep an append-only head lineage in `ci_repair.json`, each record `{head, parent, origin, tree_digest, attempt, state}` with origin `delivery`, `loop_fix` or `pipeline_autofix` and state `intended`, `pushed`, `observed`, `superseded` or `abandoned`. The **current head** is the one most recent `pushed` or `observed` record; at most one **intended head** exists and its parent is the current head; every other record is a **historic head**. It SHALL save the `intended` record durably before the push. It SHALL classify a remote head `R` with the single table of the design (Decision 7), first match wins, in which a historic head is never valid and a rollback to it SHALL stop the loop with `head_not_current`.
 
 #### Scenario: Intent recorded first
 - **WHEN** a fix is about to be pushed
 - **THEN** its `intended` record is on disk before the push starts
 
+#### Scenario: Lease names the current head
+- **WHEN** the push is issued
+- **THEN** its arguments contain `--force-with-lease=refs/heads/<branch>:<C>` with `C` the current head, no other force-like option, and the pre-push hook runs
+
+#### Scenario: Branch moves between the read and the receive
+- **WHEN** the branch is advanced after the loop read it and before the remote receives the push
+- **THEN** the remote refuses, the loop stops with `branch_moved`, and nothing is overwritten
+
+#### Scenario: Fix is not a direct child
+- **WHEN** the fix commit has two parents, or its parent is not the current head, or the current head is not its ancestor
+- **THEN** the loop pushes nothing and stops
+
+#### Scenario: Branch absent
+- **WHEN** the remote branch does not exist at the read or at the receive
+- **THEN** the loop stops with `branch_missing` and creates nothing
+
+#### Scenario: Lease prohibited or ineffective
+- **WHEN** policy or the host prohibits `--force-with-lease`, or the moved-branch test does not detect the move
+- **THEN** the loop stops with `push_cas_unavailable` and does not push
+
 #### Scenario: Killed before the push
-- **WHEN** the process dies after the `intended` record and before the push, and the remote is still at the parent
+- **WHEN** the process dies after the `intended` record and before the push, and the remote is still at the current head
 - **THEN** the next run marks the record `abandoned`, counts the attempt as spent and does not push that commit blindly
 
 #### Scenario: Killed after the push
 - **WHEN** the process dies after the push and before it is recorded, and the remote is at the intended head
 - **THEN** the next run marks it `pushed`, continues, and does not push again
 
+#### Scenario: Rollback to a historic head
+- **WHEN** the remote head equals a `superseded` or `abandoned` record
+- **THEN** the loop stops with `head_not_current` and does not recover or adopt it
+
+#### Scenario: Abandoned push lands late
+- **WHEN** a record marked `abandoned` appears as the remote head
+- **THEN** the loop stops with `head_not_current`
+
 #### Scenario: Unrecorded remote head
-- **WHEN** the remote head is in no record, including a commit with the loop's author, subject and trailer
+- **WHEN** the remote head is in no record, including a commit with the loop's author, subject and trailer, or its ancestry cannot be determined
 - **THEN** the loop stops with `head_unrecorded` and pushes nothing
 
-#### Scenario: Branch moved before the push
-- **WHEN** the PR head is not the recorded current head at push time
-- **THEN** the loop stops with `branch_moved` and pushes nothing
+#### Scenario: Every remote head has exactly one result
+- **WHEN** each combination of remote head, recorded chain and adoption setting in the design table is evaluated
+- **THEN** each yields exactly one row's result, and none yields two different results
 
 #### Scenario: Gate refuses the push
 - **WHEN** the pre-push hook rejects the push
@@ -202,7 +230,7 @@ The loop SHALL keep an append-only head lineage in `ci_repair.json`, each record
 
 After a fix push the loop SHALL enter the ready gate for the new head with `review_required=True`, which runs the cross-family review whatever the in-run review level was. The pull request SHALL be marked ready only when every required check is green on that exact head and an independent review approved that exact head, and the PR head SHALL be re-read immediately before `gh pr ready`. A green run or an approval of an earlier head SHALL NOT count.
 
-The reviewer SHALL exclude the implementer families and the family of **every** repair route recorded in the chain, including an abandoned or rejected attempt. If none is left the loop SHALL stop with `no_cross_family_reviewer`. A failing review SHALL stop the loop with `review_failed`, SHALL NOT be repaired by the loop, and SHALL leave the pull request a draft.
+The loop SHALL save each repair route and its family to `ci_repair.json` **before** dispatching the repair to it, and each fallback route inside an attempt SHALL be saved before it is dispatched. The reviewer SHALL exclude the implementer families and the family of **every** route recorded as dispatched, including a fallback, a failed, a rejected and an abandoned one. A family that cannot be resolved SHALL count as its own unknown family. If none is left the loop SHALL stop with `no_cross_family_reviewer`. A failing review SHALL stop the loop with `review_failed`, SHALL NOT be repaired by the loop, and SHALL leave the pull request a draft.
 
 #### Scenario: Fix head is reviewed though the in-run review was family level
 - **WHEN** the in-run review level was `family` and a fix is pushed
@@ -211,6 +239,18 @@ The reviewer SHALL exclude the implementer families and the family of **every** 
 #### Scenario: Both fixer families excluded
 - **WHEN** attempt 1 used one family and attempt 2 another
 - **THEN** the reviewer is from neither
+
+#### Scenario: Fallback route is excluded too
+- **WHEN** an attempt dispatched route A, fell back to route B and B produced the fix
+- **THEN** the families of both A and B are excluded from the reviewer, and both were saved before their dispatch
+
+#### Scenario: Crash during dispatch
+- **WHEN** the process dies after a route is dispatched and before it returns
+- **THEN** the route and its family are already in `ci_repair.json` and are excluded from the reviewer on resume
+
+#### Scenario: Unresolvable family
+- **WHEN** a dispatched route's family cannot be resolved
+- **THEN** it counts as its own unknown family and is not treated as an allowed reviewer
 
 #### Scenario: Only fixer families remain
 - **WHEN** no family is left after the exclusions
@@ -227,6 +267,22 @@ The reviewer SHALL exclude the implementer families and the family of **every** 
 #### Scenario: Checks green but no review
 - **WHEN** every required check is green on the head and no review of it exists
 - **THEN** the PR is not marked ready
+
+#### Scenario: Evidence saved before ready
+- **WHEN** the green checks and the approval for the head are both read
+- **THEN** the exact-head ready evidence is on disk before `gh pr ready` is called
+
+#### Scenario: Killed after ready and before the projection
+- **WHEN** the process dies after `gh pr ready` and before `delivery.json` is updated, and the PR is ready on the evidenced head
+- **THEN** the next run adopts it, projects READY, spends no attempt, runs no review and makes no second repair
+
+#### Scenario: Ready on a different head
+- **WHEN** the PR is ready but its head differs from the recorded evidence, or no evidence exists
+- **THEN** the loop stops with `ready_unproven` and changes nothing
+
+#### Scenario: Already-ready PR is not repaired
+- **WHEN** a PR is ready when the loop starts
+- **THEN** no repair, push or review is made
 
 #### Scenario: Rerun on an unchanged head
 - **WHEN** a rerun makes the checks green with no new commit
@@ -276,18 +332,22 @@ Adoption SHALL be disabled in this change, and SHALL stay disabled until a trust
 
 ### Requirement: A remote head is classified once, by the recorded chain first
 
-The loop SHALL classify a remote head `R` with one function in this order, and the first match wins: a recorded head recovers as the push recovery rules say; a head that is not a descendant of the recorded current head, or whose ancestry cannot be determined, SHALL stop with `head_unrecorded`; a descendant of the current head SHALL stop with `head_moved` unless adopted under the requirement above. A commit that carries the loop's own author, subject or trailer but is in no record SHALL be `head_unrecorded` and SHALL never be evaluated for adoption. Every classification SHALL yield exactly one result.
+The loop SHALL classify a remote head `R` with one function, evaluating the design's table top to bottom with the first match winning: an absent branch is `branch_missing`; the current head continues (or abandons an unlanded intent); the intended head is recovered as pushed; any other recorded head is `head_not_current`; an unknown ancestry or a head that is not a descendant of the current head is `head_unrecorded`; a descendant of the intended head first makes it current; a descendant of the current head is `head_moved` unless adopted under the autofix requirement. A commit that carries the loop's own author, subject or trailer but is in no record SHALL be `head_unrecorded` and SHALL never be evaluated for adoption. Every classification SHALL yield exactly one result.
 
-#### Scenario: Recorded head wins
-- **WHEN** `R` equals a recorded `intended` head
+#### Scenario: Recorded intended head wins
+- **WHEN** `R` equals the single intended head
 - **THEN** it is recovered as `pushed` and neither `head_moved` nor `head_unrecorded` is reported
 
 #### Scenario: Descendant of the current head
-- **WHEN** `R` descends from the recorded current head and is not adopted
+- **WHEN** `R` descends from the current head and is not adopted
 - **THEN** the result is `head_moved`
 
+#### Scenario: Descendant of the intended head
+- **WHEN** the intended push landed and the branch then advanced
+- **THEN** the intended head is marked `pushed` and made current, and the result is `head_moved` (adoption off)
+
 #### Scenario: Rewritten history
-- **WHEN** `R` is not a descendant of the recorded current head
+- **WHEN** `R` is not a descendant of the current head and is in no record
 - **THEN** the result is `head_unrecorded`
 
 #### Scenario: Ancestry unknown
@@ -297,28 +357,6 @@ The loop SHALL classify a remote head `R` with one function in this order, and t
 #### Scenario: Loop lookalike
 - **WHEN** `R` carries the loop's author, subject and trailer but is in no record
 - **THEN** the result is `head_unrecorded` and adoption is not evaluated
-
-### Requirement: The loop ends in READY or a stop the operator is told about
-
-The loop SHALL end in exactly one of two states. It ends READY when the gate marks the pull request ready on a reviewed, green head. Otherwise the pull request SHALL stay a draft with a named stop code, and `verdict deliver` SHALL print the stop and exit with code 5 (`EXIT_CI_STOPPED`). No state SHALL wait without a deadline.
-
-The loop SHALL NOT merge, approve, close or label a pull request or issue, create or edit a label, apply `merge:auto`, request reviewers, change the draft state except through the gate, or use `--admin`.
-
-#### Scenario: Seeded lint failure is repaired
-- **WHEN** a delivered PR has a seeded lint failure in a touched file and the repair, review and CI all pass
-- **THEN** the PR is marked ready and `ci_repair.json` records the attempt, both heads and the reviewer route
-
-#### Scenario: Seeded test failure that cannot be fixed
-- **WHEN** a seeded test failure survives 2 attempts
-- **THEN** the PR stays draft, the stop is `attempts_exhausted`, and the command exits with 5 (`EXIT_CI_STOPPED`)
-
-#### Scenario: Loop deadline
-- **WHEN** the loop wall-clock deadline passes while it waits for CI or review
-- **THEN** it stops with a named code and the PR stays draft
-
-#### Scenario: No merge path
-- **WHEN** the loop's modules are inspected
-- **THEN** no call to merge, approve, close, label, create a label, apply `merge:auto`, request review or `--admin` exists, and a test enforces this
 
 ### Requirement: The delivery record is changed only by compare-and-set on `ready` and `ready_reason`
 

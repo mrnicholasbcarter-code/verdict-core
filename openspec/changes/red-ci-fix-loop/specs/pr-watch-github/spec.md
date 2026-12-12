@@ -30,11 +30,23 @@ This narrows the bod358 `pr-watcher` requirement "Watcher capability excludes mu
 
 ### Requirement: A blocked pull request is handed over on its issue once per head
 
-When a transition is BLOCKED, the watcher SHALL also post one comment on the issue named by the single `Refs #N` line of the PR body, with the marker `<!-- verdict-pr-watch:<repo>#<pr>:handover -->`, at most once per (PR, head). Later transitions SHALL NOT edit it. A PR body without exactly one `Refs #N` SHALL get the PR comment only.
+When a transition is BLOCKED, the watcher SHALL also post one comment on the issue named by the single `Refs #N` line of the PR body, with the marker `<!-- verdict-pr-watch:<repo>#<pr>:<head>:handover -->` where `<head>` is the full head SHA, at most once per (PR, head). The watcher SHALL look for that exact marker among the issue's comments, written by the watcher's own identity, before it creates one. Later transitions SHALL NOT edit it. A PR body without exactly one `Refs #N` SHALL get the PR comment only.
 
 #### Scenario: Blocked on a delivered PR
 - **WHEN** a PR whose body says `Refs #1272` becomes BLOCKED on head H
 - **THEN** one handover comment is posted on issue 1272 and none again for H
+
+#### Scenario: Marker names the head
+- **WHEN** a handover comment is created
+- **THEN** its marker contains the exact head SHA
+
+#### Scenario: Killed after GitHub accepts the comment
+- **WHEN** the process dies after the comment is created and before the queue entry is acknowledged
+- **THEN** the next run finds the marker on the issue, records the entry as sent and creates no second comment
+
+#### Scenario: Marker from another author
+- **WHEN** a comment carries the handover marker but was written by another identity
+- **THEN** it does not count as the handover and the watcher still posts its own
 
 #### Scenario: Blocked on a new head
 - **WHEN** the same PR is BLOCKED again on a new head
