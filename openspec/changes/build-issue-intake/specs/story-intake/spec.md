@@ -175,11 +175,11 @@ Intake SHALL refuse an issue that is closed (`issue_closed`), is a pull request 
 - **THEN** both dependencies are `dependency_unverifiable` and the status is `refused`
 
 #### Scenario: Two errors name the same alias
-- **WHEN** the dependency read has `data.repository.d1` explicitly null and `errors` holds two errors, identical or not, that both have type `NOT_FOUND` and path `["repository","d1"]`
+- **WHEN** the dependency read asked the alias (for example `d0` of an issue with one dependency, or `d1` of an issue with two), that alias is explicitly null in `data.repository`, and `errors` holds two errors, identical or not, that both have type `NOT_FOUND` and path `["repository", alias]`
 - **THEN** the status is `failed` with `github_unreachable` (exit non-zero) or `github_response_invalid` (exit zero), no dependency is classified from that body, and the status is not `refused` with `dependency_unverifiable`
 
 #### Scenario: An alias NOT_FOUND that does not match the dependency pattern
-- **WHEN** the dependency read has an alias `NOT_FOUND` together with an error of another type, or a `NOT_FOUND` at `["repository"]`, at an alias that was not asked, or at an alias that is absent or not null, or no `data.repository`, or a `NOT_FOUND` at `["repository","issueOrPullRequest"]`
+- **WHEN** the dependency read has an alias `NOT_FOUND` together with an error of another type, or a `NOT_FOUND` at `["repository"]`, at an alias that was not asked (for example `d1` of an issue with one dependency), or at an alias that is absent or not null, or no `data.repository`, or a `NOT_FOUND` at `["repository","issueOrPullRequest"]`
 - **THEN** the whole read is `failed` with `github_unreachable` (exit non-zero) or `github_response_invalid` (exit zero), and no dependency is classified from that body
 
 #### Scenario: The standing-read exception does not apply to the other reads
