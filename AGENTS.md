@@ -125,6 +125,19 @@ How stories are sliced, reviewed and measured is in the
 7. Squash-merge pinned to that SHA:
    `gh pr merge <n> --squash --match-head-commit <sha>`.
 
+**Merging is automatic.** The agent that owns the PR runs step 7 as soon as all
+of these hold on the current head SHA, without asking the operator:
+
+- The PR is not a draft, and no review is CHANGES_REQUESTED.
+- Every required check is green on that exact SHA.
+- A cross-family review is attested on that exact SHA, as a PR comment whose
+  first line is `Independent review (<model>) head=<40-char sha> verdict=APPROVE`.
+  A review kept only in a handoff folder does not count until it is posted.
+
+Merge each ready PR on its own. Do not combine PRs into one integration PR
+unless step 5 applies. Never use `--admin` or `--no-verify`. A PR that fails any
+condition gets one comment naming the unmet condition and its head SHA.
+
 ## Definition of done
 
 A story is DONE only when all seven parts hold and its evidence file
