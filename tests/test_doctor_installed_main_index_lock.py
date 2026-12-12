@@ -1872,3 +1872,351 @@ def test_a_lock_removed_after_the_scan_gives_no_row(
     _replace_lock_after_scan(monkeypatch, lock, [lock.unlink])
 
     assert _rows(installed_main, proc_root=Path("/proc")) == []
+
+# --- review of c98aef5d: an unread process or an untrusted /proc is unknown, never stale ------
+
+_REMOVAL_WORDS = ("rm ", "rm --", "remove", "delete", "unlink", "repair")
+
+def _assert_unknown_without_removal_advice(row: dict[str, str]) -> None:
+    """Unknown: a note, no failed row, no repair_path, no rm command, no advice to remove."""
+    assert row["status"] == "note", row
+    assert "repair" not in row
+    assert "repair_path" not in row
+    assert _repairs(row) == []
+    text = " ".join(str(v) for v in row.values()).lower()
+    for word in _REMOVAL_WORDS:
+        assert word not in text, (word, row)
+    assert "could not check" in row["detail"]
+
+def _deny_fd_listing(
+    monkeypatch: pytest.MonkeyPatch, *denied: Path, error: type[OSError] = PermissionError
+) -> None:
+    """Make ``os.listdir`` of exactly these ``<pid>/fd`` directories fail; nothing else changes."""
+    real = os.listdir
+    paths = {str(p) for p in denied}
+
+    def listdir(path: Any = ".") -> list[str]:
+        if str(path) in paths:
+            raise error(13, "injected: open files cannot be read", str(path))
+        return real(path)
+
+    monkeypatch.setattr(dd.os, "listdir", listdir)
+
+@_NEEDS_PROC
+def test_a_symlinked_writer_running_a_slow_filter_whose_fd_table_is_denied_is_unknown(
+    tmp_path: Path, installed_main: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The review's reproduction: name and arguments say nothing of git, the table is denied.
+
+    ``writer -c filter.slow.clean=... add file``: a name that is not git and a generic ``add``.
+    Not being root is not needed: the permission failure is injected on that one process.
+    """
+    writer = _real_git_binary(tmp_path, "writer")
+    (installed_main / "file").write_text("x")
+    _git(installed_main, "config", "filter.slow.clean", "sleep 30; cat")
+    (installed_main / ".gitattributes").write_text("file filter=slow\n")
+    child = _hold_lock(
+        _worktree_gitdir(installed_main) / "index.lock",
+        cwd=installed_main,
+        env=_git_env(),
+        argv=["writer", "-c", "filter.slow.clean=sleep 30; cat", "add", "file"],
+        executable=writer,
+    )
+    try:
+        view = _proc_view(tmp_path / "view", child.pid)
+        _deny_fd_listing(monkeypatch, view / str(child.pid) / "fd")
+
+        [row] = _rows(installed_main, proc_root=view)
+
+        _assert_unknown_without_removal_advice(row)
+        assert "1 process could not be inspected" in row["detail"]
+        assert f"pid {child.pid}" in row["detail"]
+        assert child.poll() is None  # the same running holder, lock still in place
+    finally:
+        _release(child)
+
+@_NEEDS_PROC
+def test_the_same_writer_with_readable_descriptors_is_still_found_by_its_descriptor(
+    tmp_path: Path, installed_main: Path
+) -> None:
+    writer = _real_git_binary(tmp_path, "writer")
+    (installed_main / "file").write_text("x")
+    _git(installed_main, "config", "filter.slow.clean", "sleep 30; cat")
+    (installed_main / ".gitattributes").write_text("file filter=slow\n")
+    child = _hold_lock(
+        _worktree_gitdir(installed_main) / "index.lock",
+        cwd=installed_main,
+        env=_git_env(),
+        argv=["writer", "-c", "filter.slow.clean=sleep 30; cat", "add", "file"],
+        executable=writer,
+    )
+    try:
+        view = _proc_view(tmp_path / "view", child.pid)
+
+        [row] = _rows(installed_main, proc_root=view)
+
+        _assert_holder(row, child.pid)
+    finally:
+        _release(child)
+
+@pytest.mark.parametrize(
+    "error", [PermissionError, OSError, NotADirectoryError], ids=["eacces", "eio", "enotdir"]
+)
+@_NEEDS_PROC
+def test_an_unreadable_same_user_process_is_unknown_whatever_the_read_error(
+    tmp_path: Path, installed_main: Path, monkeypatch: pytest.MonkeyPatch, error: type[OSError]
+) -> None:
+    lock = _lock(_worktree_gitdir(installed_main) / "index.lock", age=timedelta(hours=3))
+    mine = _spawn_idle(["sleeper", "-"], cwd=tmp_path)  # same uid, nothing like git
+    try:
+        assert os.stat(f"/proc/{mine.pid}").st_uid == os.getuid()
+        view = _proc_view(tmp_path / "view", mine.pid)
+        _deny_fd_listing(monkeypatch, view / str(mine.pid) / "fd", error=error)
+
+        [row] = _rows(installed_main, proc_root=view)
+
+        _assert_unknown_without_removal_advice(row)
+        assert "1 process could not be inspected" in row["detail"]
+        assert lock.exists()
+    finally:
+        _release(mine)
+
+@pytest.mark.parametrize(
+    ("comm", "argv"),
+    [
+        (b"systemctl", ["systemctl", "status", "x"]),
+        (b"python3", ["python3", "add.py", "status"]),
+        (b"writer", ["writer", "-c", "x=y", "add", "file"]),
+        (b"git", ["git", "-C", "/somewhere/else", "status"]),
+    ],
+    ids=["systemctl", "python", "renamed-git", "git-elsewhere"],
+)
+def test_an_unreadable_unrelated_process_is_unknown_not_skipped(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path, comm: bytes, argv: list[str]
+) -> None:
+    """No name or argument may skip a process whose open files were not read."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _fake_proc(proc, 401, comm=comm, cwd=elsewhere, argv=argv)  # fd table unreadable
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    _assert_unknown_without_removal_advice(row)
+    assert "1 process could not be inspected" in row["detail"]
+    assert "pid 401" in row["detail"]
+
+def test_every_unreadable_process_is_counted(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    for pid in (410, 411, 412):
+        _fake_proc(proc, pid, comm=b"other", cwd=tmp_path, argv=["other"])
+    _fake_proc(proc, 413, comm=b"other", cwd=tmp_path, argv=["other"], fd_readable=True)
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    _assert_unknown_without_removal_advice(row)
+    assert "3 processes could not be inspected" in row["detail"]
+    assert "pid 413" not in row["detail"]
+
+def test_a_process_that_exited_during_the_scan_does_not_make_it_incomplete(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    # Listed, then gone: its directory has no fd table and no status, as after exit.
+    (proc / "420").symlink_to(tmp_path / "no-such-process")
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "failed", row
+
+def test_a_zombie_is_inspected_enough_it_holds_nothing(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    _fake_proc(proc, 421, comm=b"git", cwd=installed_main)
+    (proc / "421" / "status").write_text("Name:\tgit\nState:\tZ (zombie)\n")
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    assert row["status"] == "failed", row
+
+def test_a_descriptor_that_cannot_be_resolved_does_not_hide_a_later_one_that_is_the_lock(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    _fake_proc(proc, 430, comm=b"other", cwd=tmp_path, argv=["other"], holds=stale)
+    (proc / "430" / "fd" / "0").symlink_to(proc / "430" / "fd" / "0")  # ELOOP when followed
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    _assert_holder(row, 430)
+
+def test_a_descriptor_that_cannot_be_resolved_leaves_the_process_unknown(
+    tmp_path: Path, installed_main: Path, stale: Path, proc: Path
+) -> None:
+    _fake_proc(proc, 431, comm=b"other", cwd=tmp_path, argv=["other"], fd_readable=True)
+    (proc / "431" / "fd" / "0").symlink_to(proc / "431" / "fd" / "0")  # ELOOP when followed
+
+    [row] = _rows(installed_main, proc_root=proc)
+
+    _assert_unknown_without_removal_advice(row)
+    assert "pid 431" in row["detail"]
+
+# --- /proc is tested before it is trusted ------------------------------------------------
+
+def test_an_empty_proc_directory_is_not_a_complete_scan(
+    tmp_path: Path, installed_main: Path, stale: Path
+) -> None:
+    empty = tmp_path / "bare-proc"
+    empty.mkdir()
+
+    [row] = _rows(installed_main, proc_root=empty)
+
+    _assert_unknown_without_removal_advice(row)
+    assert "/proc cannot be trusted" in row["detail"]
+
+def test_a_proc_whose_self_is_another_pid_is_not_trusted(
+    tmp_path: Path, installed_main: Path, stale: Path
+) -> None:
+    """A PID-namespaced or fake /proc: ``self`` is not this process."""
+    root = tmp_path / "other-ns-proc"
+    _trusted_proc(root)
+    (root / "self").unlink()
+    (root / "self").symlink_to(str(os.getpid() + 1))
+
+    [row] = _rows(installed_main, proc_root=root)
+
+    _assert_unknown_without_removal_advice(row)
+    assert "not this process" in row["detail"]
+
+def test_a_proc_that_does_not_show_our_own_open_lock_is_not_trusted(
+    tmp_path: Path, installed_main: Path, stale: Path
+) -> None:
+    """Filtered /proc: our own descriptor table is empty, so a holder could be missing too."""
+    root = tmp_path / "filtered-proc"
+    _trusted_proc(root)
+    own_fd = root / str(os.getpid()) / "fd"
+    own_fd.unlink()
+    own_fd.mkdir()
+
+    [row] = _rows(installed_main, proc_root=root)
+
+    _assert_unknown_without_removal_advice(row)
+    assert "own open files" in row["detail"]
+
+def test_a_proc_whose_own_descriptor_table_cannot_be_read_is_not_trusted(
+    tmp_path: Path, installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _trusted_proc(tmp_path / "denied-proc")
+    _deny_fd_listing(monkeypatch, root / str(os.getpid()) / "fd")
+
+    [row] = _rows(installed_main, proc_root=root)
+
+    _assert_unknown_without_removal_advice(row)
+    assert "cannot be read" in row["detail"]
+
+def test_a_proc_that_is_not_a_proc_mount_is_not_trusted(
+    tmp_path: Path, installed_main: Path, stale: Path
+) -> None:
+    root = _trusted_proc(tmp_path / "wrong-fs")
+    (root / "mounts").write_text("tmpfs /somewhere tmpfs rw 0 0\n")
+
+    [row] = _rows(installed_main, proc_root=root)
+
+    _assert_unknown_without_removal_advice(row)
+
+@pytest.mark.parametrize("value", ["1", "2", "4", "noaccess", "invisible", "ptraceable", "9"])
+def test_a_hidepid_proc_is_incomplete_unless_root(
+    tmp_path: Path, installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    root = tmp_path / "hidepid-proc"
+    _trusted_proc(
+        root,
+        mounts=f"proc {root} proc rw,nosuid,nodev,noexec,relatime,hidepid={value},gid=0 0 0\n",
+    )
+    monkeypatch.setattr(dd.os, "geteuid", lambda: 1000)
+
+    [row] = _rows(installed_main, proc_root=root)
+
+    _assert_unknown_without_removal_advice(row)
+    assert f"hidepid={value}" in row["detail"]
+
+    monkeypatch.setattr(dd.os, "geteuid", lambda: 0)
+
+    [as_root] = _rows(installed_main, proc_root=root)
+
+    assert as_root["status"] == "failed", as_root
+
+@pytest.mark.parametrize("value", ["0", "off"])
+def test_hidepid_zero_is_a_complete_view(
+    tmp_path: Path, installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    root = tmp_path / "open-proc"
+    _trusted_proc(root, mounts=f"proc {root} proc rw,hidepid={value} 0 0\n")
+    monkeypatch.setattr(dd.os, "geteuid", lambda: 1000)
+
+    [row] = _rows(installed_main, proc_root=root)
+
+    assert row["status"] == "failed", row
+
+def test_the_topmost_proc_mount_decides_hidepid(
+    tmp_path: Path, installed_main: Path, stale: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "remounted-proc"
+    _trusted_proc(
+        root,
+        mounts=f"proc {root} proc rw 0 0\\nproc {root} proc rw,hidepid=2 0 0\\n".replace("\\n", "\n"),
+    )
+    monkeypatch.setattr(dd.os, "geteuid", lambda: 1000)
+
+    [row] = _rows(installed_main, proc_root=root)
+
+    _assert_unknown_without_removal_advice(row)
+
+@_NEEDS_PROC
+def test_the_real_proc_passes_the_sanity_check(installed_main: Path, stale: Path) -> None:
+    seen = os.stat(stale)
+
+    assert dd._proc_untrusted(str(stale), Path("/proc"), (seen.st_dev, seen.st_ino)) is None
+
+@_NEEDS_PROC
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every process")
+def test_a_real_process_of_another_user_that_cannot_be_read_is_unknown(
+    installed_main: Path, stale: Path
+) -> None:
+    """Not root: another user's processes are refused and the answer is unknown, not stale."""
+    foreign = [
+        p
+        for p in Path("/proc").iterdir()
+        if p.name.isdigit() and p.stat().st_uid != os.getuid() and not os.access(p / "fd", os.R_OK)
+    ]
+    if not foreign:
+        pytest.skip("no process of another user whose descriptors are refused")
+
+    [row] = _rows(installed_main, proc_root=Path("/proc"))
+
+    _assert_unknown_without_removal_advice(row)
+    assert "could not be inspected" in row["detail"]
+
+# --- no unknown output tells the user to remove the lock ----------------------------------
+
+def test_the_replaced_lock_unknown_output_has_no_removal_advice(
+    installed_main: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = _worktree_gitdir(installed_main) / "index.lock"
+    _lock(lock, age=timedelta(hours=3))
+    generation = iter(range(1, 10))
+
+    def another_old_lock() -> None:
+        lock.unlink()
+        lock.write_text("")
+        stamp = int((NOW - timedelta(hours=3)).timestamp() * 1e9) + next(generation) * 10**9
+        os.utime(lock, ns=(stamp, stamp))
+
+    _replace_lock_after_scan(monkeypatch, lock, [another_old_lock, another_old_lock])
+
+    [row] = _rows(installed_main)
+
+    _assert_unknown_without_removal_advice(row)
+
+def test_the_source_has_no_removal_advice_for_unknown() -> None:
+    source = Path(dd.__file__).read_text()
+
+    assert "remove it only" not in source
