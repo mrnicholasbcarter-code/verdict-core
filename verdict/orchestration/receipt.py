@@ -177,6 +177,21 @@ class EventLog:
             self._seq = event.seq
         return event
 
+    def read_complete(self) -> list[RunEvent]:
+        """Parse only the newline-terminated events, ignoring a line still being appended.
+
+        ``emit`` writes one line under ``self._lock`` while ``read`` takes no lock, so a
+        concurrent reader can see a half-written last line.  Readers that run while other
+        threads emit (the ``on_event`` projections) use this instead of ``read``: every
+        event they care about was fully written before they were called, and a
+        half-written one is projected by its own call.  Corruption anywhere before the
+        last newline still raises.
+        """
+        if not self.path.exists():
+            return []
+        raw = _read_bytes_nofollow(self.path)
+        return _parse_events_bytes(raw[: raw.rfind(b"\n") + 1], self.path)
+
     def read(self) -> list[RunEvent]:
         """Parse all complete events from the log.
 

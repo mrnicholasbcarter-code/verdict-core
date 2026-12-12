@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -313,7 +314,7 @@ def test_openspec_progress_maps_task_item(tmp_path: Path) -> None:
     path.write_text(json.dumps({**graph.to_dict(), "openspec": block}))
     log = EventLog(run_dir / "events.jsonl")
     log.emit("node_state", "1.1", state="VALIDATED")
-    _update_openspec_progress(path, block, graph, log)
+    _update_openspec_progress(path, block, graph, log, threading.Lock())
     assert block["mapping_source"] == "tasks.md_exact_or_node_id"
     assert block["task_mapping"] == {"1.1": "1.1"}
     assert block["completed_tasks"] == ["1.1"]

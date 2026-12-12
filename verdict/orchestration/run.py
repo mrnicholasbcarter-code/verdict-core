@@ -758,17 +758,16 @@ def _git_branch(repo: Path) -> str | None:
         return None
 
 
-# Serialises ``_update_openspec_progress``: it mutates the shared ``block`` and publishes
-# ``graph.json`` through one fixed ``graph.tmp``, and it is reached from every thread that
-# emits a run event (#1465).
-_OPENSPEC_PROGRESS_LOCK = threading.Lock()
-
-
 def _update_openspec_progress(
-    graph_path: Path, block: dict[str, Any], graph: WorkGraph, log: EventLog
+    graph_path: Path, block: dict[str, Any], graph: WorkGraph, log: EventLog, lock: threading.Lock
 ) -> None:
-    """Project node events into durable task/proof state after every event."""
-    with _OPENSPEC_PROGRESS_LOCK:
+    """Project node events into durable task/proof state after every event.
+
+    ``lock`` is the run's own lock: the projection mutates the run's shared ``block`` and
+    publishes ``graph.json`` through one fixed ``graph.tmp``, and it is reached from every
+    thread that emits a run event (#1465).
+    """
+    with lock:
         _update_openspec_progress_locked(graph_path, block, graph, log)
 
 
@@ -798,7 +797,7 @@ def _update_openspec_progress_locked(
         node.node_id: task_ids.get(node.node_id, node.node_id) for node in graph.nodes
     }
     states: dict[str, str] = {}
-    for event in log.read():
+    for event in log.read_complete():
         if event.type == "node_state":
             states[event.node_id] = str(event.data.get("state", ""))
         elif event.type == "dispatch":
@@ -1282,7 +1281,10 @@ async def run_golden_path(
         openspec_block.setdefault("branch", _git_branch(repo))
         openspec_block.setdefault("pr", None)
         openspec_block.setdefault("proof_state", "PENDING")
-        events.on_event = lambda: _update_openspec_progress(graph_path, openspec_block, graph, log)
+        progress_lock = threading.Lock()
+        events.on_event = lambda: _update_openspec_progress(
+            graph_path, openspec_block, graph, log, progress_lock
+        )
         events.on_event()
     events.emit(
         "plan_ready",
