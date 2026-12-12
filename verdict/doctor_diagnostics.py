@@ -2657,15 +2657,21 @@ def _git_dir_of(checkout: Path) -> Path | None:
 
 @dataclass(frozen=True)
 class LiveGitScan:
-    """Which running ``git`` commands use a git directory, and what could not be checked.
+    """Which running processes hold an index lock, and whether every process was checked.
 
-    ``unchecked`` is not "none found": a process table or a git process that could not be
-    inspected leaves the question open, and an open question is never reported as stale.
+    The scan is tri-state. ``pids`` are processes whose open files include the lock. A scan
+    is COMPLETE (``unchecked`` empty) only when /proc passed its sanity checks and every
+    process's open-file table was read, or the process exited during the scan. Otherwise it
+    is INCOMPLETE and ``unchecked`` says why. Only a COMPLETE scan with no ``pids`` may
+    support a stale verdict; an INCOMPLETE one is never "none found".
     """
 
     pids: tuple[int, ...] = ()
     unchecked: tuple[str, ...] = ()
 
+    @property
+    def complete(self) -> bool:
+        return not self.unchecked
 
 def _resolve(base: str | None, path: str) -> str | None:
     """``path`` made absolute against ``base`` and cleaned; None when ``base`` is unknown."""
@@ -2908,8 +2914,11 @@ def _argv_is_git(argv: list[str]) -> bool:
 def _holds_lock(entry: Path, lock_file: tuple[int, int] | None) -> bool | None:
     """Whether the process has the lock open: True, False, or None when it cannot be told.
 
-    ``None`` is an unreadable descriptor table (permission, or an entry that is not a real
-    process). A zombie or an exited process has none, so it is ``False``.
+    True is a descriptor that is the lock file. False needs a descriptor table that was read
+    completely (or a process that is gone, a zombie included: it holds nothing). None is a
+    table that could not be read, or a descriptor that could not be resolved while the
+    process is still running. A descriptor that fails to resolve does not stop the scan of
+    the rest of the table: a later one can still be the lock.
     """
     if lock_file is None:
         return None
@@ -2917,17 +2926,20 @@ def _holds_lock(entry: Path, lock_file: tuple[int, int] | None) -> bool | None:
         names = os.listdir(entry / "fd")
     except OSError:
         return False if (not entry.exists() or _is_dead(entry)) else None
+    unresolved = False
     for name in names:
         try:
             seen = os.stat(entry / "fd" / name)  # follows the link: the open file itself
-        except FileNotFoundError:
+        except _PROCESS_GONE:
             continue  # that descriptor was closed meanwhile
         except OSError:
-            return None
+            unresolved = True
+            continue
         if (seen.st_dev, seen.st_ino) == lock_file:
             return True
+    if unresolved and entry.exists() and not _is_dead(entry):
+        return None
     return False
-
 
 def _lock_identity(lock: str) -> tuple[int, int, int, int, int]:
     """What names this lock file. An inode number alone is reused by a replacement lock."""
@@ -2946,17 +2958,95 @@ def _is_dead(entry: Path) -> bool:
     return False
 
 
+def _unescape_mount_field(value: str) -> str:
+    """A /proc/mounts field with its ``\\040``-style octal escapes decoded."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), value)
+
+def _hidepid_problem(proc_root: Path) -> str | None:
+    """Why the mount of ``proc_root`` hides other users' processes from us; None if it does not.
+
+    ``hidepid`` 0 or ``off`` hides nothing. Any other value (1/noaccess, 2/invisible,
+    4/ptraceable, or one this code does not know) hides or blocks other users' processes, so
+    a scan by anyone but root is partial. Root is not restricted by it. A /proc mount that
+    cannot be found or read is not trusted either.
+    """
+    try:
+        text = (proc_root / "mounts").read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"{proc_root}/mounts cannot be read ({type(exc).__name__})"
+    options: str | None = None
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 4 and fields[2] == "proc" and (
+            _unescape_mount_field(fields[1]) == str(proc_root)
+        ):
+            options = fields[3]  # the last one wins: it is the topmost mount
+    if options is None:
+        return f"{proc_root} is not a proc mount in {proc_root}/mounts"
+    for option in options.split(","):
+        name, _, value = option.partition("=")
+        if name == "hidepid" and value not in ("0", "off") and os.geteuid() != 0:
+            return f"{proc_root} is mounted hidepid={value}, which hides other users' processes"
+    return None
+
+def _proc_untrusted(lock: str, proc_root: Path, lock_file: tuple[int, int] | None) -> str | None:
+    """Why ``proc_root`` cannot be trusted as a complete view of running processes; else None.
+
+    An empty, filtered, hidepid-restricted, foreign-PID-namespace or incompatible /proc
+    lists no holder, and that must not be mistaken for a complete scan of none. Checks:
+    ``proc_root/self`` must be this process's pid; a non-root user must not be under
+    ``hidepid``; and this process's own descriptor table must be readable and show the lock
+    when we open it ourselves.
+    """
+    if lock_file is None:
+        return "the lock file could not be identified"
+    pid = os.getpid()
+    try:
+        target = os.readlink(proc_root / "self")
+    except OSError as exc:
+        return f"{proc_root}/self cannot be read ({type(exc).__name__})"
+    if target != str(pid):
+        return f"{proc_root}/self is {target!r}, not this process ({pid})"
+    problem = _hidepid_problem(proc_root)
+    if problem is not None:
+        return problem
+    try:
+        fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        return f"the lock could not be opened to test {proc_root} ({type(exc).__name__})"
+    try:
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != lock_file:
+            return "the lock was replaced while /proc was being tested"
+        try:
+            names = os.listdir(proc_root / str(pid) / "fd")
+            if str(fd) not in names:
+                return f"{proc_root} does not list this process's own open files"
+            seen = os.stat(proc_root / str(pid) / "fd" / str(fd))
+        except OSError as exc:
+            return f"this process's open files cannot be read from {proc_root} ({type(exc).__name__})"
+        if (seen.st_dev, seen.st_ino) != lock_file:
+            return f"{proc_root} does not show a file this process has open"
+    finally:
+        os.close(fd)
+    return None
+
 def _scan_live_git(
     lock_git_dir: str, proc_root: Path, lock_file: tuple[int, int] | None = None
 ) -> LiveGitScan:
-    """Processes that may hold the index lock. Read-only and never raises.
+    """Processes that hold the index lock, and whether every process was checked. Never raises.
 
-    Primary test: a process whose open file descriptors include the lock file (same device
-    and inode as ``lock_file``) holds it, whatever it is called or how it was started.
-    Only a process whose descriptors cannot be read (another user's) falls back to the
-    command-line heuristics: a plausible git there is a possible holder, never a proof of
-    none. A process that exits mid-scan, or a zombie, holds nothing.
+    A process holds the lock when one of its open descriptors has the lock's device and
+    inode, whatever it is called or runs. The scan is COMPLETE (``unchecked`` empty) only when /proc passed ``_proc_untrusted`` and every process's
+    descriptor table was read, or the process had exited. A process that is still running
+    and whose table cannot be read (another user's, a permission or other read error) makes
+    it INCOMPLETE, whatever it is called: no name or argument skips a process. The command
+    line is only used to describe such a process, never to excuse it.
     """
+    lock = os.path.join(lock_git_dir, "index.lock")
+    untrusted = _proc_untrusted(lock, proc_root, lock_file)
+    if untrusted is not None:
+        return LiveGitScan(unchecked=(f"/proc cannot be trusted: {untrusted}",))
     try:
         entries = sorted(
             (e for e in proc_root.iterdir() if e.name.isdigit()), key=lambda e: int(e.name)
@@ -2965,67 +3055,46 @@ def _scan_live_git(
         return LiveGitScan(unchecked=(f"cannot read {proc_root} ({type(exc).__name__})",))
     pids: list[int] = []
     unchecked: list[str] = []
-
-    def gone(entry: Path, pid: int, exc: BaseException) -> None:
-        # "No such process" from an entry that is still listed proves nothing, unless the
-        # kernel says it is a zombie (it holds no descriptors). One that is gone holds nothing.
-        if entry.exists() and not _is_dead(entry):
-            unchecked.append(f"pid {pid} ({type(exc).__name__})")
-
     for entry in entries:
         pid = int(entry.name)
         held = _holds_lock(entry, lock_file)
+        if held:
+            pids.append(pid)
         if held is not None:
-            if held:
-                pids.append(pid)
             continue
-        try:
-            comm = (entry / "comm").read_bytes().strip()
-        except _PROCESS_GONE as exc:
-            gone(entry, pid, exc)
-            continue
-        except OSError as exc:
-            unchecked.append(f"pid {pid} ({type(exc).__name__})")
-            continue
-        named_git = comm == b"git" or comm.startswith(b"git-")
-        argv: list[str] | None = None
-        cwd: str | None = None
-        problem = "unresolved"
-        try:
-            raw = (entry / "cmdline").read_bytes()
-            argv = [os.fsdecode(a) for a in raw.split(b"\0")]
-            if argv and argv[-1] == "":
-                argv.pop()
-        except _PROCESS_GONE as exc:
-            gone(entry, pid, exc)
-            continue
-        except OSError as exc:
-            if not named_git:  # cannot tell whether it is git: unknown, not "not git"
-                unchecked.append(f"pid {pid} ({type(exc).__name__})")
-                continue
-            problem = type(exc).__name__
-        if not named_git and not (argv and _argv_is_git(argv)):
-            continue
-        try:
-            cwd = os.readlink(entry / "cwd")
-        except _PROCESS_GONE as exc:
-            gone(entry, pid, exc)
-            continue
-        except OSError as exc:
-            problem = type(exc).__name__
-        environ: dict[str, str] | None = None
-        try:
-            environ = _git_environment((entry / "environ").read_bytes())
-        except _PROCESS_GONE as exc:
-            gone(entry, pid, exc)
-            continue
-        except OSError as exc:
-            problem = type(exc).__name__
-        # Its descriptors are unreadable, so it cannot be shown to hold the lock. A git that
-        # may use this git directory (or whose use cannot be told) is unknown, never "none".
-        if _uses_git_dir(cwd, argv, lock_git_dir, environ) is not False:
-            unchecked.append(f"pid {pid} (descriptors unreadable; {problem})")
+        if not entry.exists() or _is_dead(entry):
+            continue  # it exited while we looked: it holds nothing
+        unchecked.append(f"pid {pid} ({_describe_unread(entry, lock_git_dir)})")
     return LiveGitScan(pids=tuple(pids), unchecked=tuple(unchecked))
+
+def _describe_unread(entry: Path, lock_git_dir: str) -> str:
+    """Why a process counts as not inspected; a command line that looks like git is added.
+
+    This only words the reason. The process is already not inspected, and nothing here
+    can make it inspected: heuristics raise stale to unknown, they never lower it.
+    """
+    reason = "open files unreadable"
+    try:
+        comm = (entry / "comm").read_bytes().strip()
+        raw = (entry / "cmdline").read_bytes()
+        argv = [os.fsdecode(a) for a in raw.split(b"\0")]
+        if argv and argv[-1] == "":
+            argv.pop()
+        if comm == b"git" or comm.startswith(b"git-") or _argv_is_git(argv):
+            cwd: str | None
+            try:
+                cwd = os.readlink(entry / "cwd")
+            except OSError:
+                cwd = None
+            try:
+                environ: dict[str, str] | None = _git_environment((entry / "environ").read_bytes())
+            except OSError:
+                environ = None
+            if _uses_git_dir(cwd, argv, lock_git_dir, environ) is not False:
+                reason += "; looks like git on this git directory"
+    except (OSError, ValueError):
+        pass
+    return reason
 
 
 def installed_main_lock_rows(
@@ -3039,9 +3108,9 @@ def installed_main_lock_rows(
     Git runs in that checkout on every reinstall, and a lock left by a killed command
     blocks it silently. A lock at least ``INSTALLED_MAIN_LOCK_STALE_SECONDS`` old with no
     running git command on its git directory is ``failed``. A younger lock, an old one a
-    running git command may hold, and an old one whose holder could not be checked are
-    ``note``: unknown is never reported as stale. Doctor only reports; it never removes
-    the lock.
+    running git command may hold, and an old one whose holders could not all be checked
+    (the scan is INCOMPLETE) are ``note``: unknown is never reported as stale and carries no
+    removal advice. Doctor only reports; it never removes the lock.
     """
     props = (unit_props or _systemctl_show_props)(_INSTALLED_MAIN_UNIT)
     working_directory = props.get("WorkingDirectory", "")
@@ -3080,7 +3149,7 @@ def installed_main_lock_rows(
                 "status": "note",
                 "detail": (
                     f"{lead}; it was replaced while being checked, so could not check "
-                    "whether a git command holds it; remove it only if no git command is running"
+                    "whether a git command holds it"
                 ),
             }
         ]
@@ -3096,15 +3165,23 @@ def installed_main_lock_rows(
                 ),
             }
         ]
-    if scan.unchecked:
+    if not scan.complete:
+        # INCOMPLETE: not every process could be inspected, so "no holder" is not proven.
+        # Unknown gives no verdict and no removal advice: no failed row, no repair, no rm.
+        procs = [item for item in scan.unchecked if item.startswith("pid ")]
+        reasons = [item for item in scan.unchecked if not item.startswith("pid ")]
+        if procs:
+            reasons.insert(
+                0,
+                f"{len(procs)} process{'es' if len(procs) != 1 else ''} could not be "
+                f"inspected ({'; '.join(procs)})",
+            )
+        why = "; ".join(reasons)
         return [
             {
                 **row,
                 "status": "note",
-                "detail": (
-                    f"{lead}; could not check whether a git command holds it "
-                    f"({'; '.join(scan.unchecked)}); remove it only if no git command is running"
-                ),
+                "detail": f"{lead}; could not check whether a git command holds it: {why}",
             }
         ]
     detail = (

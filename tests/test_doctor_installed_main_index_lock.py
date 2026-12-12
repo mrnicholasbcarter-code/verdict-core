@@ -125,14 +125,34 @@ def _repairs(row: dict[str, str]) -> list[dict[str, str]]:
 
 _EMPTY_PROC: list[Path] = []
 
+def _trusted_proc(root: Path, *, mounts: str | None = None) -> Path:
+    """Make ``root`` pass doctor's /proc sanity checks, as a complete, unfiltered /proc does.
+
+    ``self`` names this process, ``mounts`` says ``root`` is a plain proc mount, and this
+    process's own ``fd`` directory is the kernel's, so the lock doctor opens to test /proc
+    really shows up in it. No other process is listed: the caller adds the ones it wants.
+    """
+    root.mkdir(exist_ok=True)
+    (root / "self").symlink_to(str(os.getpid()))
+    (root / "mounts").write_text(
+        mounts if mounts is not None else f"proc {root} proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+    )
+    own = root / str(os.getpid())
+    own.mkdir()
+    (own / "fd").symlink_to("/proc/self/fd")
+    return root
+
+def _proc_view(root: Path, *pids: int) -> Path:
+    """A trusted /proc that lists only ``pids``, each the real kernel entry."""
+    _trusted_proc(root)
+    for pid in pids:
+        (root / str(pid)).symlink_to(f"/proc/{pid}")
+    return root
 
 @pytest.fixture(autouse=True)
 def _no_host_processes(tmp_path: Path) -> None:
     """Tests that do not care about processes see an empty process table, not the host's."""
-    empty = tmp_path / "empty-proc"
-    empty.mkdir()
-    _EMPTY_PROC[:] = [empty]
-
+    _EMPTY_PROC[:] = [_trusted_proc(tmp_path / "empty-proc")]
 
 def _rows(working_directory: Path | None, proc_root: Path | None = None) -> list[dict[str, str]]:
     return dd.installed_main_lock_rows(
@@ -290,14 +310,23 @@ def _fake_proc(
     environ: dict[str, str] | bytes | None = None,
     environ_readable: bool = True,
     holds: Path | None = None,
+    fd_readable: bool | None = None,
 ) -> None:
-    """One /proc/<pid> entry. ``cwd=None`` makes the cwd link unreadable (as another user's)."""
+    """One /proc/<pid> entry. ``cwd=None`` makes the cwd link unreadable (as another user's).
+
+    The descriptor table is unreadable by default, as another user's is. ``holds`` makes it
+    readable with the lock open; ``fd_readable=True`` makes it readable and empty (a process
+    that was inspected and holds nothing); ``fd_readable=False`` forces it unreadable.
+    """
     entry = root / str(pid)
     entry.mkdir(parents=True)
     (entry / "comm").write_bytes(comm + b"\n")
-    if holds is not None:  # a readable descriptor table with the lock open, as a real holder has
+    if fd_readable is False:
+        (entry / "fd").write_text("")  # listing it raises NotADirectoryError
+    elif fd_readable or holds is not None:
         (entry / "fd").mkdir()
-        (entry / "fd" / "3").symlink_to(holds)
+        if holds is not None:  # a readable table with the lock open, as a real holder has
+            (entry / "fd" / "3").symlink_to(holds)
     if cmdline_readable:
         parts = [a if isinstance(a, bytes) else a.encode() for a in (argv or ["git", "status"])]
         (entry / "cmdline").write_bytes(b"\0".join(parts) + b"\0")
@@ -323,9 +352,7 @@ def stale(installed_main: Path) -> Path:
 
 @pytest.fixture
 def proc(tmp_path: Path) -> Path:
-    root = tmp_path / "proc"
-    root.mkdir()
-    return root
+    return _trusted_proc(tmp_path / "proc")
 
 
 def test_an_old_lock_with_a_live_git_process_in_the_worktree_is_a_note(
@@ -401,7 +428,13 @@ def test_a_git_pointed_at_the_lock_git_dir_counts_wherever_it_runs(
 def test_a_git_pointed_at_another_git_dir_does_not_count_even_from_the_worktree(
     proc: Path, installed_main: Path, main_repo: Path, stale: Path
 ) -> None:
-    _fake_proc(proc, 82, cwd=installed_main, argv=["git", f"--git-dir={main_repo / '.git'}", "gc"])
+    _fake_proc(
+        proc,
+        82,
+        cwd=installed_main,
+        argv=["git", f"--git-dir={main_repo / '.git'}", "gc"],
+        fd_readable=True,
+    )
 
     [row] = _rows(installed_main, proc_root=proc)
 
@@ -416,9 +449,15 @@ def test_a_git_in_a_checkout_nested_inside_installed_main_does_not_count(
     plain = installed_main / "vendor" / "lib"
     plain.mkdir(parents=True)
     _git(plain, "init", "-q")
-    _fake_proc(proc, 83, cwd=nested)
-    _fake_proc(proc, 84, cwd=plain)
-    _fake_proc(proc, 85, cwd=installed_main.parent, argv=["git", "-C", str(nested), "status"])
+    _fake_proc(proc, 83, cwd=nested, fd_readable=True)
+    _fake_proc(proc, 84, cwd=plain, fd_readable=True)
+    _fake_proc(
+        proc,
+        85,
+        cwd=installed_main.parent,
+        argv=["git", "-C", str(nested), "status"],
+        fd_readable=True,
+    )
 
     [row] = _rows(installed_main, proc_root=proc)
 
@@ -428,9 +467,9 @@ def test_a_git_in_a_checkout_nested_inside_installed_main_does_not_count(
 def test_a_git_in_the_main_repository_does_not_count(
     proc: Path, installed_main: Path, main_repo: Path, stale: Path
 ) -> None:
-    _fake_proc(proc, 1, cwd=main_repo)
-    _fake_proc(proc, 2, comm=b"bash", cwd=installed_main, argv=["bash"])
-    (proc / "self").mkdir()  # non-pid entries are ignored
+    _fake_proc(proc, 1, cwd=main_repo, fd_readable=True)
+    _fake_proc(proc, 2, comm=b"bash", cwd=installed_main, argv=["bash"], fd_readable=True)
+    (proc / "sys").mkdir()  # non-pid entries are ignored
 
     [row] = _rows(installed_main, proc_root=proc)
 
@@ -827,7 +866,13 @@ def test_explicit_git_dir_through_a_linked_worktree_gitfile_counts(
         argv=["git", "-C", "elsewhere", "--git-dir", os.path.relpath(gitfile, elsewhere), "gc"],
     )
     # A gitfile of the main repository's does not point at the lock directory.
-    _fake_proc(proc, 123, cwd=elsewhere, argv=["git", f"--git-dir={main_repo / '.git'}", "gc"])
+    _fake_proc(
+        proc,
+        123,
+        cwd=elsewhere,
+        argv=["git", f"--git-dir={main_repo / '.git'}", "gc"],
+        fd_readable=True,
+    )
 
     [row] = _rows(installed_main, proc_root=proc)
 
@@ -1096,8 +1141,10 @@ def test_git_dir_in_the_environment_counts_wherever_git_runs(
     elsewhere.mkdir()
     git_dir = _worktree_gitdir(installed_main)
     _fake_proc(proc, 130, cwd=elsewhere, environ={"GIT_DIR": str(git_dir)})
-    _fake_proc(proc, 131, cwd=elsewhere, environ={"GIT_DIR": str(git_dir.parent.parent)})
-    _fake_proc(proc, 132, cwd=elsewhere, environ={"PATH": "/usr/bin"})
+    _fake_proc(
+        proc, 131, cwd=elsewhere, environ={"GIT_DIR": str(git_dir.parent.parent)}, fd_readable=True
+    )
+    _fake_proc(proc, 132, cwd=elsewhere, environ={"PATH": "/usr/bin"}, fd_readable=True)
 
     [row] = _rows(installed_main, proc_root=proc)
 
@@ -1128,7 +1175,12 @@ def test_a_command_line_git_dir_overrides_the_environment(
     elsewhere.mkdir()
     env = {"GIT_DIR": str(_worktree_gitdir(installed_main))}
     _fake_proc(
-        proc, 134, cwd=elsewhere, argv=["git", f"--git-dir={main_repo / '.git'}", "gc"], environ=env
+        proc,
+        134,
+        cwd=elsewhere,
+        argv=["git", f"--git-dir={main_repo / '.git'}", "gc"],
+        environ=env,
+        fd_readable=True,
     )
 
     [row] = _rows(installed_main, proc_root=proc)
@@ -1157,7 +1209,11 @@ def test_index_file_in_the_environment_inside_the_git_dir_counts(
     index = _worktree_gitdir(installed_main) / "index"
     _fake_proc(proc, 136, cwd=elsewhere, environ={"GIT_INDEX_FILE": str(index)})
     _fake_proc(
-        proc, 137, cwd=elsewhere, environ={"GIT_INDEX_FILE": str(tmp_path / "scratch-index")}
+        proc,
+        137,
+        cwd=elsewhere,
+        environ={"GIT_INDEX_FILE": str(tmp_path / "scratch-index")},
+        fd_readable=True,
     )
 
     [row] = _rows(installed_main, proc_root=proc)
@@ -1432,12 +1488,12 @@ def test_a_real_git_under_another_process_name_is_seen_by_its_argv(
         _release(child)
 
 
-def test_a_process_that_only_looks_like_git_by_argv_is_not_noise(
+def test_an_inspected_process_that_only_looks_like_git_by_argv_is_not_noise(
     tmp_path: Path, installed_main: Path, stale: Path, proc: Path
 ) -> None:
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
-    # Neither is git: a different tool's "status", unreadable (another user's) environment.
+    # Neither is git, and both were inspected: their open files were read and are not the lock.
     _fake_proc(
         proc,
         151,
@@ -1445,8 +1501,16 @@ def test_a_process_that_only_looks_like_git_by_argv_is_not_noise(
         cwd=elsewhere,
         argv=["systemctl", "status", "x"],
         environ_readable=False,
+        fd_readable=True,
     )
-    _fake_proc(proc, 152, comm=b"python3", cwd=elsewhere, argv=["python3", "add.py", "status"])
+    _fake_proc(
+        proc,
+        152,
+        comm=b"python3",
+        cwd=elsewhere,
+        argv=["python3", "add.py", "status"],
+        fd_readable=True,
+    )
 
     [row] = _rows(installed_main, proc_root=proc)
 
@@ -1645,29 +1709,54 @@ def test_a_holder_that_is_a_child_of_a_renamed_git_running_an_alias_is_found(
         _release(child)
 
 
+def _spawn_idle(
+    argv: list[str], *, cwd: Path, executable: str = "/bin/cat"
+) -> subprocess.Popen[bytes]:
+    """An idle process (``cat`` blocked reading its stdin) that has exec'd with ``argv``.
+
+    It is in its own session so cleanup can kill the whole group. Returns once /proc shows
+    the new command line, i.e. the exec happened: no sleep stands in for that.
+    """
+    child = subprocess.Popen(
+        argv,
+        executable=executable,
+        cwd=cwd,
+        start_new_session=True,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+    )
+    try:
+        want = b"\0".join(a.encode() for a in argv) + b"\0"
+        deadline = time.monotonic() + 10
+        while Path(f"/proc/{child.pid}/cmdline").read_bytes() != want:
+            assert time.monotonic() < deadline, "the process never exec'd"
+            time.sleep(0.01)
+    except BaseException:
+        _release(child)
+        raise
+    return child
+
 @_NEEDS_PROC
 def test_cat_pretending_to_be_git_is_not_a_holder(tmp_path: Path, installed_main: Path) -> None:
     lock = _lock(_worktree_gitdir(installed_main) / "index.lock", age=timedelta(hours=3))
-    fifo = tmp_path / "fetch"
-    os.mkfifo(fifo)
-    liar = subprocess.Popen(
-        ["git", str(fifo)], executable="/bin/cat", cwd=installed_main, stdout=subprocess.DEVNULL
-    )
-    other = subprocess.Popen(
-        ["other", "fetch"], executable="/bin/cat", cwd=tmp_path, stdout=subprocess.DEVNULL
-    )
+    liar = _spawn_idle(["git", "-"], cwd=installed_main)
     try:
-        time.sleep(0.2)  # both block opening the FIFO; neither has the lock
+        other = _spawn_idle(["other", "fetch", "-"], cwd=tmp_path)
+    except BaseException:
+        _release(liar)
+        raise
+    try:
+        # A /proc view of exactly these two: they are inspected (own, readable) and hold
+        # nothing, whatever argv[0] says.
+        view = _proc_view(tmp_path / "view", liar.pid, other.pid)
 
-        [row] = _rows(installed_main, proc_root=Path("/proc"))
+        [row] = _rows(installed_main, proc_root=view)
 
         assert row["status"] == "failed", row
         assert lock.exists()
     finally:
-        for proc in (liar, other):
-            proc.kill()
-            proc.wait()
-
+        _release(liar)
+        _release(other)
 
 @_NEEDS_PROC
 def test_a_killed_git_that_is_not_reaped_holds_nothing(
@@ -1684,15 +1773,16 @@ def test_a_killed_git_that_is_not_reaped_holds_nothing(
             time.sleep(0.02)
         seen = os.stat(lock)
 
+        view = _proc_view(tmp_path / "view", child.pid)
         scan = dd._scan_live_git(
             os.path.realpath(_worktree_gitdir(installed_main)),
-            Path("/proc"),
+            view,
             (seen.st_dev, seen.st_ino),
         )
-        [row] = _rows(installed_main, proc_root=Path("/proc"))
+        [row] = _rows(installed_main, proc_root=view)
 
         assert child.pid not in scan.pids
-        assert not any(f"pid {child.pid} " in u for u in scan.unchecked)
+        assert scan.complete, scan
         assert row["status"] == "failed", row
     finally:
         _release(child)
