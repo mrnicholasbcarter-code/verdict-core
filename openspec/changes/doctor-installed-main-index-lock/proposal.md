@@ -25,6 +25,24 @@ operator decided on 2026-12-11 that `verdict doctor` must flag it.
 This is fast lane: a revert undoes it, and it touches no eligibility, spend,
 credentials or invariant.
 
+## Evidence boundary
+
+- KNOWN: the operator decided on 2026-12-11 (issue #1444 comment) that `verdict doctor`
+  flags a stale `index.lock` in the installed-main worktree; the behaviour above is covered
+  by `tests/test_doctor_installed_main_index_lock.py` on real git layouts.
+- INFERRED: that a lock older than 600 s with no live `git` process in the checkout is
+  stale. Git offers no owner record in `index.lock`, so this is a heuristic and the row
+  says "if no git command is running".
+- NOT AVAILABLE: the host's installed-main state before merge. The live check is task 2.1.
+
+## Acceptance criteria
+
+- A 3 h old lock in a linked worktree with no git process: `failed` row, one doctor issue,
+  detail names path, `3.0 h` and `rm <path>`.
+- A fresh lock, no lock, or an old lock held by a live `git` process: no failure.
+- The lock file is never removed by doctor.
+- `openspec validate doctor-installed-main-index-lock --strict` and the vendored validator pass.
+
 ## Capabilities
 
 ### New Capabilities

@@ -1,3 +1,5 @@
+# Spec Delta
+
 ## ADDED Requirements
 
 ### Requirement: Doctor flags a stale index.lock in the installed-main worktree
