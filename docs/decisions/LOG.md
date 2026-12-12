@@ -509,8 +509,10 @@ weakened test. Reversible.
   the story carries the label `merge:auto`; its risk tier is low or medium; its design was
   approved by the operator; a cross-family review passed on the exact head; every required
   check is green on that exact head; and the merge is pinned with `--match-head-commit`.
-  Everything else stops at READY and the operator merges. High risk always stays an
-  operator merge.
+  A moved head or base requires revalidation. Missing or failed review or checks
+  never qualify as READY. Only an otherwise READY build can stop for operator
+  merge. High risk or any unresolved tier raise (including low to medium) rules
+  out automatic merge. A raise requires a changed, approved design and fresh opt-in.
 * **Label:** only the operator applies `merge:auto`, by hand, per story, and only after
   approving the design: a label that predates the approval or a tier change counts as absent.
   Verdict never applies `merge:auto` and never creates or edits label definitions. Its only
