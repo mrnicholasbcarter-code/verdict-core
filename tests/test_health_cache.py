@@ -2729,10 +2729,31 @@ def test_complete_rescreen_still_removes_a_fresh_hint(tmp_path: Path) -> None:
 
 def test_requesting_a_hint_again_renews_its_clock(tmp_path: Path) -> None:
     path = tmp_path / "health.json"
-    _write_hints(path, {"a/route": _HINT_NOW - timedelta(hours=23)})
+    # Live (1 h old) when it is queued again, so only a renewal can keep it past 24 h.
+    _write_hints(path, {"a/route": _HINT_NOW - timedelta(hours=1)})
     later = _HINT_NOW + timedelta(hours=2)
     _hint_cache(path, later).request_rescreen(["a/route"], now=later)
+    # 25 h after the first request, 23 h after the renewal.
     assert _hint_cache(path, later + timedelta(hours=23)).rescreen_requests() == {"a/route"}
+
+
+def test_request_rescreen_with_an_old_now_does_not_write_an_expired_hint(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    _hint_cache(path).request_rescreen(["a/route"], now=_HINT_NOW - timedelta(days=2))
+    assert _hints_on_disk(path) == {}
+
+
+def test_save_drops_hints_that_aged_out_while_the_cache_was_open(tmp_path: Path) -> None:
+    path = tmp_path / "health.json"
+    clock = [_HINT_NOW]
+    cache = HealthCache(path, clock=lambda: clock[0])
+    cache.request_rescreen(["a/route"], now=_HINT_NOW)
+    clock[0] = _HINT_NOW + timedelta(hours=6)
+    cache.request_rescreen(["b/route"], now=clock[0])
+    assert set(_hints_on_disk(path)) == {"a/route", "b/route"}
+    clock[0] = _HINT_NOW + timedelta(hours=24, minutes=1)  # a/route aged out, b/route did not
+    cache.save()
+    assert set(_hints_on_disk(path)) == {"b/route"}
 
 
 def test_existing_backlog_is_cleared_by_the_first_save_and_stays_clear(tmp_path: Path) -> None:
@@ -2760,13 +2781,17 @@ def test_existing_backlog_is_cleared_by_the_first_save_and_stays_clear(tmp_path:
 
 def test_all_hints_expired_leaves_no_hint_key_and_keeps_health(tmp_path: Path) -> None:
     path = tmp_path / "health.json"
-    _write_hints(path, {"old/route": _HINT_NOW - timedelta(days=9)})
     cache = _hint_cache(path)
     cache.merge_and_save(lambda c: c.record("free/m", _agentic_pass(), _HINT_NOW))
+    # The expired hint is on the same route as the health entry.
+    _write_hints(path, {"free/m": _HINT_NOW - timedelta(days=9)})
+    before = _hint_cache(path).entry("free/m")
+    assert before is not None and before.healthy
+    _hint_cache(path).merge_and_save(lambda c: None)
     assert "rescreen_requests" not in json.loads(path.read_text(encoding="utf-8"))
+    after = _hint_cache(path).entry("free/m")
     # Hints are scheduling only: dropping one never touches a route's health.
-    entry = _hint_cache(path).entry("free/m")
-    assert entry is not None and entry.healthy
+    assert after is not None and after.to_dict() == before.to_dict()
 
 
 def test_unreadable_and_far_future_hint_stamps_are_dropped(tmp_path: Path) -> None:

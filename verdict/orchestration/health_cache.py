@@ -1428,7 +1428,11 @@ class HealthCache:
         bucket_overrides: Mapping[str, int] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
-        """Validate default bucket bounds and load persisted health and scheduling state."""
+        """Validate default bucket bounds and load persisted health and scheduling state.
+
+        ``clock`` only drives rescreen-hint expiry (#1476). Lookups, ``healthy_routes``
+        and the writers still take an explicit ``now``; this clock never decides health.
+        """
         self.path = Path(path).expanduser()
         self._clock = clock
         if bucket_capacity < 1 or bucket_window_seconds <= 0:
@@ -1799,6 +1803,10 @@ class HealthCache:
         def mutate(cache: HealthCache) -> None:
             """Merge timestamped hints into the freshly loaded cache under its lock."""
             cache._rescreen_requests.update({route: stamp for route in routes})
+            # A caller-supplied old ``now`` must not write an already-expired hint.
+            cache._rescreen_requests = _live_rescreen_hints(
+                cache._rescreen_requests, cache._clock()
+            )
 
         self.merge_and_save(mutate)
 
