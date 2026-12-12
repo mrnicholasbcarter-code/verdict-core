@@ -8,12 +8,12 @@
 
 ## What Changes
 
-- Delivery creates a detached worktree of the integration commit in a trusted Verdict home per repository, outside every checkout (the key comes from the normalized repository identity), pushes from it through the pre-push gate, and removes it before the ready gate starts. The caller's checkout is never touched and no file is written inside any checkout. The repository is named explicitly (`--repo`), and delivery verifies that the run belongs to it before acting. Interruption, timeout and `SIGKILL` each have a defined cleanup.
+- Delivery creates a detached worktree of the integration commit in a trusted Verdict home per repository, outside every checkout (the key comes from the normalized repository identity), pushes from it through the pre-push gate, and removes it before the ready gate starts. The caller's checkout is never touched and no file is written inside any checkout. The repository is named explicitly (`--repo`). Before any mutation, autonomous delivery requires the trusted #1434 binding (run id, repository, issue, content digest, integration receipt): none ends `run_binding_missing`, a mismatch ends `run_repository_mismatch`, and commit existence alone is never enough. A manual `--manual-unbound` route is kept separately and recorded as such; delivery never downgrades to it. Interruption, timeout and `SIGKILL` each have a defined cleanup.
 - `--push-from DIR` keeps today's refusal for an explicitly named directory.
 - `delivery-pending.json` (identity, ready false) is written after the PR exists and before the ready gate, and `delivery-ready-evidence.json` (review and checks for one exact head) before `gh pr ready`. A retry resumes from them. It adopts a ready PR (`adopted_ready`) only with identity and either recorded evidence for that exact head or a fresh revalidation; a PR readied by hand after failed checks is revalidated, not trusted.
 - Repair pushes stay out of delivery: publish remains create-only, and a repair head is accepted only through a verified recorded chain (#1272).
 - Origin is resolved once to `OWNER/REPO` by a single shared resolver that delivery owns, which takes an explicit repository root and works before any run exists, and every `gh` call names it. `origin_unresolved` ends delivery early when origin is not github.com.
-- Risk: high, slow lane (push path and PR readiness). The durable (repository, issue, content digest) run binding, stages and closeout stay with #1434; delivery performs no label operations.
+- Risk: high, slow lane (push path and PR readiness). The durable (repository, issue, content digest) run binding, stages and closeout stay with #1434, which delivery only reads; delivery performs no label operations.
 - #1367 finding 2 (empty reviewer route) needs no change. It is fixed on main and is recorded in the design as evidence only.
 
 ## Capabilities

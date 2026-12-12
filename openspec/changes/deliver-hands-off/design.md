@@ -10,7 +10,7 @@ This change is design only. It amends `story-delivery`, whose base requirements 
 
 Goals: delivery needs no prepared checkout; the caller's checkout is never touched; an interrupted delivery cleans up; a retry after a crash ends in a named, correct status; `gh` always targets the repository the push targets.
 
-Non-Goals: seeding the worktree with caches or a virtualenv; changing the pre-push gate; changing the ready gate's rules; GitHub hosts other than github.com; the durable run binding, stages and closeout (#1434); the repair record format (#1272); label operations.
+Non-Goals: seeding the worktree with caches or a virtualenv; changing the pre-push gate; changing the ready gate's rules; GitHub hosts other than github.com; the durable run binding, stages and closeout (#1434, which delivery only reads); the repair record format (#1272); label operations.
 
 ## Measured: the push gate in a fresh worktree
 
@@ -50,7 +50,11 @@ Three separate questions, answered separately. #1502 (issue intake) guarantees i
 
 The home is checked, not assumed: delivery resolves it and refuses with `home_inside_checkout` when it lies inside the repository root or any worktree of the repository (`git worktree list`), so a `VERDICT_HOME` pointed into a checkout cannot put state there. Nothing is written inside any checkout, which also removes the need for `.git/info/exclude`.
 
-**Which run.** Delivery verifies the binding of the run to the repository before it reads anything else, and refuses with `run_repository_mismatch` when any check fails: (1) the run's integration commit exists in the repository (`git cat-file -e <sha>^{commit}`); (2) when the run recorded its repository (`progress.json` carries `repo` for some runs), it names the same root; (3) the origin identity resolves (D6). The durable (repository, issue, content digest) -> run binding is #1434's; this is only the check delivery does before it acts.
+**Which run.** Before any push, PR or other mutation, delivery verifies the run's binding. Commit existence alone is not a binding: a fork or sibling repository shares history, so the integration commit can exist in a repository the run never belonged to. In the default (autonomous) mode delivery reads the trusted binding the story lifecycle (#1434) records and requires it to name this run id, this repository (the identity from the explicit root, D6), this issue, this content digest and this run's integration receipt. No binding, or an unreadable or malformed one, ends `run_binding_missing`; any differing field ends `run_repository_mismatch`. The commit-exists, recorded-repository and origin checks stay as further `run_repository_mismatch` conditions, never as a substitute.
+
+There is no autonomous downgrade: a missing binding never falls back to the commit check, and delivery never selects the manual mode itself. The existing manual route is preserved separately and explicitly as `--manual-unbound`: an operator delivering a run that has no binding gets only the commit, recorded-repository and origin checks, and the record says `binding: manual_unbound` (autonomous: `binding: bound`) so the two are never confused afterwards. Launchers and controllers must not pass the flag.
+
+Delivery consumes the binding through one small port, `read_run_binding(run id) -> RunBinding | None`, so this change builds and tests the verifier against a fake store and ships without #1434. Until #1434 supplies the real store, autonomous delivery fails closed with `run_binding_missing`, and the manual flag is the only way to deliver; that is deliberate. The binding's storage, format and trust (who may write it) are #1434's and are not specified here.
 
 **Shared resolver.** One module, owned by delivery, `resolve_repository(root: Path) -> RepositoryIdentity` returning the root, the `OWNER/REPO` identity and the key. It takes the root as an explicit argument, reads only git configuration, needs no run, no network and no current directory, and so is usable before any run exists (issue intake, #1502, calls it with the repository it is about to work in). The doctor and repair import it too.
 
@@ -149,7 +153,7 @@ This change defines only the acceptance rule delivery applies. The record format
 
 ### D9. Boundaries with the story lifecycle, labels and risk
 
-- #1434 owns the durable binding of (repository, issue, content digest) to a run, stage tracking, reconciliation and closeout. Delivery keeps its three local files and binds nothing; it takes the run directory and the repository it is given, and checks they belong together (D1).
+- #1434 owns the durable binding of (repository, issue, content digest) to a run, stage tracking, reconciliation and closeout. Delivery keeps its three local files and writes no binding; it reads #1434's trusted binding through the port in D1 and refuses to push or create a PR without a matching one. The shared resolver (D1, D6) does not depend on #1434 and is built and shipped first.
 - Delivery creates, edits, adds and removes no labels and never applies a merge label (`merge:auto`). Its client already exposes none; the spec now says so. The `wip` label on this design PR is the only label operation this work performs, and it was applied to this PR by `gh pr create` at open.
 - Risk: **high, slow lane.** The change sits on the push path and on the PR readiness decision, which AGENTS.md puts in the slow lane (eligibility, spend, account risk, invariant). The design is approved before the build, and a build PR needs an independent review from another model family on the exact head.
 
