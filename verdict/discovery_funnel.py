@@ -245,10 +245,11 @@ def build_funnel(
             if ce and ce not in ("", "unknown"):
                 # capacity_evidence is the classifier's reason string.
                 # CapacityClass.FREE routes have reasons like plan_free,
-                # provider_wide_free, free_tier_summary, zero_price, free_suffix,
+                # provider_wide_free, free_tier_summary, zero_price,
                 # import_free_only, importFreeModelsOnly, etc.
-                # We include free_suffix here (it is a real classifier output for
-                # S0; S1 will remove it as a valid free signal).
+                # A stored free_suffix reason (a name rule the classifier stopped
+                # writing in #1172) is not FREE: such a route counts as unknown
+                # until it is probed again (#1496).
                 is_free = ce.partition(":")[0] in _FREE_EVIDENCE_VALUES
                 if is_free:
                     hc_free.add(route_id)
@@ -530,13 +531,14 @@ def build_funnel(
 
 # Capacity-evidence values that indicate FREE capacity in the classifier.
 # See verdict/capacity.py classify_route_capacity for the reason strings.
+# Only facts belong here: a name never decides a route's cost class (AGENTS.md), so the
+# retired free_suffix reason is deliberately absent (#1496).
 _FREE_EVIDENCE_VALUES: frozenset[str] = frozenset(
     {
         "plan_free",
         "provider_wide_free",
         "free_tier_summary",
         "zero_price",
-        "free_suffix",  # name-not-fact: S1 will remove; S0 reports it
         "openrouter_public_zero",
         "import_free_only",
         "importFreeModelsOnly",

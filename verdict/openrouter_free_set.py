@@ -33,7 +33,8 @@ ENV_TTL_SECONDS = "VERDICT_OPENROUTER_FREE_SET_TTL_S"
 # Brief proposed bound; chosen as the default for public pricing freshness.
 DEFAULT_TTL_SECONDS = 6 * 60 * 60
 # Capacity FREE-gating (BOD-418) applies to the openrouter/ catalog prefix.
-# kc/kilocode :free keep the existing free_suffix rule (D5).
+# Other providers' :free routes (kc/, kilocode/ and the rest) get no class from their name:
+# they are FREE only from facts, as for every route (#1172, #1496).
 OPENROUTER_CATALOG_PREFIX = "openrouter"
 
 # Catalog modalities that are not coding/chat text generation. Image/audio on
