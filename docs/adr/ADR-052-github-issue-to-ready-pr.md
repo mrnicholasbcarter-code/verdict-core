@@ -1,6 +1,6 @@
 # ADR-052: Verdict builds a GitHub issue through to a ready PR
 
-**Status:** Accepted — every decision agreed with the operator (2026-11-23, three rounds); not yet implemented
+**Status:** Accepted — every decision agreed with the operator (2026-11-23, three rounds); not yet implemented. Decisions 3 and 6 and the first three Consequences are amended by [Amendment 1](#amendment-1-narrow-automatic-merge-option-b), which is PROPOSED (drafted 2026-12-12) and awaits operator approval of its wording. Until it is approved and its guards are built, the original text governs and Verdict never merges.
 **Date:** 2026-11-23
 **Deciders:** Operator
 **Relates to:** [ADR-036](ADR-036-goal-to-receipt-orchestration.md) (goal-to-receipt orchestration), [ADR-049](ADR-049-cost-policy-and-unknown-handling.md) (cost policy), [ADR-051](ADR-051-planner-frontier-from-ratings.md) (frontier planner), [AGENTS.md](../../AGENTS.md) (release train, Definition of Done)
@@ -25,10 +25,10 @@ The operator agreed every decision below on 2026-11-23, in three rounds of resea
 
    Otherwise it refuses with a named reason. Verdict never picks an issue on its own.
 2. **Spec draft first, then operator approval (agreed, round 1).** Verdict drafts an OpenSpec change from the issue (proposal, design, tasks, spec delta) and opens it as a design PR. Building starts only after the operator approves or merges that PR.
-3. **Draft PR, marked ready when green (agreed, round 1).** Verdict pushes through vgate to `verdict/issue-N-<slug>` and opens a draft PR that links the receipt. It marks the PR ready only when two things hold: a cross-family review has passed, and CI is green. The operator merges. Verdict never approves or merges.
+3. **Draft PR, marked ready when green (agreed, round 1).** Verdict pushes through vgate to `verdict/issue-N-<slug>` and opens a draft PR that links the receipt. It marks the PR ready only when two things hold: a cross-family review has passed, and CI is green. The operator merges. Verdict never approves or merges. **Amended (proposed, Amendment 1):** Verdict still never approves; it may squash-merge a story's build PR only in the narrow case Amendment 1 defines. In every other case this decision stands.
 4. **Red CI gets a bounded fix loop, 2 tries (agreed, round 1).** Verdict reruns known-flaky jobs. For a real failure, it feeds the failing log to a repair run and pushes the fix. It stops after 2 fix attempts and hands over with the evidence.
 5. **Issue text is untrusted data (derived from decision 1 and AGENTS.md).** Only parsed sections (Goal, Outcome, Acceptance check) form the goal. Hidden content (HTML comments, zero-width characters) is stripped before anything reaches a model, as GitHub's filter does. Issue text is never interpolated into a shell command.
-6. **Credential: the existing `gh` login (agreed, round 2).** Verdict uses the `gh` authentication already on this host. It needs no new token. Its actions show as the operator. Every push still goes through vgate, and Verdict never merges.
+6. **Credential: the existing `gh` login (agreed, round 2).** Verdict uses the `gh` authentication already on this host. It needs no new token. Its actions show as the operator. Every push still goes through vgate, and Verdict never merges. **Amended (proposed, Amendment 1):** the merge itself, where Amendment 1 allows it, uses a separate least-privilege identity, not the operator's login. Everything else keeps this decision.
 7. **Reviewer: a cross-family review before ready (agreed, round 2).** If the in-run reviewer fell back to the same model family, Verdict runs an extra OpenCodeReview pass on the PR from another family. If no other family is available, the PR stays draft and Verdict tells the operator.
 8. **Trial story: #1214 L1g (agreed, round 2).** The first story through the pipeline is #1214: a pre-dispatch check for test runner, scope and owned files, the failure class behind real-story attempts 7–11.
 
@@ -39,7 +39,96 @@ The operator agreed every decision below on 2026-11-23, in three rounds of resea
 
 ## Consequences
 
-- Verdict takes work only when the operator names an issue. Merging stays with the operator.
-- Each story needs two operator touches: approving the design PR and merging the build PR.
-- Using the existing `gh` login means Verdict's GitHub actions run with the operator's full token scope, so they appear as the operator's own. The guardrails are vgate on every push, never approving or merging, and the bounded fix loop.
+- Verdict takes work only when the operator names an issue. Merging stays with the operator. **Amended (proposed, Amendment 1):** merging stays with the operator except for a story the operator opted in with `merge:auto` that meets every condition of Amendment 1.
+- Each story needs two operator touches: approving the design PR and merging the build PR. **Amended (proposed, Amendment 1):** for an opted-in story the two touches are approving the design PR, which also sets the risk tier, and applying the `merge:auto` label. All other stories keep the original two touches.
+- Using the existing `gh` login means Verdict's GitHub actions run with the operator's full token scope, so they appear as the operator's own. The guardrails are vgate on every push, never approving or merging, and the bounded fix loop. **Amended (proposed, Amendment 1):** "never merging" becomes "never merging outside Amendment 1"; the one permitted merge uses its own identity.
 - The first stories are built through `verdict orchestrate` while delivery is still manual, so gaps in Verdict's own build path show up early.
+
+## Amendment 1: narrow automatic merge (Option B)
+
+**Status:** Proposed — drafted 2026-12-12 for operator approval. The operator chose Option B on 2026-12-11 (comment on [#1436](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1436), epic [#1432](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1432)). This wording is not agreed until the operator merges the pull request that carries it.
+**Amends:** Decision 3 and Decision 6 above, and the first three Consequences.
+**Does not change:** Decisions 1, 2, 4, 5 and 7–12. Verdict still never approves a pull request. This draft edits no other file except the ADR index row: ETHOS.md, AGENTS.md and `docs/decisions/LOG.md` are untouched (see A4).
+
+### Context
+
+Decisions 3 and 6 say Verdict never merges, so every story ends with one operator merge. The operator decided on 2026-12-11 to let Verdict squash-merge in one narrow case: a story the operator opted in, of low or medium risk, whose design the operator approved, reviewed by another model family and green on the exact head. Everything else stops at READY for the operator, as today.
+
+### A1. When Verdict may merge
+
+Verdict may squash-merge a story's build PR (`verdict/issue-N-<slug>`, Decision 3) only when all six conditions hold together, checked immediately before the merge, against the PR's current head SHA:
+
+1. **Opt-in.** The story's GitHub issue carries the label `merge:auto`. Only the operator applies or removes it. Verdict never adds, removes or edits labels (the delivery client keeps its no-label surface). The label is per story, with no repository-wide or epic-wide default. Verdict re-reads it at merge time, so removing it stops a merge that has not started.
+2. **Risk tier low or medium.** The effective tier on that head, as A2 defines it. High never merges automatically.
+3. **Operator-approved design.** The operator approved the story's OpenSpec change or ADR under Decision 2, and the build PR leaves that change's proposal, design and spec-delta files as approved (ticking `tasks.md` is allowed). A story with no approved design is not eligible.
+4. **Cross-family review passed on the exact head.** The review records the head SHA it read, and that SHA equals the PR head. Its verdict is a pass: a skipped, empty or errored review is an error, not a pass. Its model family differs from the family of every model that authored a commit on the branch, including CI-repair runs (Decision 4). Any push invalidates the review; a new head needs a new review.
+5. **Required checks green on the exact head.** Every check GitHub lists as required for `main` at merge time has succeeded on that SHA. The list is read from branch protection then, not hardcoded (today `ci-ok` and `osv-security / osv-scan`). vgate passed for that push. A check that is pending, missing, skipped or cancelled is not green. If `main` moved after the checks ran, Verdict does not merge on the old result: the checks must have run on a head that includes the current tip of `main`.
+6. **Pinned merge.** `gh pr merge <n> --squash --match-head-commit <sha>`, with the SHA that conditions 4 and 5 verified. No `--admin`, no GitHub auto-merge flag, no branch-protection bypass. If GitHub rejects the pin because the head moved, Verdict does not retry with the new SHA in the same pass; it starts again from condition 1.
+
+Anything unknown, unreadable or ambiguous counts as not met. Unknown is never healthy.
+
+After a merge Verdict records the reviewed head SHA and the landed commit SHA separately and then runs the post-merge work of Decision 9. If the merge call times out or reports a duplicate, Verdict reads the PR state from GitHub and reconciles. It never merges the same PR a second time on a guess.
+
+### A2. Risk tiers
+
+**Who sets the tier.** Three parties can set it, and none of them can lower it afterwards:
+
+- The **operator** declares it in the story's proposal (`Risk tier: low | medium | high`). Approving the design PR (Decision 2) approves the tier. Verdict's spec drafter may propose a tier in the draft, but a proposal has no effect until the operator approves it. A proposal with no tier counts as high.
+- A **deterministic classifier** in Verdict's trusted runtime computes a floor from the PR's actual diff on the exact head, using the rules below. It is code reading a policy file that lives outside the candidate checkout. It is not a model.
+- The **cross-family reviewer** may raise the tier: a review finding that the change is riskier than declared makes the effective tier high.
+
+The effective tier is the highest of the declared tier, the classifier floor and any reviewer raise. No model, worker or Verdict run can lower it. Only the operator can lower it, by approving a changed design. If the effective tier is above the declared one, Verdict stops at READY and names the rule that raised it.
+
+**What makes a story high risk.** Any one of the following does, and so does anything the classifier cannot place:
+
+- **H1, slow-lane subject.** It changes eligibility, spend or cost accounting, account risk, credentials, or any invariant in the AGENTS.md table or ADR 0001, or a test that enforces one. These are the slow-lane subjects of the [way-of-working guide](../guides/way-of-working.md) and AGENTS.md step 1. Examples in the tree: `verdict/eligibility.py`, `verdict/cost_ledger.py`, `verdict/expected_cost.py`, `verdict/credentials_registry.py`, `verdict/credentials_store.py`.
+- **H2, the merge path and its guards.** It changes anything that decides whether a PR may merge or be marked ready: vgate and `verdict/gate.py`, `proof/`, `.github/` (workflows, CODEOWNERS), the delivery and PR-watch modules (`verdict/deliver*.py`, `verdict/pr_watcher*.py`), review admission, the tier policy file and classifier, or the merge identity and its configuration.
+- **H3, release and supply chain.** It changes release, publish or container workflows, `pyproject.toml` dependencies or `uv.lock`.
+- **H4, governance text.** It changes an ADR, `AGENTS.md`, `ETHOS.md`, `CLAUDE.md` or `docs/decisions/LOG.md`.
+- **H5, over a slice.** It is larger than one story slice: more than 400 changed lines or more than 5 files (way-of-working, section 3).
+- **H6, weakened proof.** It deletes or skips a test, adds an `xfail`, loosens an assertion, or touches `docs/proof/` bundles.
+- **H7, a train.** It is an `integration/<epic>` PR (AGENTS.md step 5).
+- **H8, not placeable.** The issue is `operator-only`, the tier is missing or unparseable, or the classifier fails or cannot read its policy.
+
+**Medium** is a fast-lane behaviour change: it alters runtime behaviour, carries its OpenSpec delta, stays within one slice, and is undone by a revert (way-of-working, section 2), with no high-risk trigger. **Low** is a change with no runtime behaviour change that triggers none of H1–H8: documentation outside H4, test additions that do not weaken anything, comments and formatting. At launch low and medium are treated the same; the distinction is recorded so the operator can later narrow the opt-in to low only without a new amendment.
+
+The H-rules above are the categories the operator approves. The exact path globs live in the trusted policy file S04 builds, and they are reviewed in S04's OpenSpec change. Changing that file is itself H2.
+
+### A3. Who merges
+
+| Case | Merging actor |
+|---|---|
+| Build PR meets all six conditions of A1 | **Verdict**, through the separate least-privilege merge identity |
+| Build PR is high risk, lacks `merge:auto`, has no operator-approved design, has no passing cross-family review on the exact head, has a non-green or missing required check, or its head or base moved | **Operator.** Verdict stops at READY and states which condition failed |
+| Design PR, ADR, OpenSpec change, or any PR touching governance text (H4) | **Operator**, always. These are approvals, not story builds |
+| `integration/<epic>` train PR (H7) | **Operator**, after the D28 checks below |
+| Urgent single fix straight to `main` (D28) | **Operator** |
+| Amendment not yet approved, S04 guards not built, or the enable switch off | **Operator.** Verdict never merges |
+
+### A4. Reconciliation with D28 and AGENTS.md step 7
+
+**AGENTS.md step 7** gives the mechanics: squash-merge pinned to the checked SHA with `gh pr merge <n> --squash --match-head-commit <sha>`. It does not say who runs it. This amendment answers that question and leaves the mechanics unchanged: condition 6 is step 7, run by Verdict in the A3 row above and by the operator in every other row. Steps 3 and 6 are conditions 4 and 5 here. Step 7 is not edited by this pull request. AGENTS.md says that when a rule and the code disagree, the code on `main` wins, and until S04 ships there is no code that lets Verdict merge. The one sentence naming the exception goes into AGENTS.md in the pull request that enables merge authority.
+
+**D28 (merge flow)** governs trains: when two or more reviewed stories are ready, they merge into `integration/train-<n>`, CI runs once, and one PR goes to `main` pinned with `--match-head-commit`. Its amendment adds, before that merge, a live `verdict autodev --allow-live` from the train head, `verdict doctor` from the train head, and a whole-repo review by a family different from every story author. Automatic merge does not touch D28:
+
+- A train PR is high risk (H7), so it is always an operator merge, and the three D28 checks remain required before it.
+- The whole-repo behaviour review exists because per-diff review misses what only the integrated head shows. A story that merges alone has no integrated head, so condition 4 (a cross-family review of the exact diff) is the review D28 asks for per story ("each story keeps its own branch and its own cross-family review").
+- D28's allowance for a single urgent fix straight to `main` stays an operator action.
+
+Where D28 says "the controller merges", it means the operator's controller acting on the operator's instruction, as it did when D28 was written. That does not become Verdict's own authority. When the operator approves this amendment, a LOG.md entry records the decision and a one-line pointer under D28 says so and links here. Neither is part of this draft.
+
+### A5. What must exist before merge is enabled
+
+Authorization and implementation are separate pull requests (S04). Before Verdict can merge anything:
+
+- The merge runs in a trusted runtime outside the candidate checkout. Workers cannot modify the active policy, credentials, gates, the tier classifier or the merge authority.
+- The delivery GitHub client keeps its no-merge, no-approve, no-close, no-label surface, and the test that enforces it stays (`tests/test_deliver_github_surface.py`). The merge is a separate component in the trusted runtime, not a new method on that client.
+- The merge identity is least-privilege and separate from the operator's login, so that GitHub's record can tell an operator `merge:auto` label from a Verdict action. If Verdict cannot show it is using that separate identity, merge stays off.
+- Tests cover: an unauthorized merge, a changed head, a changed base, a missing required check, a same-family reviewer, a tampered policy file, a duplicate or ambiguous merge, and an interrupted CI repair.
+- The live authorized-merge proof runs only after this amendment is approved, in the order the operator set on #1432.
+
+### A6. Enablement, measure, reversal
+
+Merge authority is off by default. Turning it on is a separate operator act in the trusted policy, taken after A5 is met. The amendment alone does not turn it on.
+
+Measure: operator interventions per merged story; READY stops by failed condition; auto-merged stories later reverted or followed by a fix. Reversible: remove `merge:auto` from a story, switch merge authority off, or revert this amendment. Any of the three returns Verdict to Decision 3 as originally written.
