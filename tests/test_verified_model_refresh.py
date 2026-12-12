@@ -1983,11 +1983,17 @@ def test_route_cap_still_drops_costly_routes_before_prepaid_ones() -> None:
 
 
 def _plan_then_execute(
-    tmp_path: Path, spec: list[tuple[str, int]], **plan_kwargs: Any
+    tmp_path: Path,
+    spec: list[tuple[str, int]],
+    *,
+    caps: dict[str, Any] | None = None,
+    **plan_kwargs: Any,
 ) -> tuple[list[str], list[str]]:
     """Real plan, then real execute with a scripted transport.
 
-    Returns (printed route ids, probed route ids in call order).
+    ``caps`` is merged into the plan's ``caps`` argument (the only place the
+    action reads ``max_routes`` from). Returns (printed route ids, probed route
+    ids in call order).
     """
     snapshot_rows = [
         {
@@ -2011,10 +2017,12 @@ def _plan_then_execute(
             consumer="manual",
             gateway_origin="http://gw",
             evidence_generation="gen1",
-            caps={"concurrency": 1},
+            caps={"concurrency": 1, **(caps or {})},
             **plan_kwargs,
         ).data,
     )
+    for name, value in (caps or {}).items():
+        assert plan["caps"][name] == value, f"cap {name} was not applied"
     printed = _printed_ids(plan)
     snap = RefreshSnapshot(
         rows=tuple(_row(rid, capacity=CAPACITY_FREE, rank_hint=rank) for rid, rank in spec),
@@ -2050,14 +2058,14 @@ def test_plan_lists_only_the_alias_family_member_the_coordinator_probes(tmp_path
     assert len(probed) == 2
 
 
-def test_plan_route_cap_applies_after_alias_family_collapse(tmp_path: Path) -> None:
-    """An alias duplicate must not use up a slot under the route cap.
+def test_plan_route_cap_applies_before_alias_collapse_without_backfill(tmp_path: Path) -> None:
+    """The route cap slices first; alias collapse then runs on the survivors.
 
-    With max_routes=2 and one alias pair, the cap keeps both distinct models.
+    With max_routes=2 the cap keeps cc/m and claude/m (one alias family), the
+    collapse drops claude/m, and zz/other is NOT back-filled into the freed slot.
+    Plan and transport must agree on exactly ["cc/m"].
     """
-    printed, probed = _plan_then_execute(
-        tmp_path, [("cc/m", 1), ("claude/m", 2), ("zz/other", 3)], max_routes=2
-    )
-    assert printed == probed
-    assert len(probed) == 2
-    assert any(r.endswith("/other") for r in probed)
+    spec = [("cc/m", 1), ("claude/m", 2), ("zz/other", 3)]
+    printed, probed = _plan_then_execute(tmp_path, spec, caps={"max_routes": 2})
+    assert printed == ["cc/m"]
+    assert probed == ["cc/m"]
