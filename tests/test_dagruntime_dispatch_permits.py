@@ -574,6 +574,8 @@ async def test_real_ladder_reroute_runs_end_to_end_under_the_permit_gate(
     passports = {route: _passport(route) for route in routes}
     ex = PermitSpy({("a", "cc/first"): "quota"})
     rt, ev = _make(repo, ex, routes, _authority(passports))
+    ev = Events(rt.run_dir / "events.jsonl")
+    rt.events = ev
     rt.selector = ladder  # the real ladder, not a stub
     rt.policy = dataclasses.replace(rt.policy, allow_reroute_confirmations=True)
     result = await rt.run()

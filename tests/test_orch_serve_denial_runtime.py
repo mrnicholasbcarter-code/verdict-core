@@ -136,13 +136,8 @@ class RerouteSelector(HookSelector):
 def _run(
     repo: Path, error: str, selector: Selector, *, allow_reroute: bool = False
 ) -> tuple[RunOutcome, Events, RefusingExecutor]:
-    class DurableEvents(Events):
-        def emit(self, type: str, node_id: str = "", **data: Any) -> None:
-            writer.emit(type, node_id, **data)
-            super().emit(type, node_id, **data)
-
-    writer = receipt.EventLog(repo.parent / "run-denial" / "events.jsonl")
-    events, executor = DurableEvents(), RefusingExecutor(error)
+    events = Events(repo.parent / "run-denial" / "events.jsonl")
+    executor = RefusingExecutor(error)
     node_a = WorkNode(
         "a", "write a", owned_files=("a.txt",), verification_command=("sh", "-c", "test -f a.txt")
     )

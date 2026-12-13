@@ -46,10 +46,15 @@ NOW = datetime(2026, 9, 24, 12, 0, tzinfo=timezone.utc)
 
 
 class Events:
-    def __init__(self) -> None:
+    def __init__(self, log_path: Path | None = None) -> None:
+        from verdict.orchestration.receipt import EventLog
+
+        self.log = EventLog(log_path) if log_path is not None else None
         self.rows: list[dict[str, Any]] = []
 
     def emit(self, type: str, node_id: str = "", **data: Any) -> None:
+        if self.log is not None:
+            self.log.emit(type, node_id, **data)
         json.dumps(data, default=str)
         self.rows.append({"type": type, "node_id": node_id, **data})
 
