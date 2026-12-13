@@ -36,6 +36,7 @@ from verdict.orchestration.worker_context import (
     WorkerPrompt,
     build_worker_context,
     create_research_pack,
+    observe_research_sources,
     project_research_pack,
     reuse_research_pack,
 )
@@ -170,7 +171,7 @@ def _prompt_factory(
                     node,
                     research,
                     repo_revision=repo_revision,
-                    source_revisions=dict(research.source_revisions),
+                    source_revisions=observe_research_sources(cwd, research.source_revisions),
                 )
                 prepared = project_research_pack(
                     research,
@@ -395,3 +396,30 @@ def test_third_attempt_reads_fresh_content_and_prior_failure(tmp_path: Path, rev
     third = ResearchPack.from_dict(_persisted_pack(runtime.run_dir, "widget"))
     assert "refreshed_widget" in project_research_pack(third).text
     assert third.deltas == (delta,)
+
+
+def test_observed_research_sources_reject_dirty_and_unknown_inputs(tmp_path: Path) -> None:
+
+    repo = _make_repo(tmp_path)
+    paths = ("pkg/widget.py", "code://symbols")
+    observed = observe_research_sources(repo, paths)
+    assert set(observed) == set(paths)
+    assert all(value != "unknown" for value in observed.values())
+    for path in ("memory:record", "code://tests.impact", "https://example.org", "missing.py"):
+        with pytest.raises(ValueError):
+            observe_research_sources(repo, (path,))
+    (repo / "pkg/widget.py").write_text("def salvaged(): return 42\n")
+    with pytest.raises(ValueError):
+        observe_research_sources(repo, paths)
+    subprocess.run(["git", "restore", "pkg/widget.py"], cwd=repo, check=True)
+    assert observe_research_sources(repo, paths) == observed
+    (repo / "new.py").write_text("def compute_widget(): pass\n")
+    with pytest.raises(ValueError):
+        observe_research_sources(repo, paths)
+    subprocess.run(["git", "add", "new.py"], cwd=repo, check=True)
+    with pytest.raises(ValueError):
+        observe_research_sources(repo, paths)
+    subprocess.run(["git", "restore", "--staged", "new.py"], cwd=repo, check=True)
+    (repo / ".git/info/exclude").write_text("new.py\n")
+    with pytest.raises(ValueError):
+        observe_research_sources(repo, paths)

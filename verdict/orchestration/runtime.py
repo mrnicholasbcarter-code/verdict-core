@@ -129,6 +129,7 @@ from verdict.orchestration.worker_context import (
     ResearchPack,
     WorkerPrompt,
     create_research_pack,
+    observe_research_sources,
     reuse_research_pack,
 )
 from verdict.relay import admission_proof, dispatch_scope
@@ -2064,7 +2065,7 @@ class DagRuntime:
                         )
                 hydrated = self._prompt(node, worktree, budget, plan, suffix)
                 prompt = hydrated.text if isinstance(hydrated, WorkerPrompt) else hydrated
-                evidence = (
+                evidence: dict[str, Any] = (
                     hydrated.evidence()
                     if isinstance(hydrated, WorkerPrompt)
                     else {
@@ -2076,6 +2077,14 @@ class DagRuntime:
                         "omissions": ["legacy_callback_pack_provenance_unavailable"],
                     }
                 )
+                if isinstance(hydrated, WorkerPrompt):
+                    try:
+                        evidence["observed_revisions"] = observe_research_sources(
+                            worktree, (src["path"] for src in evidence["sources"])
+                        )
+                    except ValueError:
+                        # Retain the notes, but never reuse an unverified snapshot.
+                        evidence["observed_revisions"] = {}
                 input_limit = plan.input_token_budget
                 if plan.candidate_context_window is not None:
                     input_limit = max(
@@ -2574,6 +2583,7 @@ class DagRuntime:
             and isinstance(src.get("revision"), str)
             and src["revision"].strip()
         }
+        source_revisions = evidence.get("observed_revisions", source_revisions)
         try:
             pack_dir.mkdir(parents=True, exist_ok=True)
             previous = (
