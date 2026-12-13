@@ -127,7 +127,7 @@ Finding 1 is real on main: `deliver_run` runs `run_pr_ready_gate` and only then 
 
 An earlier revision of this design adopted a ready PR on identity alone (a pending record or the run's `verdict-create` marker). Review on PR #1503 rejected that: identity says the PR is the run's, not that review and CI passed on its head, and someone can mark a PR ready by hand after failed checks. The design now keeps the two apart.
 
-Three files, each written atomically as one file (no digest-first pair, so no half-written update window):
+Two atomic transient files and one journaled final pair. Both callers follow the story-delivery final replacement protocol:
 
 | File | Written | Says | Never says |
 | --- | --- | --- | --- |
@@ -135,9 +135,13 @@ Three files, each written atomically as one file (no digest-first pair, so no ha
 | `delivery-ready-evidence.json` | after review and CI pass, before `gh pr ready` | review result and per-check conclusions for one exact head, in one repository | that the PR was marked ready |
 | `delivery.json` | last, as today | the final outcome | n/a |
 
-Why a pending file and not an in-place update of `delivery.json` as the issue asks: `write_delivery_record` writes `delivery.sha256` then `delivery.json`, and a mismatch reads as `delivery_record_invalid`, so updating in place has a crash window, and `delivery.json` existing today means "final". A valid ready `delivery.json` is terminal; a valid non-ready final record is retryable and cannot suppress the pending identity or evidence. Remove transient files only after a ready final record is successfully written; a failed final write or preflight/refusal leaves existing records unchanged.
+Why a pending file and not an in-place update of `delivery.json` as the issue asks: `write_delivery_record` writes `delivery.sha256` then `delivery.json`, and a mismatch reads as `delivery_record_invalid`, so updating in place has a crash window, and `delivery.json` existing today means "final". A valid ready `delivery.json` is terminal; a valid non-ready final record is retryable and cannot suppress the pending identity or evidence. Remove transient files only after a ready final record is successfully written; before commit a failed write restores the prior pair on recovery; preflight/refusal leaves existing records unchanged.
 
-Flow: publish -> pending (failure: `record_write_failed`, draft, no gate) -> review and CI collection -> evidence (failure: `record_write_failed`, no `gh pr ready`) -> `gh pr ready` -> ready `delivery.json` -> remove transients. A PR therefore never becomes ready without durable evidence of why. Non-ready outcomes are recorded when possible but preserve transient state for retry; failed record writes and preflight/refusal outcomes do not overwrite existing state.
+Immediately after `gh pr ready`, even on an uncertain response, re-read the open PR, repository, branches, head and draft flag. Project READY only for the same verified identity, non-draft and exact evidenced SHA; otherwise stop with `ready_unproven` without merging or reverting to draft.
+
+Repair owns recovery whenever lineage exists. Fresh revalidation below applies only without repair lineage.
+
+Flow: publish -> pending (failure: `record_write_failed`, draft, no gate) -> review and CI collection -> evidence (failure: `record_write_failed`, no `gh pr ready`) -> `gh pr ready` -> immediate exact-head readback -> ready `delivery.json` -> remove transients. A PR therefore never becomes ready without durable evidence of why. Non-ready outcomes are recorded when possible but preserve transient state for retry; failed record writes and preflight/refusal outcomes do not overwrite existing state.
 
 Resume from pending or a valid non-ready final record: no push or create. Read the PR and apply decision-table row 2 before either gating or adoption. A valid ready final record is terminal. A non-ready outcome never suppresses current-head revalidation.
 
@@ -148,7 +152,7 @@ Adoption needs both identity and evidence, and the second cannot be supplied by 
 
 A revalidation that fails ends with the gate's named reason, records nothing as delivered and does not touch the PR (it is not re-drafted; that is the operator's call). Delivery never calls `gh pr ready` during adoption, and the record carries `evidence: recorded|revalidated`. This is the READY rule applied to a retry: green checks and independent review on the exact head, always.
 
-Accepted head: the integration commit, or the tip of a chain of recorded repair commits, each verified as a direct descendant of the previous accepted head and recorded by the repair capability before it was pushed (D8). Until repair records exist (#1272 not built), only the integration commit is accepted, so this change needs nothing from repair to ship.
+Without a repair record only the integration commit is accepted. Once `ci_repair.json` exists, both entry points defer to repair Decision 7 after repository and branch validation. Only its current pushed or observed head is accepted after reconciliation. Historic heads, including a superseded integration commit, stop with `head_not_current`. Invalid or unreadable lineage never falls back to ordinary delivery.
 
 Trust note: the marker is correlation data, not authorization (as in `delivery-create-intent`). Evidence and the chain are what authorize a head.
 

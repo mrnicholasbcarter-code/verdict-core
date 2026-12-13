@@ -416,7 +416,7 @@ The loop SHALL classify a remote head `R` with one function, evaluating the desi
 
 ### Requirement: The delivery record is changed only by compare-and-set on `ready` and `ready_reason`
 
-The loop SHALL change `delivery.json` only in its `ready` and `ready_reason` fields, under the run lock, and only when the record belongs to the bound run and still holds the values the loop saw at its start (`ready` false and the delivery's own `ci_red` reason). Otherwise it SHALL write nothing, record `delivery_record_conflict` in `ci_repair.json`, and report it. Every other field SHALL stay byte-identical, the digest file SHALL be rewritten with the record, and READY SHALL be projected only when `ci_repair.json` holds the exact-head green and review evidence.
+The loop SHALL change `delivery.json` only in its `ready` and `ready_reason` fields, under the run lock, and only when the record belongs to the bound run and still holds the values the loop saw at its start (`ready` false and the delivery's own `ci_red` reason). Otherwise it SHALL write nothing, record `delivery_record_conflict` in `ci_repair.json`, and report it. Every other field SHALL stay byte-identical, both callers SHALL use the story-delivery journaled final replacement protocol for reads, writes and interrupted recovery, and READY SHALL be projected only when `ci_repair.json` holds the exact-head green and review evidence.
 
 #### Scenario: Stop projected
 - **WHEN** the loop stops and the record still holds its original `ci_red` state
