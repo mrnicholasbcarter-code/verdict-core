@@ -4,7 +4,9 @@
 
 ### Requirement: Reroute reservation state is validated from complete events
 
-When the controller validates prior reservation state for the extra worker-reroute confirmation batch, it SHALL validate every complete event in the run's event log and SHALL ignore only a last line that another writer of the same run has not yet finished. An unfinished line SHALL NOT make the reservation unavailable. A complete event that cannot be parsed SHALL make prior state unvalidatable, so the reservation SHALL authorize no send. After recording the reservation, the controller SHALL re-validate the log and SHALL authorize no send if that fails, so an unfinished line that no writer will complete cannot authorize a send. Validation SHALL use the existing complete-event reader and SHALL NOT add a second event-log parser.
+While holding the exclusive claim for the extra worker-reroute confirmation batch, the controller SHALL validate every complete event in the run's log with the existing complete-event reader, without a second parser. It SHALL ignore only an unterminated final line during that read. A concurrent append that finishes before the reservation is written SHALL NOT by itself make the reservation unavailable. An earlier complete batch event SHALL prevent a second reservation.
+
+Before authorizing any send, the controller SHALL require a successful durable append through the run's shared writer and re-read the same log under the claim. The only `reroute_confirmations` controller event SHALL be a new, complete `RESERVED` after the previously validated prefix, matching this node, counts and limits. A corrupt complete line on either read, a failed append or re-read, or missing, mismatched or duplicate evidence SHALL yield `reservation_unavailable`, release only the claimant's own claim and authorize no send.
 
 #### Scenario: Another thread is appending when the batch reserves
 
@@ -26,7 +28,24 @@ When the controller validates prior reservation state for the extra worker-rerou
 - **WHEN** a complete event line before the last newline cannot be parsed, with or without an unfinished line after it
 - **THEN** the reservation is unavailable, the claim is released, the log is unchanged and nothing is sent
 
+#### Scenario: The sink returns without persisting the reservation
+
+- **GIVEN** the run log has no prior batch, with or without an abandoned final fragment
+- **WHEN** the sink reports success but leaves the run log unchanged
+- **THEN** the result is `reservation_unavailable`, the claimant releases its claim and nothing is sent
+
+#### Scenario: The appended evidence does not identify exactly this batch
+
+- **WHEN** the append records the wrong node, state, counts or limits, or records the reservation twice
+- **THEN** the result is `reservation_unavailable`, the claimant releases its claim and nothing is sent
+
+#### Scenario: An unrelated append follows the reservation
+
+- **GIVEN** the shared writer durably recorded exactly one matching reservation
+- **WHEN** another thread appends an unrelated event or starts an unfinished line before the re-read
+- **THEN** the complete reservation still authorizes the batch
+
 #### Scenario: A line that will never finish
 
-- **WHEN** the last line is a fragment left by a failed write and no writer will finish it
-- **THEN** the reservation is unavailable, the claim is released and nothing is sent
+- **WHEN** an unterminated fragment, even whitespace alone, remains when the shared writer holds the append lock
+- **THEN** the writer SHALL refuse the reservation append without changing the log, the claim is released, the result is `reservation_unavailable` and nothing is sent

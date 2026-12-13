@@ -18,7 +18,13 @@
 - **D1. Validate complete events only.** `_claim` reads prior state with `read_complete()`. A corrupt line before the last newline still raises `corrupt event`, so the reservation is unavailable.
 - **D2. Read-only logs open on complete lines.** `EventLog(repair=False)` currently fails in its constructor, before any method runs, because the constructor calls the strict `read()` to set its sequence counter. It sets that counter from `read_complete()` instead. `read()` is unchanged and still raises `torn tail`, so `verdict deliver` and `verify_run_receipt`, which call `read()` right after opening, behave as before.
 - **D3. A read-only log refuses `emit`.** With D2, a read-only log could otherwise append after an unfinished line with a stale counter. No production caller emits on a read-only log; refusing makes that impossible.
-- **D4. Re-read after the reservation event.** The audit append goes through the same lock as every `emit`, so a genuine in-flight line is finished first. A fragment that no writer will finish (for example a write that failed with ENOSPC or EIO) is not: the audit line is appended to it and forms one corrupt complete line. `_claim` re-reads with `read_complete()` after the audit, inside the claim, so that case raises, the claim is released and no send is authorized. The re-read requires only that the log parses, so sinks that do not write `events.jsonl` (in-memory test sinks) keep working.
+- **D4. Require the reservation itself in the durable log.** The run's shared `EventLog` writer serializes the audit append with other writes and flushes and fsyncs it before returning. A genuine in-flight line finishes before the audit. A fragment abandoned by a failed write can instead corrupt the appended line. A sink can also return successfully without writing to this log at all. Parsing the same prefix twice cannot distinguish that case from a successful reservation.
+
+  The shared writer checks the line boundary under its existing write lock immediately before appending `RESERVED`. An empty log is valid. A nonempty log must end in a newline: even whitespace left by a failed writer could otherwise become a parseable prefix. Never repair or truncate it. Check the last byte, not the entire file; do not hold the writer lock during either complete-event read.
+
+  While still holding the exclusive claim, re-read the run's `events.jsonl` with `read_complete()` after the audit returns. Require the only `reroute_confirmations` controller event to be a newly appended `RESERVED` for this node and batch, after the last complete sequence observed before emission, with the requested counts and limits. Match the recorded event against the audit fields supplied to the shared writer, not merely its position or the sink's return value. Other nodes can append unrelated complete events or start a new line after the reservation. Do not require `RESERVED` to be the last line.
+
+  A failed write or read, a corrupt complete line or missing, mismatched or duplicate reservation evidence raises inside `_claim`. Release only this attempt's claim, return `reservation_unavailable` and authorize no send. Do not truncate or repair the log. In-memory observers can wrap the durable writer but cannot replace it, including in successful test cases.
 
 ## Why the one-reservation guarantee holds
 
@@ -26,12 +32,12 @@ The O_EXCL claim file stays the single-winner guard. A crash leaves it in place,
 
 ## Risks / Trade-offs
 
-- After D4 refuses a stale fragment, the log holds one corrupt complete line, so later reservations in that run also fail closed. That run already failed closed on `main`.
+- A non-writing sink leaves a fragment untouched but fails the positive reservation check. If the write succeeded and the re-read failed, the complete event still fences a later attempt even after claim cleanup.
 - Only an unterminated last line is tolerated. Any other damage remains a hard error.
 
 ## Security / trust implications
 
-The reservation is the authority for up to eight extra live confirmation sends, so this change only narrows the cases that refuse it: an unfinished line written by the same run's own writer. It does not trust any new input. A corrupt complete event, a lost or taken claim, a failed durable write and a fragment no writer finishes all still refuse (D1, D4). The log stays digest-bound, and no event content is relaxed or rewritten. A read-only log can no longer append at all (D3).
+The reservation authorizes up to eight extra live confirmation sends. Only a transient in-flight append stops being a reason to refuse. A taken claim or a recorded batch still prevents a second reservation. A corrupt complete event, failed durable write, abandoned fragment or missing reservation evidence cannot authorize a send (D1, D4). The log stays digest-bound and read-only logs cannot append (D3).
 
 ## Routing / context / memory implications
 

@@ -10,7 +10,7 @@ The independent review of #1504 reproduced `reservation_unavailable` on an incom
 
 - The reservation check validates every complete event and ignores only an unfinished last line, using the existing `EventLog.read_complete()`. No second event-log parser.
 - A corrupt complete event still makes prior state unvalidatable, so the reservation stays unavailable and nothing is sent.
-- After the reservation event is written, the check re-reads the log. A fragment that no writer will finish (a failed write) merges with the reservation line into a corrupt complete line, so the re-read fails and the reservation authorizes no send.
+- Before authorizing a send, require a successful durable append and re-read the run log under the claim. Require exactly one new, complete reservation matching this batch. A corrupt line or a sink that returns without writing the reservation cannot authorize a send.
 - A read-only `EventLog(repair=False)` opens on its complete lines and refuses to append; its `read()` still reports a torn tail.
 
 ## Capabilities
@@ -21,7 +21,7 @@ The independent review of #1504 reproduced `reservation_unavailable` on an incom
 
 ## Impact
 
-Slow lane (operator, 2026-12-12): it changes when the spend-authorizing reservation succeeds. The batch budgets, the one-reservation-per-run rule, eligibility and admission are unchanged. Only a transient false refusal is removed; every state that fails closed today still fails closed. This serves the free-first mission by keeping the one bounded chance to confirm a qualified replacement when it was authorized.
+Slow lane (operator, 2026-12-12): this changes when the spend-authorizing reservation succeeds. The batch budgets, the one-reservation-per-run rule, eligibility and admission are unchanged. A transient false refusal is removed, but a sink that only collects events in memory can no longer authorize a batch. This keeps the bounded chance to confirm a qualified replacement without spending against an unrecorded reservation.
 
 Governing constraints: [ADR-012: consent and budgets](../../../docs/adr/ADR-012-consented-budgeted-probes.md), [ADR-036: bounded recovery](../../../docs/adr/ADR-036-goal-to-receipt-orchestration.md), [ADR 0001: control-plane invariants](../../../docs/adr/0001-verdict-control-plane-invariants.md).
 
@@ -36,5 +36,6 @@ Governing constraints: [ADR-012: consent and budgets](../../../docs/adr/ADR-012-
 - Four concurrent reservations during an append give exactly one reservation, three `reservation_spent` and one reservation event (test).
 - A reservation recorded as a complete event is still seen behind an unfinished line, giving `reservation_spent` and no send (test).
 - A corrupt complete event, or a fragment no writer finishes, gives `reservation_unavailable`, releases the claim and sends nothing (test).
+- A successful sink response with missing, mismatched or duplicate reservation evidence cannot authorize a send. An unrelated append after a matching durable reservation does not invalidate it (tests).
 - `EventLog(repair=False)` opens beside an unfinished line, `read()` still raises `torn tail` and `emit` refuses (test).
 - On merged main, an installed reroute that reaches the extra batch while other threads emit records exactly one reservation event and a digest-verified receipt (post-merge, separate authorization).
