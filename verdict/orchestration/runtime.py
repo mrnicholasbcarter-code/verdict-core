@@ -2576,46 +2576,33 @@ class DagRuntime:
         }
         try:
             pack_dir.mkdir(parents=True, exist_ok=True)
-            if pack_path.exists():
-                research = ResearchPack.from_dict(json.loads(pack_path.read_text()))
-                try:
-                    updated = reuse_research_pack(
-                        node,
-                        research,
-                        repo_revision=base,
-                        source_revisions=source_revisions,
-                        deltas=deltas,
-                    )
-                except ValueError:
-                    # Stale task/source/repo revision: invalidate reuse and
-                    # rebuild from the current context rather than relabeling
-                    # stale facts.
-                    updated = create_research_pack(
-                        node,
-                        hydrated.context,
-                        repo_revision=base,
-                        source_revisions=source_revisions,
-                    )
-                    if deltas:
-                        updated = reuse_research_pack(
-                            node,
-                            updated,
-                            repo_revision=base,
-                            source_revisions=source_revisions,
-                            deltas=deltas,
-                        )
-            else:
+            previous = (
+                ResearchPack.from_dict(json.loads(pack_path.read_text()))
+                if pack_path.exists()
+                else None
+            )
+            if hydrated.context.research_pack_id is None:
+                # A fresh build supersedes the old content even when both
+                # revision maps say "unknown". Carry notes, never old facts.
                 updated = create_research_pack(
                     node, hydrated.context, repo_revision=base, source_revisions=source_revisions
                 )
-                if deltas:
-                    updated = reuse_research_pack(
-                        node,
-                        updated,
-                        repo_revision=base,
-                        source_revisions=source_revisions,
-                        deltas=deltas,
-                    )
+                if previous is not None and previous.task_digest == updated.task_digest:
+                    deltas = (*previous.deltas, *deltas)
+            else:
+                # A fitted projection is not a replacement for the original pack.
+                if (
+                    previous is None
+                    or previous.research_pack_id != hydrated.context.research_pack_id
+                    or previous.research_revision != hydrated.context.research_revision
+                    or not source_revisions.items() <= previous.source_revisions.items()
+                ):
+                    return
+                updated = previous
+                source_revisions = previous.source_revisions
+            updated = reuse_research_pack(
+                node, updated, repo_revision=base, source_revisions=source_revisions, deltas=deltas
+            )
             pack_path.write_text(json.dumps(updated.to_dict(), indent=2))
         except (OSError, ValueError, json.JSONDecodeError):
             # Research persistence is advisory; a run must never fail because of it.

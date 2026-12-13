@@ -317,6 +317,13 @@ async def test_stale_pack_refused_and_rebuilt(
     )
     context = build_worker_context(old_node, repo=repo)
     stale_pack = create_research_pack(old_node, context, repo_revision="HEAD", source_revisions={})
+    stale_pack = reuse_research_pack(
+        old_node,
+        stale_pack,
+        repo_revision="HEAD",
+        source_revisions={},
+        deltas=(ResearchDelta("failure", "attempt-1", "timeout"),),
+    )
     pack_dir = run_dir / "context_artifacts"
     pack_dir.mkdir(parents=True, exist_ok=True)
     (pack_dir / "widget.json").write_text(json.dumps(stale_pack.to_dict(), indent=2))
@@ -357,3 +364,34 @@ async def test_stale_pack_refused_and_rebuilt(
     pack = _persisted_pack(run_dir, "widget")
     assert pack["research_pack_id"] != stale_pack.research_pack_id
     assert pack["task_digest"] != stale_pack.task_digest
+    assert pack["deltas"] == []
+
+
+@pytest.mark.parametrize("revision", ["unknown", "changed"])
+def test_third_attempt_reads_fresh_content_and_prior_failure(tmp_path: Path, revision: str) -> None:
+
+    repo = _make_repo(tmp_path)
+    node = WorkNode(
+        "widget",
+        "Update compute_widget",
+        owned_files=("pkg/widget.py",),
+        verification_command=("true",),
+    )
+    runtime = object.__new__(DagRuntime)
+    runtime.run_dir = tmp_path / "run"
+    delta = ResearchDelta("failure", "attempt-1", "timeout")
+    for index, rev in enumerate(("unknown", revision)):
+        if index:
+            (repo / "pkg/widget.py").write_text("def refreshed_widget(): return 42\n")
+        context = build_worker_context(node, repo=repo)
+        prompt = WorkerPrompt(context.text, context, 0, 0)
+        runtime._persist_research_pack(
+            node,
+            prompt,
+            "base",
+            {"sources": [{"path": "pkg/widget.py", "revision": rev}]},
+            deltas=() if index else (delta,),
+        )
+    third = ResearchPack.from_dict(_persisted_pack(runtime.run_dir, "widget"))
+    assert "refreshed_widget" in project_research_pack(third).text
+    assert third.deltas == (delta,)
