@@ -2365,6 +2365,48 @@ class IntelligenceService:
         )
         from verdict.orchestration.health_cache import default_cache_path
 
+        origin = context.get("_dispatch_gateway_origin") if context else None
+        if (
+            live
+            and assignment is None
+            and context
+            and isinstance(origin, str)
+            and origin
+            and context.get("_relay_protocol") in ("openai.chat.completions", "openai.responses")
+            and not context.get("execution_path_request")
+            and receipt.admitted
+            and receipt.task_profile_digest
+        ):
+            from verdict.orchestration.health_cache import HealthCache
+            from verdict.relay import dispatch_scope, revocation_is_active
+
+            # Only subtract from the bounded shortlist. Confirmation cannot lift a fence.
+            cache = HealthCache(default_cache_path())
+            providers = {item.identity_id: item.provider for item in snapshot.catalog}
+            revoked = []
+            for route in receipt.admitted:
+                scope = dispatch_scope(
+                    gateway_origin=origin,
+                    provider=providers.get(route, route.split("/", 1)[0]),
+                    model=route,
+                    route_id=route,
+                    profile_digest=receipt.task_profile_digest,
+                )
+                if revocation_is_active(cache, scope, route, self._now):
+                    revoked.append(NamedDrop(route, "dispatch_revoked"))
+            if revoked:
+                blocked = {drop.model_id for drop in revoked}
+                remaining = tuple(route for route in receipt.admitted if route not in blocked)
+                receipt = replace(
+                    receipt,
+                    admitted=remaining,
+                    free_admitted=tuple(r for r in receipt.free_admitted if r not in blocked),
+                    paid_admitted=tuple(r for r in receipt.paid_admitted if r not in blocked),
+                    chosen=remaining[0] if remaining else None,
+                    empty_intersection=not remaining,
+                    exclusions=receipt.exclusions + tuple(revoked),
+                )
+
         receipt = gate_admit_prove_confirm(
             receipt,
             health_cache_path=default_cache_path() if confirm_live else None,
