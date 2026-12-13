@@ -31,5 +31,5 @@ Verify each with the command named in it.
 Verify on installed main from the merged SHA and keep the raw output as proof.
 
 
-- [ ] (post-merge) 4.1 On a copy of the installed `~/.verdict` state from merged main, replay a screen probe of a recovering FREE route with a newer write saved during the probe, and record that the streak rises and the newer entry's proof fields are unchanged.
-- [ ] (post-merge) 4.2 Over the next screen runs on installed main, confirm with `verdict eligibility --json` that no SUBSCRIPTION or METERED route shows `recovering` and the FREE listing changes only by routes whose recovery completed.
+- [ ] (post-merge) 4.1 On a copy of the installed `~/.verdict` state from merged main, replay a trusted passing screen probe started after a recovering FREE route's recorded failure. Save a newer write during the probe that leaves the route recovering with a streak of 0. Record that the streak rises to 1 and the newer entry's proof fields are unchanged.
+- [ ] (post-merge) 4.2 Compare `verdict eligibility --json` by route before and after screen runs on installed main. For FREE and UNKNOWN, check that a counted failure starts or restarts the recovery block and only a second qualifying pass lifts it. Separate unrelated health, capacity and eligibility changes: lifting this block need not make a route eligible. Confirm that SUBSCRIPTION and METERED routes show neither `agentic_capability.recovering` nor the `agentic_recovering` reason.
