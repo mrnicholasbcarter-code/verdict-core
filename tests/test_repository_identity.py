@@ -119,3 +119,9 @@ def test_explicit_clean_pushurl_overrides_unused_rewrite(root: Path) -> None:
     git(root, "config", "url.https://FAKE@github.com/.pushInsteadOf", "https://www.GitHub.com/")
     git(root, "remote", "set-url", "--push", "origin", "git@github.com:owner/repo.git")
     assert resolve_repository(root).repository == "Owner/Repo"
+
+
+def test_delivery_refuses_even_username_only_https(root: Path) -> None:
+    git(root, "remote", "set-url", "origin", "https://user@github.com/owner/repo.git")
+    with pytest.raises(ValueError, match=r"^origin_credentials_in_url$"):
+        resolve_repository(root)

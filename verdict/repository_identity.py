@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import re
 import subprocess
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +53,9 @@ def parse_github_remote(url: str) -> tuple[str | None, bool]:
     return path, credential
 
 
-def resolve_repository(root: Path) -> RepositoryIdentity:
+def resolve_repository(
+    root: Path, *, runner: Callable[[Sequence[str], Path], Any] | None = None
+) -> RepositoryIdentity:
     """Read both directions even on failure so credentials take precedence."""
     if not root.is_absolute():
         raise ValueError("origin_unresolved")
@@ -59,21 +63,24 @@ def resolve_repository(root: Path) -> RepositoryIdentity:
     missing = False
     for flags in ([], ["--push"]):
         try:
-            result = subprocess.run(
-                ["git", "remote", "get-url", *flags, "--all", "origin"],
-                cwd=root,
-                capture_output=True,
-                timeout=10,
-            )
+            args = ["git", "remote", "get-url", *flags, "--all", "origin"]
+            if runner is None:
+                result = subprocess.run(
+                    args, check=False, cwd=root, capture_output=True, timeout=10
+                )
+                output = result.stdout.decode("utf-8", "replace")
+            else:
+                result = runner(args, root)
+                output = result.stdout
         except (OSError, subprocess.TimeoutExpired):
             missing = True
             continue
-        if result.returncode or not result.stdout:
+        if result.returncode or not output:
             missing = True
             continue
-        urls = result.stdout.removesuffix(b"\n").split(b"\n")
+        urls = output.removesuffix("\n").split("\n")
         for url in urls:
-            slug, credential = parse_github_remote(url.decode("utf-8", "replace"))
+            slug, credential = parse_github_remote(url)
             if credential:
                 raise ValueError("origin_credentials_in_url")
             slugs.append(slug)

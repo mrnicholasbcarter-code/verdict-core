@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from verdict import doctor_diagnostics as dd
-from verdict.doctor_presentation import repair_command
+from verdict.doctor_presentation import INSTALLED_MAIN_LOCK_LABEL, repair_command
 from verdict.orchestration.deliver_publish import CommandResult
 
 REMOTE = "https://github.com/acme/widgets.git\n"
@@ -223,7 +223,7 @@ def test_collector_keeps_lock_failure_severity_when_holder_text_says_missing(
     monkeypatch.setattr(dd, "host_prerequisite_rows", lambda: [])
     monkeypatch.setattr(dd, "_systemctl_show_props", lambda unit: {})
     row = {
-        "label": dd.INSTALLED_MAIN_LOCK_LABEL,
+        "label": INSTALLED_MAIN_LOCK_LABEL,
         "status": "failed",
         "detail": "lock held by pid 42 tid 42 ('is missing')",
         "unit": "verdict-acceptance.service",
@@ -234,9 +234,9 @@ def test_collector_keeps_lock_failure_severity_when_holder_text_says_missing(
     diag = dd._collect_doctor_diagnostics(False, interactive=False)
 
     lock_sections = [
-        section for section in diag.sections if section[0] == dd.INSTALLED_MAIN_LOCK_LABEL
+        section for section in diag.sections if section[0] == INSTALLED_MAIN_LOCK_LABEL
     ]
-    assert lock_sections == [(dd.INSTALLED_MAIN_LOCK_LABEL, "failed", row["detail"])]
+    assert lock_sections == [(INSTALLED_MAIN_LOCK_LABEL, "failed", row["detail"])]
     assert diag.issues.count(row["detail"]) == 1
     assert diag.report_only_issues == [row["detail"]]
 
@@ -278,3 +278,16 @@ def test_full_doctor_collection_includes_github_delivery(
     assert "acme/widgets" in detail
     assert not any("github_delivery" in item for item in (*diag.issues, *diag.warnings))
     assert stub.calls
+
+
+def test_doctor_does_not_claim_access_when_push_targets_another_repository() -> None:
+    stub = StubGh()
+
+    def run(argv: Sequence[str], cwd: Path | None) -> CommandResult:
+        if "--push" in argv:
+            return CommandResult(0, "git@github.com:other/widgets.git\n")
+        return stub(argv, cwd)
+
+    row = dd.github_delivery_row(run)
+    assert row["status"] == "note"
+    assert not any(call[:3] == ["gh", "repo", "view"] for call in stub.calls)

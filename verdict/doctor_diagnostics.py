@@ -1429,11 +1429,21 @@ def github_delivery_row(
             "gh is not installed; verdict deliver cannot open pull requests. "
             "Install the GitHub CLI (https://cli.github.com), then run: gh auth login",
         )
-    remote = run(["git", "remote", "get-url", "origin"], cwd)
-    from verdict.repository_identity import parse_github_remote
+    from verdict.orchestration.deliver_publish import CommandResult
+    from verdict.repository_identity import resolve_repository
 
-    slug, _ = parse_github_remote((remote.stdout or "").strip())
-    if remote.returncode != 0 or slug is None:
+    def diagnostic_remote(argv: Any, root: Path) -> CommandResult:
+        # Doctor checks gh permissions only, never pushes. Keep the existing
+        # username-only HTTPS diagnostic without relaxing delivery policy.
+        result = run(argv, root)
+        output = re.sub(r"\Ahttps://[A-Za-z0-9_.-]+@", "https://", result.stdout or "")
+        return CommandResult(result.returncode, output)
+
+    try:
+        slug = resolve_repository(
+            (cwd or Path.cwd()).resolve(), runner=diagnostic_remote
+        ).repository
+    except ValueError:
         return row(
             "note",
             "gh is installed; no GitHub origin remote here, so push access was not checked. "
