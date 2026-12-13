@@ -1,5 +1,7 @@
 # Spec Delta
 
+The retry, identity, binding, cleanup, worktree ownership, targeting and diagnostic precedence in this delta SHALL follow the single decision table in `design.md`; these scenarios illustrate it and do not establish alternate precedence.
+
 ## MODIFIED Requirements
 
 ### Requirement: Push only through the pre-push gate to a Verdict branch
@@ -12,7 +14,7 @@ Delivery SHALL push the receipt-verified integration commit to `verdict/issue-N-
 
 #### Scenario: The explicit directory is exactly right
 - **WHEN** the operator passes `--push-from DIR` and `DIR` is at the integration commit with a clean working tree
-- **THEN** delivery pushes from `DIR` and creates no worktree
+- **THEN** delivery pushes from `DIR` and creates no push worktree; a fresh review still uses its own detached worktree
 
 #### Scenario: Gate rejects the push
 - **WHEN** the pre-push hook exits non-zero
@@ -24,7 +26,7 @@ Delivery SHALL push the receipt-verified integration commit to `verdict/issue-N-
 
 ### Requirement: Draft PR, ready only after cross-family review and green CI
 
-Delivery SHALL open a draft PR whose body carries `Refs #N`, the run id, the events digest and the OpenSpec change id, and SHALL NOT use a closing keyword. It SHALL mark the PR ready only when two conditions hold. First, every required check passes on the exact head SHA. Second, a reviewer from a model family different from every implementer has passed the change. The in-run review SHALL count as cross-family only when the receipt names the reviewer route and the reviewer's family is none of the implementer families; a passing review that names no reviewer route SHALL be refused. If the in-run review used route-level independence, delivery SHALL run an extra cross-family review on the PR diff first. Delivery SHALL read every page of check runs, SHALL re-read the PR head immediately before marking it ready, and SHALL stop with `head_moved` if it is no longer the reviewed SHA. It SHALL reuse an open PR for the branch only while that PR is a draft, with one exception: a ready PR that is proven to be this run's own is adopted only as described in "A retry adopts this run's ready PR", which requires durable gate evidence for its exact head or a fresh revalidation of that head. Any other ready PR for the branch SHALL end delivery with `pr_not_draft`. Otherwise the PR SHALL stay draft with one of `ci_red`, `ci_pending`, `review_failed`, `no_cross_family_reviewer` or `head_moved`.
+Delivery SHALL open a draft PR whose body carries `Refs #N`, the run id, the events digest and the OpenSpec change id, and SHALL NOT use a closing keyword. It SHALL mark the PR ready only when two conditions hold. First, every required check passes on the exact head SHA. Second, a reviewer from a model family different from every implementer has passed the change. The in-run review SHALL count as cross-family only when the receipt names the reviewer route and the reviewer's family is none of the implementer families; a passing review that names no reviewer route SHALL be refused. If the in-run review used route-level independence, delivery SHALL run an extra cross-family review on the PR diff first. Delivery SHALL read every page of check runs, SHALL re-read the PR head immediately before marking it ready, and SHALL stop with `head_moved` if it is no longer the reviewed SHA. It SHALL reuse an open PR for the branch only while that PR is a draft, with one exception: a ready PR that is proven to be this run's own is adopted only as described in "A retry adopts this run's ready PR", which requires durable gate evidence for its exact head or a fresh revalidation of that head. A ready PR lacking run identity SHALL end delivery with `pr_not_draft` after the preceding live identity and accepted-head checks in decision-table row 2. Otherwise the PR SHALL stay draft with one of `ci_red`, `ci_pending`, `review_failed`, `no_cross_family_reviewer` or `head_moved`.
 
 #### Scenario: Same-family in-run reviewer
 - **WHEN** the in-run reviewer shared a model family with an implementer and no other family is admissible
@@ -48,15 +50,15 @@ Delivery SHALL open a draft PR whose body carries `Refs #N`, the run id, the eve
 
 ### Requirement: Delivery never merges, approves or closes
 
-The delivery GitHub client SHALL expose no merge, approve, close or label operation. Delivery SHALL record its outcome in `delivery.json` next to the run and SHALL NOT modify `events.jsonl` or `receipt.json`. Before the ready gate runs, delivery SHALL record the PR identity in `delivery-pending.json`, and before it runs `gh pr ready` it SHALL record its gate evidence in `delivery-ready-evidence.json` (see "Delivery records the PR before the ready gate" and "Delivery records its gate evidence before marking ready"); `delivery.json` remains the only final record. Delivery SHALL NOT create or edit labels and SHALL NOT apply a merge label.
+The delivery GitHub client SHALL expose no merge, approve, close or label operation. Delivery SHALL record completed outcomes in `delivery.json` next to the run subject to the persistence state machine in `design.md` decision-table row 1 and SHALL NOT modify `events.jsonl` or `receipt.json`. Before the ready gate runs, delivery SHALL record the PR identity in `delivery-pending.json`, and before it runs `gh pr ready` it SHALL record its gate evidence in `delivery-ready-evidence.json` (see "Delivery records the PR before the ready gate" and "Delivery records its gate evidence before marking ready"); `delivery.json` remains the only final record. Delivery SHALL NOT create or edit labels and SHALL NOT apply a merge label.
 
 #### Scenario: Record from another run
 - **WHEN** `delivery.json` is valid for the same issue but names a different run id, integration commit, receipt digest or events digest
 - **THEN** delivery ends with `delivery_record_mismatch` and runs no command
 
-#### Scenario: Record without touching the receipt
-- **WHEN** delivery finishes in any state
-- **THEN** `delivery.json` records branch, head SHA, PR, repository, review evidence, CI result, ready state and reason, and the receipt still verifies
+#### Scenario: Record a completed outcome without touching the receipt
+- **WHEN** a delivery reaches a state for which the state machine permits a final record
+- **THEN** `delivery.json` records run id, integration commit, receipt and events digests, binding mode, branch, head SHA, PR, repository, review evidence, CI result, ready state and reason; preflight/refusal or record-write failures leave existing records unchanged, and the receipt still verifies
 
 #### Scenario: Delivery leaves labels alone
 - **WHEN** delivery runs to any outcome
@@ -66,7 +68,7 @@ The delivery GitHub client SHALL expose no merge, approve, close or label operat
 
 ### Requirement: Delivery pushes from its own worktree
 
-Unless `--push-from` is given, delivery SHALL create a detached worktree of the run's integration commit, push from it through the pre-push gate, and remove it, so that the caller's checkout, index, branch and working tree are never read for the push and never modified, whether they are clean, dirty or at another commit. Delivery SHALL write no file inside any checkout of the repository. It SHALL keep its state in a trusted Verdict home per repository, `<verdict home>/repos/<key>/deliver/`, where `<verdict home>` is the configured Verdict home outside every checkout and `<key>` is `<owner>-<repo>-<12 hex>`, the hex being the start of the SHA-256 of `github.com/<owner>/<repo>` built from the identity's ASCII-lowercased owner and name, the one comparison rule of "Every GitHub call names the repository from origin" (so the SSH and HTTPS forms of one origin give one key and different repositories never share one). Delivery SHALL end with `home_inside_checkout`, changing nothing, when that home lies inside the repository root or any worktree of the repository. The repository SHALL be named explicitly (`--repo DIR`, defaulting to the git top-level of the working directory, resolved once) and SHALL NOT be inferred from the run directory, which need not be inside a git checkout. Before any push, pull request or other mutation, delivery SHALL verify the run's binding. In the default (autonomous) mode it SHALL read the trusted run binding recorded by the story lifecycle (#1434) and SHALL require that it names this run id, this repository (the identity resolved from the explicitly named root, compared by that same rule, so letter case alone never makes a binding differ), this issue, this content digest and this run's integration receipt; it SHALL end with `run_binding_missing` when no trusted binding exists for the run and with `run_repository_mismatch` when a binding exists and any of those fields differs, changing nothing in either case. The presence of the integration commit in the repository is necessary and never sufficient: delivery SHALL also check that the commit exists in the named repository, and SHALL still end with `run_repository_mismatch` when it does not, when the run recorded a repository that differs, or when origin does not resolve to the repository identity. A binding that is unreadable, malformed, unverifiable or that names a different run, repository, issue, content digest or receipt SHALL NOT make delivery fall back to the commit check or to any other mode. A separate, explicit manual mode (`--manual-unbound`) MAY be used by an operator delivering a run for which the binding store has been read successfully and confirms that no binding exists; it runs only the commit, recorded-repository and effective-destination checks, SHALL be chosen only by that flag and never by delivery itself or by an autonomous caller, SHALL end with `run_binding_missing` when the store cannot be read or the binding is present but malformed, unreadable or unverifiable, and with `run_repository_mismatch` when a binding exists and differs, and SHALL be recorded in `delivery.json` as `binding: manual_unbound`; autonomous delivery records `binding: bound`. The push worktree SHALL live at `<verdict home>/repos/<key>/deliver/<run id>/<attempt id>/push/worktree`, where `<attempt id>` is new for each delivery so that a retained worktree never blocks or collides with a later one, and SHALL exist only while the push runs; it SHALL be removed before the ready gate and any CI wait begin. Delivery SHALL hold an exclusive non-blocking lock on `<verdict home>/repos/<key>/deliver/<run id>.lock` for the whole delivery and SHALL end with `delivery_in_progress`, changing nothing, when another delivery of the same run holds it. Delivery SHALL remove the worktree, with `git worktree remove --force <its own path>`, only on a path where it has positive evidence that nothing it started can still use the worktree: the push's process group has ended and been reaped, and a scan finds no surviving process whose working directory, root or open files lie inside the worktree. That applies on success, on every failure, on push timeout, on `SIGINT` and on `SIGTERM`. The scan is a veto and never proof: when it finds a holder, or cannot run, delivery SHALL retain the worktree. Delivery SHALL NOT run `git worktree prune` or touch any worktree it does not own. The push SHALL run in its own process group and session and SHALL inherit the run lock, which gives mutual exclusion between deliveries and a hint that the push is alive; a lock that reads free is NOT evidence that the push and everything it started have exited, because a process the push started can close the inherited descriptor and keep running. After abnormal death of delivery (`SIGKILL`, out-of-memory kill, power loss, any end without a recorded `closed` state), delivery SHALL NOT remove or sweep the worktree, however the lock reads and whatever a scan finds, because no evidence of whole-tree quiescence exists; it SHALL retain the worktree and its git registration for manual cleanup, and a later delivery of the repository SHALL report each retained worktree (path, run id and the command `git worktree remove --force <path>`) without removing it. Delivery SHALL fail closed when it cannot establish its protection: it SHALL NOT start the push when the lock cannot be taken or inherited, and it SHALL leave a worktree alone when its lock or ownership record is missing, unreadable or inconclusive. Delivery SHALL NOT run `uv sync` or create a virtual environment in it. A review or revalidation that needs a checkout SHALL use its own short-lived detached worktree, checked out at the exact SHA being judged (the integration commit, or the accepted repair head the PR is at), at `<verdict home>/repos/<key>/deliver/<run id>/<attempt id>/review/worktree`, never the caller's checkout. Delivery SHALL own only worktrees under `<verdict home>/repos/<key>/deliver/` and SHALL remove only the ones it created in the current delivery; worktrees made for repair belong to the repair capability and delivery SHALL NOT remove them.
+Unless `--push-from` is given, delivery SHALL create a detached worktree of the run's integration commit, push from it through the pre-push gate, and remove it, so that the caller's checkout, index, branch and working tree are never read for the push and never modified, whether they are clean, dirty or at another commit. The run directory SHALL be outside every checkout. Delivery SHALL NOT modify the caller/root checkout. Git registration and push/gate effects in the selected push worktree are distinct; the absolute no-checkout-write requirement with `--push-from` remains unresolved as stated in decision-table row 7. It SHALL keep its state in a trusted Verdict home per repository, `<verdict home>/repos/<key>/deliver/`, where `<verdict home>` is the configured Verdict home outside every checkout and `<key>` is `<owner>-<repo>-<12 hex>`, the hex being the start of the SHA-256 of `github.com/<owner>/<repo>` built from the identity's ASCII-lowercased owner and name, the one comparison rule of "Every GitHub call names the repository from origin" (so the SSH and HTTPS forms of one origin give one key and different repositories never share one). Delivery SHALL end with `home_inside_checkout`, changing nothing, when that home lies inside the repository root or any worktree of the repository. The repository SHALL be named explicitly (`--repo DIR`, defaulting to the git top-level of the working directory, resolved once) and SHALL NOT be inferred from the run directory, which need not be inside a git checkout. Before any push, pull request or other mutation, delivery SHALL verify the run's binding. In the default (autonomous) mode it SHALL read the trusted run binding recorded by the story lifecycle (#1434) and SHALL require that it names this run id, this repository (the identity resolved from the explicitly named root, compared by that same rule, so letter case alone never makes a binding differ), this issue, this content digest and this run's integration receipt; it SHALL end with `run_binding_missing` when no trusted binding exists for the run and with `run_repository_mismatch` when a binding exists and any of those fields differs, changing nothing in either case. The presence of the integration commit in the repository is necessary and never sufficient: delivery SHALL also check that the commit exists in the named repository, and SHALL still end with `run_repository_mismatch` when it does not, when the run recorded a repository that differs, or when origin does not resolve to the repository identity. A binding that is unreadable, malformed, unverifiable or that names a different run, repository, issue, content digest or receipt SHALL NOT make delivery fall back to the commit check or to any other mode. A separate, explicit manual mode (`--manual-unbound`) MAY be used by an operator delivering a run for which the binding store has been read successfully and confirms that no binding exists; it runs only the commit, recorded-repository and effective-destination checks, SHALL be chosen only by that flag and never by delivery itself or by an autonomous caller, SHALL end with `run_binding_missing` when the store cannot be read or the binding is present but malformed, unreadable or unverifiable, and with `run_repository_mismatch` when a binding exists and differs, and SHALL be recorded in `delivery.json` as `binding: manual_unbound`; autonomous delivery records `binding: bound`. The push worktree SHALL live at `<verdict home>/repos/<key>/deliver/<run id>/<attempt id>/push/worktree`, where `<attempt id>` is new for each delivery so that a retained worktree never blocks or collides with a later one, and SHALL exist only while the push runs; it SHALL be removed before the ready gate and any CI wait begin. Delivery SHALL hold an exclusive non-blocking lock on `<verdict home>/repos/<key>/deliver/<run id>.lock` for the whole delivery and SHALL end with `delivery_in_progress`, changing nothing, when another delivery of the same run holds it. Delivery SHALL remove the worktree, with `git worktree remove --force <its own path>`, only on a path where it has positive evidence that nothing it started can still use the worktree: the push's process group has ended and been reaped, and a scan finds no surviving process whose working directory, root or open files lie inside the worktree. That applies on success, on every failure, on push timeout, on `SIGINT` and on `SIGTERM`. The scan is a veto and never proof: when it finds a holder, or cannot run, delivery SHALL retain the worktree. Delivery SHALL NOT run `git worktree prune` or touch any worktree it does not own. The push SHALL run in its own process group and session and SHALL inherit the run lock, which gives mutual exclusion between deliveries and a hint that the push is alive; a lock that reads free is NOT evidence that the push and everything it started have exited, because a process the push started can close the inherited descriptor and keep running. After abnormal death of delivery (`SIGKILL`, out-of-memory kill, power loss, any end without a recorded `closed` state), delivery SHALL NOT remove or sweep the worktree, however the lock reads and whatever a scan finds, because no evidence of whole-tree quiescence exists; it SHALL retain the worktree and its git registration for manual cleanup, and a later delivery of the repository SHALL report each retained worktree (path, run id and the command `git worktree remove --force <path>`) without removing it. Delivery SHALL fail closed when it cannot establish its protection: it SHALL NOT start the push when the lock cannot be taken or inherited, and it SHALL leave a worktree alone when its lock or ownership record is missing, unreadable or inconclusive. Delivery SHALL NOT run `uv sync` or create a virtual environment in it. A review or revalidation that needs a checkout SHALL use its own short-lived detached worktree, checked out at the exact SHA being judged (the integration commit, or the accepted repair head the PR is at), at `<verdict home>/repos/<key>/deliver/<run id>/<attempt id>/review/worktree`, never the caller's checkout. Delivery SHALL own only worktrees under `<verdict home>/repos/<key>/deliver/` and SHALL remove only the ones it created in the current delivery; worktrees made for repair belong to the repair capability and delivery SHALL NOT remove them.
 
 #### Scenario: Dirty caller checkout at another commit
 - **WHEN** the caller's checkout is on another branch with uncommitted and untracked changes and `verdict deliver` runs without `--push-from`
@@ -76,9 +78,9 @@ Unless `--push-from` is given, delivery SHALL create a detached worktree of the 
 - **WHEN** `verdict deliver --repo DIR` is run with a working directory outside `DIR`, or inside another repository
 - **THEN** the worktree, the lock and the pushed commit all belong to `DIR`, and the working directory's repository is untouched
 
-#### Scenario: Nothing is written inside a checkout
-- **WHEN** delivery runs to any outcome
-- **THEN** no file or directory is created or modified inside the repository root or any of its worktrees, apart from the detached worktree git registers under the common git directory and removes again
+#### Scenario: Caller and run data stay outside checkout writes
+- **WHEN** delivery runs without `--push-from`
+- **THEN** the run directory, records, locks and worktree payload are outside every checkout; the caller/root checkout is unchanged. Worktree registration and gate/push effects are limited to the delivery worktree and its Git metadata. The absolute no-checkout-write requirement when `--push-from` and gate cache writes are combined remains unresolved as stated in decision-table row 7.
 
 #### Scenario: Home inside a checkout
 - **WHEN** the configured Verdict home lies inside the repository root or one of its worktrees
@@ -97,12 +99,12 @@ Unless `--push-from` is given, delivery SHALL create a detached worktree of the 
 - **THEN** delivery ends with `run_repository_mismatch` before any push or `gh` call, even though the commit exists
 
 #### Scenario: Binding missing
-- **WHEN** no trusted binding exists for the run in autonomous mode, the integration commit exists in the named repository and origin resolves
+- **WHEN** an available authoritative store confirms that no trusted binding exists for the run in autonomous mode, the integration commit exists in the named repository and origin resolves
 - **THEN** delivery ends with `run_binding_missing` and creates, pushes and changes nothing
 
-#### Scenario: Binding unreadable is not downgraded
-- **WHEN** the binding store is unreadable or the binding is malformed in autonomous mode
-- **THEN** delivery ends with `run_binding_missing` and does not fall back to the commit check or to manual mode
+#### Scenario: Binding store unavailable is not absence
+- **WHEN** the production binding adapter/store is unavailable, unreadable, or returns malformed data in either mode
+- **THEN** delivery ends with `run_binding_missing` and changes nothing; it does not treat the store as empty or fall back to commit-only validation
 
 #### Scenario: Binding matches
 - **WHEN** the trusted binding names this run id, repository, issue, content digest and integration receipt, and the commit exists in the repository
@@ -134,19 +136,19 @@ Unless `--push-from` is given, delivery SHALL create a detached worktree of the 
 
 #### Scenario: Push succeeds
 - **WHEN** the gate passes and the create-only push succeeds
-- **THEN** the worktree is removed, after the quiescence evidence above, and `git worktree list` no longer names it before the ready gate starts
+- **THEN** the worktree is removed before the ready gate starts only after its owner process group is reaped and a successful whole-tree scan proves no holder; otherwise it is retained and reported
 
 #### Scenario: Gate rejects the push
 - **WHEN** the pre-push hook exits non-zero inside the delivery worktree
-- **THEN** delivery ends with `vgate_rejected`, the worktree is removed and no PR exists
+- **THEN** delivery ends with `vgate_rejected`, removes the worktree only after its owner process group is reaped and a successful whole-tree scan proves no holder (otherwise retains and reports it), and no PR exists
 
 #### Scenario: Push times out
 - **WHEN** the push exceeds the push timeout
-- **THEN** delivery ends the push process group, ends with `push_failed`, and the worktree is removed
+- **THEN** delivery ends and reaps the push process group, ends with `push_failed`, and removes the worktree only if a successful whole-tree scan proves no holder; otherwise it retains and reports it
 
 #### Scenario: Interrupted delivery
 - **WHEN** delivery receives `SIGINT` or `SIGTERM` while the push runs
-- **THEN** the push process group is ended and reaped, the scan finds no holder, the delivery's own worktree is removed with `git worktree remove --force`, no prune runs, and the signal still ends the process
+- **THEN** the push process group is ended and reaped; only a successful whole-tree scan with no holder permits removal of its own worktree with `git worktree remove --force`; otherwise the worktree is retained and reported; no prune runs, and the signal still ends the process
 
 #### Scenario: A survivor with its directory in the worktree
 - **WHEN** a push ends normally or by failure but a process it started, outside the push's process group, still has its working directory or an open file inside the worktree
@@ -198,11 +200,11 @@ Unless `--push-from` is given, delivery SHALL create a detached worktree of the 
 
 #### Scenario: Review uses its own checkout
 - **WHEN** the extra cross-family review runs while the caller's checkout is at another commit
-- **THEN** the reviewer reads a detached worktree at the integration commit and that worktree is removed, by its own path, when the review returns
+- **THEN** the reviewer reads a detached worktree at `<home>/repos/<key>/deliver/<run id>/<attempt id>/review/worktree`, with an independent owner record and lifecycle; it is removed only after its review process is reaped and a successful whole-tree scan proves no holder, otherwise retained and reported
 
 ### Requirement: Delivery records the PR before the ready gate
 
-After the draft PR exists and before the ready gate runs, delivery SHALL write `delivery-pending.json` next to the run with `ready` false and reason `ready_gate_pending`. It SHALL carry the run id, issue number, PR URL, branch, base branch, integration commit, receipt digest, events digest and repository, and SHALL be written atomically as a single file. The pending record is identity only: it says which PR belongs to the run and SHALL NOT be treated as evidence that review or CI passed. When the final `delivery.json` is written, delivery SHALL remove `delivery-pending.json` and `delivery-ready-evidence.json` if it can; if `delivery.json` and a pending record both exist, `delivery.json` wins. A failure to write the pending record SHALL end delivery with `record_write_failed` before the ready gate runs and SHALL leave the PR a draft. A retry that finds a valid `delivery-pending.json` and no `delivery.json` SHALL NOT push or create a PR, SHALL read the PR, and SHALL end with `pr_not_open` when it is no longer open and with `head_moved` when its head is not an accepted head (see "A retry adopts this run's ready PR"). A pending record whose run id, issue, branch, base, integration commit or digests differs from the plan SHALL end with `delivery_record_mismatch` and run no command. If only the repository differs, phase (a) SHALL perform the initial root origin validation needed to establish the mismatch, then phase (b) SHALL end with `delivery_record_mismatch` and run no further command. Delivery SHALL write only its own records; the durable binding of repository, issue and content digest to a run, stage tracking, reconciliation and closeout are owned by the story lifecycle (#1434), and delivery SHALL NOT claim them.
+After the draft PR exists and before the ready gate runs, delivery SHALL write `delivery-pending.json` next to the run with `ready` false and reason `ready_gate_pending`. It SHALL carry the run id, issue number, PR URL, branch, base branch, integration commit, receipt digest, events digest and repository, and SHALL be written atomically as a single file. The pending record is identity only: it says which PR belongs to the run and SHALL NOT be treated as evidence that review or CI passed. A valid ready final `delivery.json` is terminal and permits removal of pending/evidence records. A non-ready final record is retryable and does not suppress pending identity or evidence; retain transient records until a ready final record is successfully written. Failed final writes and preflight/refusal outcomes leave existing records unchanged. A failure to remove transient files after a ready final write does not fail delivery. A failure to write the pending record SHALL end delivery with `record_write_failed` before the ready gate runs, SHALL leave existing records unchanged and SHALL leave the PR a draft. A retry with a valid pending record and no valid ready final record SHALL NOT push or create a PR; it SHALL read the PR and apply the ordered identity checks in design decision-table row 2. A non-ready final record does not block this retry. A pending record whose run id, issue, branch, base, integration commit or digests differs from the plan SHALL end with `delivery_record_mismatch` and run no command. If only the repository differs, phase (a) SHALL perform the initial root origin validation needed to establish the mismatch, then phase (b) SHALL end with `delivery_record_mismatch` and run no further command. Delivery SHALL write only its own records; the durable binding of repository, issue and content digest to a run, stage tracking, reconciliation and closeout are owned by the story lifecycle (#1434), and delivery SHALL NOT claim them.
 
 #### Scenario: Pending record precedes the gate
 - **WHEN** the draft PR has just been created
@@ -220,6 +222,10 @@ After the draft PR exists and before the ready gate runs, delivery SHALL write `
 - **WHEN** writing `delivery-pending.json` fails
 - **THEN** delivery ends with `record_write_failed`, the PR stays a draft and no check-run, review or `gh pr ready` call is made
 
+#### Scenario: Retry after a completed failed gate
+- **WHEN** a completed `ci_red` gate left a valid non-ready final and matching pending record, and the accepted draft now passes review and CI
+- **THEN** delivery reruns the gate without another push or create, persists exact-head evidence before marking ready and replaces the non-ready final before removing transients
+
 #### Scenario: Retry with a draft PR
 - **WHEN** a valid pending record exists, there is no `delivery.json`, and the PR is an open draft at an accepted head
 - **THEN** delivery pushes and creates nothing, runs the ready gate on that PR and writes the final record
@@ -232,9 +238,9 @@ After the draft PR exists and before the ready gate runs, delivery SHALL write `
 - **WHEN** a valid pending record exists and the PR is closed or merged
 - **THEN** delivery ends with `pr_not_open` and changes nothing
 
-#### Scenario: Final record removes the transient records
-- **WHEN** `delivery.json` is written
-- **THEN** `delivery-pending.json` and `delivery-ready-evidence.json` are removed, and a failure to remove them does not fail delivery
+#### Scenario: Only a ready final record supersedes transient records
+- **WHEN** a ready final `delivery.json` is successfully written
+- **THEN** pending and evidence records may be removed; a non-ready final record leaves them available for retry, and failed final writes leave records unchanged
 
 ### Requirement: Delivery records its gate evidence before marking ready
 
@@ -254,12 +260,12 @@ Before it runs `gh pr ready`, delivery SHALL write `delivery-ready-evidence.json
 
 ### Requirement: A retry adopts this run's ready PR
 
-Delivery SHALL adopt an open, non-draft PR for the branch, ending with `adopted_ready` and a final record with `ready` true and reason `adopted_ready`, only when it holds both of these:
+A retry SHALL apply the ordered identity checks in design decision-table row 2 before using either recorded or revalidated gate evidence. If the checks pass, delivery SHALL adopt an open, non-draft PR for the branch, ending with `adopted_ready` and a final record with `ready` true and reason `adopted_ready`, only when it holds both of these:
 
-1. Identity. The PR is open; its head branch is the run's branch and its base branch is the run's base; its head SHA is an accepted head; and either a valid `delivery-pending.json` names the same PR URL or the PR body carries this run's `verdict-create` marker. An accepted head is the integration commit, or the tip of a chain of recorded repair commits that each verify as a direct descendant of the previous accepted head and were recorded by the repair capability before they were pushed; while no repair record exists the integration commit is the only accepted head.
+1. Identity. The PR is open; its base and head repositories both equal the resolved repository, its head branch is the run's branch and its base branch is the run's base; its head SHA is an accepted head; and either a valid `delivery-pending.json` names the same PR URL or the PR body carries this run's `verdict-create` marker. An accepted head is the integration commit, or the tip of a chain of recorded repair commits that each verify as a direct descendant of the previous accepted head and were recorded by the repair capability before they were pushed; while no repair record exists the integration commit is the only accepted head.
 2. Gate evidence. A valid `delivery-ready-evidence.json` for this repository, this PR and this exact head records a passing cross-family review and green required checks; or, when there is no such evidence, delivery revalidates, running the review and collecting the required checks on the PR's current head, and both pass.
 
-The marker and the pending record establish only identity; they SHALL NOT satisfy the second condition. A revalidation that does not pass SHALL end delivery with the gate's named reason (`ci_red`, `ci_pending`, `review_failed`, `no_cross_family_reviewer` or `head_moved`), SHALL record nothing as delivered and SHALL NOT change the PR, including not marking it draft. Adoption SHALL NOT call `gh pr ready` and SHALL record whether its evidence was `recorded` or `revalidated`. When the identity condition fails, delivery SHALL end with `pr_not_draft` and change nothing. `adopted_ready` SHALL be a successful status.
+The marker and the pending record establish only identity; they SHALL NOT satisfy the second condition. Before gate evidence is considered, an identity failure SHALL use the ordered outcomes in design decision-table row 2: a closed PR is `pr_not_open`; cross-repository or unverifiable repository identity, or mismatched branch/base, is `pr_not_draft`; and an unaccepted head is `head_moved`. A revalidation that does not pass SHALL end delivery with the gate's named reason (`ci_red`, `ci_pending`, `review_failed`, `no_cross_family_reviewer` or `head_moved`), SHALL record nothing as delivered and SHALL NOT change the PR, including not marking it draft. Adoption SHALL NOT call `gh pr ready` and SHALL record whether its evidence was `recorded` or `revalidated`. When repository or branch identity fails, delivery SHALL end with `pr_not_draft`; when identity passes but the head is not accepted, it SHALL end with `head_moved`, following decision-table row 2. `adopted_ready` SHALL be a successful status.
 
 #### Scenario: Ready PR left by a failed record write
 - **WHEN** a run's PR was marked ready with evidence recorded, the final record was never written, and delivery is retried
@@ -293,17 +299,21 @@ The marker and the pending record establish only identity; they SHALL NOT satisf
 - **WHEN** the accepted head cannot be fetched or checked out exactly
 - **THEN** delivery ends with `head_moved` and runs no review, collects no checks and changes nothing
 
-#### Scenario: Head is not on the recorded chain
-- **WHEN** the PR head is a commit that no recorded repair record accounts for
-- **THEN** delivery ends with `pr_not_draft` and changes nothing
+#### Scenario: Same-name, same-SHA fork head or unavailable repository
+- **WHEN** an open PR matches the run marker, branch names and accepted SHA, but the live head repository is a fork or either live repository identity is unavailable or differs from the resolved repository
+- **THEN** delivery ends with `pr_not_draft` before reuse, review, readiness or adoption, even with recorded evidence
+
+#### Scenario: Unrecorded head on a correctly targeted PR
+- **WHEN** an open PR named by pending identity has matching repository and branch identity but its head is not on the accepted integration/repair chain
+- **THEN** delivery ends with `head_moved` and changes nothing, whether the PR is draft or ready
 
 #### Scenario: Someone else's ready PR
-- **WHEN** an open ready PR for the branch has neither a pending record naming it nor the run's marker
+- **WHEN** an open ready PR with matching repositories, branches and accepted head has neither a pending record naming it nor the run's marker
 - **THEN** delivery ends with `pr_not_draft` and changes nothing
 
-#### Scenario: Ready PR on another base
-- **WHEN** a ready PR matches the run's marker and head but its base branch is not the run's base
-- **THEN** delivery ends with `pr_not_draft` and changes nothing
+#### Scenario: Retargeted draft takes precedence over head state
+- **WHEN** a draft PR has a matching marker but its base branch differs from the run's base, whether or not its head is accepted
+- **THEN** delivery ends with `pr_not_draft` before head validation or gate execution and changes nothing
 
 ### Requirement: Every GitHub call names the repository from origin
 
@@ -377,8 +387,8 @@ Delivery SHALL resolve the repository once, as `OWNER/REPO`, from the effective 
 - **WHEN** a rewrite rule is added or changed that matches neither effective URL, or maps a URL to itself, so that both effective URLs are unchanged
 - **THEN** delivery raises no refusal at all, resolves `A/proj` as before and pushes by the name `origin`
 
-#### Scenario: A rewrite that adds credentials
-- **WHEN** a rewrite rule added after resolution makes an effective URL carry userinfo
+#### Scenario: A rewrite adds credential-bearing userinfo
+- **WHEN** a rewrite rule added after resolution makes an effective URL carry credential-bearing userinfo under the scheme-specific rules (a clean SSH `git` user is not credential-bearing)
 - **THEN** delivery ends with `origin_credentials_in_url` and not `origin_changed`, by the precedence at the top of this requirement, and no surface contains the fake secret
 
 #### Scenario: One get-url command fails while the other returns a credential-bearing URL
@@ -456,8 +466,8 @@ In each case the operator passed `--manual-unbound`, the store confirmed no bind
 - **WHEN** origin is `https://x-access-token:<fake token>@github.com/me/proj.git`, or `https://<fake token>@github.com/me/proj`, or `https://:<fake password>@github.com/me/proj`, or `https://git@github.com/me/proj`
 - **THEN** delivery ends with `origin_credentials_in_url` before any push, pull request or other mutation, pushes nothing and calls no `gh`, and the captured output, the exception text, the result's `repr` and every written record contain neither fake secret nor any part of the URL
 
-#### Scenario: A rewrite adds credentials
-- **WHEN** origin is `https://github.com/me/proj` and `url."https://deploy:<fake password>@github.com/".insteadOf` (or `pushInsteadOf`, or `remote.origin.pushurl`) makes an effective URL carry that password
+#### Scenario: A credential-bearing rewrite is refused
+- **WHEN** origin is `https://github.com/me/proj` and `url."https://deploy:<fake password>@github.com/".insteadOf` (or `pushInsteadOf`, or `remote.origin.pushurl`) makes an effective HTTP(S) URL carry userinfo
 - **THEN** delivery ends with `origin_credentials_in_url` before any push or `gh` call, even though the configured origin text carries no credential, and the captured output, the exception text, the result's `repr` and every written record contain no fake secret
 
 #### Scenario: A credential appears only in the push worktree
@@ -649,9 +659,9 @@ Tests for this requirement SHALL use synthetic sentinels only: a fake token and 
 - **WHEN** an `sshCommand` wrapper prints `identity file /tmp/FAKE not accessible`, which has none of the seven triggers
 - **THEN** the matched set is empty with the `checked` marker, the text is NOT withheld, which is the documented narrower guarantee, and the documentation tells operators that a secret must not be put in a file path
 
-#### Scenario: A trigger-free text containing only a sentinel passes through
-- **WHEN** a gate prints `build f9a271bc finished with 1 failure` (the sentinel `f9a271bc` has no trigger around it) and exits non-zero
-- **THEN** the classifier's result has the `checked` marker and the empty matched set, and the test asserts both; delivery ends with `vgate_rejected`, the gate tail is that text unchanged and still contains `f9a271bc`, and the absence-of-sentinel assertion is NOT applied to this scenario because the rule never promised it; the test compares the returned tail with the input by a SHA-256 digest and a boolean, so that a failure prints neither string
+#### Scenario: A trigger-free failure diagnostic passes through
+- **WHEN** a gate emits a runtime-generated trigger-neutral diagnostic and exits non-zero
+- **THEN** the classifier result is `checked` with an empty matched set and delivery ends with `vgate_rejected`; the complete diagnostic is passed through unchanged. The test compares input and output by SHA-256 digest and a boolean computed before the assertion; it does not assert sentinel absence for this pass-through case.
 
 #### Scenario: A tail cut splits a URL
 - **WHEN** the entire gate output within the capture limit is `https://me:FAKE@github.com/a/b` (no trailing newline) and the tail would retain exactly `github.com/a/b` after the `@`
@@ -693,16 +703,20 @@ Each row is its own command, its own double and its own expected reason; in each
 - **WHEN** it is the output of `git ls-remote` after the push **THEN** delivery ends with `push_failed` and the diagnostic is the fixed text with `git ls-remote`
 - **WHEN** it is the output of `git remote get-url` during resolution from the push worktree **THEN** delivery ends with `origin_unresolved` (or `origin_credentials_in_url` when another successfully read URL is credential-bearing) with only a reason code and fixed text
 
+#### Scenario: A failed listing with clean diagnostic passes through
+- **WHEN** the post-push listing command fails with a runtime-generated trigger-neutral diagnostic that is complete, valid UTF-8 and within the capture limit
+- **THEN** delivery ends with `push_failed`, the classifier is `checked` with an empty matched set, and the diagnostic is passed through unchanged; compare by digest and a precomputed boolean, not direct assertion text
+
 #### Scenario: Each diagnostic-bearing reason is withheld on its own trigger
-Each named test asserts `checked`, the complete matched set and absence of the generated `FAKE` sentinel from every surface.
+Each named suspect-input test asserts `checked`, the complete matched set and absence of the generated `FAKE` sentinel from every surface. Trigger-free pass-through cases are excluded and compare exact content by digest and a precomputed boolean.
 - **WHEN** a push times out and its stderr is `Authorization: Basic FAKE` (set `{authorization}`)
-- **THEN** delivery ends with `push_failed`, creates no PR and carries only the fixed withheld text with the constant `timeout`
+- **THEN** delivery ends with `push_failed`, creates no PR and withholds that suspect stream using the fixed withheld text with the constant `timeout`
 - **WHEN** the listing after a push fails with stderr `Bearer FAKE` (set `{bearer}`)
-- **THEN** delivery ends with `push_failed` and carries only the fixed withheld text
+- **THEN** delivery ends with `push_failed` and withholds that suspect stream using the fixed withheld text
 - **WHEN** the push succeeded and the listing then shows the branch absent, with a diagnostic `BUILD_ID=FAKE` (set `{5}`)
-- **THEN** delivery ends with `push_failed`, creates no PR and carries only the fixed withheld text
+- **THEN** delivery ends with `push_failed`, creates no PR and withholds that suspect stream using the fixed withheld text
 - **WHEN** the branch already exists at another commit before the push and the diagnostic is `PaSsWoRd is FAKE` (set `{password}`)
-- **THEN** delivery ends with `branch_exists` and carries only the fixed withheld text
+- **THEN** delivery ends with `branch_exists` and withholds that suspect stream using the fixed withheld text
 - **WHEN** the pre-push gate exits with status 1 and prints `Authorization: Bearer FAKE` (set `{authorization, bearer}`)
 - **THEN** delivery ends with `vgate_rejected` and the gate tail is the fixed withheld text
 - **WHEN** `git remote get-url` fails during resolution with stderr `fatal: unable to access 'https://user:FAKE@github.com/a/b/'` (set `{1, 2, 6}`)
@@ -727,8 +741,8 @@ Each named test asserts `checked`, the complete matched set and absence of the g
 - **THEN** that is refused: the field is copied whole and withheld, or it is not used
 
 #### Scenario: A clean bare token is returned but never interpolated
-- **WHEN** the entire diagnostic is `f9a271bc`
-- **THEN** the classifier returns `checked` and the empty set; the test verifies exact equality of the separate diagnostic field to `f9a271bc` by digest and independently verifies that each public resolver, git or classifier exception has only its expected reason and fixed text, never the diagnostic
+- **WHEN** the entire diagnostic is one runtime-generated trigger-neutral sentinel
+- **THEN** the classifier returns `checked` and the empty set; the test verifies exact equality of the separate diagnostic field to the same runtime-generated trigger-neutral sentinel by digest and independently verifies that each public resolver, git or classifier exception has only its expected reason and fixed text, never the diagnostic
 
 #### Scenario: The label cannot be forged
 - **WHEN** a command exits with status 7 and prints `command: abc, exit: 99` together with `Authorization: x`, and separately prints only `command: abc, exit: 99`
