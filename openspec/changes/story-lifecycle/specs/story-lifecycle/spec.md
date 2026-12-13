@@ -178,7 +178,7 @@ The controller SHALL record `not_dispatched` only on a terminal failure path tha
 - **AND** after delayed completion and intervening closure the matching closed PR is reconciled with exactly one create command across both generations
 
 #### Scenario: Crash before the create command
-- **WHEN** the controller stops after the intent and its own durable record shows the create command was not issued, and the previous writer is dead and revoked
+- **WHEN** the controller stops after the intent and a verified, flushed terminal `not_dispatched` outcome proves the create command could not have been issued, and the previous writer is dead and revoked
 - **THEN** the create is performed once on restart
 
 #### Scenario: Crash after effect, before outcome
@@ -311,7 +311,7 @@ A `FAILED` story SHALL NOT be reset under the same digest in the first slice; on
 
 ### Requirement: GitHub writes are limited to a fixed surface
 
-The lifecycle and the services it dispatches SHALL write to GitHub only through: the design pull request, carrying the label `wip` applied once at creation to that new pull request; delivery's draft pull request, push and ready mark; and the repair push through the owning repair loop. It SHALL open no issue and SHALL NOT apply `acceptance-red`, which is reserved for the #1499 acceptance alert. It SHALL NOT create, edit or remove any label, apply `merge:auto`, comment on, assign, edit or close an issue, or approve a pull request. A missing label SHALL end `BLOCKED` with `label_missing`. The risk declared in the merged design SHALL be recorded and never derived or changed.
+Without separate operator authorization and tests for the #1507 creation-time label, design publication SHALL block before push. Amendment 1 grants no label writes. The lifecycle and the services it dispatches SHALL write to GitHub only through: the design pull request, carrying the label `wip` applied once at creation to that new pull request; delivery's draft pull request, push and ready mark; and the repair push through the owning repair loop. It SHALL open no issue and SHALL NOT apply `acceptance-red`, which is reserved for the #1499 acceptance alert. It SHALL NOT create, edit or remove any label, apply `merge:auto`, comment on, assign, edit or close an issue, or approve a pull request. A missing label SHALL end `BLOCKED` with `label_missing`. The risk declared in the merged design SHALL be recorded and never derived or changed.
 
 #### Scenario: Label does not exist
 - **WHEN** `wip` is absent from the repository
@@ -363,11 +363,12 @@ The lifecycle SHALL contain no merge call and SHALL have no transition to a merg
 
 ### Requirement: Crash replay proves at-most-once effects offline
 
-A deterministic offline suite SHALL, for each effect class `design_pr`, `run_start`, `deliver_publish`, `ready_mark` and `repair_push`, crash at four points: before the intent, after the intent, after the effect, and after the outcome. For each, a following invocation SHALL end with the same ordered transitions as an uncrashed reference run, each mutating `git` or `gh` call issued at most once, and every completed scripted worker node not repeated. The suite SHALL use the existing scripted executors and fake command runner and SHALL need no network, model or paid route.
+A deterministic offline suite SHALL, for each effect class `design_pr`, `run_start`, `deliver_publish`, `ready_mark` and `repair_push`, crash at four points: before the intent, after the intent, after the effect, and after the outcome. For recoverable cases, a following invocation SHALL match the ordered business transitions of an uncrashed reference run (excluding recovery-only bookkeeping). For ambiguous PR creates, including intent without a verified terminal `not_dispatched` outcome or a confirmed matching PR, the invocation SHALL block with `effect_unconfirmed` and SHALL NOT retry creation. For every case, each mutating `git` or `gh` call issued at most once, and every completed scripted worker node not repeated. The suite SHALL use the existing scripted executors and fake command runner and SHALL need no network, model or paid route.
 
 #### Scenario: Matrix against reference
 - **WHEN** each of the 20 crash cases is replayed
-- **THEN** each equals its reference on transitions, mutating-call counts and worker invocations
+- **THEN** recoverable cases match their reference on business transitions, mutating-call counts and worker invocations
+- **AND** ambiguous PR creates block with `effect_unconfirmed` until positive reconciliation, issue zero create retries and repeat no completed worker
 
 #### Scenario: Real process kill
 - **WHEN** a controller subprocess is killed with SIGKILL after the intent, mid-effect, and while holding the lease

@@ -17,7 +17,7 @@ S04 (#1436) lists CI repair among its guards: bounded by the existing two-attemp
 - A fail-closed fence on what a fix may change: no deleted or skipped tests, no weakened assertions or gates, no workflow, lint, test or gate configuration. Checked by code on the diff, proved by a mutation corpus.
 - Fixes are pushed as new fast-forward commits through the pre-push vgate. Never a force-push, never `--no-verify`, never `VERDICT_PREPUSH_SKIP`.
 - Every fix head gets a fresh cross-family review. The ready gate gains a `review_required` switch so the original in-run review can never stand in for it.
-- The loop ends in exactly one of two ways: the gate marks the PR READY, or the PR stays draft with a named stop reason and the evidence. Its only GitHub writes are the fix push, at most two job reruns and one PR comment per delivery, edited in place.
+- The loop ends in exactly one of two ways: the gate marks the PR READY, or the loop does not mark the PR ready and stops with a named reason and the evidence. Its only GitHub writes are the fix push, at most two job reruns and one PR comment per delivery, edited in place.
 - `verdict pr-watch` reports to GitHub instead of Linear (the second half of #1272): one PR comment per PR edited in place, one issue comment per blocked head, nothing on an idle run. The Linear path is removed and `--linear-team` becomes a deprecated no-op for one release.
 - A new durable record, `ci_repair.json`, sits next to `delivery.json`.
 
@@ -68,8 +68,8 @@ S04 (#1436) lists CI repair among its guards: bounded by the existing two-attemp
 
 ## Acceptance criteria
 
-- A seeded lint failure on a delivered PR is repaired by one fix commit pushed through the gate, reviewed by another family, and the PR is marked ready.
-- A seeded unfixable failure stops after exactly 2 fix attempts at a named status, the PR stays draft, one evidence comment is on the PR and the command exits with 5.
+- A seeded lint failure on a delivered PR is repaired by one fix commit pushed through the gate, reviewed by another family, and READY is confirmed by reading the PR back on that head.
+- A seeded unfixable failure stops after exactly 2 fix attempts at a named status, the loop does not mark the PR ready, one evidence comment is on the PR and the command exits with 5.
 - A repair that deletes or skips a test, weakens an assertion, or touches a workflow or gate configuration is stopped by the fence and nothing is pushed.
 - A failure that does not reproduce locally costs one rerun and no fix attempt.
 - The loop never merges, approves, closes or labels, creates a label or applies `merge:auto`.

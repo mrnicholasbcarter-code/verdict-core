@@ -82,14 +82,14 @@ share the issue); paging; auto-fixing; changing the timer cadence; part (b) of #
      issue up and close the match with one `gh issue close --comment`. The comment says
      acceptance recovered, and when. If the lookup is complete and no open match exists
      (closed by hand), that counts as done. A failed close keeps the number and retries on the
-     next green run. A green run with no stored issue and no pending close makes no `gh` call.
+     next green run. A green run with no stored issue, pending close or unresolved intent makes no `gh` call.
    - A new streak after a close opens a new issue; the 3 h threshold bounds flapping to 8
      issues a day. Alternative: reopen the last one. Open question 1.
 6. **Public-safe body by allowlist.** Title, body and close comment are fixed templates filled
    only with: the names of failed checks, each of which must be a member of the registered
    check names the acceptance plan itself is built from (anything else is shown as
    `unnamed-check`; a character pattern is not enough), `eligible_free` as an integer,
-   `verdict_version` (only if it matches `^[0-9]+(\.[0-9]+){1,3}([.+-][0-9A-Za-z.]{1,20})?$` and
+   `verdict_version` (only if it fully matches `[0-9]+(\.[0-9]+){1,3}` and
    is at most 32 characters, else omitted), `source_sha` (lowercase hex, at most 40, else
    omitted), `red_since` and the latest `finished_at` in UTC, the red duration in whole hours,
    and the fixed line "Run `verdict doctor` on the host; the result file has each check."
@@ -119,7 +119,7 @@ share the issue); paging; auto-fixing; changing the timer cadence; part (b) of #
    `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN` removed (Verdict never
    reads or logs them), `GH_HOST=github.com`, `GH_PROMPT_DISABLED=1` and
    `GH_NO_UPDATE_NOTIFIER=1` set. stdin is closed. Each call has a 30 s timeout and captured
-   output. At most 4 calls per run (open is the largest: list, label list, create). `gh`
+   output. At most 4 calls per run (open is the largest: list, label list, create, list). `gh`
    output is never stored or logged as text: it is read only to classify a failure into a
    category (decision 9), and `state.json` and logs keep the category and nothing else. No
    credentials, or a login without `repo` scope, means `gh_not_logged_in` or `gh_failed`.
@@ -134,8 +134,8 @@ share the issue); paging; auto-fixing; changing the timer cadence; part (b) of #
    `no_github_remote`. Nothing is retried inside the run. On `gh_rate_limited` the issue code
    makes no `gh` call until `issue.backoff_until` (1 hour later). Everything else retries on
    the next run. A success clears `last_error`.
-10. **Rate-limit budget.** Green or below-threshold red: 0 calls. Past the threshold and
-    steady: 1 call per run (the lookup), 24 a day. Open: 3. Edit: 2, at most one per 30
+10. **Rate-limit budget.** Idle green or below-threshold red without pending work: 0 calls. Past the threshold and
+    steady: 1 call per run (the lookup), 24 a day. Open: 4. Edit: 2, at most one per 30
     minutes. Close: 2. GitHub allows 5,000 authenticated requests per hour and limits content
     creation to a few hundred per hour; this stays two orders of magnitude below both.
 11. **Doctor.** `doctor_check` adds a warning when the streak is past the threshold and
@@ -157,8 +157,13 @@ share the issue); paging; auto-fixing; changing the timer cadence; part (b) of #
 
 15. **Intent before the write; repair from verified facts only.** Before an `issue create`,
     `edit` or `close` the run writes `issue.intent` to `state.json` (`action`, the digest, the
-    time) and clears it after the call returns. If a run finds an intent left over, the
-    previous run died between the call and the save. It repairs by the lookup in decision 4
+    time). Clear edit/close intent on confirmed success. After create, repeat decision 4's
+    lookup as call four and atomically replace intent with the verified number only on a
+    match. A lost response, failed verification or missing match leaves intent pending.
+    On the next eligible run, after back-off and before any green or below-threshold skip,
+    reconcile even without a number. Reuse this lookup for the normal decision: close a
+    recovered alert immediately on green; a complete negative clears stale create intent.
+    Repair uses the lookup in decision 4
     and nothing else: an issue is adopted only if it was found on GitHub carrying the marker or
     the exact title (a verified fact), and a leftover `create` intent never causes a second
     create when such an issue exists. Nothing is inferred from `state.json` alone, and no
@@ -204,7 +209,7 @@ None. No routing, eligibility, spend, context or memory path changes. `state.jso
 
 ## ADR impact
 
-No new ADR and none superseded. ADR-052 (issue to PR) is unchanged: this issue carries none of the labels it requires and Verdict never picks an issue on its own.
+The proposed create-time use of `acceptance-red` requires separate operator approval and a write-surface test before enablement. Amendment 1 (#1501) grants no label writes. ADR-052 (issue to PR) is unchanged: this issue carries none of the labels it requires and Verdict never picks an issue on its own.
 
 ## Migration Plan
 

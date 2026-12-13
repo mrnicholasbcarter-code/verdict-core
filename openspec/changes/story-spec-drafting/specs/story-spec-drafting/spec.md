@@ -39,7 +39,7 @@
 #### Scenario: No second verifier
 
 - **WHEN** the modules of this change are inspected
-- **THEN** none reads an intake file, a start marker or an intake digest file, and the only intake call is `verify_intake`
+- **THEN** none reads an intake file, a start marker or an intake digest file, and only `verify_intake` and `recheck_eligibility` access intake
 
 #### Scenario: The intake log is left untouched
 
@@ -47,6 +47,20 @@
 - **THEN** every file under the intake log is byte-identical to before, and every stage change is in `spec-draft.json` outside it
 
 ### Requirement: A fresh authorized GitHub read must confirm the issue before anything is pushed
+
+Publication SHALL remain disabled until the proposed `wip` write at design PR creation has separate operator approval and tests. Amendment 1 is not that authority.
+
+Before each model dispatch, push, PR creation and build authorization the caller SHALL use #1502 `recheck_eligibility(expected, authorize)` with the original accepted sequence and decision digest. Only local authorization SHALL run under the lock. A failed recheck SHALL prevent the action and retain the specific intake reason.
+
+#### Scenario: Acceptance replaced during live reads
+- **WHEN** a newer acceptance with identical content or an incomplete claim replaces the expected entry during the read
+- **THEN** the callback is not invoked, the result is `intake_superseded` and no action starts
+
+#### Scenario: Live eligibility cannot be confirmed
+- **WHEN** a dependency reopens, permission is revoked or the intake lock times out
+- **THEN** no authorization is recorded and the intake reason is preserved
+
+### Requirement: Live issue differences block publication
 
 `verify_intake` reads only the local append-only log and SHALL NOT be treated as a check of the live issue. After the gates pass and before the label check, the push and the PR creation, `draft_spec` SHALL make a fresh read of the issue through the shared intake policy (read-only, as the current `gh` login) and SHALL compare it with the accepted record it drafted from: repository and issue number; open state; provenance, meaning the policy's authorization tiers still pass for the same operator login and id and no body revision or `type/story` label event was made by another login; `issue_updated_at`; and the canonical `content_digest` of the freshly parsed sections. A failed or incomplete read SHALL give `live_check_failed`; a closed issue or one that is now a pull request SHALL give `issue_not_open`; a provenance difference SHALL give `issue_provenance_changed`; a difference in `issue_updated_at` or `content_digest` SHALL give `issue_changed`; in every case nothing SHALL be pushed and no PR created. The newest-entry guard on the local log SHALL still apply. `require_approved_design` SHALL repeat the live read before it returns an approval.
 
@@ -353,7 +367,7 @@ After approval, a change to `tasks.md` that keeps the task fingerprint (checkbox
 
 ### Requirement: Nothing is built before approval, and drafting never starts a build
 
-`draft_spec` and `design_status` SHALL NOT call `orchestrate`, deliver, or any executor of code work. The only path from `build-issue` to a build SHALL pass through `require_approved_design`, and the build SHALL run from a checkout at the approved merge SHA.
+`draft_spec` and `design_status` SHALL NOT call `orchestrate`, deliver, or any executor of code work. `build-issue` SHALL remain intake-only. Every path from `story run` to a build SHALL pass through `require_approved_design`, and the build SHALL run from a checkout at the approved merge SHA.
 
 #### Scenario: Draft open, build requested
 
@@ -362,7 +376,7 @@ After approval, a change to `tasks.md` that keeps the task fingerprint (checkbox
 
 #### Scenario: No path to orchestrate without approval
 
-- **WHEN** the call graph from `build-issue` to `orchestrate` is inspected
+- **WHEN** the call graph from `story run` to `orchestrate` is inspected
 - **THEN** every path passes through `require_approved_design`
 
 ### Requirement: Every failure is a named status that records its reason and pushes only what the table allows

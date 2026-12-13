@@ -150,7 +150,7 @@ and record `label_missing`.
 
 While red, acceptance SHALL edit the issue body only when the digest of the sorted failed check
 names and `eligible_free` differs from the stored digest and at least 1800 seconds have passed
-since the last write, and SHALL NOT add comments. A red run below the threshold and a green run
+since the last write, and SHALL NOT add comments. Without unresolved intent, a red run below the threshold and a green run
 with no issue to close SHALL make no `gh` call. It SHALL make at most 4 `gh` calls per run.
 After a `gh_rate_limited` failure it SHALL make no `gh` call until `issue.backoff_until`, 3600
 seconds later.
@@ -168,7 +168,7 @@ seconds later.
 - **THEN** no `gh issue edit` is made
 
 #### Scenario: Below the threshold and green are silent
-- **WHEN** the run is red below the threshold, or green with no stored issue and no pending close
+- **WHEN** no intent remains and the run is red below threshold or green without an issue or pending close
 - **THEN** no `gh` call is made
 
 #### Scenario: Rate limited
@@ -182,7 +182,11 @@ seconds later.
 ### Requirement: A write intent is recorded first and repaired only from what is verified
 
 Before an `issue create`, `edit` or `close` call, acceptance SHALL record `issue.intent`
-(action, digest and time) in `state.json` and SHALL clear it after the call returns. A leftover
+(action, digest and time) in `state.json` and SHALL clear edit/close intent on confirmed success.
+After create it SHALL verify by repeating the exhaustive lookup (fourth call), atomically
+storing the matched number and clearing intent. An ambiguous failure or unverified create
+SHALL retain intent. After back-off, the next run SHALL reconcile before skipping green or
+below-threshold red, reusing that lookup for normal processing. A leftover
 intent SHALL be resolved only by the exhaustive lookup: an issue is adopted only if it was seen
 in that lookup carrying the marker or the exact title. A leftover `create` intent SHALL NOT cause
 a second create when such an issue exists, and no issue number SHALL be trusted without being
@@ -193,8 +197,16 @@ seen in the lookup. When the lookup is incomplete the intent SHALL be kept and n
 - **THEN** the intent stays and no write call is made
 
 #### Scenario: Intent cleared on success
-- **WHEN** a create call succeeds
+- **WHEN** a create succeeds and the fourth call verifies the new alert
 - **THEN** `issue.intent` is absent and the number seen in the lookup is stored
+
+#### Scenario: Lost create response followed by green
+- **WHEN** GitHub creates the alert but the call fails locally and the next eligible run is green with only the intent
+- **THEN** that run looks up the alert, adopts the verified number and closes it once without another create
+
+#### Scenario: Create not yet visible
+- **WHEN** the fourth call returns no match after create
+- **THEN** the intent remains and no number is trusted
 
 ### Requirement: Recovery closes the issue once
 
@@ -224,7 +236,7 @@ wait for a pending close: the lookup reuses the still-open issue.
 
 The issue title, body and close comment SHALL be built only from: failed check names that are members of
 the registered check names of the acceptance plan (others shown as `unnamed-check`), the integer `eligible_free`,
-`verdict_version` (only when it is a plain dotted version of at most 32 characters, else omitted), a lowercase-hex `source_sha` of at most 40 characters, UTC times, the red
+`verdict_version` (only when it is two to four dot-separated ASCII decimal components of at most 32 characters, else omitted), a lowercase-hex `source_sha` of at most 40 characters, UTC times, the red
 duration in whole hours and fixed text. They SHALL NOT include any check `reason` or `detail`,
 the `gateway` or `python` fields, any URL, hostname, `/home/` or other absolute path, exception
 text, or credential. Before any `gh` call a guard SHALL refuse a title, body or comment
@@ -245,7 +257,7 @@ category: neither its text nor any part of it SHALL be stored, logged or written
 - **THEN** the body shows `unnamed-check` for it
 
 #### Scenario: Odd version string
-- **WHEN** `verdict_version` is `1.0 https://x.test/p?t=s`
+- **WHEN** `verdict_version` is `1.0 https://x.test/p?t=s` or `1.2+db01.prod.internal`
 - **THEN** the version is omitted from the body
 
 #### Scenario: Bad source SHA

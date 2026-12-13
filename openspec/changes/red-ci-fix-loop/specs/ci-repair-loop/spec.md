@@ -162,13 +162,19 @@ Weakening is any of: deleting or renaming a test function, class or file; reduci
 
 ### Requirement: A repair push is recorded before it happens, asserts the exact old head at receive, and is recovered from the recorded chain
 
-The loop SHALL push a fix with its own `push_fix`, never with `push_branch`, which stays create-only. A fix SHALL be one new commit that is a **direct child** of the current head `C`, built in a separate repair worktree. It SHALL be pushed through the real pre-push hook, which SHALL be unchanged, with an explicit expected old value, `--force-with-lease=refs/heads/<branch>:<C>` and `<sha>:refs/heads/<branch>`, so the remote applies the update only when the branch is exactly `C` at receive time. The lease SHALL be the only force-like option: the loop SHALL NOT use `--force`, a `+` refspec, `--no-verify`, `--mirror` or `--delete`, SHALL refuse to start when `VERDICT_PREPUSH_SKIP` is set, SHALL NOT push the base or default branch, and SHALL NOT create an absent branch. If the lease is prohibited, or a test of the compare-and-set against a moved branch does not detect the move, the loop SHALL stop with `push_cas_unavailable` and push nothing; it SHALL NOT fall back to a plain push.
+The loop SHALL push a fix with its own `push_fix`, never with `push_branch`, which stays create-only. A fix SHALL be one new commit that is a **direct child** of the current head `C`, built in a separate repair worktree. It SHALL be pushed through the real pre-push hook with unchanged vgate, with an explicit expected old value, `--force-with-lease=refs/heads/<branch>:<C>` and `<sha>:refs/heads/<branch>`, so the remote applies the update only when the branch is exactly `C` at receive time. The lease SHALL be the only force-like option: the loop SHALL NOT use `--force`, a `+` refspec, `--no-verify`, `--mirror` or `--delete`, SHALL refuse to start when `VERDICT_PREPUSH_SKIP` is set, SHALL NOT push the base or default branch, and SHALL NOT create an absent branch. If the lease is prohibited, or a test of the compare-and-set against a moved branch does not detect the move, the loop SHALL stop with `push_cas_unavailable` and push nothing; it SHALL NOT fall back to a plain push.
+
+The trusted pre-push guard SHALL require exactly one update with the intended local SHA, destination ref and advertised nonzero remote OID `C`, in addition to the receive-time lease. If unavailable the loop SHALL stop with `push_cas_unavailable`.
 
 The loop SHALL keep an append-only head lineage in `ci_repair.json`, each record `{head, parent, origin, tree_digest, attempt, state}` with origin `delivery`, `loop_fix` or `pipeline_autofix` and state `intended`, `pushed`, `observed`, `superseded` or `abandoned`. The **current head** is the one most recent `pushed` or `observed` record; at most one **intended head** exists and its parent is the current head; every other record is a **historic head**. It SHALL save the `intended` record durably before the push. It SHALL classify a remote head `R` with the single table of the design (Decision 7), first match wins, in which a historic head is never valid and a rollback to it SHALL stop the loop with `head_not_current`.
 
 #### Scenario: Intent recorded first
 - **WHEN** a fix is about to be pushed
 - **THEN** its `intended` record is on disk before the push starts
+
+#### Scenario: Advertisement differs from the recorded head
+- **WHEN** the actual push advertises a deleted or rewound branch after the PR read, or the hook receives missing, malformed or extra ref updates
+- **THEN** the hook rejects before transfer without changing the remote ref
 
 #### Scenario: Lease names the current head
 - **WHEN** the push is issued
@@ -211,8 +217,12 @@ The loop SHALL keep an append-only head lineage in `ci_repair.json`, each record
 - **THEN** the loop stops with `head_not_current`
 
 #### Scenario: Unrecorded remote head
-- **WHEN** the remote head is in no record, including a commit with the loop's author, subject and trailer, or its ancestry cannot be determined
-- **THEN** the loop stops with `head_unrecorded` and pushes nothing
+- **WHEN** the remote head exists, is in no record, and is not a descendant of the current head or its ancestry cannot be determined
+- **THEN** the loop stops with `head_unrecorded` and pushes nothing, whatever its author, subject or trailer
+
+#### Scenario: Unrecorded descendant of the current head
+- **WHEN** the remote head is in no record and descends from the current head, including a commit carrying the loop's author, subject and trailer
+- **THEN** the loop stops with `head_moved` and pushes nothing
 
 #### Scenario: Every remote head has exactly one result
 - **WHEN** each combination of remote head, recorded chain and adoption setting in the design table is evaluated
@@ -230,9 +240,11 @@ The loop SHALL keep an append-only head lineage in `ci_repair.json`, each record
 - **WHEN** `push_branch` is given a branch that already exists
 - **THEN** it still refuses, as it does today
 
-### Requirement: READY needs green checks and an independent review of the exact head
+### Requirement: READY needs green checks and an independent review of the exact head, proved by reading the PR after `gh pr ready`
 
-After a fix push the loop SHALL enter the ready gate for the new head with `review_required=True`, which runs the cross-family review whatever the in-run review level was. The pull request SHALL be marked ready only when every required check is green on that exact head and an independent review approved that exact head, and the PR head SHALL be re-read immediately before `gh pr ready`. A green run or an approval of an earlier head SHALL NOT count.
+After a fix push the loop SHALL enter the ready gate for the new head with `review_required=True`, which runs the cross-family review whatever the in-run review level was. Verdict READY SHALL mean: every required check is green on that exact head, an independent review approved that exact head, and the PR was read back as ready on that exact head after the ready call. A green run or an approval of an earlier head SHALL NOT count.
+
+GitHub's draft flag SHALL NOT be treated as Verdict READY. `gh pr ready` takes no expected head and is not a compare-and-set, so the loop SHALL: precheck that the PR head equals the evidenced head and that the PR is an open draft; persist the exact-head ready evidence before the call; call `gh pr ready`; re-read the PR head and draft flag immediately; and project READY only if the PR is ready and its head equals the evidenced head. If the head changed, cannot be read or the read fails, the result SHALL be `ready_unproven`, READY SHALL NOT be projected, and nothing SHALL authorize a merge. The loop SHALL NOT set the PR back to draft and SHALL NOT act on a newer head it did not push. It SHALL NOT claim the PR is always a draft or ready only on the evidenced head, because the GitHub toggle is not atomic and a person can change it at any time. A merge authority SHALL check the PR head itself at merge time, require it to equal the head of a confirmed ready evidence, and pin the merge to that SHA.
 
 The loop SHALL save each repair route and its family to `ci_repair.json` **before** dispatching the repair to it, and each fallback route inside an attempt SHALL be saved before it is dispatched. The reviewer SHALL exclude the implementer families and the family of **every** route recorded as dispatched, including a fallback, a failed, a rejected and an abandoned one. A route whose family cannot be resolved SHALL NOT be given an invented family: it SHALL block readiness with `no_cross_family_reviewer` unless its family is independently established before the reviewer is chosen. If no allowed reviewer family is left the loop SHALL stop with `no_cross_family_reviewer`. A failing review SHALL stop the loop with `review_failed`, SHALL NOT be repaired by the loop, and SHALL leave the pull request a draft.
 
@@ -266,7 +278,7 @@ The loop SHALL save each repair route and its family to `ci_repair.json` **befor
 
 #### Scenario: Review fails
 - **WHEN** the review of the fix head fails
-- **THEN** the loop stops with `review_failed`, the PR stays draft and nothing else is pushed
+- **THEN** the loop stops with `review_failed`, does not call `gh pr ready`, and nothing else is pushed
 
 #### Scenario: Stale approval
 - **WHEN** a review approved an earlier head and the PR head has since changed
@@ -277,8 +289,36 @@ The loop SHALL save each repair route and its family to `ci_repair.json` **befor
 - **THEN** the PR is not marked ready
 
 #### Scenario: Evidence saved before ready
-- **WHEN** the green checks and the approval for the head are both read
+- **WHEN** the green checks and the approval for the head are both read and the precheck passes
 - **THEN** the exact-head ready evidence is on disk before `gh pr ready` is called
+
+#### Scenario: Precheck fails
+- **WHEN** the PR head differs from the evidenced head, or the PR is not an open draft
+- **THEN** `gh pr ready` is not called
+
+#### Scenario: READY only after the read-back
+- **WHEN** `gh pr ready` returns success
+- **THEN** READY is projected only after an immediate re-read shows the PR ready on the evidenced head
+
+#### Scenario: Push lands between the check and the call
+- **WHEN** a person pushes a new commit after the precheck and before the ready call takes effect
+- **THEN** the re-read shows a different head, the result is `ready_unproven`, READY is not projected, and the loop neither sets the PR back to draft nor acts on the new head
+
+#### Scenario: Push lands after the call
+- **WHEN** a push lands between `gh pr ready` and the re-read
+- **THEN** the result is `ready_unproven` and nothing authorizes a merge
+
+#### Scenario: Head cannot be read back
+- **WHEN** the re-read fails or returns an unknown head
+- **THEN** the result is `ready_unproven`
+
+#### Scenario: Not always draft
+- **WHEN** the ready call was made and a race followed
+- **THEN** the loop does not state that the PR is a draft or that it is ready on the evidenced head, and the evidence comment states the head Verdict last confirmed
+
+#### Scenario: Merge guard is independent
+- **WHEN** a merge is attempted on a PR whose evidence is `ready_unproven`, or whose head differs from the confirmed evidence
+- **THEN** the merge authority refuses, and a permitted merge is pinned to the evidenced SHA
 
 #### Scenario: Killed after ready and before the projection
 - **WHEN** the process dies after `gh pr ready` and before `delivery.json` is updated, and the PR is ready on the evidenced head
@@ -397,6 +437,28 @@ The loop SHALL change `delivery.json` only in its `ready` and `ready_reason` fie
 #### Scenario: READY without evidence
 - **WHEN** `ci_repair.json` lacks green checks and a review for the PR's current head
 - **THEN** `ready` is not set to true
+
+### Requirement: The loop ends in READY or a stop the operator is told about
+
+The loop SHALL end in exactly one of two states. It ends READY only when Verdict READY holds as the ready requirement defines it (green checks and an independent review on the exact head, read back as ready on that head). Otherwise the loop SHALL NOT mark the pull request ready, SHALL stop with a named stop code (the pull request stays a draft unless someone else changed that), and `verdict deliver` SHALL print the stop and exit with code 5 (`EXIT_CI_STOPPED`). No state SHALL wait without a deadline.
+
+The loop SHALL NOT merge, approve, close or label a pull request or issue, create or edit a label, apply `merge:auto`, request reviewers, use `--admin`, or set a pull request back to draft. It SHALL change the draft state only through the gate's single `gh pr ready` call.
+
+#### Scenario: Seeded lint failure is repaired
+- **WHEN** a delivered PR has a seeded lint failure in a touched file and the repair, review and CI all pass
+- **THEN** the PR is marked ready, READY is confirmed by the read-back, and `ci_repair.json` records the attempt, both heads and the reviewer route
+
+#### Scenario: Seeded test failure that cannot be fixed
+- **WHEN** a seeded test failure survives 2 attempts
+- **THEN** the loop does not mark the PR ready, the stop is `attempts_exhausted`, and the command exits with 5 (`EXIT_CI_STOPPED`)
+
+#### Scenario: Loop deadline
+- **WHEN** the loop wall-clock deadline passes while it waits for CI or review
+- **THEN** it stops with a named code and does not mark the PR ready
+
+#### Scenario: No merge path
+- **WHEN** the loop's modules are inspected
+- **THEN** no call to merge, approve, close, label, create a label, apply `merge:auto`, request review, set a PR back to draft or `--admin` exists, and a test enforces this
 
 ### Requirement: The loop writes to GitHub only a bounded set of things
 
