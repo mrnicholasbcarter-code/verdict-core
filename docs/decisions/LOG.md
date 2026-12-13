@@ -330,6 +330,12 @@ file under a missing dir, 4 attempt records). From train 2 on, before merging:
 covering product behaviour, not per-diff.
 Only then squash-merge with --match-head-commit and check the tree.
 
+> Note (2026-12-12, D40): D28 governs trains and is unchanged. A train PR is high risk
+> under [ADR-052 Amendment 1](../adr/ADR-052-github-issue-to-ready-pr.md#amendment-1-narrow-automatic-merge-option-b),
+> so the operator always merges it, after the three checks above. "The controller
+> merges" still means the operator's controller on the operator's instruction. The only
+> merge Verdict makes itself is a single `merge:auto` story, as D40 defines.
+
 ## D29: doctor key resolver contract (BOD-411, 2026-10-16)
 
 Doctor reads the OmniRoute key through the one resolver (operator prevention rule P1,
@@ -443,6 +449,7 @@ weakened test. Reversible.
   * When CI goes red, a bounded fix loop gets 2 tries.
   * Verdict uses the existing gh login.
   * The operator merges.
+    (Amended by D40, proposed 2026-12-12: the operator merges, except a `merge:auto` low or medium risk story that meets every ADR-052 Amendment 1 condition, which Verdict may merge once that is enabled. Off until #1436 S04 is built.)
   * After the merge, Verdict reinstalls, runs the acceptance check live and drafts the DoD file.
   * Build order: deliver, then build-issue, then spec drafting, then the CI loop (pr-watch moves to GitHub as part of it), then a trial on #1214.
   * Verdict builds the pipeline itself, through orchestrate.
@@ -495,3 +502,35 @@ weakened test. Reversible.
 * **Process:** direct operator instruction, 2026-11-23.
 * **Amends:** ADR-051 D16 (two-family failover).
 * **Record:** ADR-051 D16 amended in-place; `openspec/changes/frontier-planner-ratings/`.
+
+## D40: narrow automatic merge, Option B (operator, 2026-12-11; ADR-052 Amendment 1, proposed)
+
+* **Decision:** Verdict may squash-merge a story's build PR only when ALL of these hold:
+  the story carries the label `merge:auto`; its risk tier is low or medium; its design was
+  approved by the operator; a cross-family review passed on the exact head; every required
+  check is green on that exact head; and the merge is pinned with `--match-head-commit`.
+  A moved head or base requires revalidation. Missing or failed review or checks
+  never qualify as READY. Only an otherwise READY build can stop for operator
+  merge. High risk or any unresolved tier raise (including low to medium) rules
+  out automatic merge. A raise requires a changed, approved design and fresh opt-in.
+* **Label:** only the operator applies `merge:auto`, by hand, per story, and only after
+  approving the design: a label that predates the approval or a tier change counts as absent.
+  Verdict never applies `merge:auto` and never creates or edits label definitions. Its only
+  label additions are `wip` on a design PR it opened and `acceptance-red` on an alert issue it
+  opened.
+* **Risk:** the merged design declares the tier. A raised or high tier stops automation at
+  READY; the operator merges. READY itself needs green checks and an independent review on the
+  exact head. CI repair intent is recorded before the push; only a verified recorded chain counts.
+* **Owners:** #1434 owns the (repository, issue, content digest) -> run binding, stages,
+  reconciliation and closeout. The Verdict home is per repository, never the working
+  directory; the shared origin resolver belongs to delivery.
+* **Status:** disabled until the amendment is approved (the operator merges the pull request
+  that carries it) and the S04 guards of #1436 are built and enabled.
+* **Process:** operator decision recorded on #1436, 2026-12-11. Risk-tier wording awaits
+  operator approval.
+* **Amends:** D37 ("The operator merges"); ADR-052 Decisions 3 and 6. D28 (trains) is
+  unchanged. AGENTS.md Workflow step 7 now names who merges.
+* **Record:** [ADR-052 Amendment 1](../adr/ADR-052-github-issue-to-ready-pr.md#amendment-1-narrow-automatic-merge-option-b).
+  Measure: operator interventions per merged story; READY stops by failed condition;
+  auto-merged stories later reverted. Reversible: remove the label, switch merge authority
+  off, or revert the amendment.
