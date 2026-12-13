@@ -1393,13 +1393,9 @@ _GH_TIMED_OUT_RC = 124
 #: ``gh repo view --json viewerPermission`` values that can push and open a pull request.
 _GH_WRITE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN", "WRITE"})
 _GH_KNOWN_PERMISSIONS = _GH_WRITE_PERMISSIONS | {"TRIAGE", "READ", "NONE"}
-#: The host ``_GITHUB_REMOTE`` parses. Every ``gh`` call below names it, so ``GH_HOST`` (or a
+#: The host ``parse_github_remote`` parses. Every ``gh`` call below names it, so ``GH_HOST`` (or a
 #: login problem on some other host) cannot redirect the check to a different repository.
 _GITHUB_HOST = "github.com"
-_GITHUB_REMOTE = re.compile(
-    r"(?:(?:git@)?github\.com:|(?:https|ssh)://(?:[^/@\s]+@)?github\.com/)"
-    r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?/?\s*$"
-)
 
 
 def _run_gh_command(argv: Any, cwd: Path | None = None) -> Any:
@@ -1434,14 +1430,15 @@ def github_delivery_row(
             "Install the GitHub CLI (https://cli.github.com), then run: gh auth login",
         )
     remote = run(["git", "remote", "get-url", "origin"], cwd)
-    match = _GITHUB_REMOTE.match((remote.stdout or "").strip()) if remote.returncode == 0 else None
-    if match is None:
+    from verdict.repository_identity import parse_github_remote
+
+    slug, _ = parse_github_remote((remote.stdout or "").strip())
+    if remote.returncode != 0 or slug is None:
         return row(
             "note",
             "gh is installed; no GitHub origin remote here, so push access was not checked. "
             "Run verdict doctor from a GitHub checkout",
         )
-    slug = f"{match.group('owner')}/{match.group('repo')}"
     auth = run(["gh", "auth", "status", "--hostname", _GITHUB_HOST], cwd)
     if auth.returncode != 0:
         return row("warn", f"gh is not logged in; run: gh auth login (needed for {slug})")

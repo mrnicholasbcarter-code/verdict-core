@@ -1,0 +1,85 @@
+"""Offline GitHub identity from Git's effective origin destinations."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True, slots=True)
+class RepositoryIdentity:
+    root: Path
+    owner: str
+    name: str
+
+    @property
+    def repository(self) -> str:
+        return f"{self.owner}/{self.name}"
+
+    @property
+    def key(self) -> str:
+        slug = self.repository.lower()
+        suffix = hashlib.sha256(f"github.com/{slug}".encode()).hexdigest()[:12]
+        return f"{slug.replace('/', '-')}-{suffix}"
+
+
+def parse_github_remote(url: str) -> tuple[str | None, bool]:
+    """Return only a safe slug and credential flag, never the raw authority."""
+    scheme, sep, rest = url.partition("://")
+    if sep:
+        scheme = scheme.lower()
+        authority = re.split(r"[/#?]", rest, maxsplit=1)[0]
+        path = rest[len(authority) :].removeprefix("/")
+    else:
+        scheme = "ssh"
+        authority, _, path = url.partition(":")
+    user, at, host = authority.rpartition("@")
+    credential = bool(at) and not (scheme == "ssh" and user == "git")
+    if scheme not in {"http", "https", "ssh"} or host.lower() not in {
+        "github.com",
+        "www.github.com",
+    }:
+        return None, credential
+    path = path.removesuffix("/").removesuffix(".git")
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", path) or any(
+        part in {".", ".."} for part in path.split("/")
+    ):
+        return None, credential
+    return path, credential
+
+
+def resolve_repository(root: Path) -> RepositoryIdentity:
+    """Read both directions even on failure so credentials take precedence."""
+    if not root.is_absolute():
+        raise ValueError("origin_unresolved")
+    slugs = []
+    missing = False
+    for flags in ([], ["--push"]):
+        try:
+            result = subprocess.run(
+                ["git", "remote", "get-url", *flags, "--all", "origin"],
+                cwd=root,
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            missing = True
+            continue
+        if result.returncode or not result.stdout:
+            missing = True
+            continue
+        urls = result.stdout.removesuffix(b"\n").split(b"\n")
+        for url in urls:
+            slug, credential = parse_github_remote(url.decode("utf-8", "replace"))
+            if credential:
+                raise ValueError("origin_credentials_in_url")
+            slugs.append(slug)
+    if missing:
+        raise ValueError("origin_unresolved")
+    if len(slugs) != 2 or not slugs[0] or not slugs[1] or slugs[0].lower() != slugs[1].lower():
+        raise ValueError("origin_ambiguous")
+    owner, name = slugs[0].split("/")
+    return RepositoryIdentity(root, owner, name)
