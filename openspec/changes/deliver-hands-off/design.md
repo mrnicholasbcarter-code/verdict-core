@@ -44,7 +44,7 @@ This table is the single precedence authority for the nine review conflicts belo
 | 4 | Binding-store availability | Both delivery modes require an available authoritative binding store. Autonomous mode requires a matching binding; `--manual-unbound` is allowed only after a successful authoritative read confirms absence. Missing adapter/store, read failure, malformed binding, or unverifiable identity fails closed as `run_binding_missing`; never treat unavailable as absent. Autonomous post-merge acceptance requires the live binding source. |
 | 5 | Push-worktree cleanup | Remove only after the owner has ended/reaped its process group and a successful whole-tree scan proves no holder. A holder, failed/unavailable scan, or abnormal parent death retains and reports the worktree. No prune. The unconditional #1383 hard-kill/no-worktree criterion remains unresolved; this design does not claim it is met. |
 | 6 | Review-worktree ownership | Review worktrees use `<home>/repos/<key>/deliver/<run id>/<attempt id>/review/worktree`, separate from the push worktree and lifecycle. “No push worktree” does not mean “no review worktree.” Each attempt has an independent lock/owner record; retain on uncertain quiescence and use a fresh attempt path on retry. |
-| 7 | Protected directories and writes | Run records must be outside every checkout. Delivery does not modify the caller/root checkout; Git worktree registration and gate/push effects in the explicitly selected push worktree are not ordinary source-checkout writes. The existing absolute no-checkout-write criterion conflicts with `--push-from` plus a gate that writes caches; do not claim both guarantees. This needs operator resolution before implementation/acceptance is coherent. |
+| 7 | Protected directories and writes | Option A, approved 2026-12-13. Keep run records outside every checkout. Permit gate-generated caches only in a separate push worktree, never in the caller, repository root or operator checkout. Resolve worktree identity before running the gate; refuse protected aliases or unverifiable separation with `push_worktree_not_isolated`. |
 | 8 | Explicit GitHub targeting and URL rewrites | Use `--repo R` for repository-targeting `gh` commands that accept it; use literal `repos/OWNER/REPO/...` for `gh api`. Reject only credential-bearing userinfo under the scheme-specific resolver rules. Clean `ssh://git@github.com/...` preserving identity is accepted. |
 | 9 | Diagnostic classification | Classification is trigger-dependent: fully checked text with no trigger passes unchanged, including failure diagnostics; suspect/incomplete/undecodable text is withheld whole. Assert sentinel absence only for withheld inputs. Intentional pass-through and forced-failure cases use a runtime-generated trigger-neutral sentinel, exact equality via digest, and a separately precomputed boolean. |
 
@@ -52,7 +52,7 @@ This table is the single precedence authority for the nine review conflicts belo
 
 ### D1. An explicit repository, a trusted external home, and a verified run binding
 
-Three separate questions, answered separately. #1502 (issue intake) guarantees it writes no file inside a checkout, and delivery keeps the same promise.
+Three separate questions, answered separately. Intake writes no files inside a checkout. Delivery follows row 7 for gate caches.
 
 **Which repository.** The operator names it: `--repo DIR` (a git repository root), defaulting to the git top-level of the working directory, resolved once at the start and passed down as an explicit argument. It is never inferred from the run directory: a run directory need not be inside a git checkout (it can live anywhere `VERDICT_RUNS_DIR` points), and the receipt records no repository, so the run cannot name one. The earlier revision derived it from the run directory and is rejected for that reason.
 
@@ -111,7 +111,7 @@ The limit, stated plainly: after `SIGKILL` the worktree stays until an operator 
 
 The refusal stays for an explicit directory, because there the operator has said "push from exactly here", and the pre-push gate tests that checkout. Silently pushing a different commit from it would test something else. So:
 
-- New CLI option `--push-from DIR` (today the CLI has no directory option; `repo_dir` exists only as a library parameter). With it, no push worktree is created, `worktree_not_at_integration_commit` applies unchanged, and the lock and sweep still run.
+- New CLI option `--push-from DIR` (today the CLI has no directory option; `repo_dir` exists only as a library parameter). After proving isolation under row 7, no push worktree is created, `worktree_not_at_integration_commit` applies unchanged, and the lock and sweep still run.
 - Without it (the default), delivery creates its own worktree. The caller's directory is used only to find the repository.
 - Library callers passing `DeliverRunRequest.repo_dir` keep today's meaning ("push from exactly this directory"), so no existing caller changes behavior.
 

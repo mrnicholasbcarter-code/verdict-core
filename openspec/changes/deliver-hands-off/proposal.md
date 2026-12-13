@@ -27,7 +27,7 @@ KNOWN: the push gate measured in a fresh worktree of `origin/main` (numbers in `
 
 ## Acceptance criteria
 
-The protected-directory/`--push-from` write conflict in decision-table row 7 is an explicit operator decision; no implementation or acceptance claim may assert both guarantees until resolved.
+Keep run records outside every checkout. Permit gate-generated caches only in a separate push worktree, never in the caller, repository root or operator checkout. Resolve worktree identity before running the gate; refuse protected aliases or unverifiable separation with `push_worktree_not_isolated`.
 
 - Delivery from a dirty checkout at another commit pushes the integration commit and leaves that checkout byte-identical.
 - An interrupted (`SIGINT`, `SIGTERM`) or timed-out delivery removes its worktree only after the process group is reaped and a successful whole-tree scan proves no holder; otherwise it is retained and reported. NOT MET for a hard kill: #1383's "no worktree after interruption" stays unresolved there, because safe behaviour requires retention (`design.md`, "Acceptance not met by this design"); a killed delivery's worktree is retained and reported, never removed automatically.
