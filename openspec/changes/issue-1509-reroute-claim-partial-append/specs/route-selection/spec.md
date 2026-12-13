@@ -53,6 +53,13 @@ All threads appending to the run log SHALL share one writable `EventLog` instanc
 - **WHEN** another thread appends an unrelated event or starts an unfinished line before the re-read
 - **THEN** the complete reservation still authorizes the batch
 
+#### Scenario: An ordinary append cannot hide a failed write
+
+- **GIVEN** an abandoned fragment consisting of whitespace without a newline
+- **WHEN** an unrelated event is emitted between the first complete-event read and the reservation append
+- **THEN** both appends SHALL refuse the unterminated boundary under the shared writer lock, leaving bytes and sequence unchanged
+- **AND** the batch releases its own claim, reports `reservation_unavailable` and sends nothing
+
 #### Scenario: A line that will never finish
 
 - **WHEN** an unterminated fragment, even whitespace alone, remains when the shared writer holds the append lock
