@@ -19,6 +19,8 @@ Construct one writable `EventLog` before starting any thread or seeding a fragme
 
 - [ ] 1.6 With barriers, put a normal `emit` between `_claim`'s first read of an abandoned whitespace fragment and the reservation append. Both writes must refuse, preserving the bytes and counter, releasing the claim and sending nothing. Prove that restricting the boundary check to `RESERVED` breaks this case. Cover first append to an absent or empty log and unchanged startup repair separately.
 
+- [ ] 1.7 Resume with the claim left by a crashed claimant and no reservation event. Even after log repair, assert `reservation_spent`, no claim replacement and no send. Exercise the production event wrapper with a shared writer and show a failed append cannot report a successful reservation.
+
 ## 2. Build
 
 - [ ] 2.1 Implement D1 to D4 in `verdict/orchestration/receipt.py` and `verdict/orchestration/reroute_confirmation.py`. Use the run's shared durable writer in successful reservation tests, wrapping it for observation where needed. Preserve all budget, fencing and no-send assertions. Verify that removing the locked boundary check breaks the unchanged-log test for an abandoned whitespace fragment, removing the re-read breaks the non-writing sink test, and a parse-only re-read fails the mismatched evidence test. Run `tests/test_progress_thread_safety.py`, `tests/test_runs_api.py`, the reroute, deliver and receipt tests.
