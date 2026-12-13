@@ -163,6 +163,14 @@ How stories are sliced, reviewed and measured is in the
    amendment is approved and the S04 guards (#1436) are built and enabled;
    until then Verdict never merges.
 
+**Keep GitHub stories current.** Whenever a PR changes status, its owner must
+update each linked GitHub story in the same operation. Record the PR link,
+new status, and next step or blocker. This includes opening, draft/ready,
+review and CI status changes, superseding, closing, reopening and merging.
+For an integration PR, update every included story and link the replacement
+on supersession. Verify the updates on GitHub. A merge alone is not evidence
+that a story is DONE; apply the closeout rules below.
+
 **Merging is automatic.** The agent that owns the PR runs step 7 as soon as all
 of these hold on the current head SHA, without asking the operator:
 
