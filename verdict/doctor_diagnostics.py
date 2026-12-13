@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,8 @@ class DoctorDiagnostics:
         self.warnings: list[str] = []
         self.fixed: list[str] = []
         self.sections: list[tuple[str, str, str]] = []
+        #: Structured repairs the collector itself attached to findings (never parsed text).
+        self.repairs: list[dict[str, str]] = []
         self.capability_report: dict[str, Any] = {}
         self.documentation_preflight: dict[str, Any] = {}
         self.shared_memory: Any = None
@@ -1350,7 +1353,12 @@ def _collect_doctor_diagnostics(
     sections.append(census_runtime_section())
 
     sections.append(("Installed services", "header", ""))
-    for row in (*installed_service_rows(), *service_code_path_rows(), *installed_runtime_rows()):
+    for row in (
+        *installed_service_rows(),
+        *service_code_path_rows(),
+        *installed_runtime_rows(),
+        *installed_main_lock_rows(),
+    ):
         status = first_run_status(row, configured=diag.config_loaded)
         sections.append((row["label"], status, row["detail"]))
         if status in BLOCKING_ROW_STATES:
@@ -2545,6 +2553,204 @@ def service_code_path_rows(
                 }
             )
     return rows
+
+
+_INSTALLED_MAIN_UNIT = "verdict-acceptance.service"
+
+
+class _GitMetadataUnknownError(Exception):
+    """Repository metadata could not be read or trusted; the question stays open."""
+
+
+#: A gitfile is one short line; anything larger is not read.
+_GITFILE_MAX_BYTES = 4096
+
+
+def _read_gitfile(gitfile: str | Path) -> Path:
+    """The admin directory a ``.git`` file points at.
+
+    Only a regular file is read: the file is opened non-blocking and checked again on
+    the open descriptor, so a FIFO or device swapped in for it cannot stall the scan, and
+    the read is bounded. Raises ``_GitMetadataUnknownError`` when it cannot be read or does not
+    name an existing directory.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(gitfile, flags)
+    except OSError as exc:
+        raise _GitMetadataUnknownError(str(gitfile)) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _GitMetadataUnknownError(f"{gitfile} is not a regular file")
+        data = os.read(fd, _GITFILE_MAX_BYTES + 1)
+    except OSError as exc:
+        raise _GitMetadataUnknownError(str(gitfile)) from exc
+    finally:
+        os.close(fd)
+    if len(data) > _GITFILE_MAX_BYTES:
+        raise _GitMetadataUnknownError(f"{gitfile} is too large for a gitfile")
+    try:
+        text = data.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise _GitMetadataUnknownError(str(gitfile)) from exc
+    if not text.startswith("gitdir:"):
+        raise _GitMetadataUnknownError(f"{gitfile} is not a gitfile")
+    pointer = text.removeprefix("gitdir:").strip()
+    if not pointer or "\0" in pointer:
+        raise _GitMetadataUnknownError(f"{gitfile} names no directory")
+    target = Path(pointer)
+    if not target.is_absolute():
+        target = Path(gitfile).parent / target
+    try:
+        is_dir = stat.S_ISDIR(os.stat(target).st_mode)
+    except OSError as exc:
+        raise _GitMetadataUnknownError(str(target)) from exc
+    if not is_dir:
+        raise _GitMetadataUnknownError(f"{target} is not a directory")
+    return target
+
+
+def _locate_git_dir(checkout: str | Path) -> Path | None:
+    """The git directory ``checkout/.git`` stands for; None when ``checkout`` has no ``.git``.
+
+    Raises ``_GitMetadataUnknownError`` when the marker is there but cannot be read: an
+    unsearchable parent, a special file, a malformed or oversized gitfile. That is
+    unknown, not "no git directory".
+    """
+    marker = os.path.join(checkout, ".git")
+    try:
+        mode = os.stat(marker).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise _GitMetadataUnknownError(marker) from exc
+    if stat.S_ISDIR(mode):
+        return Path(marker)
+    if stat.S_ISREG(mode):
+        return _read_gitfile(marker)
+    raise _GitMetadataUnknownError(f"{marker} is not a directory or a regular file")
+
+
+def _git_dir_of(checkout: Path) -> Path | None:
+    """The directory git keeps this checkout's ``index`` and ``index.lock`` in.
+
+    Read from ``.git`` itself, because git is the tool a stale lock blocks. A plain
+    checkout has a ``.git`` directory; a linked worktree has a ``.git`` file that
+    points at its own admin directory, which is where its lock lives. None when there is
+    no such directory or it cannot be read.
+    """
+    try:
+        return _locate_git_dir(checkout)
+    except _GitMetadataUnknownError:
+        return None
+
+
+#: A lock this old (seconds) is reported ``failed``: a reinstall that needs it stays blocked.
+INSTALLED_MAIN_LOCK_FLAG_SECONDS = 600
+#: At most this many holders are named; the rest are counted.
+_MAX_NAMED_HOLDERS = 8
+
+
+def _task_ids(entry: Path) -> list[str]:
+    """Thread ids of a process, its own first. A thread can have a private file table."""
+    try:
+        return sorted(os.listdir(entry / "task"), key=lambda t: (t != entry.name, t))
+    except OSError:
+        return [entry.name]
+
+
+def _command_name(entry: Path, tid: str) -> str:
+    for path in (entry / "task" / tid / "comm", entry / "comm"):
+        try:
+            return path.read_text(encoding="utf-8", errors="replace").strip() or "?"
+        except OSError:
+            continue
+    return "?"
+
+
+def _lock_holders(lock: str, proc_root: Path) -> list[str]:
+    """Best-effort ``pid P tid T (command)`` for every thread with the lock file open.
+
+    A thread holds the file when one of its open descriptors has the lock's device and
+    inode, whatever it is called. Processes or threads that cannot be read are skipped:
+    this is a hint added to the row, not a proof, and the row says so.
+    """
+    try:
+        seen = os.stat(lock)
+        entries = [e for e in proc_root.iterdir() if e.name.isdigit()]
+    except OSError:
+        return []
+    holders: list[str] = []
+    for entry in sorted(entries, key=lambda e: int(e.name)):
+        for tid in _task_ids(entry):
+            try:
+                names = os.listdir(entry / "task" / tid / "fd")
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    opened = os.stat(entry / "task" / tid / "fd" / name)
+                except OSError:
+                    continue
+                if (opened.st_dev, opened.st_ino) == (seen.st_dev, seen.st_ino):
+                    holders.append(f"pid {entry.name} tid {tid} ({_command_name(entry, tid)})")
+                    break
+    return holders
+
+
+def installed_main_lock_rows(
+    *,
+    unit_props: Callable[[str], dict[str, str]] | None = None,
+    now: datetime | None = None,
+    proc_root: Path = Path("/proc"),
+) -> list[dict[str, str]]:
+    """Doctor row for an ``index.lock`` in the installed-main checkout; ``[]`` when none.
+
+    Git runs in that checkout on every reinstall, and a leftover lock blocks it silently.
+    The row names the lock, its age and any thread found with it open. A lock at least
+    ``INSTALLED_MAIN_LOCK_FLAG_SECONDS`` old is ``failed``, a younger one ``note``: a holder
+    found changes the wording, never the severity. Doctor cannot prove that no process holds
+    a file, so it never says a lock is unused and never offers a removal command.
+    """
+    props = (unit_props or _systemctl_show_props)(_INSTALLED_MAIN_UNIT)
+    working_directory = props.get("WorkingDirectory", "")
+    if props.get("LoadState", "not-found") != "loaded" or not working_directory:
+        return []
+    found = _git_dir_of(Path(working_directory))
+    if found is None:
+        return []
+    lock = os.path.join(os.path.realpath(found), "index.lock")
+    row = {"label": "Installed main index.lock", "unit": _INSTALLED_MAIN_UNIT}
+    try:
+        modified = os.stat(lock).st_mtime
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        return [
+            {
+                **row,
+                "status": "note",
+                "detail": f"{_INSTALLED_MAIN_UNIT}: {lock} cannot be inspected ({type(exc).__name__})",
+            }
+        ]
+    current = now or datetime.now(timezone.utc)
+    age_seconds = max(0.0, current.timestamp() - modified)
+    lead = f"{_INSTALLED_MAIN_UNIT}: {lock} is {age_seconds / 60:.0f} min old and blocks a reinstall while it exists"
+    holders = _lock_holders(lock, proc_root)
+    if holders:
+        named = ", ".join(holders[:_MAX_NAMED_HOLDERS])
+        more = len(holders) - _MAX_NAMED_HOLDERS
+        held = f"held by {named}" + (f" and {more} more" if more > 0 else "")
+    else:
+        held = "no holder found"
+    check = (
+        "Verdict cannot prove that no process holds it: check with "
+        f"`fuser {shlex.quote(lock)}` and `lsof {shlex.quote(lock)}`, and remove it only after that check"
+    )
+    if not os.path.lexists(lock):
+        return [{**row, "status": "note", "detail": f"{lead}; it vanished while being checked"}]
+    status = "failed" if age_seconds >= INSTALLED_MAIN_LOCK_FLAG_SECONDS else "note"
+    return [{**row, "status": status, "detail": f"{lead}; {held}. {check}"}]
 
 
 # ---------------------------------------------------------------------------

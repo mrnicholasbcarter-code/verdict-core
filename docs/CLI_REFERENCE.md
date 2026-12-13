@@ -960,6 +960,10 @@ Issues (exit `1`):
   [harnesses.md](guides/harnesses.md)), an inactive one
   `systemctl --user enable --now verdict-prime-sync.timer`, a failed one
   `verdict harness prime sync-models`.
+- An `index.lock` in the installed-main worktree: 600 s or older is an issue, younger is a note.
+  The row gives the path, the age and any holder found (`held by pid P tid T (command)`), says
+  Verdict cannot prove that no process holds the lock, and names `fuser <path>` and `lsof <path>` as
+  the check before removing it. Doctor never offers a removal command and never removes the lock.
 - Host prerequisites, each with `repair: <command>`, which text mode prints as
   `Repair:`: `ocr` missing, a different version, or a SHA-256 that is not the
   `verdict.ocr_release` pin (`verdict setup --apply --allow host.ocr`);
