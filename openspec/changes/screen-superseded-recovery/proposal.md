@@ -10,7 +10,7 @@ So a passing screen probe that started after the recorded failure gets no credit
 
 ## What Changes
 
-- When the stored entry is strictly newer than the probe's start, the screen applies the probe's recovery transition the same way the prove-at-rest path does. The newer entry's proof and health fields are unchanged and the result is still `skipped_newer_evidence`.
+- For a trusted, recordable result, when the stored entry is strictly newer than the probe's start, the screen applies the probe's recovery transition the same way the prove-at-rest path does. The newer entry's proof and health fields are unchanged and the result is still `skipped_newer_evidence`.
 - A counted agentic failure in that position also applies its transition: recovery starts or restarts, and the failure time only moves forward.
 - A tie (stored time equal to the probe start, with a negative state) still writes nothing.
 - The superseded probe adds nothing to cycle stats, the auth-failure buffer, pool half-open revocation or the dispatch observation.
@@ -34,11 +34,12 @@ None.
 
 ## Acceptance criteria
 
-- A passing screen probe that started after the recorded failure and finds a newer non-failure write on disk raises `agentic_pass_streak` by one (test).
+- An incomplete, untrusted or rate-limited probe keeps its original outcome even if the stored entry is newer (test).
+- A trusted passing screen probe that started after the recorded failure counts against the newer entry's recovery state. It raises `agentic_pass_streak` from zero to one or completes recovery if the streak was already one (tests).
 - A passing screen probe that finds a newer counted failure does not count (test).
 - The newer entry's proof and health fields are unchanged in both cases (test).
-- A superseded counted failure restarts recovery with the probe's start as the failure time, keeping the newer proof (test).
-- A tie with a negative entry still writes nothing (existing test stays green).
+- A superseded counted failure restarts recovery without replacing newer proof or moving the recorded failure time backward (test).
+- A tie with a negative entry still writes nothing (compare the whole entry in a separate equal-time test).
 
 ## What does not change
 

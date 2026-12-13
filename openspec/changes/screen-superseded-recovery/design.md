@@ -23,7 +23,9 @@ Non-goals:
 
 ### D1. Reuse the existing recovery-only write
 
-In the superseded branch, when `previous.checked_at > observed`, call `cache.record(route_id, result, observed, recovery_only_when_older=True)`. This is the existing write the prove-at-rest path uses; no new cache method or parser. The newer entry's proof and health fields stay exactly as the other writer left them. The screen still reports `skipped_newer_evidence`.
+Keep the existing checks in order. Incomplete conversations and untrusted turns return before the record callback. A rate limit follows the existing cooldown path inside the callback before the supersession check. None of these results contributes a recovery pass.
+
+For a recordable result with `previous.checked_at > observed`, call `cache.record(route_id, result, observed, recovery_only_when_older=True)`. This is the existing write the prove-at-rest path uses; no new cache method or parser. The screen still reports `skipped_newer_evidence`. Use the recovery state under the lock, not a snapshot from the start of the probe: a qualifying pass raises a zero streak to one or clears recovery if the other writer already recorded the first pass. The newer entry's proof and health fields stay exactly as the other writer left them.
 
 ### D2. One scorer for both paths
 
@@ -73,4 +75,4 @@ Pending. Slow lane: the operator approves this design before the build (PR #1519
 
 ## Verification
 
-Tests in `tests/test_identify_screen.py` drive `identify.screen_models()` with a mid-probe writer: a superseded pass raises the streak and keeps the newer proof; a newer counted failure means the pass does not count; a superseded failure restarts recovery and keeps the newer proof; the existing tie and newer-negative tests stay green.
+Tests in `tests/test_identify_screen.py` drive `identify.screen_models()` with a mid-probe writer. Check both the first and second qualifying pass, a newer counted failure, a superseded counted failure and the early exits for untrusted turns and rate limits. Compare the entire stored entry on a negative tie: the existing newer-negative test writes one second after the probe start and does not cover equality.
