@@ -1158,7 +1158,7 @@ def test_serve_check_sends_enough_reply_budget_for_reasoning_models(
 
     With max_tokens=16 and an ~18.5k-token context pack, reasoning models
     consume all 16 tokens on internal reasoning, leaving nothing for content.
-    The budget must be at least 256 so a healthy reply can always be produced.
+    The live default route also exhausted 256 tokens with no content (#1466).
 
     This test captures the body the check sends via the open_no_redirect seam.
     """
@@ -1227,7 +1227,7 @@ def test_serve_check_sends_enough_reply_budget_for_reasoning_models(
     check = acceptance.serve_check("http://127.0.0.1:20128", startup_seconds=5)
 
     assert len(captured_bodies) == 1, "serve check must send exactly one completion request"
-    assert captured_bodies[0]["max_tokens"] == 256, (
-        f"serve probe must allow 256 tokens; got {captured_bodies[0].get('max_tokens')}"
+    assert captured_bodies[0]["max_tokens"] == 1024, (
+        f"serve probe must allow 1024 tokens; got {captured_bodies[0].get('max_tokens')}"
     )
     assert check.passed is True
