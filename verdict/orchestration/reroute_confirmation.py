@@ -21,7 +21,7 @@ from verdict.http_safety import (
     omniroute_response_anomalies,
     untrusted_response_reason,
 )
-from verdict.orchestration.contracts import OrchestrationError
+from verdict.orchestration.contracts import OrchestrationError, RunEvent
 from verdict.orchestration.provider_catalog import is_catalog_stale_error, is_inband_billing_refusal
 from verdict.orchestration.receipt import EventLog
 from verdict.served_identity import check_served, served_identity_from_headers
@@ -67,6 +67,10 @@ def _sanitized_flag(body: str) -> str:
     if "key limit" in lowered or "total limit" in lowered:
         return _KEY_LIMIT_FLAG
     return ""
+
+
+def _reroute_audit(events: list[RunEvent]) -> list[RunEvent]:
+    return [e for e in events if e.type == "controller" and e.data.get("phase") == _PHASE]
 
 
 class RerouteConfirmations:
@@ -186,10 +190,15 @@ class RerouteConfirmations:
                 os.fsync(directory)
             finally:
                 os.close(directory)
-            events = EventLog(self._run_dir / "events.jsonl", repair=False).read()
-            if any(e.type == "controller" and e.data.get("phase") == _PHASE for e in events):
+            # Another thread may be appending: ignore only its unfinished last line.
+            # A corrupt complete record still raises and blocks the reservation.
+            if _reroute_audit(self._read_complete_events()):
                 raise FileExistsError("the run already recorded a confirmation batch")
             yield
+            # The audit append waited for any in-flight append to finish. A line that
+            # will never finish (a failed write) fuses with the audit record into a
+            # corrupt complete line, so re-read: that raises and no send is authorized.
+            self._read_complete_events()
         except BaseException:
             with contextlib.suppress(OSError):
                 if os.path.samestat(os.fstat(fd), path.lstat()):
@@ -197,6 +206,9 @@ class RerouteConfirmations:
             raise
         finally:
             os.close(fd)
+
+    def _read_complete_events(self) -> list[RunEvent]:
+        return EventLog(self._run_dir / "events.jsonl", repair=False).read_complete()
 
     def reserve(self, first_pass_probes: int, deferred_count: int) -> bool:
         with self._lock:
