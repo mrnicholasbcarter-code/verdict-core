@@ -6,12 +6,16 @@
 
 ## 1. Red tests
 
+Construct one writable `EventLog` before starting any thread or seeding a fragment. Pass its emitter to every contender. Change `_batch()` so it never constructs a repair-enabled log when an emitter is supplied: doing so can truncate the test's in-flight line. Use barriers to pause the writer under its lock and to observe the reservation read before releasing the writer. Never use sleeps as ordering evidence.
+
 - [ ] 1.1 In `tests/test_orch_reroute_confirmations.py`, add tests with a controlled paused writer that holds the log's lock mid-line: reservation during an append (with and without earlier events), four concurrent reservations during an append (one winner, three `reservation_spent`, one reservation event), and a recorded reservation behind an append with the claim file lost (`reservation_spent`, no send). Add a read-only `EventLog` test: it opens beside an append, `read_complete()` returns the complete events, `read()` still raises `torn tail`, `emit` refuses and the file is unchanged. Run them on `main` and record that they fail with `reservation_unavailable` or `torn tail`.
 - [ ] 1.2 Add guard tests that pass before and after: a corrupt complete event in the middle and as the last complete line, each with and without an unfinished tail (`reservation_unavailable`, claim released, file unchanged, no send), and a stale fragment that no writer finishes (`reservation_unavailable`, no send). Make the existing `events_read` failure-injection case patch both `read` and `read_complete` so it still injects the failure.
 
 - [ ] 1.3 Exercise a successful non-writing sink with both a clean log and a stale fragment. Inject a different node, wrong state, changed counts or limits, duplicate reservations and a failed post-append read. Assert `reservation_unavailable`, release of only the owned claim and zero sends. With a durable matching reservation, allow an unrelated complete or in-flight append after it. Show the clean non-writing case fails on main and the stale-fragment case fails with a parse-only re-read.
 
 - [ ] 1.4 Leave an unterminated whitespace fragment and, separately, a partial JSON object before a real reservation append. Assert refusal, claim cleanup, zero sends and a byte-for-byte unchanged log. Also check a successful append followed by a failed re-read: retry without the claim must see the recorded batch and refuse a second one.
+
+- [ ] 1.5 Inject `FileExistsError` first from the audit sink and separately from the post-append read. Both must give `reservation_unavailable`, release only the owned claim and send nothing. Keep the existing `reservation_spent` expectations for exclusive-create contention and a recorded batch.
 
 ## 2. Build
 

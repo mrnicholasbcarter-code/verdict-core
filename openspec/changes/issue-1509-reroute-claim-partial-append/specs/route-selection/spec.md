@@ -8,6 +8,14 @@ While holding the exclusive claim for the extra worker-reroute confirmation batc
 
 Before authorizing any send, the controller SHALL require a successful durable append through the run's shared writer and re-read the same log under the claim. The only `reroute_confirmations` controller event SHALL be a new, complete `RESERVED` after the previously validated prefix, matching this node, counts and limits. A corrupt complete line on either read, a failed append or re-read, or missing, mismatched or duplicate evidence SHALL yield `reservation_unavailable`, release only the claimant's own claim and authorize no send.
 
+All threads appending to the run log SHALL share one writable `EventLog` instance. Only contention for the exclusive claim or a prior recorded batch SHALL yield `reservation_spent`. A read-only log SHALL reject `emit` without changing the log or its sequence counter.
+
+#### Scenario: An audit or verification error resembles contention
+
+- **GIVEN** this attempt acquired the exclusive claim and found no prior batch
+- **WHEN** the audit append or the post-append read raises `FileExistsError`
+- **THEN** the result is `reservation_unavailable`, only this attempt's claim is released and nothing is sent
+
 #### Scenario: Another thread is appending when the batch reserves
 
 - **WHEN** a batch reserves while another thread of the same run has written only part of an event line, and no complete event records an earlier batch
