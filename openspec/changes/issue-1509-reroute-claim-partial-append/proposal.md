@@ -13,6 +13,7 @@ The independent review of #1504 reproduced `reservation_unavailable` on an incom
 - Before authorizing a send, require a successful durable append and re-read the run log under the claim. Require exactly one new, complete reservation matching this batch. A corrupt line or a sink that returns without writing the reservation cannot authorize a send.
 - A read-only `EventLog(repair=False)` opens on its complete lines and refuses to append; its `read()` still reports a torn tail.
 - Every live append checks for a complete line boundary under the writer lock. An ordinary event cannot hide an abandoned fragment by appending to it before the reservation arrives. Startup repair is unchanged.
+- If a live write might have reached the log but did not complete durably, stop that writer until recovery. A newline alone cannot prove the in-memory sequence is safe to reuse.
 
 ## Capabilities
 

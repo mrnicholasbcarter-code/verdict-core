@@ -23,6 +23,8 @@ Construct one writable `EventLog` before starting any thread or seeding a fragme
 
 - [ ] 1.8 Inject a corrupt complete line after a successful audit and before verification. Assert `reservation_unavailable`, no send, owned-claim cleanup and no repair of the log. Keep the assertion that corruption already present at the first read prevents any append.
 
+- [ ] 1.9 Fail the log's fsync after flushing a complete reservation line, not the claim or directory fsync. Assert `reservation_unavailable`, owned-claim cleanup, zero sends, and that another ordinary append is refused without changing the bytes. Retire the writer, reopen normally, verify the next event has the next sequence and the retained reservation still prevents another batch. Repeat with a partial write and check startup repair removes only its torn tail.
+
 ## 2. Build
 
 - [ ] 2.1 Implement D1 to D4 in `verdict/orchestration/receipt.py` and `verdict/orchestration/reroute_confirmation.py`. Use the run's shared durable writer in successful reservation tests, wrapping it for observation where needed. Preserve all budget, fencing and no-send assertions. Verify that removing the locked boundary check breaks the unchanged-log test for an abandoned whitespace fragment, removing the re-read breaks the non-writing sink test, and a parse-only re-read fails the mismatched evidence test. Run `tests/test_progress_thread_safety.py`, `tests/test_runs_api.py`, the reroute, deliver and receipt tests.

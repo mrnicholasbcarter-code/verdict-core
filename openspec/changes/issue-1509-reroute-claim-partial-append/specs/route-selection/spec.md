@@ -53,6 +53,13 @@ All threads appending to the run log SHALL share one writable `EventLog` instanc
 - **WHEN** another thread appends an unrelated event or starts an unfinished line before the re-read
 - **THEN** the complete reservation still authorizes the batch
 
+#### Scenario: A complete reservation is visible but fsync failed
+
+- **WHEN** the shared writer flushes the complete reservation line and fsync fails
+- **THEN** the batch SHALL return `reservation_unavailable`, release its claim and send nothing
+- **AND** the writer SHALL refuse all further live appends without reusing the sequence until normal recovery
+- **AND** a complete reservation retained on recovery SHALL prevent another batch
+
 #### Scenario: An ordinary append cannot hide a failed write
 
 - **GIVEN** an abandoned fragment consisting of whitespace without a newline
