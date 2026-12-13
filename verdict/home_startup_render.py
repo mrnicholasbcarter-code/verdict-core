@@ -98,6 +98,10 @@ def route_startup(
         return None
     if not ok or report.get("issues"):
         render_doctor(tui, report)
+        issues = report.get("issues", [])
+        report_only = set(report.get("report_only_issues", []))
+        if issues and all(issue in report_only for issue in issues):
+            return 1 if reader is None and not tui.interactive else None
         if reader is None and not tui.interactive:
             return 1
         tui.console.print(
@@ -111,7 +115,7 @@ def route_startup(
             render_doctor(tui, fixed)
             if not fixed_ok:
                 tui.console.print(
-                    Text("Unresolved findings remain; continue only after reviewing repair hints.")
+                    Text("Unresolved findings remain; review them before continuing.")
                 )
         return None
     for warning in report.get("warnings", []):

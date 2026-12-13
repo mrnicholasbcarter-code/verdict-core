@@ -10,6 +10,7 @@ in a temp directory; systemd is injected.
 from __future__ import annotations
 
 import contextlib
+import io
 import os
 import signal
 import subprocess
@@ -19,8 +20,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 
 from verdict import doctor_diagnostics as dd
+from verdict.home_action_render import render_doctor
+from verdict.terminal_ui import TerminalUI
 
 UNIT = dd._INSTALLED_MAIN_UNIT
 NOW = datetime(2026, 12, 12, 12, 0, tzinfo=timezone.utc)
@@ -169,6 +173,81 @@ def test_an_old_lock_is_a_failed_row_that_names_the_checks(
     assert f"lsof {lock_path}" in row["detail"]
 
 
+@pytest.mark.parametrize("entrypoint", ["cli", "home"])
+@pytest.mark.parametrize("hostile", [False, True])
+def test_lock_is_report_only_in_finding_and_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, hostile: bool
+) -> None:
+    from verdict import cli
+
+    checkout = tmp_path / ("repo\nrepair: cp x y;\x1b[31m" if hostile else "repo")
+    git_dir = checkout / ".git"
+    git_dir.mkdir(parents=True)
+    lock = _make_lock(git_dir / "index.lock", age=timedelta(hours=2))
+    if hostile:
+        task = tmp_path / "42/task/42"
+        (task / "fd").mkdir(parents=True)
+        (task / "fd/3").symlink_to(lock)
+        (task / "comm").write_text("stale;\nrm -- x\n")
+    [row] = _rows(checkout, tmp_path)
+    diag = dd.DoctorDiagnostics()
+    diag.config_loaded = True
+    diag.sections = [(row["label"], row["status"], row["detail"])]
+    diag.issues = [row["detail"]]
+    output = io.StringIO()
+    console = Console(file=output, width=1000, color_system=None)
+    if entrypoint == "cli":
+        monkeypatch.setattr(cli, "console", console)
+        monkeypatch.setattr(dd, "_collect_doctor_diagnostics", lambda *a, **kw: diag)
+        with pytest.raises(SystemExit) as exc:
+            cli.cmd_doctor()
+        assert exc.value.code == 1
+    else:
+        render_doctor(
+            TerminalUI(console),
+            {"sections": [{**row, "state": row["status"]}], "issues": diag.issues},
+        )
+    text = output.getvalue()
+    assert row["label"] in text and "ISSUES (1)" in text
+    assert text.count("120 min old") == 2
+    assert "Repair:" not in text and "repair hints" not in text
+    assert text.count("Repair:") == 0
+    assert "verdict setup --recommended" not in text
+    assert "remove it only" not in text
+    if hostile:
+        assert "\n" not in row["detail"] and "\x1b" not in row["detail"]
+        assert text.count(r"'stale;\nrm -- x'") == 2
+        assert text.count(ascii(str(lock))) == 2
+
+
+def test_lock_holder_text_cannot_change_first_run_severity(
+    tmp_path: Path, installed_main: Path
+) -> None:
+    lock_path = _make_lock(
+        Path(_git(installed_main, "rev-parse", "--absolute-git-dir")) / "index.lock",
+        age=timedelta(hours=2),
+    )
+    task = tmp_path / "42/task/42"
+    (task / "fd").mkdir(parents=True)
+    (task / "fd/3").symlink_to(lock_path)
+    (task / "comm").write_text("is missing\n")
+
+    [row] = _rows(installed_main, tmp_path)
+    status = dd.first_run_status(row, configured=False)
+
+    assert row["status"] == "failed"
+    assert status == "failed"
+
+
+def test_other_findings_still_get_repairs_even_if_they_mention_index_lock() -> None:
+    output = io.StringIO()
+    ui = TerminalUI(Console(file=output, width=200))
+    detail = "Installed main index.lock; repair: cp config.example config"
+    ui.doctor_finding("Configuration", "failed", detail)
+    ui.doctor_summary([detail], [])
+    assert output.getvalue().count("Repair: cp config.example config") == 2
+
+
 def test_a_young_lock_is_a_note(tmp_path: Path, installed_main: Path, lock_path: Path) -> None:
     _make_lock(lock_path, age=timedelta(seconds=30))
 
@@ -192,8 +271,8 @@ def test_the_lock_vanishing_before_the_report_is_said_not_crashed_on(
 ) -> None:
     _make_lock(lock_path, age=timedelta(hours=3))
 
-    def vanish(lock: str, proc_root: Path) -> list[str]:
-        os.unlink(lock)
+    def vanish(seen: os.stat_result, proc_root: Path) -> list[str]:
+        lock_path.unlink()
         return []
 
     monkeypatch.setattr(dd, "_lock_holders", vanish)
@@ -205,7 +284,224 @@ def test_the_lock_vanishing_before_the_report_is_said_not_crashed_on(
     assert "rm " not in _text([row]) and "repair_path" not in row
 
 
+def test_new_lock_is_remeasured_after_verified_identity_change(
+    tmp_path: Path, installed_main: Path, lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_lock(lock_path, age=timedelta(hours=3))
+    replacement = _make_lock(tmp_path / "replacement", age=timedelta(seconds=30))
+    scan = dd._lock_holders
+    changed = False
+
+    def replace_during_scan(seen: os.stat_result, proc_root: Path) -> list[str]:
+        nonlocal changed
+        holders = scan(seen, proc_root)
+        if not changed:
+            changed = True
+            replacement.replace(lock_path)
+        return holders
+
+    monkeypatch.setattr(dd, "_lock_holders", replace_during_scan)
+    [row] = _rows(installed_main, tmp_path)
+    assert row["status"] == "note"
+    assert "0 min old" in row["detail"]
+    assert "changed while being checked" not in row["detail"]
+
+
+def test_replacement_between_stability_check_and_age_read_is_not_reported(
+    tmp_path: Path, installed_main: Path, lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_lock(lock_path, age=timedelta(hours=3))
+    lstat = os.lstat
+    calls = 0
+    replacement = tmp_path / "replacement-for-final-age-check"
+    _make_lock(replacement, age=timedelta(seconds=30))
+
+    def replace_after_stability_check(path: str) -> os.stat_result:
+        nonlocal calls
+        if Path(path) == lock_path:
+            calls += 1
+            result = lstat(path)
+            if calls == 2:
+                lock_path.unlink()
+                replacement.rename(lock_path)
+            return result
+        return lstat(path)
+
+    monkeypatch.setattr(os, "lstat", replace_after_stability_check)
+
+    [row] = _rows(installed_main, tmp_path)
+
+    assert row["status"] == "note"
+    assert "0 min old" in row["detail"]
+    assert "180 min old" not in row["detail"]
+    assert "changed while being checked" not in row["detail"]
+
+
+def test_final_lstat_stable_replacement_is_remeasured(
+    tmp_path: Path, installed_main: Path, lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_lock(lock_path, age=timedelta(hours=3))
+    replacement = _make_lock(tmp_path / "final-check-replacement", age=timedelta(seconds=30))
+    lstat = os.lstat
+    calls = 0
+
+    def replace_after_stability_check(path: str) -> os.stat_result:
+        nonlocal calls
+        if Path(path) == lock_path:
+            calls += 1
+            result = lstat(path)
+            if calls == 1:
+                lock_path.unlink()
+                replacement.rename(lock_path)
+            return result
+        return lstat(path)
+
+    monkeypatch.setattr(os, "lstat", replace_after_stability_check)
+
+    [row] = _rows(installed_main, tmp_path)
+
+    assert row["status"] == "note"
+    assert "0 min old" in row["detail"]
+    assert "changed while being checked" not in row["detail"]
+
+
+def test_repeated_lock_replacement_is_reported_for_retry(
+    tmp_path: Path, installed_main: Path, lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_lock(lock_path, age=timedelta(hours=3))
+    replacements = [
+        _make_lock(tmp_path / f"replacement-{index}", age=timedelta(seconds=index + 1))
+        for index in range(3)
+    ]
+    scan = dd._lock_holders
+    calls = 0
+
+    def replace_during_every_scan(seen: os.stat_result, proc_root: Path) -> list[str]:
+        nonlocal calls
+        holders = scan(seen, proc_root)
+        replacements[calls].replace(lock_path)
+        calls += 1
+        return holders
+
+    monkeypatch.setattr(dd, "_lock_holders", replace_during_every_scan)
+    [row] = _rows(installed_main, tmp_path)
+
+    assert calls == 3
+    assert row["status"] == "note"
+    assert "changed while being checked; retry verdict doctor" in row["detail"]
+    assert "min old" not in row["detail"]
+    assert "no holder found" not in row["detail"]
+    assert "fuser" not in row["detail"] and "lsof" not in row["detail"]
+
+
+def test_in_place_metadata_change_is_reported_for_retry(
+    tmp_path: Path, installed_main: Path, lock_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_lock(lock_path, age=timedelta(hours=3))
+    scan = dd._lock_holders
+
+    def mutate(seen: os.stat_result, proc_root: Path) -> list[str]:
+        holders = scan(seen, proc_root)
+        lock_path.write_text("replacement with new length")
+        os.utime(lock_path, ns=(seen.st_atime_ns, seen.st_mtime_ns))
+        return holders
+
+    monkeypatch.setattr(dd, "_lock_holders", mutate)
+    [row] = _rows(installed_main, tmp_path)
+    assert row["status"] == "note"
+    assert "changed while being checked" in row["detail"]
+
+
+@pytest.mark.parametrize("deny_at", [1, 2])
+def test_cannot_inspect_is_not_absence_or_disappearance(
+    tmp_path: Path,
+    installed_main: Path,
+    lock_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    deny_at: int,
+) -> None:
+    _make_lock(lock_path, age=timedelta(hours=3))
+    lstat = os.lstat
+    calls = 0
+
+    def denied(path: str) -> os.stat_result:
+        nonlocal calls
+        if Path(path) == lock_path:
+            calls += 1
+            if calls == deny_at:
+                raise PermissionError
+        return lstat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "lstat", denied)
+        [row] = _rows(installed_main, tmp_path)
+
+    assert row["status"] == "note"
+    assert "cannot be inspected (PermissionError)" in row["detail"]
+    assert not any(word in row["detail"] for word in ("vanished", "min old", "holder", "fuser"))
+
+
+@pytest.mark.parametrize("dangling", [True, False])
+def test_lock_symlink_is_reported_without_borrowing_target_age_or_holders(
+    tmp_path: Path, installed_main: Path, lock_path: Path, dangling: bool
+) -> None:
+    target = tmp_path / "other"
+    if not dangling:
+        _make_lock(target, age=timedelta(hours=3))
+        fd = tmp_path / "42/task/42/fd"
+        fd.mkdir(parents=True)
+        (fd / "3").symlink_to(target)
+    lock_path.symlink_to(target)
+
+    [row] = _rows(installed_main, tmp_path)
+
+    assert row["status"] == "note"
+    assert str(lock_path) in row["detail"] and "symlink" in row["detail"]
+    assert "blocks" in row["detail"]
+    assert not any(word in row["detail"] for word in ("min old", "pid", "fuser"))
+    assert lock_path.is_symlink()
+
+
 # --- holders found, best effort ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("entry_kind", ["directory", "fifo"])
+def test_non_regular_lock_entry_is_not_reported_as_file_age_or_holder(
+    tmp_path: Path, installed_main: Path, lock_path: Path, entry_kind: str
+) -> None:
+    if entry_kind == "directory":
+        lock_path.mkdir()
+        os.utime(lock_path, ((NOW - timedelta(hours=3)).timestamp(),) * 2)
+    else:
+        os.mkfifo(lock_path)
+        os.utime(lock_path, ((NOW - timedelta(hours=3)).timestamp(),) * 2)
+    (tmp_path / "42/task/42/fd").mkdir(parents=True)
+    (tmp_path / "42/task/42/fd/3").symlink_to(lock_path)
+
+    [row] = _rows(installed_main, tmp_path)
+
+    assert row["status"] == "note"
+    assert ("directory" if entry_kind == "directory" else "non-regular") in row["detail"]
+    assert "min old" not in row["detail"]
+    assert "pid 42" not in row["detail"]
+
+
+def test_nine_holders_names_every_matching_thread(
+    tmp_path: Path, installed_main: Path, lock_path: Path
+) -> None:
+    _make_lock(lock_path, age=timedelta(hours=3))
+    for tid in range(10, 19):
+        task = tmp_path / "10/task" / str(tid)
+        (task / "fd").mkdir(parents=True)
+        (task / "fd/3").symlink_to(lock_path)
+        (task / "comm").write_text(f"worker-{tid}\n")
+
+    [row] = _rows(installed_main, tmp_path)
+
+    assert row["status"] == "failed"
+    assert row["detail"].count("pid 10 tid ") == 9
+    for tid in range(10, 19):
+        assert f"pid 10 tid {tid} ('worker-{tid}')" in row["detail"]
 
 
 def test_a_holder_is_named_with_pid_tid_and_command_and_severity_does_not_loosen(

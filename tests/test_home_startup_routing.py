@@ -63,6 +63,69 @@ def test_completed_setup_runs_canonical_preflight(isolated, monkeypatch):
     assert "Startup warning: fixture warning" in ui.console.file.getvalue()
 
 
+def test_lock_only_startup_does_not_offer_automatic_repairs(isolated, monkeypatch):
+    from verdict.doctor_presentation import INSTALLED_MAIN_LOCK_LABEL
+
+    ui, root = isolated
+    home = complete(monkeypatch, root)
+    issue = "installed main index.lock is 120 min old"
+    prompts = []
+    calls = []
+
+    def ask(_tui, _reader, prompt):
+        prompts.append(prompt)
+        return "y"
+
+    monkeypatch.setattr("verdict.home_startup_render._ask", ask)
+
+    def run(name, params=None):
+        calls.append((name, params))
+        return False, {
+            "issues": [issue],
+            "report_only_issues": [issue],
+            "sections": [{"label": INSTALLED_MAIN_LOCK_LABEL, "state": "failed", "detail": issue}],
+        }
+
+    assert route_startup(ui, home=home, gateway="http://gw", run=run, reader=lambda: "y") is None
+
+    assert not any("automatic doctor repairs" in p.lower() for p in prompts)
+    assert not any(name == "doctor" and params and params.get("fix") for name, params in calls)
+
+
+def test_mixed_startup_still_offers_automatic_repairs(isolated, monkeypatch):
+    from verdict.doctor_presentation import INSTALLED_MAIN_LOCK_LABEL
+
+    ui, root = isolated
+    home = complete(monkeypatch, root)
+    lock_issue = "installed main index.lock is 120 min old"
+    other_issue = "configuration needs review"
+    prompts = []
+    calls = []
+
+    def ask(_tui, _reader, prompt):
+        prompts.append(prompt)
+        return "y"
+
+    monkeypatch.setattr("verdict.home_startup_render._ask", ask)
+
+    def run(name, params=None):
+        calls.append((name, params))
+        return False, {
+            "issues": [lock_issue] if params and params.get("fix") else [lock_issue, other_issue],
+            "report_only_issues": [lock_issue],
+            "sections": [
+                {"label": INSTALLED_MAIN_LOCK_LABEL, "state": "failed", "detail": lock_issue},
+                {"label": "Configuration", "state": "failed", "detail": other_issue},
+            ],
+        }
+
+    assert route_startup(ui, home=home, gateway="http://gw", run=run, reader=lambda: "n") is None
+
+    assert any("automatic doctor repairs" in p.lower() for p in prompts)
+    assert any(name == "doctor" and params and params.get("fix") for name, params in calls)
+    assert "reviewing repair hints" not in ui.console.file.getvalue()
+
+
 def test_startup_errors_non_tty_render_report_and_exit(isolated, monkeypatch):
     ui, root = isolated
     home = complete(monkeypatch, root)

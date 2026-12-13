@@ -138,6 +138,7 @@ class TerminalUI:
         )
         self.animate = not machine and _mode.animate
         self._stages: dict[str, str] = {}
+        self._report_only_issues: set[str] = set()
         self._live: Live | None = None
 
     @property
@@ -473,11 +474,21 @@ class TerminalUI:
                 "Review certification above. Run verdict doctor to check the full installation.",
             )
 
-    def doctor_finding(self, label: str, state: str, detail: str = "") -> None:
+    def doctor_finding(
+        self, label: str, state: str, detail: str = "", *, report_only: bool = False
+    ) -> None:
         """Keep the observed problem and its next action adjacent, in every mode."""
-        from verdict.doctor_presentation import PROBLEM_STATES, repair_command
+        from verdict.doctor_presentation import (
+            INSTALLED_MAIN_LOCK_LABEL,
+            PROBLEM_STATES,
+            repair_command,
+        )
 
         self.status(label, state, detail)
+        if report_only or label == INSTALLED_MAIN_LOCK_LABEL or detail in self._report_only_issues:
+            # Issues carry the exact detail but not the section label. Never parse it as advice.
+            self._report_only_issues.add(detail)
+            return
         if not self.machine and state.lower() in PROBLEM_STATES:
             command = repair_command(f"{label} {state} {detail}")
             self.console.print(Text(f"    Repair: {command}", style="ACCENT"))
@@ -519,16 +530,18 @@ class TerminalUI:
         issue_items: list[Text] = []
         shown_count = 0
         for issue in issues:
-            resolved = any(item.lower() in issue.lower() for item in fixed)
+            report_only = issue in self._report_only_issues
+            resolved = not report_only and any(item.lower() in issue.lower() for item in fixed)
             label = "FIXED" if resolved else "ISSUE"
             state = "ok" if resolved else "failed"
             line = Text(f"{label}: ", style="ACCENT" if resolved else "ERROR")
             line.append(issue, style="TEXT")
             issue_items.append(line)
             shown_count += 1
-            if not self.machine and not resolved:
+            if not self.machine and not resolved and not report_only:
                 cmd = repair_command(f"{label} {state} {issue}")
                 issue_items.append(Text(f"    Repair: {cmd}", style="ACCENT"))
+        self._report_only_issues.clear()
         if issue_items:
             issue_content: Group | Text = Group(*issue_items)
             title = f"ISSUES ({shown_count})"

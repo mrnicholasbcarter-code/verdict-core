@@ -544,6 +544,7 @@ def _action_doctor(**kwargs: Any) -> ActionResult:
     data: dict[str, Any] = {
         "status": "issues_found" if diag.issues else "ok",
         "issues": diag.issues,
+        "report_only_issues": diag.report_only_issues,
         "warnings": diag.warnings,
         "repaired": diag.fixed,
         "sections": [

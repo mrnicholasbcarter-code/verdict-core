@@ -28,6 +28,7 @@ from rich.prompt import Prompt
 # _doctor_gateway_lifecycle and _collect_doctor_diagnostics keep working.
 # ---------------------------------------------------------------------------
 from verdict.actions.helpers import _cli_bootstrap
+from verdict.doctor_presentation import INSTALLED_MAIN_LOCK_LABEL
 from verdict.http_safety import open_no_redirect
 
 # ---------------------------------------------------------------------------
@@ -146,6 +147,7 @@ class DoctorDiagnostics:
 
     def __init__(self) -> None:
         self.issues: list[str] = []
+        self.report_only_issues: list[str] = []
         self.warnings: list[str] = []
         self.fixed: list[str] = []
         self.sections: list[tuple[str, str, str]] = []
@@ -768,8 +770,12 @@ def _doctor_acceptance(diag: DoctorDiagnostics) -> None:
     if age is not None:
         detail += f", {age / 60:.0f} min old"
     state = "failed" if issues else "warning" if warnings else "ok"
-    diag.sections.append(("Live acceptance", state, detail))
     diag.issues.extend(issues)
+    if row.get("report_only_only") is True and issues:
+        diag.report_only_issues.append(issues[0])
+        if len(issues) == 1:
+            detail = issues[0]
+    diag.sections.append(("Live acceptance", state, detail))
     diag.warnings.extend(warnings)
 
 
@@ -1363,6 +1369,8 @@ def _collect_doctor_diagnostics(
         sections.append((row["label"], status, row["detail"]))
         if status in BLOCKING_ROW_STATES:
             issues_found.append(row["detail"])
+            if row["label"] == INSTALLED_MAIN_LOCK_LABEL:
+                diag.report_only_issues.append(row["detail"])
 
     sections.append(("Host prerequisites", "header", ""))
     for row in host_prerequisite_rows():
@@ -1496,6 +1504,8 @@ def first_run_status(row: Mapping[str, str], *, configured: bool) -> str:
     if configured or status != "failed":
         return status
     detail = row.get("detail", "")
+    if row.get("label") == INSTALLED_MAIN_LOCK_LABEL:
+        return status
     if _ABSENT_DETAIL.search(detail):
         return NOT_CONFIGURED
     if row.get("label") == "Identify passive report" and "missing or unreadable" in detail:
@@ -2634,7 +2644,7 @@ def _locate_git_dir(checkout: str | Path) -> Path | None:
 def _git_dir_of(checkout: Path) -> Path | None:
     """The directory git keeps this checkout's ``index`` and ``index.lock`` in.
 
-    Read from ``.git`` itself, because git is the tool a stale lock blocks. A plain
+    Read from ``.git`` itself, because git is the tool the lock blocks. A plain
     checkout has a ``.git`` directory; a linked worktree has a ``.git`` file that
     points at its own admin directory, which is where its lock lives. None when there is
     no such directory or it cannot be read.
@@ -2647,8 +2657,6 @@ def _git_dir_of(checkout: Path) -> Path | None:
 
 #: A lock this old (seconds) is reported ``failed``: a reinstall that needs it stays blocked.
 INSTALLED_MAIN_LOCK_FLAG_SECONDS = 600
-#: At most this many holders are named; the rest are counted.
-_MAX_NAMED_HOLDERS = 8
 
 
 def _task_ids(entry: Path) -> list[str]:
@@ -2668,15 +2676,15 @@ def _command_name(entry: Path, tid: str) -> str:
     return "?"
 
 
-def _lock_holders(lock: str, proc_root: Path) -> list[str]:
+def _lock_holders(seen: os.stat_result, proc_root: Path) -> list[str]:
     """Best-effort ``pid P tid T (command)`` for every thread with the lock file open.
+    This complete list is retained as diagnostic evidence even though presentation may summarize it.
 
     A thread holds the file when one of its open descriptors has the lock's device and
     inode, whatever it is called. Processes or threads that cannot be read are skipped:
     this is a hint added to the row, not a proof, and the row says so.
     """
     try:
-        seen = os.stat(lock)
         entries = [e for e in proc_root.iterdir() if e.name.isdigit()]
     except OSError:
         return []
@@ -2692,8 +2700,8 @@ def _lock_holders(lock: str, proc_root: Path) -> list[str]:
                     opened = os.stat(entry / "task" / tid / "fd" / name)
                 except OSError:
                     continue
-                if (opened.st_dev, opened.st_ino) == (seen.st_dev, seen.st_ino):
-                    holders.append(f"pid {entry.name} tid {tid} ({_command_name(entry, tid)})")
+                if os.path.samestat(opened, seen):
+                    holders.append(f"pid {entry.name} tid {tid} ({_command_name(entry, tid)!a})")
                     break
     return holders
 
@@ -2707,7 +2715,7 @@ def installed_main_lock_rows(
     """Doctor row for an ``index.lock`` in the installed-main checkout; ``[]`` when none.
 
     Git runs in that checkout on every reinstall, and a leftover lock blocks it silently.
-    The row names the lock, its age and any thread found with it open. A lock at least
+    The row names the lock, its age and every visible thread found with it open. A lock at least
     ``INSTALLED_MAIN_LOCK_FLAG_SECONDS`` old is ``failed``, a younger one ``note``: a holder
     found changes the wording, never the severity. Doctor cannot prove that no process holds
     a file, so it never says a lock is unused and never offers a removal command.
@@ -2720,35 +2728,83 @@ def installed_main_lock_rows(
     if found is None:
         return []
     lock = os.path.join(os.path.realpath(found), "index.lock")
-    row = {"label": "Installed main index.lock", "unit": _INSTALLED_MAIN_UNIT}
+    row = {"label": INSTALLED_MAIN_LOCK_LABEL, "unit": _INSTALLED_MAIN_UNIT}
+    location = f"{_INSTALLED_MAIN_UNIT}: {lock!a}"
+
+    def note(reason: str) -> list[dict[str, str]]:
+        return [{**row, "status": "note", "detail": f"{location} {reason}"}]
+
+    # Git needs the directory entry to be absent. Never measure a symlink's target.
     try:
-        modified = os.stat(lock).st_mtime
+        seen = os.lstat(lock)
     except FileNotFoundError:
         return []
     except OSError as exc:
-        return [
-            {
-                **row,
-                "status": "note",
-                "detail": f"{_INSTALLED_MAIN_UNIT}: {lock} cannot be inspected ({type(exc).__name__})",
-            }
-        ]
+        return note(f"cannot be inspected ({type(exc).__name__})")
+    if stat.S_ISLNK(seen.st_mode):
+        return note("is a symlink and blocks a reinstall; its target was not inspected")
+    if not stat.S_ISREG(seen.st_mode):
+        kind = "directory" if stat.S_ISDIR(seen.st_mode) else "non-regular entry"
+        return note(f"is a {kind} and blocks a reinstall; age and holders were not inspected")
+
+    for attempt in range(3):
+        holders = _lock_holders(seen, proc_root)
+        try:
+            final = os.lstat(lock)
+        except FileNotFoundError:
+            return note("vanished while being checked")
+        except OSError as exc:
+            return note(f"cannot be inspected ({type(exc).__name__})")
+        if not stat.S_ISREG(final.st_mode):
+            kind = (
+                "symlink"
+                if stat.S_ISLNK(final.st_mode)
+                else ("directory" if stat.S_ISDIR(final.st_mode) else "non-regular entry")
+            )
+            return note(f"changed to a {kind} while being checked; retry verdict doctor")
+
+        identity_changed = seen.st_dev != final.st_dev or seen.st_ino != final.st_ino
+        contents_changed = seen.st_mtime_ns != final.st_mtime_ns or seen.st_size != final.st_size
+        if identity_changed or contents_changed:
+            if identity_changed and attempt < 2:
+                # Re-scan the verified new inode; never reuse the previous lock's age or holders.
+                seen = final
+                continue
+            return note("changed while being checked; retry verdict doctor")
+
+        try:
+            verified = os.lstat(lock)
+        except FileNotFoundError:
+            return note("vanished while being checked")
+        except OSError as exc:
+            return note(f"cannot be inspected ({type(exc).__name__})")
+        if not stat.S_ISREG(verified.st_mode):
+            return note("changed while being checked; retry verdict doctor")
+        identity_changed = final.st_dev != verified.st_dev or final.st_ino != verified.st_ino
+        contents_changed = (
+            final.st_mtime_ns != verified.st_mtime_ns or final.st_size != verified.st_size
+        )
+        if identity_changed or contents_changed:
+            if identity_changed and attempt < 2:
+                seen = verified
+                continue
+            return note("changed while being checked; retry verdict doctor")
+        break
+
     current = now or datetime.now(timezone.utc)
-    age_seconds = max(0.0, current.timestamp() - modified)
-    lead = f"{_INSTALLED_MAIN_UNIT}: {lock} is {age_seconds / 60:.0f} min old and blocks a reinstall while it exists"
-    holders = _lock_holders(lock, proc_root)
-    if holders:
-        named = ", ".join(holders[:_MAX_NAMED_HOLDERS])
-        more = len(holders) - _MAX_NAMED_HOLDERS
-        held = f"held by {named}" + (f" and {more} more" if more > 0 else "")
-    else:
-        held = "no holder found"
-    check = (
-        "Verdict cannot prove that no process holds it: check with "
-        f"`fuser {shlex.quote(lock)}` and `lsof {shlex.quote(lock)}`, and remove it only after that check"
+    age_seconds = max(0.0, current.timestamp() - verified.st_mtime)
+    lead = f"{location} is {age_seconds / 60:.0f} min old and blocks a reinstall while it exists"
+    held = f"held by {', '.join(holders)}" if holders else "no holder found"
+    # Never interpolate control characters or shell syntax into example commands.
+    tools = (
+        f"`fuser {lock}` and `lsof {lock}`"
+        if shlex.quote(lock) == lock
+        else "fuser and lsof on the displayed path"
     )
-    if not os.path.lexists(lock):
-        return [{**row, "status": "note", "detail": f"{lead}; it vanished while being checked"}]
+    check = (
+        f"Verdict cannot prove that no process holds it. Check with {tools}. "
+        "Do not remove the lock; coordinate with the operator."
+    )
     status = "failed" if age_seconds >= INSTALLED_MAIN_LOCK_FLAG_SECONDS else "note"
     return [{**row, "status": status, "detail": f"{lead}; {held}. {check}"}]
 

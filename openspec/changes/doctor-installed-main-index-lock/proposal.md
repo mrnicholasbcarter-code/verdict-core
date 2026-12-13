@@ -17,11 +17,12 @@ file, so doctor no longer tries to certify a lock as unused.
 - `verdict doctor` gains an "Installed main index.lock" row. It finds the installed-main worktree from
   `verdict-acceptance.service`'s `WorkingDirectory`, resolves that checkout's own git directory and looks
   for `index.lock`.
-- The row states the lock path, its age and which holders were found, if any. A lock at least 10 minutes
-  old is `failed` (an issue, non-zero exit); a younger one is a `note`. A holder found changes the wording
-  ("held by pid P tid T (command)"), never the severity.
-- The row always says that Verdict cannot prove that no process holds the lock, names
-  `fuser <path>` and `lsof <path>` as the check, and says to remove the lock only after it.
+- For an unchanged, inspectable lock the row states the path and age and names every visible holder.
+  At least 10 minutes old is `failed` (an issue, non-zero exit); younger is a `note`. A holder
+  never changes severity. A symlink, inspection error, in-place mutation or disappearance gets an explanatory
+  note; a stable replacement inode is rescanned and reported with its own evidence.
+- The measured row says that Verdict cannot prove absence of holders, names `fuser` and `lsof` as checks
+  and advises against removal. Neither the finding nor the summary suggests a repair.
 - Doctor never claims a lock is stale, never emits a `repair_path` or `repair:` text and never prints a
   removal command. It never removes the lock.
 - No row when the unit is not loaded, has no `WorkingDirectory`, the directory is not a git checkout, or

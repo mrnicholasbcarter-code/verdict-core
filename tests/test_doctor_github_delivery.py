@@ -202,6 +202,45 @@ def test_repair_command_for_a_problem_row_is_gh_login() -> None:
     assert repair_command(f"{row['label']} {row['status']} {row['detail']}") == "gh auth login"
 
 
+def test_collector_keeps_lock_failure_severity_when_holder_text_says_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("VERDICT_HOME", str(home / ".verdict"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:1")
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+
+    import verdict.documentation_preflight as documentation_preflight
+
+    monkeypatch.setattr(documentation_preflight, "discover_sources", lambda _root=None: ())
+    monkeypatch.setattr(dd, "_omniroute_api_request", lambda *a, **k: None)
+    monkeypatch.setattr(dd, "gateway_health_failure", lambda *a, **k: None)
+    monkeypatch.setattr(dd, "host_prerequisite_rows", lambda: [])
+    monkeypatch.setattr(dd, "_systemctl_show_props", lambda unit: {})
+    row = {
+        "label": dd.INSTALLED_MAIN_LOCK_LABEL,
+        "status": "failed",
+        "detail": "lock held by pid 42 tid 42 ('is missing')",
+        "unit": "verdict-acceptance.service",
+    }
+    monkeypatch.setattr(dd, "installed_main_lock_rows", lambda: [row])
+    monkeypatch.setattr(dd, "_run_gh_command", StubGh())
+
+    diag = dd._collect_doctor_diagnostics(False, interactive=False)
+
+    lock_sections = [
+        section for section in diag.sections if section[0] == dd.INSTALLED_MAIN_LOCK_LABEL
+    ]
+    assert lock_sections == [(dd.INSTALLED_MAIN_LOCK_LABEL, "failed", row["detail"])]
+    assert diag.issues.count(row["detail"]) == 1
+    assert diag.report_only_issues == [row["detail"]]
+
+
 def test_full_doctor_collection_includes_github_delivery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

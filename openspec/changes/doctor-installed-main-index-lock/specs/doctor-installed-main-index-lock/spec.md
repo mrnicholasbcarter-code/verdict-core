@@ -13,21 +13,32 @@ never claims it is unused or offers to remove it.
 is loaded, has a `WorkingDirectory` that is a git checkout, and that checkout's git directory contains
 `index.lock`. A linked worktree's lock lives in its own admin directory, not beside the main repository's.
 
-The row SHALL state the lock path and its age in minutes. A lock at least 600 s old SHALL be `failed` and
-add a doctor issue; a younger one SHALL be a `note`. The row SHALL list every thread found with the lock
-open as `pid P tid T (command)` ("held by ..."), found by comparing device and inode of the descriptors in
-`/proc/<pid>/task/<tid>/fd` for every thread, and SHALL otherwise say `no holder found`. A holder found
-SHALL change the wording and never the severity.
+The row SHALL state the lock path. For an inspectable, unchanged regular file, it SHALL give the age
+in minutes. A lock at least 600 s old SHALL be `failed` and add a doctor issue; a younger one SHALL be a
+`note`. Doctor SHALL compare descriptors in `/proc/<pid>/task/<tid>/fd` for every visible thread against
+that same lock's device and inode, name every matching thread as `pid P tid T ('command')`. With no
+matches it SHALL say `no holder found`. Holders and unreadable,
+empty or filtered `/proc` SHALL NOT change severity.
 
-The row SHALL say that Verdict cannot prove that no process holds the lock, SHALL name `fuser <path>` and
-`lsof <path>` as the way to check, and SHALL say to remove the lock only after that check. Doctor SHALL NOT
-claim that a lock is stale or unused, SHALL NOT emit a `repair_path`, a `repair:` text or a removal command
-(`rm`), and SHALL NOT remove the lock. An unreadable, empty or filtered `/proc` SHALL NOT change this: the row
-still flags the lock.
+For this measured lock, every matching thread found SHALL be represented in the diagnostic evidence.
+The row SHALL say Verdict cannot prove absence of holders, name `fuser` and `lsof` as checks, and advise
+against removal. Doctor SHALL quote and escape paths and thread names as data, not
+instructions. Neither the finding nor the summary SHALL infer a repair from them. The structured doctor report
+SHALL retain report-only issue identity when a later surface reuses an issue string without its original
+section label. Acceptance and startup SHALL preserve that identity: a report-only lock issue alone SHALL NOT
+acquire inferred repair advice from acceptance failure summaries or automatic-repair confirmation. An
+unrelated actionable issue SHALL retain normal repair behavior. Doctor SHALL NOT claim a lock is stale or
+unused, offer a repair or removal command, emit `repair_path` or remove the lock.
 
-When the lock disappears between being measured and being reported, the row SHALL be a `note` saying it
-vanished. When the unit is not loaded, has no `WorkingDirectory`, the directory is not a git checkout, or
-there is no lock, doctor SHALL add no row.
+If the entry is a symlink (including dangling), a non-regular object, either inspection fails, or the entry
+vanishes or changes (device, inode, modification time or size) during the scan, doctor SHALL avoid attributing
+the previous entry's age or holders to it. A non-regular object SHALL be reported as a `note` without an age,
+holder claim or checks. A replacement inode SHALL be rescanned and, if stable, reported using its own age, holders
+and severity. If replacement retries are exhausted, or the same inode changes in place, doctor SHALL instead
+give a `note` requesting a retry without age, holders or check commands. Only a missing entry at recheck
+SHALL be called vanished; other inspection errors SHALL be reported as cannot be inspected. When the unit is
+not loaded, has no `WorkingDirectory`, the directory
+is not a git checkout, or the entry is initially absent, doctor SHALL add no row.
 
 #### Scenario: Old lock in a linked worktree
 - **WHEN** the installed-main worktree has a 3 h old `index.lock`
@@ -41,8 +52,13 @@ there is no lock, doctor SHALL add no row.
 
 #### Scenario: Holder found
 - **WHEN** a process has the lock open
-- **THEN** the row says "held by pid P tid T (command)" and keeps its severity
+- **THEN** the row says `held by pid P tid T ('command')` and keeps its severity
 - **TEST** `tests/test_doctor_installed_main_index_lock.py::test_a_holder_is_named_with_pid_tid_and_command_and_severity_does_not_loosen`
+
+#### Scenario: Nine matching threads
+- **WHEN** nine threads have the lock open
+- **THEN** all nine are named in the row and all nine holder records are in the diagnostic evidence
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_nine_holders_names_every_matching_thread`
 
 #### Scenario: Holder with a private file table
 - **WHEN** only a worker thread, whose files table was unshared, has the lock open and the leader shows none
@@ -57,9 +73,54 @@ there is no lock, doctor SHALL add no row.
 
 #### Scenario: Never stale, never removal
 - **WHEN** any scenario above runs, at any lock age
-- **THEN** no row, field, log line or source text carries `repair_path`, `rm `, `rm --` or "stale"
+- **THEN** doctor never declares the lock stale or offers removal, regardless of quoted data
 - **TEST** `tests/test_doctor_installed_main_index_lock.py::test_no_row_field_or_log_line_ever_says_stale_or_offers_removal`,
   `::test_the_source_has_no_repair_or_staleness_vocabulary_for_the_lock`
+
+#### Scenario: Report only in text mode
+- **WHEN** CLI or home renders a lock issue, even with control characters or repair text in display fields
+- **THEN** the finding and summary show escaped data without suggesting a repair
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_lock_is_report_only_in_finding_and_summary`
+
+#### Scenario: Report-only acceptance and startup
+- **WHEN** the lock finding is the only doctor issue and acceptance records a red doctor check
+- **THEN** later doctor and startup views retain report-only identity, do not infer repair advice, and do not offer automatic repairs; mixed reports retain repair behavior for unrelated actionable issues
+- **TEST** `tests/test_acceptance.py::test_report_only_doctor_issue_is_not_echoed_as_repairable_acceptance_reason`, `tests/test_acceptance.py::test_report_only_red_acceptance_result_keeps_identity_in_doctor_report`, `tests/test_home_startup_routing.py::test_lock_only_startup_does_not_offer_automatic_repairs`, `tests/test_home_startup_routing.py::test_mixed_startup_still_offers_automatic_repairs`
+
+#### Scenario: Stable replacement lock
+- **WHEN** the measured lock is replaced by a new inode during the holder scan and the replacement remains stable
+- **THEN** doctor rescans the replacement and reports its own age, holders and severity without attributing the old lock's evidence
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_new_lock_is_remeasured_after_verified_identity_change`, `tests/test_doctor_installed_main_index_lock.py::test_final_lstat_stable_replacement_is_remeasured`
+
+#### Scenario: Replacement after the first stability check
+- **WHEN** the lock path is replaced immediately after a successful stability check, before doctor reports the measured result
+- **THEN** the final path check detects and rescans the new inode, reporting only its fresh age and severity
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_replacement_between_stability_check_and_age_read_is_not_reported`
+
+#### Scenario: In-place mutation
+- **WHEN** the same inode changes during the scan
+- **THEN** doctor requests a retry without age, holders or check commands
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_in_place_metadata_change_is_reported_for_retry`
+
+#### Scenario: Exhausted replacement retries
+- **WHEN** the lock path is replaced during all three holder scans before a stable replacement can be measured
+- **THEN** doctor requests a retry without age, holders or check commands
+- **TEST** `tests/test_repeated_lock_replacement_is_reported_for_retry`
+
+#### Scenario: Cannot inspect
+- **WHEN** the initial or final inspection is denied
+- **THEN** a note reports the inspection error, not disappearance or a measured lock
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_cannot_inspect_is_not_absence_or_disappearance`
+
+#### Scenario: Non-regular object at the lock path
+- **WHEN** `index.lock` is a directory or another non-regular object
+- **THEN** a note reports the blocking object without age, holder claims, or check commands
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_non_regular_lock_entry_is_not_reported_as_file_age_or_holder`
+
+#### Scenario: Symlink at the lock path
+- **WHEN** the entry is a symlink, even one without a target
+- **THEN** a note reports the blocking entry without using the target's age or holders
+- **TEST** `tests/test_doctor_installed_main_index_lock.py::test_lock_symlink_is_reported_without_borrowing_target_age_or_holders`
 
 #### Scenario: Lock vanishes
 - **WHEN** the lock is removed after it was measured
