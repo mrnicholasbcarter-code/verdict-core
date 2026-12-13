@@ -2437,3 +2437,53 @@ async def test_the_waiver_serve_recorded_reaches_the_run_receipt_for_the_node_th
         {"requirement": "streaming", "reason": "verified_worker_assignment"}
     ]
     assert "worker_assignment" not in plain
+
+
+@pytest.mark.parametrize("ok", [True, False])
+@pytest.mark.parametrize(
+    ("message", "category"),
+    [("Insufficient balance", "payment_required"), ("Unsupported model", "unsupported")],
+)
+async def test_provider_error_reroutes_before_verification(
+    repo: Path, ok: bool, message: str, category: str
+) -> None:
+    from verdict.orchestration.recovery import FailureIntelligence
+
+    routes: list[str] = []
+
+    class ProviderError(Executor):
+        async def run(
+            self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
+        ) -> WorkerTerminal:
+            routes.append(route_id)
+            if len(routes) == 1:
+                return WorkerTerminal(
+                    ok=ok,
+                    status_code=200 if ok else None,
+                    model=route_id,
+                    output=message if ok else "",
+                    error="" if ok else message,
+                )
+            return await super().run(
+                prompt, route_id=route_id, cwd=cwd, timeout_seconds=timeout_seconds
+            )
+
+    rt, ev, _ = make(
+        repo,
+        WorkGraph("g", (node("a"),)),
+        ProviderError({}),
+        ["cc/s", "cx/g"],
+        max_attempts_per_node=2,
+    )
+    rt.classifier = FailureIntelligence()
+    result = await rt.run()
+    assert result.outcome is RunOutcome.COMPLETE
+    assert routes == ["cc/s", "cx/g"]
+    assert [f["category"] for f in ev.of("failure", "a")] == [category]
+
+
+def test_provider_error_policy_status_ignores_worker_prose() -> None:
+    from verdict.orchestration.recovery import provider_error_policy_status
+
+    assert not provider_error_policy_status("Added a test for insufficient balance.")
+    assert not provider_error_policy_status("Unsupported model\nRESULT: DONE")

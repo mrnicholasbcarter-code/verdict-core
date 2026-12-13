@@ -30,7 +30,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -99,7 +99,7 @@ from verdict.orchestration.health_cache import (
     default_cache_path,
 )
 from verdict.orchestration.opencode_denial import PERMANENT_DENIAL_CODES
-from verdict.orchestration.recovery import RecoveryBudget
+from verdict.orchestration.recovery import RecoveryBudget, provider_error_policy_status
 from verdict.orchestration.repo_gates import RepoGate, describe_gates, discover_repo_gates
 from verdict.orchestration.research_metrics import (
     measure_research_duplication,
@@ -2215,6 +2215,8 @@ class DagRuntime:
                     )
                 self.inflight.pop(node.node_id, None)
             try:
+                if terminal.ok and provider_error_policy_status(terminal.output):
+                    terminal = replace(terminal, ok=False, error=terminal.output.strip())
                 research_metrics: dict[str, Any] | None = None
                 if terminal.research_fetches is not None:
                     baseline_fetches: list[dict[str, Any]] = []
