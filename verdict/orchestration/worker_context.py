@@ -474,6 +474,19 @@ def _required_units(
         hit = next(
             (i for i, line in enumerate(lines) if any(t.lower() in line.lower() for t in terms)), 0
         )
+        if symbols and path.suffix == ".py":
+            try:
+                tree = ast.parse(source)
+            except (SyntaxError, RecursionError):
+                pass  # A salvaged file may be incomplete; keep the textual match.
+            else:
+                definitions = {
+                    item.name: item.lineno - 1
+                    for item in ast.walk(tree)
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    and item.name in symbols
+                }
+                hit = next((definitions[name] for name in symbols if name in definitions), hit)
         start = max(0, hit - 3)
         excerpt = truncate_utf8("\n".join(lines[start : start + 40]), _MAX_EXCERPT_BYTES)
         if not excerpt.strip():
