@@ -84,7 +84,7 @@ REASON_PRICE_UNKNOWN = "price_unknown"
 REASON_PAID_MODEL_NOT_ALLOWED = "paid_model_not_allowed"
 REASON_SHAPE_UNKNOWN = "shape_unknown"
 TASK_SOURCE_URI = "urn:verdict:task"
-_COMBO_PREFIXES = frozenset({"claude", "combo"})
+_COMBO_PREFIXES = frozenset({"combo"})
 _ALIAS_PREFIXES = frozenset({"oc", "kr", "cf", "or", "nv"})
 _SMALL_TOKENS = ("nano", "flash", "haiku", "mini", "small", "lite", "instant")
 
