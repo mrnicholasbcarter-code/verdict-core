@@ -1157,6 +1157,25 @@ def _write_report_file(report: Mapping[str, Any], path: Path) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _lock_holder(path: Path) -> str:
+    """Name the process holding ``path``'s flock: its systemd unit, else its pid."""
+    try:
+        st = path.stat()
+        dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+        pid = next(
+            f[4]
+            for f in (line.split() for line in Path("/proc/locks").read_text().splitlines())
+            if len(f) > 5 and f[1] == "FLOCK" and f[5] == dev and f[4].isdigit()
+        )
+    except (OSError, StopIteration):
+        return "another process"
+    try:
+        unit = Path(f"/proc/{pid}/cgroup").read_text().strip().rsplit("/", 1)[-1]
+    except OSError:
+        unit = ""
+    return unit if unit.endswith(".service") else f"pid {pid}"
+
+
 def cmd_identify(
     *,
     save_report: bool = False,
@@ -1262,3 +1281,6 @@ def cmd_identify(
                 f"{refresh['recorded_failures']} negatives recorded from observed traffic; "
                 "tool proof granted: 0."
             )
+    if screen and report.get("stopped_reason") == "lock_timeout" and not report["routes_checked"]:
+        holder = _lock_holder(default_cache_path().parent / "verified-refresh.lock")
+        raise SystemExit(f"screen skipped: lock held by {holder}; retry after it finishes")
