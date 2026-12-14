@@ -30,6 +30,23 @@ TRUNCATION_MARKER = "[truncated]"
 TITLE_PREFIX = "verdict: "
 _TITLE_ELLIPSIS = "..."
 
+# The keyword Verdict uses to reference the issue in a delivered pull request body.
+# It is ``Refs`` and never a GitHub auto-closing keyword (close/closes/closed, fix/fixes/
+# fixed, resolve/resolves/resolved): those close the issue at merge, before any live proof.
+# Verdict's story driver (#1560) closes the issue only after installed-main closeout and
+# live proof, so the delivered PR must only *reference* the issue, not close it (#1557,
+# #1565). Defined once here; the renderer below reads it so the rule has a single source.
+ISSUE_REFERENCE_KEYWORD = "Refs"
+
+
+def _issue_reference(issue_number: int) -> str:
+    """The issue reference line for a delivered PR body: ``Refs #<N>``, never auto-closing.
+
+    See ``ISSUE_REFERENCE_KEYWORD`` for why an auto-closing keyword must not be used.
+    """
+    return f"{ISSUE_REFERENCE_KEYWORD} #{issue_number}"
+
+
 _GOAL_LIMIT = 2_000
 _OBJECTIVE_LIMIT = 300
 _NODE_ID_LIMIT = 80
@@ -199,7 +216,7 @@ def render_pull_request(
         "a cross-family review and green checks on the exact head commit. It never merges, "
         "approves or closes issues.",
         "",
-        f"Refs #{plan.issue_number}",
+        _issue_reference(plan.issue_number),
         "",
         "## Goal",
         "",
