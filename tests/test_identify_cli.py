@@ -257,6 +257,64 @@ def test_native_screen_cli_calls_existing_conversation_with_filters(monkeypatch,
     assert HealthCache(tmp_path / "health.json").entry("q/model").agentic_ok
 
 
+def test_screen_blocked_by_held_lock_exits_nonzero_and_names_holder(monkeypatch, capsys, tmp_path):
+    """#1539: a held lease must not be a silent exit-0 no-op."""
+    import os
+    import re
+
+    from test_identify_screen import NOW as SCREEN_NOW
+    from test_identify_screen import passing, ratings, snapshot
+
+    from verdict import cli, identify
+    from verdict.orchestration.verified_refresh import _JobLock
+
+    calls = []
+    monkeypatch.setattr(
+        identify, "resolve_gateway_binding", lambda: ("http://127.0.0.1:20128/v1", None)
+    )
+    monkeypatch.setattr(identify, "fetch_omniroute_evidence", lambda *a, **kw: snapshot())
+    monkeypatch.setattr(identify, "load_store", ratings)
+    monkeypatch.setattr(identify, "live_agentic_transport", lambda *a, **kw: passing(calls))
+    monkeypatch.setattr(identify, "default_cache_path", lambda: tmp_path / "health.json")
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return SCREEN_NOW
+
+    monkeypatch.setattr(identify, "datetime", Clock)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "verdict",
+            "identify",
+            "--screen",
+            "--allow-live-probe",
+            "--max-per-provider",
+            "1",
+            "--max-routes",
+            "8",
+            "--json",
+        ],
+    )
+    lock = _JobLock(tmp_path / "verified-refresh.lock")
+    assert lock.acquire()
+    try:
+        with pytest.raises(SystemExit) as exc:
+            cli.main()
+    finally:
+        lock.release()
+    assert calls == []
+    assert exc.value.code != 0
+    assert re.fullmatch(
+        rf"screen skipped: lock held by (pid {os.getpid()}|\S+\.service); retry after it finishes",
+        str(exc.value.code),
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert report["stopped_reason"] == "lock_timeout"
+    assert report["routes_checked"] == 0 and report["model_calls"] == 0
+
+
 def test_current_community_source_drives_native_screen(monkeypatch, capsys, tmp_path):
     from dataclasses import replace
 
