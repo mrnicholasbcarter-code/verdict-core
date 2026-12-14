@@ -86,3 +86,23 @@ appear in the screen report and is never probed.
   and its inventory row has `type` `chat`
 - **THEN** the route is still not screened, as before; the row check only
   narrows the set
+
+### Requirement: A free planner-band route lacking agentic proof SHALL be screened
+A route that is in `inventory_route_ids`, absent from the live pool, has
+`route_capacities[rid] == "free"` and whose stripped model key is in the
+planner band (frontier or fallback set on fresh ratings) SHALL be added to the
+screen candidates even when it has no traffic evidence, provided its catalog
+owner (`_catalog_provider`) names a usable provider.  Only a screen can earn
+the route its agentic proof, so without this a free planner-band route can
+never qualify for planning.  The existing exclusions (opaque, non-chat,
+cooling-down) and the per-run screen caps SHALL still bound the set, and the
+agentic-proof requirement for planning is unchanged.  A route that does not
+meet every condition keeps its previous behaviour.
+
+#### Scenario: Free band route with no traffic evidence and no proof is screened
+- **WHEN** a free planner-band route is in `inventory_route_ids`, has no traffic evidence and no live-pool row, and its catalog owner is a usable provider
+- **THEN** the route appears in the screen report as a candidate and is probed within the run caps
+
+#### Scenario: Free route outside the planner band is not added
+- **WHEN** a free route whose model is not in the planner band is in `inventory_route_ids` and absent from the live pool
+- **THEN** the route is not screened
