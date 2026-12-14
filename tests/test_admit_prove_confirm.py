@@ -752,3 +752,36 @@ def test_confirm_budget_goes_to_passively_healthy_route_before_catalog_order() -
     named = {(d.model_id, d.reason) for d in result.exclusions}
     assert (failing[3], "confirm_budget_exhausted") in named
     assert (no_passport, "confirm_budget_exhausted") in named
+
+
+def test_cached_confirm_keeps_every_fresh_route_without_revocation_callback(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Messages and execution-path callers pass no is_revoked: the cached path must not cut to K."""
+    from dataclasses import replace
+
+    from verdict.orchestration.health_cache import HealthCache, ProbeResult
+
+    ids = tuple(f"opencode/model-{i}" for i in range(6))
+    base = replace(admit_free_tier_active(_snapshot()), admitted=ids, free_admitted=ids)
+    path = tmp_path / "health.json"
+    cache = HealthCache(path)
+    for identity in ids:
+        cache.record(
+            identity,
+            ProbeResult(category="ok", chat_ok=True, tool_ok=True, capacity_evidence="free"),
+            NOW,
+        )
+    cache.save()
+    monkeypatch.setattr("verdict.admit_prove_confirm.load_healthy_passports", lambda path: {})
+    result = gate_admit_prove_confirm(
+        base,
+        health_cache_path=path,
+        confirm_transport=_ok_transport(),
+        now=NOW,
+        live=True,
+        consented=True,
+        max_confirm_candidates=2,
+    )
+    assert result.admitted == ids
+    assert result.confirm == ()

@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -352,6 +352,7 @@ def gate_admit_prove_confirm(
     live: bool = False,
     consented: bool = False,
     max_confirm_candidates: int = DEFAULT_CONFIRM_MAX_CANDIDATES,
+    is_revoked: Callable[[str], bool] | None = None,
     confirm_timeout_seconds: float = DEFAULT_CONFIRM_TIMEOUT_SECONDS,
 ) -> FreeTierAdmitReceipt:
     """Intersect active admit with fresh passports + budgeted confirm.
@@ -373,6 +374,19 @@ def gate_admit_prove_confirm(
         raise ValueError("now must be timezone-aware")
 
     loaded = load_healthy_passports(passport_store_path) if passports is None else dict(passports)
+
+    exclusions = list(receipt.exclusions)
+
+    def without_revoked(routes: list[str]) -> list[str]:
+        if is_revoked is None:
+            return routes
+        revoked = [route for route in routes if is_revoked(route)]
+        exclusions.extend(NamedDrop(route, "dispatch_revoked") for route in revoked)
+        return [route for route in routes if route not in revoked]
+
+    def shortlist_for(routes: list[str]) -> list[str]:
+        # Freeze Top-K before checking fences: a revoked slot is never refilled.
+        return without_revoked(routes[:max_confirm_candidates])
 
     if health_cache_path is not None and passports is None:
         from verdict.orchestration.credential_pools import canonical_route
@@ -430,8 +444,9 @@ def gate_admit_prove_confirm(
             if rows:
                 return _finalize(
                     receipt,
-                    admitted=[row.identity_id for row in rows],
-                    exclusions=list(receipt.exclusions),
+                    # Cached rows spend no confirmation budget, so no Top-K cut here.
+                    admitted=without_revoked([row.identity_id for row in rows]),
+                    exclusions=exclusions,
                     passport_evidence=rows,
                     confirm_evidence=(),
                 )
@@ -448,7 +463,6 @@ def gate_admit_prove_confirm(
     }
     passive_canonical = {canonical_route(r) for r in passive_ids} | passive_ids
 
-    exclusions = list(receipt.exclusions)
     passport_rows: list[PassportEvidence] = []
     fresh_ids: list[str] = []
     passive_fresh_ids: list[str] = []
@@ -490,7 +504,7 @@ def gate_admit_prove_confirm(
 
     if fresh_ids:
         ordered_fresh = fresh_ids
-        confirmed = ordered_fresh[:max_confirm_candidates]
+        confirmed = shortlist_for(ordered_fresh)
         excluded_ids = {drop.model_id for drop in exclusions}
         for identity_id in ordered_fresh[max_confirm_candidates:]:
             drop = NamedDrop(
@@ -545,9 +559,9 @@ def gate_admit_prove_confirm(
     ordered = sorted(
         (item for item in receipt.admitted if item in eligible_ids), key=_confirm_priority
     )
-    shortlist = ordered[:max_confirm_candidates]
+    shortlist = shortlist_for(ordered)
     deferred = ordered[max_confirm_candidates:]
-    covered = set(shortlist) | set(deferred)
+    covered = set(ordered)
     for index, evidence in enumerate(passport_rows):
         if evidence.fresh or evidence.reason is not None or evidence.identity_id in covered:
             continue

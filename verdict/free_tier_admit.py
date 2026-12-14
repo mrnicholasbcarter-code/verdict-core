@@ -1058,6 +1058,7 @@ def _verdict_for_reason(reason: str) -> EligibilityVerdict:
         REASON_METADATA_GHOST: EligibilityVerdict.METADATA_GHOST,
         "no_passport": EligibilityVerdict.NO_PASSPORT,
         "passport_stale": EligibilityVerdict.PASSPORT_STALE,
+        "dispatch_revoked": EligibilityVerdict.NOT_LIVE_ELIGIBLE,
         "confirm_failed": EligibilityVerdict.CONFIRM_FAILED,
         "confirm_budget_exhausted": EligibilityVerdict.CONFIRM_FAILED,
         "confirm_unavailable": EligibilityVerdict.CONFIRM_FAILED,

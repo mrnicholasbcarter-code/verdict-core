@@ -2365,6 +2365,39 @@ class IntelligenceService:
         )
         from verdict.orchestration.health_cache import default_cache_path
 
+        is_revoked: Callable[[str], bool] | None = None
+        origin = context.get("_dispatch_gateway_origin") if context else None
+        if (
+            live
+            and assignment is None
+            and context
+            and isinstance(origin, str)
+            and origin
+            and context.get("_relay_protocol") in ("openai.chat.completions", "openai.responses")
+            and not context.get("execution_path_request")
+            and receipt.admitted
+            and receipt.task_profile_digest
+        ):
+            from verdict.orchestration.health_cache import HealthCache
+            from verdict.relay import dispatch_scope, revocation_is_active
+
+            # Only subtract from the bounded shortlist. Confirmation cannot lift a fence.
+            cache = HealthCache(default_cache_path())
+            providers = {item.identity_id: item.provider for item in snapshot.catalog}
+            digest = receipt.task_profile_digest
+
+            def revoked(route: str) -> bool:
+                scope = dispatch_scope(
+                    gateway_origin=origin,
+                    provider=providers.get(route, route.split("/", 1)[0]),
+                    model=route,
+                    route_id=route,
+                    profile_digest=digest,
+                )
+                return revocation_is_active(cache, scope, route, self._now)
+
+            is_revoked = revoked
+
         receipt = gate_admit_prove_confirm(
             receipt,
             health_cache_path=default_cache_path() if confirm_live else None,
@@ -2376,6 +2409,7 @@ class IntelligenceService:
             live=confirm_live,
             consented=confirm_live or self.confirm_transport is not None,
             max_confirm_candidates=self.candidate_top_k,
+            is_revoked=is_revoked,
         )
         plans, cannot_fit = self._estimate_candidate_context_plans(
             task,
