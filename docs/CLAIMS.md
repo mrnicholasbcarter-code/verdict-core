@@ -37,7 +37,7 @@
 | C-029 | "Credential-free quickstart fixture with explicit exclusions" | README.md:91 | proposed | verdict/flagship_demo.py |
 | C-030 | "Fail-closed capability passports" | README.md:269 | proposed | verdict/capability_passports.py, docs/CAPABILITY_PASSPORTS.md |
 | C-031 | "Adaptive/quality/cost claims: simulated only" | USER_JOURNEY.md:98 | proposed | verdict/benchmarking.py, docs/benchmarks/README.md |
-| C-032 | "Hard eligibility runs before advisory ranking" | docs/architecture.md:26 | proposed | verdict/eligibility.py, verdict/intelligence.py |
+| C-032 | "Hard eligibility runs before advisory ranking" | docs/architecture.md:26 (markers: 2) | proposed | verdict/eligibility.py, verdict/intelligence.py |
 | C-033 | "Gate composes eligibility + intelligence" | docs/architecture.md:35 | proposed | verdict/gate.py |
 | C-034 | "Eligibility Gate: availability-aware hard filtering with explicit unknown handling" | docs/architecture.md:41 | proposed | verdict/eligibility.py |
 | C-035 | "Intelligence Service: Advisory ranking only — cannot bypass hard gates" | docs/architecture.md:50 | proposed | verdict/intelligence.py |
@@ -84,7 +84,7 @@
 | C-076 | "SQLite file, WAL, exports, backups, and diagnostic logs are local persistence boundaries" | docs/THREAT_MODEL_RECEIPTS.md:10 | proposed | verdict/receipt_store.py, verdict/receipt_verifier.py |
 | C-077 | "Independent rehearsal attestation: Certification can consume receipt bytes signed by GitHub Actions OIDC and Sigstore" | docs/THREAT_MODEL_RECEIPTS.md:52 | proposed | .github/workflows/certify-rehearsal.yml |
 | C-078 | "Credentials are stored in $XDG_CONFIG_HOME/verdict/credentials.env" | docs/credentials.md:32 | proposed | verdict/credentials_store.py |
-| C-079 | "Directory permissions: 0700, File permissions: 0600" | docs/credentials.md:36 | proposed | verdict/credentials_store.py |
+| C-079 | "Directory permissions: 0700, File permissions: 0600" | docs/credentials.md:36 (markers: 2) | proposed | verdict/credentials_store.py |
 | C-080 | "Atomic writes via temp file + os.replace()" | docs/credentials.md:38 | proposed | verdict/credentials_store.py |
 | C-081 | "Permission enforcement: Refuses to load when group/world readable" | docs/credentials.md:39 | proposed | verdict/credentials_store.py |
 | C-082 | "Never in YAML: Secrets are never written to verdict.yaml" | docs/credentials.md:40 | proposed | verdict/credentials_store.py |
@@ -112,5 +112,5 @@
 | C-104 | "verdict failover-proof --memory-path --json for offline proof" | docs/USER_JOURNEY.md:36 | proposed | verdict/failover_replay_proof.py, verdict/commands/parsers_autodev.py |
 | C-105 | "VERDICT_MEMORY_DB=/tmp/failover.db verdict replay <session-id> --json" | docs/USER_JOURNEY.md:37 | proposed | verdict/commands/parsers_autodev.py |
 | C-106 | "Maturity matrix with status for each capability" | docs/USER_JOURNEY.md:44 |  proposed  | docs/USER_JOURNEY.md |
-| C-107 | "Fail-closed LLM routing control plane: cheapest qualified model, named drop reasons, receipts" | pyproject.toml:13 | proposed | pyproject.toml |
-| C-108 | "Proof Matrix: PM-001 through PM-021 with verified/observed/partial status" | docs/PROOF_MATRIX.md:1 | observed |  docs/proof/proof_matrix.v1.json, scripts/generate_proof_matrix.py  |
+| C-107 | "Fail-closed LLM routing control plane: cheapest qualified model, named drop reasons, receipts" | pyproject.toml:13 (markers: 0) | proposed | pyproject.toml |
+| C-108 | "Proof Matrix: PM-001 through PM-021 with verified/observed/partial status" | docs/PROOF_MATRIX.md:1 (markers: 0) | observed |  docs/proof/proof_matrix.v1.json, scripts/generate_proof_matrix.py  |
