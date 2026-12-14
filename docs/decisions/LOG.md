@@ -449,7 +449,7 @@ weakened test. Reversible.
   * When CI goes red, a bounded fix loop gets 2 tries.
   * Verdict uses the existing gh login.
   * The operator merges.
-    (Amended by D40, proposed 2026-12-12: the operator merges, except a `merge:auto` low or medium risk story that meets every ADR-052 Amendment 1 condition, which Verdict may merge once that is enabled. Off until #1436 S04 is built.)
+    (Amended by D40, accepted 2026-12-14: the operator merges, except a `merge:auto` low or medium risk story that meets every ADR-052 Amendment 1 condition, which Verdict may merge once that is enabled. Off until #1436 S04 is built.)
   * After the merge, Verdict reinstalls, runs the acceptance check live and drafts the DoD file.
   * Build order: deliver, then build-issue, then spec drafting, then the CI loop (pr-watch moves to GitHub as part of it), then a trial on #1214.
   * Verdict builds the pipeline itself, through orchestrate.
@@ -503,7 +503,7 @@ weakened test. Reversible.
 * **Amends:** ADR-051 D16 (two-family failover).
 * **Record:** ADR-051 D16 amended in-place; `openspec/changes/frontier-planner-ratings/`.
 
-## D40: narrow automatic merge, Option B (operator, 2026-12-11; ADR-052 Amendment 1, proposed)
+## D40: narrow automatic merge, Option B (operator, 2026-12-11; ADR-052 Amendment 1, accepted 2026-12-14)
 
 * **Decision:** Verdict may squash-merge a story's build PR only when ALL of these hold:
   the story carries the label `merge:auto`; its risk tier is low or medium; its design was
@@ -524,8 +524,7 @@ weakened test. Reversible.
 * **Owners:** #1434 owns the (repository, issue, content digest) -> run binding, stages,
   reconciliation and closeout. The Verdict home is per repository, never the working
   directory; the shared origin resolver belongs to delivery.
-* **Status:** disabled until the amendment is approved (the operator merges the pull request
-  that carries it) and the S04 guards of #1436 are built and enabled.
+* **Status:** amendment accepted by the operator on 2026-12-14; the merge itself stays disabled until the S04 guards of #1436 are built and enabled and the operator issues a signed grant (A5).
 * **Process:** operator decision recorded on #1436, 2026-12-11. Risk-tier wording awaits
   operator approval.
 * **Amends:** D37 ("The operator merges"); ADR-052 Decisions 3 and 6. D28 (trains) is
