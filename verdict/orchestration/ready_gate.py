@@ -24,6 +24,7 @@ from typing import Any
 from verdict.orchestration.contracts import ReviewResult, route_family
 from verdict.orchestration.deliver import DeliverPlan
 from verdict.orchestration.deliver_publish import CommandResult, CommandRunner, run_command
+from verdict.orchestration.merge_guard import evaluate as evaluate_merge_guard
 from verdict.security import redact_text
 
 
@@ -170,6 +171,7 @@ class PrReadyReason(str, Enum):
     HEAD_MOVED = "head_moved"
     INVALID_REQUEST = "invalid_request"
     GH_FAILED = "gh_failed"
+    MERGE_GUARD_FAILED = "merge_guard_failed"
 
 
 class NoCrossFamilyReviewerError(Exception):
@@ -208,6 +210,8 @@ class PrReadyOutcome:
     review_ran: bool = False
     polls: int = 0
     extra_review: ExtraReviewSummary | None = None
+    #: Merge-guard decision recorded for the report; it never changes whether the PR is marked ready.
+    merge_guard: str | None = None
 
 
 def _stop(
@@ -508,6 +512,18 @@ def run_pr_ready_gate(
     moved = _verify_head(runner, ref, sha, cwd, review_ran=review_ran, polls=polls)
     if moved is not None:
         return replace(moved, extra_review=summary)
+    try:
+        # Switch off (the default) refuses, so this only records; it never blocks or merges.
+        decision = evaluate_merge_guard({}, None)
+        guard_note = "allowed" if decision.allowed else "; ".join(decision.refusals)
+    except Exception as exc:
+        return _stop(
+            PrReadyReason.MERGE_GUARD_FAILED,
+            f"merge guard failed, pull request stays a draft: {type(exc).__name__}",
+            review_ran=review_ran,
+            polls=polls,
+            extra_review=summary,
+        )
     ready = runner(["gh", "pr", "ready", ref], cwd)
     if ready.returncode != 0:
         return _stop(
@@ -517,4 +533,6 @@ def run_pr_ready_gate(
             polls=polls,
             extra_review=summary,
         )
-    return PrReadyOutcome(True, None, "pull request marked ready", review_ran, polls, summary)
+    return PrReadyOutcome(
+        True, None, "pull request marked ready", review_ran, polls, summary, guard_note
+    )
