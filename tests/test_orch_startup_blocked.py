@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import io
 import json
+import sys
 import urllib.error
 from collections.abc import Mapping
 from pathlib import Path
@@ -60,13 +63,13 @@ def _offline_supervisor(
         # Use the real command factory and CLI parser, but no subprocess or
         # provider calls. Exceptions represent controller-process exit failure.
         args = parser.parse_args(argv[3:])
-        try:
+        # A real controller's stderr is merged into its log; mirror that here.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
             # The controller owns its own event loop, as a subprocess would.
             returncode = await asyncio.to_thread(cli._orchestrate, args)
-        except GatewayDiscoveryError as exc:
-            assert exc.retryable
-            log_path.write_text(str(exc))
-            returncode = 1
+        log_path.write_text(stderr.getvalue())
+        sys.stderr.write(stderr.getvalue())
         return _ExitedController(returncode)
 
     supervisor = ControllerSupervisor(
@@ -239,7 +242,10 @@ def test_unexpected_startup_bug_still_raises(
 
 @pytest.mark.parametrize("status", [None, 429, 500, 502, 503, 504])
 def test_transient_discovery_failure_preserves_restart_recovery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int | None
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    status: int | None,
 ) -> None:
     monkeypatch.setenv("VERDICT_OMNIROUTE_API_KEY", "fixture-only-never-send")
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "state"))
@@ -251,10 +257,43 @@ def test_transient_discovery_failure_preserves_restart_recovery(
         raise GatewayDiscoveryError("/v1/models", status)
 
     monkeypatch.setattr(cli, "build_selector", transient_selector)
-    with pytest.raises(GatewayDiscoveryError) as captured:
-        cli._orchestrate(args)
-    assert captured.value.retryable
+    # Non-zero exit without run_finished: the supervisor still restarts it.
+    assert cli._orchestrate(args) == 2
     assert not list(tmp_path.rglob("events.jsonl"))
+    assert capsys.readouterr().err.startswith("BLOCKED: gateway /v1/models failed")
+
+
+def test_unreachable_gateway_prints_one_blocked_line_not_a_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    no_gateway_network: None,
+) -> None:
+    """Issue #1419: the first live command with no gateway up must not show a traceback."""
+    del no_gateway_network
+    from verdict import cli as verdict_cli
+
+    monkeypatch.setenv("VERDICT_OMNIROUTE_API_KEY", "fixture-only-never-send")
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "state"))
+
+    def unreachable(*args: object, **kwargs: object) -> None:
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(run, "fetch_inventory", unreachable)
+    gateway = "http://user:fixture-only-never-send@127.0.0.1:9"
+    argv = ["verdict", "orchestrate", "ship it", "--repo", str(tmp_path), "--plain"]
+    argv += ["--runs-dir", str(tmp_path / "runs"), "--gateway", gateway]
+    monkeypatch.setattr("sys.argv", argv)
+    with pytest.raises(SystemExit) as exited:
+        verdict_cli.main()
+    assert exited.value.code == 2
+    output = capsys.readouterr()
+    lines = output.err.strip().splitlines()
+    assert len(lines) == 1, output.err
+    assert lines[0].startswith("BLOCKED: gateway /v1/models failed (connection error)")
+    assert "http://***:***@127.0.0.1:9" in lines[0]
+    assert "fixture-only-never-send" not in output.out + output.err
+    assert "Traceback" not in output.out + output.err
 
 
 def test_discovery_error_conversion_never_copies_transport_secrets() -> None:

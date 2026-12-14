@@ -30,6 +30,9 @@ echo ""
 
 # Create a clean environment
 QUICKSTART_DIR="$(mktemp -d "${TMPDIR:-/tmp}/verdict-quickstart.XXXXXX")"
+# A relative TMPDIR gives a relative path; make it absolute before the `cd` below so the
+# state directory and the cleanup stay inside the directory just created.
+QUICKSTART_DIR="$(cd -P "$QUICKSTART_DIR" && pwd)"
 echo "Creating clean environment: $QUICKSTART_DIR"
 export VERDICT_HOME="$QUICKSTART_DIR/verdict-home"
 mkdir -p "$VERDICT_HOME"
