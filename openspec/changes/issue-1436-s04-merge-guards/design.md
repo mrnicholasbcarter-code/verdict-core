@@ -18,7 +18,7 @@ delivery stops at a ready PR. Nothing merges.
 - The trusted review and repair loop (a separate #1436 change).
 
 ## Decisions
-1. **Fail closed by construction.** Task 1.1 creates all seven guard modules as stubs that
+1. **Fail closed by construction.** Task 1.1 creates all eight guard modules as stubs that
    refuse. A guard that is not built yet blocks merge.
 2. **One composer.** `merge_guard.evaluate()` runs a fixed tuple of guards. Later tasks edit
    only their own module and test file.

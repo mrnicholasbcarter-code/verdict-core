@@ -9,8 +9,8 @@ and their refusing tests. It does not enable merge.
 ## What Changes
 - Add `verdict/orchestration/merge_guard.py`: one `evaluate()` that runs every guard and
   returns the refusals. Unknown, unreadable or ambiguous evidence is a refusal.
-- Add seven guard modules (`merge_origin`, `merge_trust`, `merge_binding`, `merge_checks`,
-  `merge_review`, `merge_scope`, `merge_submit`), each with its own test file.
+- Add eight guard modules (`merge_origin`, `merge_trust`, `merge_binding`, `merge_checks`,
+  `merge_review`, `merge_scope`, `merge_isolation`, `merge_submit`), each with its own test file.
 - Reuse the head check and checks poll in `verdict/orchestration/ready_gate.py`.
 - Keep the delivery client's no-merge surface and extend its test.
 

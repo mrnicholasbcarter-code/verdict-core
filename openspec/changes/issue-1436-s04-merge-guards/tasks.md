@@ -3,7 +3,7 @@
 Each task is one PR. Tests live in `tests/` and are named in full.
 
 ## 1. Skeleton
-- [ ] 1.1 Add `merge_guard.py` with `evaluate()` and the seven guard modules as refusing
+- [ ] 1.1 Add `merge_guard.py` with `evaluate()` and the eight guard modules as refusing
       stubs. Read the enable switch from operator policy, default off.
       Tests: `test_merge_guard.py::test_refuses_with_switch_off_and_all_evidence_valid`,
       `::test_unbuilt_guard_refuses`, `::test_unknown_or_unreadable_field_refuses`.
@@ -13,7 +13,9 @@ Each task is one PR. Tests live in `tests/` and are named in full.
 
 ## 2. Guards (each needs 1.1; write scopes are disjoint)
 - [ ] 2.1 [independent] `merge_origin.py`: home is per repository and never from the
-      working directory; origin comes from the shared resolver.
+      working directory; origin comes from the shared resolver. Scope also covers locating
+      that resolver in the delivery component, or adding it there if absent (not in the
+      merge modules). Test: `::test_resolver_is_the_single_origin_source`.
       Tests: `test_merge_origin.py::test_refuses_unresolved_or_mismatched_origin`,
       `::test_home_never_taken_from_cwd`.
 - [ ] 2.2 [independent] `merge_trust.py`: validate the A1.1 signature against the pinned
