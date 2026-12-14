@@ -1,3 +1,5 @@
+# Tasks
+
 ## 1. Selection
 - [x] 1.1 Test revoked preferred route, all revoked, scope isolation, recovery, pinned requests and permit race, Messages isolation, cached confirmation and Top-K exhaustion without refill.
 - [x] 1.2 Filter before ordinary live confirmation and retain scoped exclusions.
