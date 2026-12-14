@@ -146,6 +146,12 @@ def _parse_reset_hint(error_text: str) -> float | None:
     return None
 
 
+def provider_error_policy_status(text: str) -> int | None:
+    """Only standalone provider errors, never a substring of a worker report."""
+    message = text.strip().lower().removesuffix(".")
+    return {"insufficient balance": 402, "unsupported model": 400}.get(message)
+
+
 class FailureIntelligence:
     """Classifies worker terminal failures per failure intelligence.
 
@@ -263,9 +269,11 @@ class FailureIntelligence:
             )
 
         # Priority 1: explicit status code
-        if terminal.status_code is not None:
-            status = terminal.status_code
-
+        status = terminal.status_code
+        if status is None or 200 <= status < 300:
+            # Select the equivalent policy without inventing a recorded HTTP status.
+            status = provider_error_policy_status(error_text) or status
+        if status is not None:
             # 429 - Rate limit / Quota
             if status == 429:
                 # Check for quota indicators

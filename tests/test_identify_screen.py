@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from verdict import identify
+from verdict.http_safety import UNTRUSTED_RESPONSE_REASONS
 from verdict.metadata.records import (
     SOURCE_OPENROUTER_AA,
     FieldProvenance,
@@ -346,6 +347,230 @@ def test_newer_negative_during_conversation_wins_and_original_clock_is_kept(tmp_
     entry = HealthCache(path).entry("alias/strong")
     assert entry.category == "upstream" and not entry.agentic_ok
     assert HealthCache(path).entry("unrelated/route").tool_ok
+
+
+_PROOF_FIELDS = (
+    "category",
+    "checked_at",
+    "chat_ok",
+    "tool_ok",
+    "healthy",
+    "probe_class",
+    "agentic_ok",
+    "agentic_checked_at",
+    "last_success_at",
+    "last_failure_at",
+)
+
+
+def _proof(entry: HealthEntry) -> dict[str, object]:
+    return {name: getattr(entry, name) for name in _PROOF_FIELDS}
+
+
+def _superseded_screen(tmp_path, transport, newer, *, turn=3, **screen_kwargs):
+    """Screen one route that is recovering from a failure an hour before the probe.
+
+    ``newer`` writes a newer entry for the route from another cache instance while
+    the probe's ``turn`` is in flight, so the probe's result is superseded (#1495).
+    """
+    path = tmp_path / "health.json"
+    seed = HealthCache(path)
+    seed.record_agentic_failure(
+        ["alias/strong"], at=NOW - timedelta(hours=1), source="acceptance_independent_check"
+    )
+    seed.save()
+    calls: list = []
+    written: dict[str, HealthEntry] = {}
+
+    def send(route, payload, timeout):
+        ex = transport(calls)(route, payload, timeout)
+        if route == "alias/strong" and sum(c[0] == route for c in calls) == turn:
+            other = HealthCache(path)
+            newer(other, route)
+            other.save()
+            written["entry"] = HealthCache(path).entry(route)
+        return ex
+
+    options = dict(transport=send, max_routes=1, cache=HealthCache(path))
+    options.update(screen_kwargs)
+    report = screen(tmp_path, calls, **options)
+    assert report["routes"][0]["route_id"] == "alias/strong"
+    return report, HealthCache(path).entry("alias/strong"), written["entry"]
+
+
+def _newer_chat_pass(cache: HealthCache, route: str) -> None:
+    cache.record(
+        route, ProbeResult(category="ok", chat_ok=True, tool_ok=False), NOW + timedelta(seconds=1)
+    )
+
+
+def _newer_agentic_failure(cache: HealthCache, route: str) -> None:
+    cache.record(
+        route,
+        ProbeResult(category="agentic_fail", chat_ok=True, tool_ok=False, probe_class="agentic"),
+        NOW + timedelta(seconds=1),
+    )
+
+
+def _answers_without_tools(calls):
+    def send(route, payload, timeout):
+        calls.append((route, payload))
+        return ProbeExchange(
+            http_status=200,
+            ok=True,
+            reported_model=route,
+            latency_ms=2,
+            response_body={"choices": [{"message": {"role": "assistant", "content": "done"}}]},
+        )
+
+    return send
+
+
+def _newer_agentic_pass(cache: HealthCache, route: str) -> None:
+    """A qualifying agentic pass after the recorded failure: the streak becomes 1."""
+    cache.record(
+        route,
+        ProbeResult(
+            category="ok",
+            chat_ok=True,
+            tool_ok=True,
+            probe_class="agentic",
+            agentic_ok=True,
+            identity="verified",
+        ),
+        NOW + timedelta(seconds=1),
+    )
+    assert cache.entry(route).agentic_recovering
+    assert cache.entry(route).agentic_pass_streak == 1
+
+
+def test_superseded_pass_still_counts_toward_recovery(tmp_path):
+    """A pass that started after the failure keeps its recovery credit (#1495)."""
+    report, entry, newer = _superseded_screen(tmp_path, passing, _newer_chat_pass)
+    assert report["routes"][0]["result"] == "skipped_newer_evidence"
+    assert report["passed"] == 0
+    assert entry.agentic_recovering
+    assert entry.agentic_pass_streak == 1
+    assert entry.agentic_failure_at == NOW - timedelta(hours=1)
+    assert entry.agentic_failure_source == "acceptance_independent_check"
+    assert _proof(entry) == _proof(newer)
+
+
+def test_superseded_pass_does_not_count_after_a_newer_failure(tmp_path):
+    """A newer counted failure moves the failure time past the probe: no credit."""
+    report, entry, newer = _superseded_screen(tmp_path, passing, _newer_agentic_failure)
+    assert report["routes"][0]["result"] == "skipped_newer_evidence"
+    assert entry.agentic_recovering
+    assert entry.agentic_pass_streak == 0
+    assert entry.agentic_failure_at == NOW + timedelta(seconds=1)
+    assert _proof(entry) == _proof(newer)
+
+
+def test_superseded_failure_restarts_recovery_and_keeps_newer_proof(tmp_path):
+    """Every counted agentic failure starts recovery, as on the prove-at-rest path."""
+
+    report, entry, newer = _superseded_screen(tmp_path, _answers_without_tools, _newer_agentic_pass)
+    assert report["routes"][0]["result"] == "skipped_newer_evidence"
+    assert entry.agentic_recovering
+    assert entry.agentic_pass_streak == 0
+    # The failure time only moves forward: the probe started at NOW.
+    assert entry.agentic_failure_at == NOW
+    assert entry.agentic_failure_source == "agentic_probe"
+    assert entry.agentic_ok and _proof(entry) == _proof(newer)
+
+
+def test_superseded_second_pass_completes_recovery(tmp_path):
+    """The recovery state under the lock decides: a second qualifying pass clears it."""
+    report, entry, newer = _superseded_screen(tmp_path, passing, _newer_agentic_pass)
+    assert report["routes"][0]["result"] == "skipped_newer_evidence"
+    assert not entry.agentic_recovering
+    assert entry.agentic_pass_streak == 0
+    assert entry.agentic_failure_at is None
+    assert entry.agentic_failure_source is None
+    assert _proof(entry) == _proof(newer)
+
+
+def test_negative_tie_at_the_probe_start_writes_nothing(tmp_path):
+    """A negative entry saved at exactly the probe start keeps every field (#1495 D4)."""
+
+    def negative_at_start(cache: HealthCache, route: str) -> None:
+        cache.record(route, ProbeResult(category="upstream", chat_ok=False, tool_ok=False), NOW)
+
+    report, entry, newer = _superseded_screen(tmp_path, passing, negative_at_start)
+    assert newer.checked_at == NOW
+    assert report["routes"][0]["result"] == "skipped_newer_evidence"
+    assert entry == newer
+
+
+def _recovery(entry: HealthEntry) -> tuple[object, ...]:
+    return (
+        entry.agentic_recovering,
+        entry.agentic_pass_streak,
+        entry.agentic_failure_at,
+        entry.agentic_failure_source,
+    )
+
+
+@pytest.mark.parametrize("reason", sorted(UNTRUSTED_RESPONSE_REASONS))
+def test_untrusted_turn_keeps_its_outcome_when_a_newer_write_lands(tmp_path, reason):
+    """A cached or other-model turn is not a superseded pass: nothing moves."""
+
+    def untrusted(calls):
+        good = passing(calls)
+
+        def send(route, payload, timeout):
+            ex = good(route, payload, timeout)
+            if sum(c[0] == route for c in calls) == 3:
+                return replace(ex, ok=False, error_category=reason)
+            return ex
+
+        return send
+
+    report, entry, newer = _superseded_screen(tmp_path, untrusted, _newer_chat_pass)
+    assert report["routes"][0]["result"] == reason
+    assert entry == newer
+    assert _recovery(entry) == (True, 0, NOW - timedelta(hours=1), "acceptance_independent_check")
+
+
+def test_rate_limited_probe_keeps_its_outcome_when_a_newer_write_lands(tmp_path):
+    def limited(calls):
+        good = passing(calls)
+
+        def send(route, payload, timeout):
+            if sum(c[0] == route for c in calls) == 2:
+                calls.append((route, payload))
+                return ProbeExchange(http_status=429, ok=False, retry_after_seconds=60)
+            return good(route, payload, timeout)
+
+        return send
+
+    report, entry, newer = _superseded_screen(tmp_path, limited, _newer_chat_pass)
+    assert report["routes"][0]["result"] == "rate_limited"
+    assert entry == newer
+    assert _recovery(entry)[:2] == (True, 0)
+
+
+def test_incomplete_probe_keeps_its_outcome_when_a_newer_write_lands(tmp_path):
+    """A conversation cut short by the deadline proves nothing and moves nothing."""
+    tick = [0.0]
+
+    def cut_short(calls):
+        good = passing(calls)
+
+        def send(route, payload, timeout):
+            ex = good(route, payload, timeout)
+            tick[0] = 601.0
+            return ex
+
+        return send
+
+    report, entry, newer = _superseded_screen(
+        tmp_path, cut_short, _newer_chat_pass, turn=1, monotonic=lambda: tick[0]
+    )
+    assert report["routes"][0]["result"] != "skipped_newer_evidence"
+    assert report["passed"] == 0
+    assert entry == newer
+    assert _recovery(entry)[:2] == (True, 0)
 
 
 def test_evidence_preserves_authoritative_alias_identity_and_capacity(billing_overlay_subscription):

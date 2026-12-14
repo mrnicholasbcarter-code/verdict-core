@@ -353,14 +353,39 @@ def judge_doctor(code: int, out: str, err: str) -> tuple[bool, str, dict[str, An
     issues = [str(item) for item in payload["issues"]]
     own = [item for item in issues if item.startswith(ISSUE_PREFIX)]
     others = [item for item in issues if not item.startswith(ISSUE_PREFIX)]
+    sections = payload.get("sections", [])
+    raw_report_only = payload.get("report_only_issues", [])
+    report_only_issues = (
+        {item for item in raw_report_only if isinstance(item, str)}
+        if isinstance(raw_report_only, list)
+        else set()
+    )
+    if isinstance(sections, list):
+        report_only_issues.update(
+            str(section.get("detail"))
+            for section in sections
+            if isinstance(section, dict)
+            and section.get("label") == "Installed main index.lock"
+            and isinstance(section.get("detail"), str)
+        )
+    report_only = [item for item in others if item in report_only_issues]
+    actionable = [item for item in others if item not in report_only_issues]
     detail = {
-        "issues": [redact_text(item)[:200] for item in others],
+        "issues": [redact_text(item)[:200] for item in actionable],
         "own_issues": len(own),
         "exit_code": code,
+        "report_only_issue_count": len(report_only),
+        "report_only_only": bool(report_only) and not actionable,
     }
 
-    if others:
-        return False, f"{len(others)} doctor issue(s): {redact_text(others[0])[:160]}", detail
+    if actionable:
+        return (
+            False,
+            f"{len(actionable)} doctor issue(s): {redact_text(actionable[0])[:160]}",
+            detail,
+        )
+    if report_only:
+        return False, f"doctor reports {len(report_only)} report-only finding(s)", detail
 
     # Enforce allowed exits BEFORE own-only exemption:
     # Only exit 0 (clean) and exit 1 (reported issues) are allowed doctor exits.

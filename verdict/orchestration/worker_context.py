@@ -13,7 +13,8 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Mapping
+import subprocess
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -473,6 +474,19 @@ def _required_units(
         hit = next(
             (i for i, line in enumerate(lines) if any(t.lower() in line.lower() for t in terms)), 0
         )
+        if symbols and path.suffix == ".py":
+            try:
+                tree = ast.parse(source)
+            except (SyntaxError, RecursionError):
+                pass  # A salvaged file may be incomplete; keep the textual match.
+            else:
+                definitions = {
+                    item.name: item.lineno - 1
+                    for item in ast.walk(tree)
+                    if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    and item.name in symbols
+                }
+                hit = next((definitions[name] for name in symbols if name in definitions), hit)
         start = max(0, hit - 3)
         excerpt = truncate_utf8("\n".join(lines[start : start + 40]), _MAX_EXCERPT_BYTES)
         if not excerpt.strip():
@@ -915,6 +929,49 @@ class ResearchPack:
             raise ValueError("Tampered research binding digest")
         if _research_digest(_research_context_dict(self.context)) != self.research_revision:
             raise ValueError("Tampered research context digest")
+
+
+def observe_research_sources(repo: Path, paths: Iterable[str]) -> dict[str, str]:
+    """Reobserve local inputs. Unknown external sources require fresh retrieval."""
+    paths = set(paths)
+    if not paths:
+        raise ValueError("No observable research inputs")
+    observed = {}
+    try:
+        dirty = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=normal"],
+            capture_output=True,
+            check=True,
+            timeout=10,
+        )
+        if dirty.stdout:
+            raise ValueError("Dirty research worktree")
+        for path in paths:
+            if path == "code://symbols":
+                # Native AST aggregation reads Python files, including ignored files.
+                extra = subprocess.run(
+                    ["git", "-C", str(repo), "ls-files", "--others", "--", "*.py"],
+                    capture_output=True,
+                    check=True,
+                    timeout=10,
+                )
+                if extra.stdout:
+                    raise ValueError("Untracked symbol inputs")
+                observed[path] = subprocess.run(
+                    ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"],
+                    capture_output=True,
+                    check=True,
+                    timeout=10,
+                    text=True,
+                ).stdout.strip()
+            else:
+                source = None if ":" in path else _read(repo, path)
+                if source is None:
+                    raise ValueError("Unverified research source")
+                observed[path] = _research_digest(source)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("Cannot observe research inputs") from exc
+    return observed
 
 
 def create_research_pack(

@@ -15,6 +15,7 @@ def render_doctor(tui: TerminalUI, data: Mapping[str, Any]) -> None:
     """Use the same capability, finding and summary renderers as CLI doctor."""
     tui.header("Doctor")
     tui.doctor(data.get("capability_bootstrap", {}))
+    tui._report_only_issues.update(str(x) for x in data.get("report_only_issues", []))
     for row in data.get("sections", []):
         label, state, detail = row["label"], row["state"], row.get("detail", "")
         if state == "header":
@@ -29,9 +30,7 @@ def render_doctor(tui: TerminalUI, data: Mapping[str, Any]) -> None:
         tui.doctor_finding("WARNING", "warning", warning)
     tui.doctor_summary(data.get("issues", []), data.get("repaired", []))
     if data.get("issues"):
-        tui.panel(
-            "Next step", "Follow the repair hints above, then run verdict doctor.", tone="WARNING"
-        )
+        tui.panel("Next step", "Review the issues above, then run verdict doctor.", tone="WARNING")
 
 
 def _facts(value: Any, *, depth: int = 0) -> list[str]:

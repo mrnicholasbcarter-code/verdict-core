@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ from rich.prompt import Prompt
 # _doctor_gateway_lifecycle and _collect_doctor_diagnostics keep working.
 # ---------------------------------------------------------------------------
 from verdict.actions.helpers import _cli_bootstrap
+from verdict.doctor_presentation import INSTALLED_MAIN_LOCK_LABEL
 from verdict.http_safety import open_no_redirect
 
 # ---------------------------------------------------------------------------
@@ -145,9 +147,12 @@ class DoctorDiagnostics:
 
     def __init__(self) -> None:
         self.issues: list[str] = []
+        self.report_only_issues: list[str] = []
         self.warnings: list[str] = []
         self.fixed: list[str] = []
         self.sections: list[tuple[str, str, str]] = []
+        #: Structured repairs the collector itself attached to findings (never parsed text).
+        self.repairs: list[dict[str, str]] = []
         self.capability_report: dict[str, Any] = {}
         self.documentation_preflight: dict[str, Any] = {}
         self.shared_memory: Any = None
@@ -765,8 +770,12 @@ def _doctor_acceptance(diag: DoctorDiagnostics) -> None:
     if age is not None:
         detail += f", {age / 60:.0f} min old"
     state = "failed" if issues else "warning" if warnings else "ok"
-    diag.sections.append(("Live acceptance", state, detail))
     diag.issues.extend(issues)
+    if row.get("report_only_only") is True and issues:
+        diag.report_only_issues.append(issues[0])
+        if len(issues) == 1:
+            detail = issues[0]
+    diag.sections.append(("Live acceptance", state, detail))
     diag.warnings.extend(warnings)
 
 
@@ -1350,11 +1359,18 @@ def _collect_doctor_diagnostics(
     sections.append(census_runtime_section())
 
     sections.append(("Installed services", "header", ""))
-    for row in (*installed_service_rows(), *service_code_path_rows(), *installed_runtime_rows()):
+    for row in (
+        *installed_service_rows(),
+        *service_code_path_rows(),
+        *installed_runtime_rows(),
+        *installed_main_lock_rows(),
+    ):
         status = first_run_status(row, configured=diag.config_loaded)
         sections.append((row["label"], status, row["detail"]))
         if status in BLOCKING_ROW_STATES:
             issues_found.append(row["detail"])
+            if row["label"] == INSTALLED_MAIN_LOCK_LABEL:
+                diag.report_only_issues.append(row["detail"])
 
     sections.append(("Host prerequisites", "header", ""))
     for row in host_prerequisite_rows():
@@ -1377,13 +1393,9 @@ _GH_TIMED_OUT_RC = 124
 #: ``gh repo view --json viewerPermission`` values that can push and open a pull request.
 _GH_WRITE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN", "WRITE"})
 _GH_KNOWN_PERMISSIONS = _GH_WRITE_PERMISSIONS | {"TRIAGE", "READ", "NONE"}
-#: The host ``_GITHUB_REMOTE`` parses. Every ``gh`` call below names it, so ``GH_HOST`` (or a
+#: The host ``parse_github_remote`` parses. Every ``gh`` call below names it, so ``GH_HOST`` (or a
 #: login problem on some other host) cannot redirect the check to a different repository.
 _GITHUB_HOST = "github.com"
-_GITHUB_REMOTE = re.compile(
-    r"(?:(?:git@)?github\.com:|(?:https|ssh)://(?:[^/@\s]+@)?github\.com/)"
-    r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?/?\s*$"
-)
 
 
 def _run_gh_command(argv: Any, cwd: Path | None = None) -> Any:
@@ -1417,15 +1429,26 @@ def github_delivery_row(
             "gh is not installed; verdict deliver cannot open pull requests. "
             "Install the GitHub CLI (https://cli.github.com), then run: gh auth login",
         )
-    remote = run(["git", "remote", "get-url", "origin"], cwd)
-    match = _GITHUB_REMOTE.match((remote.stdout or "").strip()) if remote.returncode == 0 else None
-    if match is None:
+    from verdict.orchestration.deliver_publish import CommandResult
+    from verdict.repository_identity import resolve_repository
+
+    def diagnostic_remote(argv: Any, root: Path) -> CommandResult:
+        # Doctor checks gh permissions only, never pushes. Keep the existing
+        # username-only HTTPS diagnostic without relaxing delivery policy.
+        result = run(argv, root)
+        output = re.sub(r"\Ahttps://[A-Za-z0-9_.-]+@", "https://", result.stdout or "")
+        return CommandResult(result.returncode, output)
+
+    try:
+        slug = resolve_repository(
+            (cwd or Path.cwd()).resolve(), runner=diagnostic_remote
+        ).repository
+    except ValueError:
         return row(
             "note",
             "gh is installed; no GitHub origin remote here, so push access was not checked. "
             "Run verdict doctor from a GitHub checkout",
         )
-    slug = f"{match.group('owner')}/{match.group('repo')}"
     auth = run(["gh", "auth", "status", "--hostname", _GITHUB_HOST], cwd)
     if auth.returncode != 0:
         return row("warn", f"gh is not logged in; run: gh auth login (needed for {slug})")
@@ -1488,6 +1511,8 @@ def first_run_status(row: Mapping[str, str], *, configured: bool) -> str:
     if configured or status != "failed":
         return status
     detail = row.get("detail", "")
+    if row.get("label") == INSTALLED_MAIN_LOCK_LABEL:
+        return status
     if _ABSENT_DETAIL.search(detail):
         return NOT_CONFIGURED
     if row.get("label") == "Identify passive report" and "missing or unreadable" in detail:
@@ -2545,6 +2570,250 @@ def service_code_path_rows(
                 }
             )
     return rows
+
+
+_INSTALLED_MAIN_UNIT = "verdict-acceptance.service"
+
+
+class _GitMetadataUnknownError(Exception):
+    """Repository metadata could not be read or trusted; the question stays open."""
+
+
+#: A gitfile is one short line; anything larger is not read.
+_GITFILE_MAX_BYTES = 4096
+
+
+def _read_gitfile(gitfile: str | Path) -> Path:
+    """The admin directory a ``.git`` file points at.
+
+    Only a regular file is read: the file is opened non-blocking and checked again on
+    the open descriptor, so a FIFO or device swapped in for it cannot stall the scan, and
+    the read is bounded. Raises ``_GitMetadataUnknownError`` when it cannot be read or does not
+    name an existing directory.
+    """
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(gitfile, flags)
+    except OSError as exc:
+        raise _GitMetadataUnknownError(str(gitfile)) from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _GitMetadataUnknownError(f"{gitfile} is not a regular file")
+        data = os.read(fd, _GITFILE_MAX_BYTES + 1)
+    except OSError as exc:
+        raise _GitMetadataUnknownError(str(gitfile)) from exc
+    finally:
+        os.close(fd)
+    if len(data) > _GITFILE_MAX_BYTES:
+        raise _GitMetadataUnknownError(f"{gitfile} is too large for a gitfile")
+    try:
+        text = data.decode("utf-8").strip()
+    except UnicodeDecodeError as exc:
+        raise _GitMetadataUnknownError(str(gitfile)) from exc
+    if not text.startswith("gitdir:"):
+        raise _GitMetadataUnknownError(f"{gitfile} is not a gitfile")
+    pointer = text.removeprefix("gitdir:").strip()
+    if not pointer or "\0" in pointer:
+        raise _GitMetadataUnknownError(f"{gitfile} names no directory")
+    target = Path(pointer)
+    if not target.is_absolute():
+        target = Path(gitfile).parent / target
+    try:
+        is_dir = stat.S_ISDIR(os.stat(target).st_mode)
+    except OSError as exc:
+        raise _GitMetadataUnknownError(str(target)) from exc
+    if not is_dir:
+        raise _GitMetadataUnknownError(f"{target} is not a directory")
+    return target
+
+
+def _locate_git_dir(checkout: str | Path) -> Path | None:
+    """The git directory ``checkout/.git`` stands for; None when ``checkout`` has no ``.git``.
+
+    Raises ``_GitMetadataUnknownError`` when the marker is there but cannot be read: an
+    unsearchable parent, a special file, a malformed or oversized gitfile. That is
+    unknown, not "no git directory".
+    """
+    marker = os.path.join(checkout, ".git")
+    try:
+        mode = os.stat(marker).st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        raise _GitMetadataUnknownError(marker) from exc
+    if stat.S_ISDIR(mode):
+        return Path(marker)
+    if stat.S_ISREG(mode):
+        return _read_gitfile(marker)
+    raise _GitMetadataUnknownError(f"{marker} is not a directory or a regular file")
+
+
+def _git_dir_of(checkout: Path) -> Path | None:
+    """The directory git keeps this checkout's ``index`` and ``index.lock`` in.
+
+    Read from ``.git`` itself, because git is the tool the lock blocks. A plain
+    checkout has a ``.git`` directory; a linked worktree has a ``.git`` file that
+    points at its own admin directory, which is where its lock lives. None when there is
+    no such directory or it cannot be read.
+    """
+    try:
+        return _locate_git_dir(checkout)
+    except _GitMetadataUnknownError:
+        return None
+
+
+#: A lock this old (seconds) is reported ``failed``: a reinstall that needs it stays blocked.
+INSTALLED_MAIN_LOCK_FLAG_SECONDS = 600
+
+
+def _task_ids(entry: Path) -> list[str]:
+    """Thread ids of a process, its own first. A thread can have a private file table."""
+    try:
+        return sorted(os.listdir(entry / "task"), key=lambda t: (t != entry.name, t))
+    except OSError:
+        return [entry.name]
+
+
+def _command_name(entry: Path, tid: str) -> str:
+    for path in (entry / "task" / tid / "comm", entry / "comm"):
+        try:
+            return path.read_text(encoding="utf-8", errors="replace").strip() or "?"
+        except OSError:
+            continue
+    return "?"
+
+
+def _lock_holders(seen: os.stat_result, proc_root: Path) -> list[str]:
+    """Best-effort ``pid P tid T (command)`` for every thread with the lock file open.
+    This complete list is retained as diagnostic evidence even though presentation may summarize it.
+
+    A thread holds the file when one of its open descriptors has the lock's device and
+    inode, whatever it is called. Processes or threads that cannot be read are skipped:
+    this is a hint added to the row, not a proof, and the row says so.
+    """
+    try:
+        entries = [e for e in proc_root.iterdir() if e.name.isdigit()]
+    except OSError:
+        return []
+    holders: list[str] = []
+    for entry in sorted(entries, key=lambda e: int(e.name)):
+        for tid in _task_ids(entry):
+            try:
+                names = os.listdir(entry / "task" / tid / "fd")
+            except OSError:
+                continue
+            for name in names:
+                try:
+                    opened = os.stat(entry / "task" / tid / "fd" / name)
+                except OSError:
+                    continue
+                if os.path.samestat(opened, seen):
+                    holders.append(f"pid {entry.name} tid {tid} ({_command_name(entry, tid)!a})")
+                    break
+    return holders
+
+
+def installed_main_lock_rows(
+    *,
+    unit_props: Callable[[str], dict[str, str]] | None = None,
+    now: datetime | None = None,
+    proc_root: Path = Path("/proc"),
+) -> list[dict[str, str]]:
+    """Doctor row for an ``index.lock`` in the installed-main checkout; ``[]`` when none.
+
+    Git runs in that checkout on every reinstall, and a leftover lock blocks it silently.
+    The row names the lock, its age and every visible thread found with it open. A lock at least
+    ``INSTALLED_MAIN_LOCK_FLAG_SECONDS`` old is ``failed``, a younger one ``note``: a holder
+    found changes the wording, never the severity. Doctor cannot prove that no process holds
+    a file, so it never says a lock is unused and never offers a removal command.
+    """
+    props = (unit_props or _systemctl_show_props)(_INSTALLED_MAIN_UNIT)
+    working_directory = props.get("WorkingDirectory", "")
+    if props.get("LoadState", "not-found") != "loaded" or not working_directory:
+        return []
+    found = _git_dir_of(Path(working_directory))
+    if found is None:
+        return []
+    lock = os.path.join(os.path.realpath(found), "index.lock")
+    row = {"label": INSTALLED_MAIN_LOCK_LABEL, "unit": _INSTALLED_MAIN_UNIT}
+    location = f"{_INSTALLED_MAIN_UNIT}: {lock!a}"
+
+    def note(reason: str) -> list[dict[str, str]]:
+        return [{**row, "status": "note", "detail": f"{location} {reason}"}]
+
+    # Git needs the directory entry to be absent. Never measure a symlink's target.
+    try:
+        seen = os.lstat(lock)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        return note(f"cannot be inspected ({type(exc).__name__})")
+    if stat.S_ISLNK(seen.st_mode):
+        return note("is a symlink and blocks a reinstall; its target was not inspected")
+    if not stat.S_ISREG(seen.st_mode):
+        kind = "directory" if stat.S_ISDIR(seen.st_mode) else "non-regular entry"
+        return note(f"is a {kind} and blocks a reinstall; age and holders were not inspected")
+
+    for attempt in range(3):
+        holders = _lock_holders(seen, proc_root)
+        try:
+            final = os.lstat(lock)
+        except FileNotFoundError:
+            return note("vanished while being checked")
+        except OSError as exc:
+            return note(f"cannot be inspected ({type(exc).__name__})")
+        if not stat.S_ISREG(final.st_mode):
+            kind = (
+                "symlink"
+                if stat.S_ISLNK(final.st_mode)
+                else ("directory" if stat.S_ISDIR(final.st_mode) else "non-regular entry")
+            )
+            return note(f"changed to a {kind} while being checked; retry verdict doctor")
+
+        identity_changed = seen.st_dev != final.st_dev or seen.st_ino != final.st_ino
+        contents_changed = seen.st_mtime_ns != final.st_mtime_ns or seen.st_size != final.st_size
+        if identity_changed or contents_changed:
+            if identity_changed and attempt < 2:
+                # Re-scan the verified new inode; never reuse the previous lock's age or holders.
+                seen = final
+                continue
+            return note("changed while being checked; retry verdict doctor")
+
+        try:
+            verified = os.lstat(lock)
+        except FileNotFoundError:
+            return note("vanished while being checked")
+        except OSError as exc:
+            return note(f"cannot be inspected ({type(exc).__name__})")
+        if not stat.S_ISREG(verified.st_mode):
+            return note("changed while being checked; retry verdict doctor")
+        identity_changed = final.st_dev != verified.st_dev or final.st_ino != verified.st_ino
+        contents_changed = (
+            final.st_mtime_ns != verified.st_mtime_ns or final.st_size != verified.st_size
+        )
+        if identity_changed or contents_changed:
+            if identity_changed and attempt < 2:
+                seen = verified
+                continue
+            return note("changed while being checked; retry verdict doctor")
+        break
+
+    current = now or datetime.now(timezone.utc)
+    age_seconds = max(0.0, current.timestamp() - verified.st_mtime)
+    lead = f"{location} is {age_seconds / 60:.0f} min old and blocks a reinstall while it exists"
+    held = f"held by {', '.join(holders)}" if holders else "no holder found"
+    # Never interpolate control characters or shell syntax into example commands.
+    tools = (
+        f"`fuser {lock}` and `lsof {lock}`"
+        if shlex.quote(lock) == lock
+        else "fuser and lsof on the displayed path"
+    )
+    check = (
+        f"Verdict cannot prove that no process holds it. Check with {tools}. "
+        "Do not remove the lock; coordinate with the operator."
+    )
+    status = "failed" if age_seconds >= INSTALLED_MAIN_LOCK_FLAG_SECONDS else "note"
+    return [{**row, "status": status, "detail": f"{lead}; {held}. {check}"}]
 
 
 # ---------------------------------------------------------------------------

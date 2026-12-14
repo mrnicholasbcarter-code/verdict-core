@@ -548,7 +548,9 @@ def _real_batch(repo: Path, **kwargs: Any) -> RerouteConfirmations:
     run_dir.mkdir(exist_ok=True)
     kwargs.setdefault("remaining_seconds", lambda: 30.0)
     kwargs.setdefault("cancelled", lambda: False)
-    return RerouteConfirmations(run_dir, "a", lambda *a, **k: None, **kwargs)
+    from verdict.orchestration.receipt import EventLog
+
+    return RerouteConfirmations(run_dir, "a", EventLog(run_dir / "events.jsonl").emit, **kwargs)
 
 
 def _failure(events: Events) -> dict[str, Any]:

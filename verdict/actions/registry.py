@@ -556,6 +556,8 @@ def _action_doctor(**kwargs: Any) -> ActionResult:
         "capability_bootstrap": diag.capability_report,
         "acceptance": diag.acceptance,
     }
+    if diag.issues and diag.report_only_issues:
+        data["report_only_issues"] = diag.report_only_issues
     return ActionResult(data=data, ok=not diag.issues, exit_code=1 if diag.issues else 0)
 
 

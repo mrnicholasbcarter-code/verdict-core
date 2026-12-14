@@ -36,6 +36,7 @@ from verdict.orchestration.worker_context import (
     WorkerPrompt,
     build_worker_context,
     create_research_pack,
+    observe_research_sources,
     project_research_pack,
     reuse_research_pack,
 )
@@ -170,7 +171,7 @@ def _prompt_factory(
                     node,
                     research,
                     repo_revision=repo_revision,
-                    source_revisions=dict(research.source_revisions),
+                    source_revisions=observe_research_sources(cwd, research.source_revisions),
                 )
                 prepared = project_research_pack(
                     research,
@@ -317,6 +318,13 @@ async def test_stale_pack_refused_and_rebuilt(
     )
     context = build_worker_context(old_node, repo=repo)
     stale_pack = create_research_pack(old_node, context, repo_revision="HEAD", source_revisions={})
+    stale_pack = reuse_research_pack(
+        old_node,
+        stale_pack,
+        repo_revision="HEAD",
+        source_revisions={},
+        deltas=(ResearchDelta("failure", "attempt-1", "timeout"),),
+    )
     pack_dir = run_dir / "context_artifacts"
     pack_dir.mkdir(parents=True, exist_ok=True)
     (pack_dir / "widget.json").write_text(json.dumps(stale_pack.to_dict(), indent=2))
@@ -357,3 +365,61 @@ async def test_stale_pack_refused_and_rebuilt(
     pack = _persisted_pack(run_dir, "widget")
     assert pack["research_pack_id"] != stale_pack.research_pack_id
     assert pack["task_digest"] != stale_pack.task_digest
+    assert pack["deltas"] == []
+
+
+@pytest.mark.parametrize("revision", ["unknown", "changed"])
+def test_third_attempt_reads_fresh_content_and_prior_failure(tmp_path: Path, revision: str) -> None:
+
+    repo = _make_repo(tmp_path)
+    node = WorkNode(
+        "widget",
+        "Update compute_widget",
+        owned_files=("pkg/widget.py",),
+        verification_command=("true",),
+    )
+    runtime = object.__new__(DagRuntime)
+    runtime.run_dir = tmp_path / "run"
+    delta = ResearchDelta("failure", "attempt-1", "timeout")
+    for index, rev in enumerate(("unknown", revision)):
+        if index:
+            (repo / "pkg/widget.py").write_text("def refreshed_widget(): return 42\n")
+        context = build_worker_context(node, repo=repo)
+        prompt = WorkerPrompt(context.text, context, 0, 0)
+        runtime._persist_research_pack(
+            node,
+            prompt,
+            "base",
+            {"sources": [{"path": "pkg/widget.py", "revision": rev}]},
+            deltas=() if index else (delta,),
+        )
+    third = ResearchPack.from_dict(_persisted_pack(runtime.run_dir, "widget"))
+    assert "refreshed_widget" in project_research_pack(third).text
+    assert third.deltas == (delta,)
+
+
+def test_observed_research_sources_reject_dirty_and_unknown_inputs(tmp_path: Path) -> None:
+
+    repo = _make_repo(tmp_path)
+    paths = ("pkg/widget.py", "code://symbols")
+    observed = observe_research_sources(repo, paths)
+    assert set(observed) == set(paths)
+    assert all(value != "unknown" for value in observed.values())
+    for path in ("memory:record", "code://tests.impact", "https://example.org", "missing.py"):
+        with pytest.raises(ValueError):
+            observe_research_sources(repo, (path,))
+    (repo / "pkg/widget.py").write_text("def salvaged(): return 42\n")
+    with pytest.raises(ValueError):
+        observe_research_sources(repo, paths)
+    subprocess.run(["git", "restore", "pkg/widget.py"], cwd=repo, check=True)
+    assert observe_research_sources(repo, paths) == observed
+    (repo / "new.py").write_text("def compute_widget(): pass\n")
+    with pytest.raises(ValueError):
+        observe_research_sources(repo, paths)
+    subprocess.run(["git", "add", "new.py"], cwd=repo, check=True)
+    with pytest.raises(ValueError):
+        observe_research_sources(repo, paths)
+    subprocess.run(["git", "restore", "--staged", "new.py"], cwd=repo, check=True)
+    (repo / ".git/info/exclude").write_text("new.py\n")
+    with pytest.raises(ValueError):
+        observe_research_sources(repo, paths)

@@ -548,3 +548,69 @@ class TestToolOkJudgesEachRouteByItsOwnCapacity:
         assert stage["count"] == 1
         assert stage["drops"] == {}
         assert stage["recovery_unclassified"] == 1
+
+
+class TestRetiredFreeSuffixEvidenceIsNotFree:
+    """#1496: a stored ``free_suffix`` reason is a name rule, so it never makes a route FREE.
+
+    The classifier stopped writing ``free_suffix`` in #1172, but old health-cache entries keep it
+    until the route is probed again. With no class from the identify report, such a route is
+    unknown: it is not counted FREE and does not supply FREE to the agentic gate.
+    """
+
+    ROUTE = "kc/some-model:free"
+
+    def _funnel(self, tmp_path: Path, *, evidence: str, recovering: bool) -> dict[str, Any]:
+        _write_health_cache(
+            tmp_path / "health-cache.json",
+            {
+                self.ROUTE: {
+                    "route_id": self.ROUTE,
+                    "category": "ok",
+                    "checked_at": NOW.isoformat(),
+                    "until": NOW.isoformat(),
+                    "consecutive_failures": 0,
+                    "chat_ok": True,
+                    "tool_ok": True,
+                    "http_status": 200,
+                    "agentic_ok": True,
+                    "agentic_checked_at": NOW.isoformat(),
+                    "capacity_evidence": evidence,
+                    "healthy": True,
+                    "agentic_recovering": recovering,
+                    "agentic_pass_streak": 0,
+                    "agentic_failure_at": NOW.isoformat(),
+                    "agentic_failure_source": "agentic_probe",
+                }
+            },
+        )
+        return build_funnel(
+            identify_report={"inventory_route_count": 1, "task_pools": {}, "source_errors": []},
+            health_cache=HealthCache(tmp_path / "health-cache.json"),
+            admission=None,
+            now=NOW,
+        )
+
+    def test_stored_free_suffix_is_not_counted_free(self, tmp_path: Path) -> None:
+        funnel = self._funnel(tmp_path, evidence="free_suffix", recovering=False)
+        assert funnel["stages"]["free_by_fact"]["count"] == 0
+        assert "free_suffix" not in funnel["stages"]["free_by_rule"]
+
+    def test_fact_evidence_on_the_same_route_still_counts_free(self, tmp_path: Path) -> None:
+        # Control: the same route with a fact-based reason is FREE, so the name is not what
+        # is being refused.
+        funnel = self._funnel(tmp_path, evidence="plan_free", recovering=False)
+        assert funnel["stages"]["free_by_fact"]["count"] == 1
+        assert funnel["stages"]["free_by_rule"] == {"plan_free": 1}
+
+    def test_stored_free_suffix_does_not_supply_free_to_the_agentic_gate(
+        self, tmp_path: Path
+    ) -> None:
+        # With no class from the identify report the route is unclassified, exactly like a
+        # route whose stored reason names no class: recovery does not act and it is counted
+        # as unclassified, rather than held as FREE because of its name.
+        funnel = self._funnel(tmp_path, evidence="free_suffix", recovering=True)
+        stage = funnel["stages"]["tool_ok"]
+        assert stage["count"] == 1
+        assert stage["drops"] == {}
+        assert stage["recovery_unclassified"] == 1

@@ -30,7 +30,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -99,7 +99,7 @@ from verdict.orchestration.health_cache import (
     default_cache_path,
 )
 from verdict.orchestration.opencode_denial import PERMANENT_DENIAL_CODES
-from verdict.orchestration.recovery import RecoveryBudget
+from verdict.orchestration.recovery import RecoveryBudget, provider_error_policy_status
 from verdict.orchestration.repo_gates import RepoGate, describe_gates, discover_repo_gates
 from verdict.orchestration.research_metrics import (
     measure_research_duplication,
@@ -129,6 +129,7 @@ from verdict.orchestration.worker_context import (
     ResearchPack,
     WorkerPrompt,
     create_research_pack,
+    observe_research_sources,
     reuse_research_pack,
 )
 from verdict.relay import admission_proof, dispatch_scope
@@ -2064,7 +2065,7 @@ class DagRuntime:
                         )
                 hydrated = self._prompt(node, worktree, budget, plan, suffix)
                 prompt = hydrated.text if isinstance(hydrated, WorkerPrompt) else hydrated
-                evidence = (
+                evidence: dict[str, Any] = (
                     hydrated.evidence()
                     if isinstance(hydrated, WorkerPrompt)
                     else {
@@ -2076,6 +2077,14 @@ class DagRuntime:
                         "omissions": ["legacy_callback_pack_provenance_unavailable"],
                     }
                 )
+                if isinstance(hydrated, WorkerPrompt):
+                    try:
+                        evidence["observed_revisions"] = observe_research_sources(
+                            worktree, (src["path"] for src in evidence["sources"])
+                        )
+                    except ValueError:
+                        # Retain the notes, but never reuse an unverified snapshot.
+                        evidence["observed_revisions"] = {}
                 input_limit = plan.input_token_budget
                 if plan.candidate_context_window is not None:
                     input_limit = max(
@@ -2215,6 +2224,8 @@ class DagRuntime:
                     )
                 self.inflight.pop(node.node_id, None)
             try:
+                if terminal.ok and provider_error_policy_status(terminal.output):
+                    terminal = replace(terminal, ok=False, error=terminal.output.strip())
                 research_metrics: dict[str, Any] | None = None
                 if terminal.research_fetches is not None:
                     baseline_fetches: list[dict[str, Any]] = []
@@ -2572,48 +2583,36 @@ class DagRuntime:
             and isinstance(src.get("revision"), str)
             and src["revision"].strip()
         }
+        source_revisions = evidence.get("observed_revisions", source_revisions)
         try:
             pack_dir.mkdir(parents=True, exist_ok=True)
-            if pack_path.exists():
-                research = ResearchPack.from_dict(json.loads(pack_path.read_text()))
-                try:
-                    updated = reuse_research_pack(
-                        node,
-                        research,
-                        repo_revision=base,
-                        source_revisions=source_revisions,
-                        deltas=deltas,
-                    )
-                except ValueError:
-                    # Stale task/source/repo revision: invalidate reuse and
-                    # rebuild from the current context rather than relabeling
-                    # stale facts.
-                    updated = create_research_pack(
-                        node,
-                        hydrated.context,
-                        repo_revision=base,
-                        source_revisions=source_revisions,
-                    )
-                    if deltas:
-                        updated = reuse_research_pack(
-                            node,
-                            updated,
-                            repo_revision=base,
-                            source_revisions=source_revisions,
-                            deltas=deltas,
-                        )
-            else:
+            previous = (
+                ResearchPack.from_dict(json.loads(pack_path.read_text()))
+                if pack_path.exists()
+                else None
+            )
+            if hydrated.context.research_pack_id is None:
+                # A fresh build supersedes the old content even when both
+                # revision maps say "unknown". Carry notes, never old facts.
                 updated = create_research_pack(
                     node, hydrated.context, repo_revision=base, source_revisions=source_revisions
                 )
-                if deltas:
-                    updated = reuse_research_pack(
-                        node,
-                        updated,
-                        repo_revision=base,
-                        source_revisions=source_revisions,
-                        deltas=deltas,
-                    )
+                if previous is not None and previous.task_digest == updated.task_digest:
+                    deltas = (*previous.deltas, *deltas)
+            else:
+                # A fitted projection is not a replacement for the original pack.
+                if (
+                    previous is None
+                    or previous.research_pack_id != hydrated.context.research_pack_id
+                    or previous.research_revision != hydrated.context.research_revision
+                    or not source_revisions.items() <= previous.source_revisions.items()
+                ):
+                    return
+                updated = previous
+                source_revisions = previous.source_revisions
+            updated = reuse_research_pack(
+                node, updated, repo_revision=base, source_revisions=source_revisions, deltas=deltas
+            )
             pack_path.write_text(json.dumps(updated.to_dict(), indent=2))
         except (OSError, ValueError, json.JSONDecodeError):
             # Research persistence is advisory; a run must never fail because of it.

@@ -21,7 +21,7 @@ from verdict.http_safety import (
     omniroute_response_anomalies,
     untrusted_response_reason,
 )
-from verdict.orchestration.contracts import OrchestrationError
+from verdict.orchestration.contracts import OrchestrationError, RunEvent
 from verdict.orchestration.provider_catalog import is_catalog_stale_error, is_inband_billing_refusal
 from verdict.orchestration.receipt import EventLog
 from verdict.served_identity import check_served, served_identity_from_headers
@@ -67,6 +67,14 @@ def _sanitized_flag(body: str) -> str:
     if "key limit" in lowered or "total limit" in lowered:
         return _KEY_LIMIT_FLAG
     return ""
+
+
+def _reroute_audit(events: list[RunEvent]) -> list[RunEvent]:
+    return [e for e in events if e.type == "controller" and e.data.get("phase") == _PHASE]
+
+
+class _ReservationSpentError(Exception):
+    pass
 
 
 class RerouteConfirmations:
@@ -174,11 +182,14 @@ class RerouteConfirmations:
             self._emit("controller", self._node_id, phase=_PHASE, state=state, **fields)
 
     @contextlib.contextmanager
-    def _claim(self) -> Generator[None, None, None]:
+    def _claim(self, expected: dict[str, Any]) -> Generator[None, None, None]:
         # Only the O_EXCL winner can clean up, and only before a durable
         # reservation. Keep its fd open so its inode cannot be reused.
         path = self._run_dir / "reroute-confirmations.claim"
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError as exc:
+            raise _ReservationSpentError from exc
         try:
             os.fsync(fd)
             directory = os.open(self._run_dir, os.O_RDONLY | os.O_DIRECTORY)
@@ -186,10 +197,24 @@ class RerouteConfirmations:
                 os.fsync(directory)
             finally:
                 os.close(directory)
-            events = EventLog(self._run_dir / "events.jsonl", repair=False).read()
-            if any(e.type == "controller" and e.data.get("phase") == _PHASE for e in events):
-                raise FileExistsError("the run already recorded a confirmation batch")
+            # Another thread may be appending: ignore only its unfinished last line.
+            # A corrupt complete record still raises and blocks the reservation.
+            reader = EventLog(self._run_dir / "events.jsonl", repair=False)
+            before = reader.read_complete()
+            if _reroute_audit(before):
+                raise _ReservationSpentError
             yield
+            audits = _reroute_audit(reader.read_complete())
+            if len(audits) != 1:
+                raise OrchestrationError("expected exactly one reroute reservation")
+            event = audits[0]
+            if (
+                event.node_id != self._node_id
+                or event.seq <= (before[-1].seq if before else 0)
+                or event.data != expected
+                or any(type(event.data[key]) is not type(value) for key, value in expected.items())
+            ):
+                raise OrchestrationError("reroute reservation does not match request")
         except BaseException:
             with contextlib.suppress(OSError):
                 if os.path.samestat(os.fstat(fd), path.lstat()):
@@ -209,17 +234,17 @@ class RerouteConfirmations:
             if self.stop_reason:
                 return False
             try:
-                with self._claim():
-                    self._audit(
-                        "RESERVED",
-                        first_pass_probes=first_pass_probes,
-                        deferred_count=deferred_count,
-                        max_requests=_MAX_REQUESTS,
-                        max_output_tokens=1,
-                        max_response_bytes=_MAX_BYTES,
-                        max_duration_seconds=max(0.0, self._remaining()),
-                    )
-            except FileExistsError:
+                fields = {
+                    "first_pass_probes": first_pass_probes,
+                    "deferred_count": deferred_count,
+                    "max_requests": _MAX_REQUESTS,
+                    "max_output_tokens": 1,
+                    "max_response_bytes": _MAX_BYTES,
+                    "max_duration_seconds": max(0.0, self._remaining()),
+                }
+                with self._claim({"phase": _PHASE, "state": "RESERVED", **fields}):
+                    self._audit("RESERVED", **fields)
+            except _ReservationSpentError:
                 self.stop_reason = "reservation_spent"
                 return False
             except (OSError, OrchestrationError, ValueError):

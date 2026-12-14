@@ -172,3 +172,14 @@ def test_prepared_context_reuses_without_builder_and_rejects_nonfit(
         hydrate_node_prompt(
             node, repo=tmp_path, goal="ship", max_prompt_bytes=20, prepared_context=context
         )
+
+
+def test_required_excerpt_targets_explicit_definition_before_earlier_call(tmp_path: Path) -> None:
+    node = WorkNode(
+        "target", "Inspect `_refresh_inputs`", kind="research", required_context=("example.py",)
+    )
+    (tmp_path / "example.py").write_text(
+        "def caller(): return _refresh_inputs()\n" + "\n" * 60 + "def _refresh_inputs(): return 1\n"
+    )
+    units, _ = wc._required_units(node, tmp_path, wc._symbols(node, tmp_path))
+    assert "def _refresh_inputs()" in units[0].content

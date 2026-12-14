@@ -960,6 +960,15 @@ Issues (exit `1`):
   [harnesses.md](guides/harnesses.md)), an inactive one
   `systemctl --user enable --now verdict-prime-sync.timer`, a failed one
   `verdict harness prime sync-models`.
+- An `index.lock` in the installed-main worktree: 600 s or older is an issue, younger is a note.
+  The row gives the path and age, names every visible thread with the lock open (`pid P tid T ('command')`).
+  If none are visible, it says `no holder found`. Neither Verdict nor the suggested
+  `fuser` and `lsof` checks can prove absence. Do not remove the lock; coordinate with the operator.
+  A directory or other non-regular entry is reported as a note, without borrowing its age or holders. If the entry is replaced, doctor rescans the replacement and reports only its own age, holders and severity.
+  If it mutates in place or repeated replacements do not stabilize, doctor gives a note requesting a retry,
+  without age, holders or check commands; a confirmed absence is reported as vanished and inspection errors
+  are distinguished from absence. A symlink (even dangling) is reported without following its target.
+  Doctor never suggests a repair for the lock or removes it.
 - Host prerequisites, each with `repair: <command>`, which text mode prints as
   `Repair:`: `ocr` missing, a different version, or a SHA-256 that is not the
   `verdict.ocr_release` pin (`verdict setup --apply --allow host.ocr`);

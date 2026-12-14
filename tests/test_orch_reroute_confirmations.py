@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import threading
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Any
 import httpx
 import pytest
 
+from verdict.orchestration.contracts import OrchestrationError, RunEvent
 from verdict.orchestration.receipt import EventLog
 from verdict.orchestration.reroute_confirmation import (
     ProbeObservation,
@@ -23,11 +25,13 @@ from verdict.subagent_selection import HealthResult
 
 
 def _batch(run_dir: Path, **kwargs: Any) -> RerouteConfirmations:
-    events = EventLog(run_dir / "events.jsonl")
+    emit = kwargs.pop("emit", None)
+    if emit is None:
+        emit = EventLog(run_dir / "events.jsonl").emit
     return RerouteConfirmations(
         run_dir,
         "worker",
-        kwargs.pop("emit", events.emit),
+        emit,
         remaining_seconds=kwargs.pop("remaining_seconds", lambda: 60.0),
         cancelled=kwargs.pop("cancelled", lambda: False),
         **kwargs,
@@ -74,7 +78,8 @@ def test_pre_send_failure_leaves_no_claim(
 
     batch = _batch(tmp_path, **({"emit": fail_audit} if failure == "audit" else {}))
     claim = tmp_path / "reroute-confirmations.claim"
-    real_open, real_fsync, real_read = os.open, os.fsync, EventLog.read
+    real_open, real_fsync = os.open, os.fsync
+    real_read, real_read_complete = EventLog.read, EventLog.read_complete
 
     def fail_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
         if failure == "directory_open" and path == tmp_path and flags & os.O_DIRECTORY:
@@ -91,10 +96,16 @@ def test_pre_send_failure_leaves_no_claim(
             raise OSError("fixture event-log read failure")
         return real_read(log)
 
+    def fail_read_complete(log: EventLog) -> Any:
+        if failure == "events_read" and claim.exists():
+            raise OSError("fixture event-log read failure")
+        return real_read_complete(log)
+
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", fail_open)
         patch.setattr(os, "fsync", fail_fsync)
         patch.setattr(EventLog, "read", fail_read)
+        patch.setattr(EventLog, "read_complete", fail_read_complete)
         assert not batch.reserve(8, 1)
     assert batch.stop_reason == "reservation_unavailable"
     assert batch.requests == 0
@@ -803,3 +814,385 @@ def test_run_scoped_batch_refuses_a_second_node(tmp_path: Path) -> None:
     second = _batch(tmp_path, probe=probe)
     assert not second.reserve(8, 2)
     assert second.stop_reason == "reservation_spent"
+
+
+# --- #1509: the claim reads the log while another thread may be appending ---
+
+_CLAIM_FILE = "reroute-confirmations.claim"
+
+
+class _InFlightAppend:
+    """Another thread's ``EventLog.emit``, paused after writing part of its line.
+
+    It holds the log's lock like a real ``emit`` does, so the batch's own audit
+    append waits behind it. ``release`` lets it finish the line.
+    """
+
+    def __init__(self, log: EventLog) -> None:
+        self.log = log
+        self.written = threading.Event()
+        self.release = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        with self.log._lock:
+            try:
+                seq = self.log._seq + 1
+                event = RunEvent(
+                    seq=seq,
+                    at="2026-12-12T00:00:00Z",
+                    type="node_state",
+                    node_id="other",
+                    data={"state": "RUNNING"},
+                )
+                line = json.dumps(event.to_dict(), sort_keys=True, separators=(",", ":")) + "\n"
+                cut = len(line) // 2
+                with self.log.path.open("a", encoding="utf-8") as stream:
+                    stream.write(line[:cut])
+                    stream.flush()
+                    self.written.set()
+                    self.release.wait(5.0)
+                    stream.write(line[cut:])
+                    stream.flush()
+                self.log._seq = seq
+            finally:
+                self.written.set()
+
+    def start(self) -> None:
+        self._thread.start()
+        assert self.written.wait(5.0)
+        assert not self.log.path.read_bytes().endswith(b"\n")
+
+    def finish(self) -> None:
+        self.release.set()
+        self._thread.join(5.0)
+        assert not self._thread.is_alive()
+
+
+def _release_when(started: threading.Event, append: _InFlightAppend) -> threading.Thread:
+    def run() -> None:
+        started.wait(5.0)
+        append.release.set()
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    return thread
+
+
+def _signalling_emit(log: EventLog, started: threading.Event) -> Any:
+    def emit(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        return log.emit(*args, **kwargs)
+
+    return emit
+
+
+@pytest.mark.parametrize("earlier_events", [0, 1])
+def test_reservation_succeeds_while_another_thread_is_appending(
+    tmp_path: Path, earlier_events: int
+) -> None:
+    log = EventLog(tmp_path / "events.jsonl")
+    for _ in range(earlier_events):
+        log.emit("node_state", "earlier", state="VALIDATED")
+    audit_started = threading.Event()
+    batch = _batch(tmp_path, emit=_signalling_emit(log, audit_started))
+    append = _InFlightAppend(log)
+    append.start()
+    releaser = _release_when(audit_started, append)
+
+    assert batch.reserve(8, 11), batch.stop_reason
+    append.finish()
+    releaser.join(5.0)
+
+    events = EventLog(tmp_path / "events.jsonl", repair=False).read()
+    assert [(e.node_id, e.data.get("state")) for e in events][-2:] == [
+        ("other", "RUNNING"),
+        ("worker", "RESERVED"),
+    ]
+    assert [e.seq for e in events] == list(range(1, earlier_events + 3))
+
+
+def test_concurrent_reservations_during_an_append_have_one_winner(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "events.jsonl")
+    log.emit("node_state", "earlier", state="VALIDATED")
+    audit_started = threading.Event()
+    batches = [_batch(tmp_path, emit=_signalling_emit(log, audit_started)) for _ in range(4)]
+    append = _InFlightAppend(log)
+    append.start()
+    releaser = _release_when(audit_started, append)
+
+    with ThreadPoolExecutor(len(batches)) as pool:
+        won = list(pool.map(lambda batch: batch.reserve(8, 11), batches))
+    append.finish()
+    releaser.join(5.0)
+
+    assert sorted(won) == [False, False, False, True]
+    assert sorted(b.stop_reason for b in batches if not b.reserved) == ["reservation_spent"] * 3
+    events = EventLog(tmp_path / "events.jsonl", repair=False).read()
+    assert [e.data.get("state") for e in events].count("RESERVED") == 1
+
+
+def test_recorded_reservation_is_seen_behind_an_append_in_flight(tmp_path: Path) -> None:
+    log = EventLog(tmp_path / "events.jsonl")
+    assert _batch(tmp_path, emit=log.emit).reserve(8, 11)
+    # A claim file lost after the reservation was recorded: the log alone must refuse.
+    (tmp_path / _CLAIM_FILE).unlink()
+    later = _batch(tmp_path, emit=log.emit)
+    append = _InFlightAppend(log)
+    append.start()
+    try:
+        assert not later.reserve(8, 11)
+        assert later.stop_reason == "reservation_spent"
+    finally:
+        append.finish()
+    assert later.requests == 0
+
+
+@pytest.mark.parametrize("partial_tail", [False, True])
+@pytest.mark.parametrize("position", ["middle", "last_complete"])
+def test_corrupt_complete_record_still_blocks_reservation(
+    tmp_path: Path, position: str, partial_tail: bool
+) -> None:
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path)
+    batch = _batch(tmp_path, emit=log.emit)
+    log.emit("node_state", "earlier", state="VALIDATED")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write("not json\n")
+    if position == "middle":
+        log.emit("node_state", "later", state="VALIDATED")
+    if partial_tail:
+        with path.open("a", encoding="utf-8") as stream:
+            stream.write('{"at":"2026-12-12T00:00:00Z","data":{"state":"RUN')
+    before = path.read_bytes()
+
+    assert not batch.reserve(8, 11)
+    assert batch.stop_reason == "reservation_unavailable"
+    assert batch.requests == 0
+    assert not (tmp_path / _CLAIM_FILE).exists()
+    assert path.read_bytes() == before
+
+
+def test_stale_partial_line_never_authorizes_a_reservation(tmp_path: Path) -> None:
+    """A fragment no writer will finish (a failed write) must not let a send through."""
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path)
+    first, second = _batch(tmp_path, emit=log.emit), _batch(tmp_path, emit=log.emit)
+    log.emit("node_state", "earlier", state="VALIDATED")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('{"at":"2026-12-12T00:00:00Z","data":{"state":"RUN')
+
+    for batch in (first, second):
+        assert not batch.reserve(8, 11)
+        assert batch.stop_reason == "reservation_unavailable"
+        assert batch.requests == 0
+        assert batch.confirm("route-a", "provider-a") is None
+    assert not (tmp_path / _CLAIM_FILE).exists()
+
+
+def test_read_only_event_log_opens_beside_an_append_in_flight(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path)
+    log.emit("node_state", "earlier", state="VALIDATED")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write('{"at":"2026-12-12T00:00:00Z","data":{"state":"RUN')
+    before = path.read_bytes()
+
+    reader = EventLog(path, repair=False)
+
+    assert [e.node_id for e in reader.read_complete()] == ["earlier"]
+    with pytest.raises(OrchestrationError, match="torn tail"):
+        reader.read()
+    with pytest.raises(OrchestrationError, match="read-only"):
+        reader.emit("node_state", "x", state="RUNNING")
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "silent",
+        "silent_fragment",
+        "node",
+        "state",
+        "first_pass_probes",
+        "deferred_count",
+        "max_requests",
+        "max_output_tokens",
+        "max_response_bytes",
+        "max_duration_seconds",
+        "duplicate",
+        "sink_exists",
+        "corruption",
+        "bool_count",
+    ],
+)
+def test_exact_reservation_audit_required(tmp_path: Path, fault: str) -> None:
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path)
+    if fault == "silent_fragment":
+        path.write_bytes(b"{")
+
+    def emit(kind: str, node: str, **data: Any) -> None:
+        if fault.startswith("silent"):
+            return
+        if fault == "sink_exists":
+            raise FileExistsError("sink failure")
+        if fault == "node":
+            node = "other"
+        elif fault == "state":
+            data["state"] = "DONE"
+        elif fault == "bool_count":
+            data["max_output_tokens"] = True
+        elif fault in data:
+            data[fault] += 1
+        log.emit(kind, node, **data)
+        if fault == "duplicate":
+            log.emit(kind, node, **data)
+        if fault == "corruption":
+            with path.open("ab") as stream:
+                stream.write(b"{bad}\n")
+
+    batch = _batch(tmp_path, emit=emit)
+    assert not batch.reserve(8, 11)
+    assert batch.stop_reason == "reservation_unavailable"
+    assert not (tmp_path / _CLAIM_FILE).exists()
+    if fault == "corruption":
+        assert path.read_bytes().endswith(b"{bad}\n")
+    assert batch.confirm("route-a", "provider-a") is None
+    assert batch.requests == 0
+
+
+@pytest.mark.parametrize("fault", ["post_read", "event_fsync"])
+def test_durable_reservation_failure_stays_spent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    path = tmp_path / "events.jsonl"
+    writer = EventLog(path)
+    read = EventLog.read_complete
+    sync = os.fsync
+
+    def fail_read(log: EventLog) -> list[RunEvent]:
+        if fault == "post_read" and writer.last_seq:
+            raise FileExistsError("read failed")
+        return read(log)
+
+    def fail_sync(fd: int) -> None:
+        if fault == "event_fsync" and path.exists() and os.path.samestat(path.stat(), os.fstat(fd)):
+            raise OSError("event sync failed")
+        sync(fd)
+
+    batch = _batch(tmp_path, emit=writer.emit)
+    with monkeypatch.context() as m:
+        m.setattr(EventLog, "read_complete", fail_read)
+        m.setattr(os, "fsync", fail_sync)
+        assert not batch.reserve(8, 11)
+    assert batch.stop_reason == "reservation_unavailable"
+    assert batch.requests == 0 and not (tmp_path / _CLAIM_FILE).exists()
+    assert len(writer.read_complete()) == 1
+    if fault == "event_fsync":
+        before = path.read_bytes()
+        with pytest.raises(OrchestrationError):
+            writer.emit("node_state", "other")
+        assert path.read_bytes() == before and writer.last_seq == 0
+    reopened = EventLog(path)
+    assert reopened.emit("node_state", "next").seq == 2
+    retry = _batch(tmp_path, emit=reopened.emit)
+    assert not retry.reserve(8, 11)
+    assert retry.stop_reason == "reservation_spent"
+    assert retry.requests == 0
+
+
+@pytest.mark.parametrize("tail", [b"  ", b"{"])
+def test_abandoned_tail_unchanged_before_ordinary_and_audit_writes(
+    tmp_path: Path, tail: bytes
+) -> None:
+    path = tmp_path / "events.jsonl"
+    writer = EventLog(path)
+    path.write_bytes(tail)
+
+    def emit(*args: Any, **kwargs: Any) -> None:
+        with pytest.raises(OrchestrationError):
+            writer.emit("node_state", "other")
+        writer.emit(*args, **kwargs)
+
+    batch = _batch(tmp_path, emit=emit)
+    assert not batch.reserve(8, 11)
+    assert batch.stop_reason == "reservation_unavailable"
+    assert batch.requests == 0 and not (tmp_path / _CLAIM_FILE).exists()
+    assert path.read_bytes() == tail and writer.last_seq == 0
+    assert EventLog(path).last_seq == 0
+    assert path.read_bytes() == b""
+
+
+def test_reservation_allows_unrelated_later_event(tmp_path: Path) -> None:
+    writer = EventLog(tmp_path / "events.jsonl")
+
+    def emit(*args: Any, **kwargs: Any) -> None:
+        writer.emit(*args, **kwargs)
+        writer.emit("node_state", "other")
+
+    assert _batch(tmp_path, emit=emit).reserve(8, 11)
+    assert writer.last_seq == 2
+
+
+def test_crashed_claim_survives_startup_repair(tmp_path: Path) -> None:
+    claim = tmp_path / _CLAIM_FILE
+    claim.write_bytes(b"owned")
+    before = claim.stat()
+    path = tmp_path / "events.jsonl"
+    path.write_bytes(b"{")
+    batch = _batch(tmp_path)
+    assert path.read_bytes() == b""
+    assert not batch.reserve(8, 11)
+    assert batch.stop_reason == "reservation_spent" and batch.requests == 0
+    assert os.path.samestat(before, claim.stat()) and claim.read_bytes() == b"owned"
+
+
+def test_progress_short_write_is_fenced_until_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration.run import _Progress
+
+    path = tmp_path / "events.jsonl"
+    writer = EventLog(path)
+    writer.emit("node_state", "earlier")
+    before = path.read_bytes()
+    progress = _Progress(writer, tmp_path / "progress.json", "test")
+    batch = _batch(tmp_path, emit=progress.emit)
+    original = Path.open
+
+    def short_open(self: Path, mode: str = "r", **kwargs: Any) -> Any:
+        stream = original(self, mode, **kwargs)
+        if self == path and mode == "a+b":
+            write = stream.write
+            stream.write = lambda payload: write(payload[:5])
+        return stream
+
+    with monkeypatch.context() as m:
+        m.setattr(Path, "open", short_open)
+        assert not batch.reserve(8, 11)
+    assert batch.stop_reason == "reservation_unavailable" and batch.requests == 0
+    assert not (tmp_path / _CLAIM_FILE).exists()
+    torn = path.read_bytes()
+    assert torn.startswith(before) and len(torn) == len(before) + 5
+    with pytest.raises(OrchestrationError):
+        writer.emit("node_state", "next")
+    assert path.read_bytes() == torn
+    resumed = EventLog(path)
+    assert path.read_bytes() == before
+    assert resumed.emit("node_state", "next").seq == 2
+
+
+def test_reservation_accepts_unrelated_inflight_tail(tmp_path: Path) -> None:
+    writer = EventLog(tmp_path / "events.jsonl")
+    append = _InFlightAppend(writer)
+
+    def emit(*args: Any, **kwargs: Any) -> None:
+        writer.emit(*args, **kwargs)
+        append.start()
+
+    try:
+        assert _batch(tmp_path, emit=emit).reserve(8, 11)
+    finally:
+        append.finish()

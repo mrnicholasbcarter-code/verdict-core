@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import re
 
+INSTALLED_MAIN_LOCK_LABEL = "Installed main index.lock"
+
 PROBLEM_STATES = frozenset(
     {
         "failed",

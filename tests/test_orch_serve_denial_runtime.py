@@ -136,7 +136,8 @@ class RerouteSelector(HookSelector):
 def _run(
     repo: Path, error: str, selector: Selector, *, allow_reroute: bool = False
 ) -> tuple[RunOutcome, Events, RefusingExecutor]:
-    events, executor = Events(), RefusingExecutor(error)
+    events = Events(repo.parent / "run-denial" / "events.jsonl")
+    executor = RefusingExecutor(error)
     node_a = WorkNode(
         "a", "write a", owned_files=("a.txt",), verification_command=("sh", "-c", "test -f a.txt")
     )
@@ -181,15 +182,15 @@ def test_opt_in_reroute_uses_the_single_batch_and_keeps_default_off(repo: Path) 
     _run(repo, denied, off_batch)
     assert off_batch.factories == 0, "default off means no batch is ever built"
 
-    batch = RerouteConfirmations(
-        repo.parent / "run-denial",
-        "a",
-        lambda *a, **k: None,
-        remaining_seconds=lambda: 30.0,
-        cancelled=lambda: False,
-        probe=probe,
-    )
-    selector = RerouteSelector([REFUSED, TWIN], batch=batch)
+    class ProbingSelector(RerouteSelector):
+        def new_reroute_confirmation(
+            self, run_dir: Path, node_id: str, emit: Any, **kwargs: Any
+        ) -> RerouteConfirmations:
+            self.factories += 1
+            self.batch = RerouteConfirmations(run_dir, node_id, emit, probe=probe, **kwargs)
+            return self.batch
+
+    selector = ProbingSelector([REFUSED, TWIN], batch=None)
     outcome, _, _ = _run(repo, denied, selector, allow_reroute=True)
 
     # The batch was built and the continuation path was exercised.

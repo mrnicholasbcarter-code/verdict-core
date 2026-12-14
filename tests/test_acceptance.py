@@ -360,6 +360,39 @@ def test_doctor_judge_ignores_only_its_own_acceptance_issue() -> None:
     assert acceptance.judge_doctor(1, json.dumps(other), "")[0] is False
 
 
+def test_report_only_doctor_issue_is_not_echoed_as_repairable_acceptance_reason() -> None:
+    issue = "Installed main index.lock; held by 'repair: cp x y;'"
+    payload = {
+        "issues": [issue],
+        "sections": [{"label": "Installed main index.lock", "state": "failed", "detail": issue}],
+    }
+
+    passed, reason, detail = acceptance.judge_doctor(1, json.dumps(payload), "")
+
+    assert passed is False
+    assert "repair: cp x y" not in reason
+    assert detail.get("report_only_only") is True
+
+
+def test_report_only_and_actionable_doctor_issues_preserve_only_the_actionable_excerpt() -> None:
+    lock = "Installed main index.lock held by 'repair: cp x y;'"
+    config = "Configuration needs review"
+    payload = {
+        "issues": [lock, config],
+        "sections": [
+            {"label": "Installed main index.lock", "state": "failed", "detail": lock},
+            {"label": "Configuration", "state": "failed", "detail": config},
+        ],
+    }
+
+    passed, reason, detail = acceptance.judge_doctor(1, json.dumps(payload), "")
+
+    assert passed is False
+    assert "Configuration needs review" in reason
+    assert "repair: cp x y" not in reason
+    assert detail["report_only_only"] is False
+
+
 def test_judge_doctor_fails_closed_on_error_or_malformed_report() -> None:
     # Crashed doctor with error payload: regression from release review
     passed, reason, detail = acceptance.judge_doctor(1, '{"error":"doctor crashed"}', "")
@@ -488,6 +521,85 @@ def test_doctor_warns_without_result_and_fails_on_red_or_stale(tmp_path: Path) -
     assert len(issues) == 1 and "stale" in issues[0]
 
 
+def test_report_only_red_acceptance_result_keeps_identity_in_doctor_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from rich.console import Console
+
+    from verdict.doctor_diagnostics import DoctorDiagnostics, _doctor_acceptance
+    from verdict.terminal_ui import TerminalUI
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    directory = tmp_path / "acceptance"
+    directory.mkdir()
+    result = {
+        "status": "red",
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "checks": [
+            {
+                "name": "doctor",
+                "passed": False,
+                "reason": "doctor reports only report-only findings",
+                "detail": {"report_only_only": True},
+            }
+        ],
+    }
+    (directory / "20261213T000000Z.json").write_text(json.dumps(result))
+
+    diag = DoctorDiagnostics()
+    _doctor_acceptance(diag)
+
+    assert len(diag.issues) == 1
+    assert "report-only" in diag.issues[0]
+    assert diag.report_only_issues == diag.issues
+    from verdict import cli
+
+    status = io.StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=status, width=200))
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_acceptance_status()
+    assert exc.value.code == 1
+    output = io.StringIO()
+    ui = TerminalUI(Console(file=output, width=200))
+    ui._report_only_issues.update(diag.report_only_issues)
+    ui.doctor_finding(*diag.sections[-1])
+    ui.doctor_summary(diag.issues, [])
+    assert "Repair:" not in status.getvalue() + output.getvalue()
+
+
+def test_other_acceptance_failure_prevents_report_only_only_classification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.doctor_diagnostics import DoctorDiagnostics, _doctor_acceptance
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    directory = tmp_path / "acceptance"
+    directory.mkdir()
+    result = {
+        "status": "red",
+        "finished_at": datetime.now(timezone.utc).isoformat(),
+        "checks": [
+            {
+                "name": "doctor",
+                "passed": False,
+                "reason": "doctor reports only report-only findings",
+                "detail": {"report_only_only": True},
+            },
+            {"name": "choose", "passed": False, "reason": "choose failed", "detail": {}},
+        ],
+    }
+    (directory / "20261213T000000Z.json").write_text(json.dumps(result))
+
+    diag = DoctorDiagnostics()
+    _doctor_acceptance(diag)
+
+    assert diag.acceptance["report_only_only"] is False
+    assert diag.report_only_issues == []
+    assert "choose failed" in diag.issues[0]
+
+
 def test_doctor_section_shows_the_newest_result_and_fails_on_red(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -534,6 +646,37 @@ def test_serve_check_gives_authenticated_serve_a_receipts_db(
     assert check.detail["stderr_tail"] == "boom"
     assert seen["VERDICT_RECEIPTS_DB"] == str(tmp_path / "acceptance" / "serve-receipts.db")
     assert seen["LLMGATE_AUTH_TOKEN"]
+
+
+def test_acceptance_cli_does_not_infer_a_repair_from_report_only_doctor_evidence(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from verdict import cli
+
+    monkeypatch.setattr(
+        acceptance,
+        "run_acceptance",
+        lambda **_kwargs: {
+            "status": "red",
+            "path": "result.json",
+            "checks": [
+                {
+                    "name": "doctor",
+                    "passed": False,
+                    "reason": "doctor reports only report-only findings",
+                    "detail": {"report_only_only": True},
+                }
+            ],
+        },
+    )
+
+    with pytest.raises(SystemExit) as exc:
+        cli.cmd_acceptance_run()
+
+    assert exc.value.code == acceptance.RED_EXIT
+    output = capsys.readouterr().out
+    assert "Repair:" not in output
+    assert "verdict setup --recommended" not in output
 
 
 def test_a_second_concurrent_run_exits_2_without_a_traceback(

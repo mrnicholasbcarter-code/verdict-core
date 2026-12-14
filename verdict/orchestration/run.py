@@ -62,6 +62,7 @@ from verdict.orchestration.planner import FrontierPlanner, PlanValidationError, 
 from verdict.orchestration.worker_context import (
     ResearchPack,
     WorkerPrompt,
+    observe_research_sources,
     project_research_pack,
     reuse_research_pack,
 )
@@ -1367,7 +1368,7 @@ async def run_golden_path(
                     node,
                     research,
                     repo_revision=repo_revision,
-                    source_revisions=dict(research.source_revisions),
+                    source_revisions=observe_research_sources(cwd, research.source_revisions),
                 )
                 prepared = project_research_pack(
                     research,

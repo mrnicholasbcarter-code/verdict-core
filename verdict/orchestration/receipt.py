@@ -141,10 +141,13 @@ class EventLog:
         self._clock = clock or _utc_now
         self._repair = repair
         self._lock = threading.Lock()
+        self._write_in_doubt = False
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if repair:
             self._repair_torn_tail()
-        events = self.read()
+        # A read-only log never emits, and another thread may be mid-append, so it
+        # opens on the complete lines; ``read`` still reports a torn tail.
+        events = self.read() if repair else self.read_complete()
         self._seq = events[-1].seq if events else 0
 
     @property
@@ -165,16 +168,31 @@ class EventLog:
             os.fsync(stream.fileno())
 
     def emit(self, type: str, /, node_id: str = "", **data: Any) -> RunEvent:
+        if not self._repair:
+            raise OrchestrationError(f"{self.path.name} is open read-only (repair=False)")
         clean = _clean(data, f"{type}.data")
         with self._lock:
+            if self._write_in_doubt:
+                raise OrchestrationError(f"{self.path.name} has an uncertain prior append")
             at = self._clock().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
             event = RunEvent(seq=self._seq + 1, at=at, type=type, node_id=node_id, data=clean)
             line = json.dumps(event.to_dict(), sort_keys=True, separators=(",", ":"))
-            with self.path.open("a", encoding="utf-8") as stream:
-                stream.write(line + "\n")
+            with self.path.open("a+b") as stream:
+                stream.seek(0, os.SEEK_END)
+                size = stream.tell()
+                if size:
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) != b"\n":
+                        raise OrchestrationError(f"torn tail in {self.path.name}; refusing append")
+                stream.seek(0, os.SEEK_END)
+                self._write_in_doubt = True
+                payload = (line + "\n").encode("utf-8")
+                if stream.write(payload) != len(payload):
+                    raise OSError(f"short write to {self.path.name}")
                 stream.flush()
                 os.fsync(stream.fileno())
             self._seq = event.seq
+            self._write_in_doubt = False
         return event
 
     def read_complete(self) -> list[RunEvent]:

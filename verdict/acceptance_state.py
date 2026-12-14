@@ -195,19 +195,36 @@ def doctor_check(
         age = (current - finished).total_seconds()
     except ValueError:
         age = None
+    checks = newest.get("checks", [])
+    failed_checks = [
+        check
+        for check in checks
+        if isinstance(check, dict) and not check.get("passed") and not check.get("skipped")
+    ]
+    report_only_only = bool(failed_checks) and all(
+        check.get("name") == "doctor"
+        and isinstance(check.get("detail"), dict)
+        and check["detail"].get("report_only_only") is True
+        for check in failed_checks
+    )
     row = {
         "state": newest.get("status", "unreadable"),
         "path": str(files[-1]),
+        "report_only_only": report_only_only,
         "age_seconds": None if age is None else round(age),
         "eligible_free": newest.get("eligible_free"),
         "failed": newest.get("failed", []),
     }
     issues: list[str] = []
     if newest.get("status") != "green":
-        failed = ", ".join(
-            f"{c.get('name')} ({c.get('reason')})"
-            for c in newest.get("checks", [])
-            if not c.get("passed") and not c.get("skipped")
+        failed = (
+            "report-only doctor finding"
+            if report_only_only
+            else ", ".join(
+                f"{c.get('name')} ({c.get('reason')})"
+                for c in newest.get("checks", [])
+                if not c.get("passed") and not c.get("skipped")
+            )
         )
         issues.append(f"{ISSUE_PREFIX} is red ({files[-1].name}): {failed or 'unreadable result'}")
     if age is None or age > 2 * INTERVAL_SECONDS:

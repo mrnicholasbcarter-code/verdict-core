@@ -2429,6 +2429,7 @@ def cmd_doctor(
     if not diag.config_loaded:
         ui.console.print(Text(f"  {_doctor_diag.FIRST_RUN_LINE}", style="WARNING"))
     ui.doctor(diag.capability_report)
+    ui._report_only_issues.update(diag.report_only_issues)
     for label, state, detail in diag.sections:
         if state == "header":
             ui.header(label)
@@ -2441,7 +2442,8 @@ def cmd_doctor(
     for warning in diag.warnings:
         ui.doctor_finding("WARNING", "warning", warning)
     ui.doctor_summary(diag.issues, diag.fixed)
-    if diag.issues and not diag.config_loaded:
+    actionable_issues = [issue for issue in diag.issues if issue not in diag.report_only_issues]
+    if actionable_issues and not diag.config_loaded:
         ui.panel(
             "Next step", "Run verdict setup to initialize your configuration file.", tone="WARNING"
         )
@@ -4636,7 +4638,12 @@ def cmd_acceptance_run(
         ui.header("Live acceptance")
         for check in result["checks"]:
             state = "skipped" if check.get("skipped") else "ok" if check["passed"] else "failed"
-            ui.doctor_finding(check["name"], state, check["reason"])
+            ui.doctor_finding(
+                check["name"],
+                state,
+                check["reason"],
+                report_only=bool(check.get("detail", {}).get("report_only_only")),
+            )
         ui.status("result", result["status"], result["path"])
         notification = result.get("notification") or {}
         if notification.get("event"):
@@ -4660,8 +4667,13 @@ def cmd_acceptance_status(*, output_json: bool = False) -> None:
         age = row.get("age_seconds")
         detail = f"{row.get('path', 'no result')}" + (f", {age / 60:.0f} min old" if age else "")
         ui.status("newest result", str(row.get("state")), detail)
-        for item in data["issues"]:
-            ui.doctor_finding("acceptance", "failed", item)
+        for index, item in enumerate(data["issues"]):
+            ui.doctor_finding(
+                "acceptance",
+                "failed",
+                item,
+                report_only=index == 0 and row.get("report_only_only") is True,
+            )
         for item in data["warnings"]:
             ui.doctor_finding("acceptance", "warning", item)
     if not result.ok:
