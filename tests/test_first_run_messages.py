@@ -267,3 +267,13 @@ async def test_cold_state_planner_block_says_why_and_admits_nothing(
     message = str(exc.value)
     assert "none eligible" in message and SCREEN_COMMAND in message
     assert len(seen) == 1  # no retry, no route admitted by the hint
+
+
+def test_planner_band_hint_says_no_band_route_has_proof_and_names_routes() -> None:
+    """#1538: the planner BLOCK hint names band routes, not a new state directory."""
+    routes = [f"band/m{i}" for i in range(5)]
+    hint = missing_proof_hint([_unproven(r) for r in routes], planner_band=True)
+    assert "no planner-band free route has agentic proof" in hint
+    assert all(r in hint for r in routes[:3]) and routes[4] not in hint
+    assert "new Verdict state directory" not in hint
+    assert SCREEN_COMMAND in hint

@@ -469,6 +469,15 @@ def screen_models(
     # rating, last.  Subscription frontier routes (not in the auto-combo pool)
     # are included when their provider has a usable connection.
     seen_ids = {row["route_id"] for row in report["available_routes"]}
+    # ADR-051 planner band per fresh aa_intelligence ratings. Empty without metadata.
+    from verdict.planner_band import _strip_suffix as _pb_strip
+    from verdict.planner_band import compute_planner_bands as _cpb
+    from verdict.planner_band import load_planner_band_config as _lbc
+
+    _band = _cpb(
+        list(evidence.inventory_route_ids), metadata, identity_map, config=_lbc(), now=clock()
+    )
+    _band_keys = _band.frontier_model_keys | _band.fallback_model_keys
     extra_ratings: list[RatedModel] = []
     for rid in sorted(evidence.inventory_route_ids):
         if rid in seen_ids:
@@ -501,7 +510,16 @@ def screen_models(
             # as usable_providers / live_candidates.provider.
             provider = rid.split("/", 1)[0]
             if provider not in evidence.usable_providers:
-                continue
+                # #1538: a free planner-band route still needs its agentic proof,
+                # and only a screen makes it. Its catalog owner names the usable
+                # connection even when the id prefix does not; caps still bound it.
+                provider = _catalog_provider(rid, evidence)
+                if not (
+                    provider in evidence.usable_providers
+                    and evidence.route_capacities.get(rid) == "free"
+                    and _pb_strip(rid) in _band_keys
+                ):
+                    continue
         extra_ratings.append(
             RatedModel(
                 route_id=rid,
@@ -519,14 +537,9 @@ def screen_models(
     # --max-capability-tier only when its stripped route key appears in the
     # fallback band per fresh aa_intelligence ratings.  Empty when max_capability_tier
     # is None (no tier cap set) or when metadata is absent or stale.
-    _tier_band_keys: frozenset[str] = frozenset()
-    if max_capability_tier is not None:
-        from verdict.planner_band import compute_planner_bands as _cpb
-        from verdict.planner_band import load_planner_band_config as _lbc
-
-        _tier_band_keys = _cpb(
-            list(evidence.inventory_route_ids), metadata, identity_map, config=_lbc(), now=clock()
-        ).fallback_model_keys
+    _tier_band_keys: frozenset[str] = (
+        _band.fallback_model_keys if max_capability_tier is not None else frozenset()
+    )
 
     matches = _roster_routes(roster, evidence) if roster is not None else None
     if matches is not None:

@@ -502,7 +502,7 @@ async def plan_with_failover(
         )
         choice, considered = selector.select(requirements, now=now())
         if choice is None:
-            hint = missing_proof_hint(considered)
+            hint = missing_proof_hint(considered, planner_band=_orch_band is not None)
             break
         # Build a band record for this planner choice (Decision 7, ADR-051).
         _pb_band_record: dict[str, Any] | None = None

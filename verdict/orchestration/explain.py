@@ -209,14 +209,23 @@ SCREEN_COMMAND = (
 )
 
 
-def missing_proof_hint(verdicts: Sequence[RouteVerdict]) -> str:
+def missing_proof_hint(verdicts: Sequence[RouteVerdict], *, planner_band: bool = False) -> str:
     """Plain-words reason and next command when routes lack agentic proof, else ``""``.
 
-    Wording only: it never changes which routes were admitted.
+    ``planner_band`` means ``verdicts`` were already limited to the planner band
+    (#1538): the hint then names a few of those routes instead of blaming a new
+    state directory. Wording only: it never changes which routes were admitted.
     """
-    count = sum(1 for v in verdicts if v.reason in _MISSING_PROOF_REASONS)
+    unproven = [v.route_id for v in verdicts if v.reason in _MISSING_PROOF_REASONS]
+    count = len(unproven)
     if not count:
         return ""
+    if planner_band:
+        named = ", ".join(unproven[:3]) + (f" (+{count - 3} more)" if count > 3 else "")
+        return (
+            f"no planner-band free route has agentic proof ({count} unproven: {named}); "
+            f"Run: {SCREEN_COMMAND} (see docs/CONFIGURATION.md#first-run)"
+        )
     return (
         f"{count} free route(s) have no recorded tool-use (agentic) check yet, so none may "
         f"run this work; this is normal for a new Verdict state directory. Run: {SCREEN_COMMAND}"
