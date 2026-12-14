@@ -121,6 +121,19 @@ def test_documented_commands_are_present_and_maturity_is_truthful() -> None:
     assert "A blocked or skipped live run makes no lift claim." in readme
 
 
+def test_readme_and_changelog_describe_main() -> None:
+    """#1410: the README does not claim to describe 1.0.0 or call the OpenCode default opt-in."""
+    readme = Path("README.md").read_text(encoding="utf-8")
+    assert "The rest of this README describes 1.0.0." not in readme
+    for line in readme.splitlines():
+        if "OpenCode" in line:
+            assert "opt-in" not in line.lower(), line
+    changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+    unreleased = changelog.split("## [Unreleased]", 1)[1].split("\n## [", 1)[0]
+    for needle in ("--executor direct-gateway", "`verdict deliver`", "session ledger"):
+        assert needle.lower() in unreleased.lower(), needle
+
+
 def test_readme_reader_path_is_ordered_and_local_links_resolve() -> None:
     readme_path = Path("README.md")
     readme = readme_path.read_text(encoding="utf-8")
