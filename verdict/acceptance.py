@@ -54,8 +54,9 @@ _ELIGIBLE_STAGES = {"TASK_ELIGIBLE", "SELECTED"}
 #: enough that reasoning models have room to produce at least one word after
 #: spending tokens on internal reasoning overhead.  16 was too small: with an
 #: ~18.5k-token context pack, Gemini Flash consumed all 16 on reasoning and
-#: returned finish_reason "length" with empty content.  256 is a safe floor.
-_SERVE_PROBE_MAX_TOKENS = 256
+#: returned finish_reason "length" with empty content.  The default free route also
+#: exhausted 256 tokens before emitting content (#1466).
+_SERVE_PROBE_MAX_TOKENS = 1024
 
 
 class AcceptanceBusyError(RuntimeError):
