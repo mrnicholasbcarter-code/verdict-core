@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from verdict.free_tier_admit import _is_combo_identity, admit_free_tier_active, snapshot_from_payloads
+from verdict.free_tier_admit import (
+    _is_combo_identity,
+    admit_free_tier_active,
+    snapshot_from_payloads,
+)
 
 
 def test_claude_prefix_is_not_a_combo_identity() -> None:
@@ -23,7 +27,9 @@ def test_claude_catalog_identity_is_not_dropped_as_opaque_combo() -> None:
             ]
         },
         free_tier={"perModel": []},
-        providers={"connections": [{"provider": "claude", "isActive": True, "testStatus": "active"}]},
+        providers={
+            "connections": [{"provider": "claude", "isActive": True, "testStatus": "active"}]
+        },
     )
     receipt = admit_free_tier_active(snapshot)
     dropped = {drop.model_id: drop.reason for drop in receipt.exclusions}
