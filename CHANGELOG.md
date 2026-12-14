@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Changes on `main` since the `v1.0.0` tag. None of this is in the 1.0.0 wheel on PyPI. No new tag has been named yet.
+
+### Upgrade notes (read first)
+- **Behaviour change: OpenCode is now the default worker executor** for `verdict orchestrate` (#1343). Each coding node runs as an OpenCode edit-test-fix loop whose model calls go through `verdict serve` on a signed per-attempt assignment (#1335, #1339). It needs the pinned `opencode` binary (v2.4.4), a running `verdict serve` and the worker signing key; `verdict setup --apply --allow host.serve` installs them. A host without them ends the node in a `harness_configuration:` block that names the fix; it never falls back to another executor. `--executor direct-gateway` selects the previous default (one gateway call per node, no agent harness). Semantic Versioning does not allow a changed default in a patch release.
+
+### Added
+- `verdict orchestrate --executor opencode`: the OpenCode worker adapter (ADR-053, #1299), with task delivery in the attempt's config directory (#1336), a dispatch-origin check (#1331), a per-attempt signed worker assignment that serve honours (#1335, #1339) and a check that serve accepts the assignment before launch (#1350). `--serve-url` names the serve address.
+- `verdict orchestrate --executor acp`: an opt-in executor that drives the worker over the Agent Client Protocol (ADR-054, #1442, #1446, #1453). It is not the default and not yet recommended for unattended runs.
+- `verdict deliver`: turns a verified `COMPLETE` run into a draft pull request (ADR-052, #1355), with an extra review whose route and result the delivery record names (#1385), and no duplicate draft after an ambiguous create (#1460).
+- `verdict closeout run`, `status` and `reset`: the post-merge closeout cycle for declared stories (#1463).
+- `verdict discovery`: read-only model-discovery funnel and diagnostics (#1176), with multi-source collection (#1180), a FREE-only registry refresh timer (#1239) and registry carry-forward with probe rotation (#1241).
+- `verdict admission`: refresh the OmniRoute admission snapshot without model calls, with a snapshot keeper timer (`host.admit-snapshot-timer`) (#1200).
+- `verdict bench fusion-plan` (#1199) and a daily context-lift timer (#1183).
+- Screening (`verdict identify --screen`) reaches subscription frontier routes (#1303), qualifies the free-coding-models roster (#1259), skips cooled and non-chat routes (#1320) and adds `--provider-pause-seconds`, `--max-wall-seconds`, `--report-file`, `--community-roster` and `--assume-unmetered-connections`.
+- Session ledger rows record the node kind and the task family (#1397).
+- Admitted routes are ranked by verified success within a capacity class (#1415); a failed free route needs two tool-test passes before it is listed again (#1492).
+- Per-node attempts scale with the discovered pool when `--max-attempts-per-node` is unset (4, 8 or 12); `--allow-reroute-confirmations` bounds worker reroute confirmations (#1462).
+- The OCR review token budget scales with the diff size, and a partial review is vetoed (`--review-token-budget`, #1187).
+- Read-only run-trace API endpoints: `GET /v1/runs`, `/events` and `/receipt` (#1179).
+
 ### Changed
 - `verdict identify --screen` stops probing where a pass cannot come from and probes the likeliest routes first. A route whose catalog row does not declare tool support is skipped (`skipped_no_tools`); a provider with at least 8 counted results and no pass in seven days is skipped (`skipped_backoff`) except for one probe per 24 hours; admitted routes come first, then other routes of providers that passed, with one probe in eight kept for the rest. A rescreen request no longer moves a route ahead. The report carries `provider_record`. Nothing here admits a route (#1395, slice 1 of #1387).
 

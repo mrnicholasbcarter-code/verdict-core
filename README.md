@@ -280,7 +280,7 @@ pip install verdict-core
 
 `verdict demo` and `verdict quickstart` ship in the package. <!-- claim:C-009 --> To work from source, clone the repository and run `pip install -e .`.
 
-The rest of this README describes 1.0.0.
+The rest of this README describes `main`. Changes since 1.0.0, among them OpenCode as the default worker executor, `verdict deliver` and `verdict closeout`, are not in the 1.0.0 wheel; [CHANGELOG.md](CHANGELOG.md) lists them under `[Unreleased]`. To use them, install from source.
 
 Python 3.10, 3.11, 3.12 and 3.13, tested in CI on Linux (Ubuntu). macOS and Windows are not tested in CI.
 
@@ -336,7 +336,7 @@ Component map and data flow: [`docs/architecture.md`](docs/architecture.md). The
 The items below are planned and not yet implemented. They are listed so that nothing above is read as covering them.
 
 - **Certify the 1.0.0 release.** Waits on a passing certification rehearsal.
-- **OpenCode as the default worker executor.** The executor exists and is opt-in; it becomes the default only after a live smoke passes once serve admits its requests (issue #1313).
+- **OpenCode worker hardening.** OpenCode is the default worker executor on `main`; the remaining hardening of its path is tracked in issue #1313. It ships in the next release, which is not tagged yet.
 - **Cross-provider fencing on the first worker failure.** Today a failure cools down only the failed route or its own provider.
 - **A single retry authority.** Node recovery, the relay and the reviewer each keep their own bounded retry loop today.
 - **Subscription headroom-aware selection.** Admission drops exhausted subscription routes. Selection does not yet rank eligible routes by the headroom left.
