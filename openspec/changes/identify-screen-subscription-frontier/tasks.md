@@ -16,4 +16,4 @@
 - [x] 1.12 Fix extra_ratings loop (#1316): skip `cooled_models` routes and apply the row-aware `is_non_chat_route(rid, row)` in addition to the id-only test, so the screened set only narrows; a regression test keeps an id-marked route with an explicit chat row excluded
 - [ ] (post-merge) `verdict identify --screen` probes `cc/claude-opus-5-5` and records a tool-proof entry on a live install with a CC subscription connection
 - [x] 1.13 Failing test (#1538): a free planner-band route with no traffic evidence and no live-pool row is a screen candidate within the caps; the missing-proof hint names the band routes; the agentic-proof requirement is unchanged
-- [ ] (post-merge, #1538) after a scheduled screen on installed main, `verdict orchestrate --capacity free` reaches `planner_attempts >= 1`
+- [ ] (post-merge) after a scheduled screen on installed main, `verdict orchestrate --capacity free` reaches `planner_attempts >= 1` (#1538)
