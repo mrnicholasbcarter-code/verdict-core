@@ -2365,6 +2365,7 @@ class IntelligenceService:
         )
         from verdict.orchestration.health_cache import default_cache_path
 
+        is_revoked: Callable[[str], bool] | None = None
         origin = context.get("_dispatch_gateway_origin") if context else None
         if (
             live
@@ -2383,29 +2384,19 @@ class IntelligenceService:
             # Only subtract from the bounded shortlist. Confirmation cannot lift a fence.
             cache = HealthCache(default_cache_path())
             providers = {item.identity_id: item.provider for item in snapshot.catalog}
-            revoked = []
-            for route in receipt.admitted:
+            digest = receipt.task_profile_digest
+
+            def revoked(route: str) -> bool:
                 scope = dispatch_scope(
                     gateway_origin=origin,
                     provider=providers.get(route, route.split("/", 1)[0]),
                     model=route,
                     route_id=route,
-                    profile_digest=receipt.task_profile_digest,
+                    profile_digest=digest,
                 )
-                if revocation_is_active(cache, scope, route, self._now):
-                    revoked.append(NamedDrop(route, "dispatch_revoked"))
-            if revoked:
-                blocked = {drop.model_id for drop in revoked}
-                remaining = tuple(route for route in receipt.admitted if route not in blocked)
-                receipt = replace(
-                    receipt,
-                    admitted=remaining,
-                    free_admitted=tuple(r for r in receipt.free_admitted if r not in blocked),
-                    paid_admitted=tuple(r for r in receipt.paid_admitted if r not in blocked),
-                    chosen=remaining[0] if remaining else None,
-                    empty_intersection=not remaining,
-                    exclusions=receipt.exclusions + tuple(revoked),
-                )
+                return revocation_is_active(cache, scope, route, self._now)
+
+            is_revoked = revoked
 
         receipt = gate_admit_prove_confirm(
             receipt,
@@ -2418,6 +2409,7 @@ class IntelligenceService:
             live=confirm_live,
             consented=confirm_live or self.confirm_transport is not None,
             max_confirm_candidates=self.candidate_top_k,
+            is_revoked=is_revoked,
         )
         plans, cannot_fit = self._estimate_candidate_context_plans(
             task,
