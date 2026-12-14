@@ -107,12 +107,16 @@ Do deep research only when the operator asks for it or the decision is slow lane
 
 ## 9. Week-one measures
 
-These are the measures for the first week, with their baselines where the audit
-gave one:
+These are the targets for the first week. Each baseline is the audit's figure
+for the week to 2026-11-28:
 
-- First review clean on at least half of pull requests. The baseline is 4 of 10.
-- Mean review rounds at most 1.7.
-- Median time from first commit to merge at most 1.6 h.
-- More pull requests at or under 400 lines. The baseline median is 552.
+- First review clean on at least half of pull requests. Baseline: 4 of 10 pull
+  requests.
+- Mean review rounds per pull request at most 1.7. Baseline: 1.7, leaving out one
+  pull request that was never pushed.
+- Median time from first commit to merge at most 1.6 h. Baseline: 1.6 h. This is
+  a proxy: it leaves out work done before the first commit.
+- Pull requests at or under 400 changed lines. Baseline: a median of 552 changed
+  lines in 7 files.
 
 Tokens per merged pull request has no baseline yet.

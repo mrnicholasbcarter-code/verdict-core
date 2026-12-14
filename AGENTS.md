@@ -148,10 +148,11 @@ How stories are sliced, reviewed and measured is in the
 2. Commit small. Run the focused tests, ruff and mypy before each push.
 3. Independent review from a different model family than the author. The
    reviewer reads the diff, not the author's summary.
-4. Open one PR per reviewed story branch to `main`, unless step 5 applies.
-5. When stories must land together, merge the reviewed story branches into one
-   `integration/<epic>` branch instead, run the full suite, vgate and the proof
-   matrix on it, and open one PR from that branch to `main`.
+4. Open one PR per reviewed story branch to `main`. A story's PR merges to `main`
+   on green (steps 6 and 7); stories are not batched first.
+5. Use an `integration/<epic>` branch only when several stories must land
+   together; the [guide](docs/guides/way-of-working.md#3-slices) says when. Its
+   one PR to `main` then follows steps 6 and 7 like a story PR.
 6. Wait for every required check to pass on the exact head SHA.
 7. Squash-merge pinned to that SHA:
    `gh pr merge <n> --squash --match-head-commit <sha>`.
