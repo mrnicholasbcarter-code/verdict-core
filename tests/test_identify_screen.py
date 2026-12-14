@@ -2251,3 +2251,65 @@ def test_roster_proof_facts_use_each_routes_own_capacity():
     }
     assert facts[free_route] is False
     assert facts[sub_route] is True
+
+
+def test_free_planner_band_route_without_traffic_or_proof_is_screened_within_caps(
+    tmp_path: Path,
+) -> None:
+    """#1538: free band routes with no traffic, no live-pool row and no proof are screened.
+
+    Their id prefix is not a usable provider; the catalog row's ``owned_by`` is.
+    Caps still bound the run, and an unrated route of the same provider stays out.
+    """
+    band = ["ollamacloud/kilo/model-a", "ollamacloud/kilo/model-b"]
+    unrated = "ollamacloud/kilo/model-c"
+    ids = [*band, unrated]
+    ev = OmniRouteEvidence(
+        fetched_at=NOW,
+        connections=(),
+        usable_providers=frozenset({"ollama-cloud"}),
+        proven_by_traffic={},
+        cooled_models=frozenset(),
+        source_errors=(),
+        route_capacities={r: "free" for r in ids},
+        inventory_route_ids=frozenset(ids),
+        inventory_rows={
+            r: {
+                "id": r,
+                "owned_by": "ollama-cloud",
+                "context_length": 200_000,
+                "capabilities": {"tool_calling": True},
+            }
+            for r in ids
+        },
+    )
+    fetched_at = (NOW - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    score = ProvenancedField(
+        value=0.95, provenance=FieldProvenance(source=SOURCE_OPENROUTER_AA, fetched_at=fetched_at)
+    )
+    metadata = MetadataSnapshot(
+        schema_version="1",
+        refreshed_at=fetched_at,
+        sources={},
+        records=tuple(
+            ModelMetadataRecord(id=r, omniroute_ids=(r,), scores=SoftScores(aa_intelligence=score))
+            for r in band
+        ),
+    )
+    calls: list[object] = []
+    report = identify.screen_models(
+        ev,
+        metadata=metadata,
+        cache=HealthCache(tmp_path / "health.json"),
+        transport=passing(calls),
+        allow_live_probe=True,
+        max_per_provider=1,
+        max_routes=8,
+        clock=lambda: NOW,
+        capacities=("free",),
+    )
+    rows = results(report)
+    assert set(band) <= rows.keys(), report["routes"]
+    assert unrated not in rows
+    assert len(probed(calls)) == 1 and probed(calls)[0] in band
+    assert sorted(rows[r] for r in band) == ["pass", "skipped_cap"]
