@@ -160,9 +160,9 @@ How stories are sliced, reviewed and measured is in the
    Verdict may run it for a story labelled `merge:auto` that is low or medium
    risk with no unresolved tier raise, has an operator-approved merged design (the label follows the
    approval), a passing cross-family review on that SHA and green required
-   checks on it. That exception is off until the
-   amendment is approved and the S04 guards (#1436) are built and enabled;
-   until then Verdict never merges.
+   checks on it. The amendment was accepted on
+   2026-12-14, but the exception stays off until the S04 guards (#1436) are
+   built and enabled and the operator grants it; until then Verdict never merges.
 
 **Keep GitHub stories current.** Whenever a PR changes status, its owner must
 update each linked GitHub story in the same operation. Record the PR link,
