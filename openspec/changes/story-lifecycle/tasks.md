@@ -70,9 +70,9 @@ Build starts only after the operator approves this design (slow lane) and after 
 
 Run on installed main with an operator-named sandbox story, a scripted or free-tier route and no paid quota. Each result is recorded as raw command output in the story's evidence file.
 
-- [ ] 9.1 (post-merge) Verify: start a real story, `SIGKILL` the controller after an intent, resume; the ledger shows no repeated completed stage and exactly one draft PR exists.
-- [ ] 9.2 (post-merge) Verify: start two invocations for one story; one proceeds and one ends `story_busy`.
-- [ ] 9.3 (post-merge) Verify: with #1503 live, delivery of a bound run records `binding: bound`; remove the binding and confirm `run_binding_missing` with nothing pushed.
-- [ ] 9.4 (post-merge) Verify: a hand-readied PR with failing checks is not adopted as `READY`, and no GitHub state changed.
-- [ ] 9.5 (post-merge) Verify: through the ledger and the recorded `gh` argument lists, no merge call and no label call other than `wip` occurred and no issue was opened.
-- [ ] 9.6 (post-merge) Verify: someone other than the author re-runs the restart proof, and the raw output and a verifying `scripts/check_dod.py <file>` pass are recorded before closeout.
+- [ ] (post-merge) 9.1 Verify: start a real story, `SIGKILL` the controller after an intent, resume; the ledger shows no repeated completed stage and exactly one draft PR exists.
+- [ ] (post-merge) 9.2 Verify: start two invocations for one story; one proceeds and one ends `story_busy`.
+- [ ] (post-merge) 9.3 Verify: with #1503 live, delivery of a bound run records `binding: bound`; remove the binding and confirm `run_binding_missing` with nothing pushed.
+- [ ] (post-merge) 9.4 Verify: a hand-readied PR with failing checks is not adopted as `READY`, and no GitHub state changed.
+- [ ] (post-merge) 9.5 Verify: through the ledger and the recorded `gh` argument lists, no merge call and no label call other than `wip` occurred and no issue was opened.
+- [ ] (post-merge) 9.6 Verify: someone other than the author re-runs the restart proof, and the raw output and a verifying `scripts/check_dod.py <file>` pass are recorded before closeout.
