@@ -534,10 +534,10 @@ def test_legacy_contract_no_silent_fallback_on_missing_supply(
         argv = [surface, "fix code", "--terse"]
     monkeypatch.setattr("sys.argv", ["verdict", *argv])
     if surface == "orchestrate":
-        from verdict.orchestration.eligibility_report import GatewayDiscoveryError
-
-        with pytest.raises(GatewayDiscoveryError, match=r"gateway /v1/models failed"):
+        with pytest.raises(SystemExit) as exc:
             cli.main()
+        assert exc.value.code == 2
+        assert capsys.readouterr().err.startswith("BLOCKED: gateway /v1/models failed")
         return
     with pytest.raises(SystemExit) as exc:
         cli.main()

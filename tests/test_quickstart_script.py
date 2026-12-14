@@ -88,6 +88,38 @@ def test_quickstart_script_does_not_fail_when_the_cleanup_prompt_gets_end_of_inp
     assert prompt[0].rstrip().endswith("|| true")
 
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="bash is not installed")
+def test_quickstart_script_resolves_a_relative_tmpdir_to_the_directory_it_created(
+    tmp_path: Path,
+) -> None:
+    # Issue #1419: with TMPDIR=rel, mktemp returns a relative path; after `cd` into it, the state
+    # directory and the cleanup `rm -rf` would point at rel/<dir>/rel/<dir>, not the one created.
+    text = SCRIPT.read_text(encoding="utf-8")
+    marker = '\necho "Creating virtual environment..."'
+    assert marker in text, "the script's venv step moved; update this test"
+    copy = tmp_path / "quickstart-prefix.sh"
+    copy.write_text(
+        text[: text.index(marker)] + '\necho "$QUICKSTART_DIR"\necho "$VERDICT_HOME"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "rel").mkdir()
+    result = subprocess.run(
+        ["bash", str(copy)],
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin", "TMPDIR": "rel"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    quickstart_dir, verdict_home = result.stdout.strip().splitlines()[-2:]
+    created = Path(quickstart_dir)
+    assert created.is_absolute()
+    assert created.parent == (tmp_path / "rel").resolve()
+    assert Path(verdict_home) == created / "verdict-home"
+    assert Path(verdict_home).is_dir()
+
+
 def test_quickstart_script_keeps_its_state_out_of_the_real_home() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
     assert 'export VERDICT_HOME="$QUICKSTART_DIR/' in text

@@ -946,12 +946,17 @@ def _orchestrate(args: argparse.Namespace) -> int:
             **({"capacity": args.capacity} if getattr(args, "capacity", ()) else {}),
         )
     except GatewayDiscoveryError as exc:
+        from verdict.provider_bootstrap import redact_url
+
+        reason = f"{exc} (--gateway {redact_url(args.gateway)})"[:500]
         if exc.retryable:
-            raise
+            # Unreachable or busy gateway: one clear line, no traceback (#1419).
+            # No run_finished, so a supervisor still restarts this controller.
+            print(f"BLOCKED: {reason}", file=sys.stderr)
+            return 2
         # Expected discovery blockers cannot be repaired by restarting the
         # same controller with unchanged credentials. Settle the run so the
         # external supervisor preserves the cause and does not burn retries.
-        reason = str(exc)[:500]
         EventLog(run_dir / "events.jsonl").emit(
             "run_finished", outcome="BLOCKED", reason=reason, phase="startup"
         )
