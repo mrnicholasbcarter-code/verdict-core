@@ -377,14 +377,16 @@ def gate_admit_prove_confirm(
 
     exclusions = list(receipt.exclusions)
 
+    def without_revoked(routes: list[str]) -> list[str]:
+        if is_revoked is None:
+            return routes
+        revoked = [route for route in routes if is_revoked(route)]
+        exclusions.extend(NamedDrop(route, "dispatch_revoked") for route in revoked)
+        return [route for route in routes if route not in revoked]
+
     def shortlist_for(routes: list[str]) -> list[str]:
         # Freeze Top-K before checking fences: a revoked slot is never refilled.
-        bounded = routes[:max_confirm_candidates]
-        if is_revoked is None:
-            return bounded
-        revoked = [route for route in bounded if is_revoked(route)]
-        exclusions.extend(NamedDrop(route, "dispatch_revoked") for route in revoked)
-        return [route for route in bounded if route not in revoked]
+        return without_revoked(routes[:max_confirm_candidates])
 
     if health_cache_path is not None and passports is None:
         from verdict.orchestration.credential_pools import canonical_route
@@ -442,7 +444,8 @@ def gate_admit_prove_confirm(
             if rows:
                 return _finalize(
                     receipt,
-                    admitted=shortlist_for([row.identity_id for row in rows]),
+                    # Cached rows spend no confirmation budget, so no Top-K cut here.
+                    admitted=without_revoked([row.identity_id for row in rows]),
                     exclusions=exclusions,
                     passport_evidence=rows,
                     confirm_evidence=(),
