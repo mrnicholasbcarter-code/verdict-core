@@ -5,17 +5,18 @@ not proof that every described capability is implemented. [AGENTS.md](../../AGEN
 owns enforced invariants. Follow the [release workflow](../../CONTRIBUTING.md) and
 [autonomous development guide](autonomous-development.md).
 
+How stories are built (roles, fast and slow lanes, slices, review rounds,
+merging, parallel builders and research time limits) is in the
+[way-of-working guide](way-of-working.md). This page keeps only what that guide
+does not cover.
+
 ## Deliver functionality and preserve ownership
 
 - **Deliver functionality first.** Most effort and tokens must deliver working features or fix root causes, not repeatedly rerun process checks or design process before functionality exists.
   Source: operator decisions and observed lessons, 2026-10-12.
-- **Batch ready changes and run full gates once.** Integrate ready reviewed PRs into one branch, fix lint/conflicts/test failures together, then run full CI on that exact batch. Focused tests continue during development.
-  Source: operator decisions and observed lessons, 2026-10-12.
-- **Workers own delivery to merge.** The worker acts as its own controller: decompose, prepare context, select agents, review, fix, integrate and own completion through merge. Retain one repository integration authority and serialized integration lock; coordinate rather than race main writes.
-  Source: operator decisions and observed lessons, 2026-10-12.
 - **Keep multiple dependency-ready tasks queued.** Queue useful independent tasks; start them when host and provider capacity permits, preserving work so another quota pool can resume it.
   Source: operator decisions and observed lessons, 2026-10-12.
-- **Whole-repo release review.** Before release-train merge, inspect the whole repository as a working product, not only the diff. Revalidate production wiring, stale documentation, unsafe/dead/stubbed paths and cross-module contracts.
+- **Whole-repo release review.** Before a release, inspect the whole repository as a working product, not only the diff. Revalidate production wiring, stale documentation, unsafe/dead/stubbed paths and cross-module contracts.
   Source: operator decisions and observed lessons, 2026-10-12.
 - **Track unfinished work once.** Value-rank unfinished, stubbed, unwired and inefficient code; update the existing story or create exactly one bounded story with AC, test criteria, proof and PR references. Record delete/defer decisions.
   Source: operator decisions and observed lessons, 2026-10-11.
@@ -41,7 +42,7 @@ kept for history; current behavior follows BOD-342.
   Source: operator decisions and observed lessons, 2026-10-10.
 - **Dispatch from measured quota, not fixed names.** Choose a qualified model and effort for each task/subtask from live host resources, provider/account quota, capability and role fit. Reserve controller capacity and warn before its pool exhausts.
   Source: operator decisions and observed lessons, 2026-10-12.
-- **Adaptive concurrency replaces fixed reviewer count.** Use the existing governor with measured available RAM, active swapping, memory pressure, load relative to cores, disk and provider/account limits. Reserve controller/shared-service headroom; increase gradually when safe and decrease on pressure, latency or throttling. Swap occupancy alone is not current pressure. The current deployment policy uses load below 6 and memory PSI `some avg60` below 10 alongside ownership, disk, provider and reserve checks. These are deployment constants, not universal product limits; validate changes before replacing safeguards.
+- **Adaptive concurrency within the builder limit.** The [guide](way-of-working.md#5-parallel-work) caps parallel builders; below that cap, use the existing governor with measured available RAM, active swapping, memory pressure, load relative to cores, disk and provider/account limits. Reserve controller/shared-service headroom; increase gradually when safe and decrease on pressure, latency or throttling. Swap occupancy alone is not current pressure. The current deployment policy uses load below 6 and memory PSI `some avg60` below 10 alongside ownership, disk, provider and reserve checks. These are deployment constants, not universal product limits; validate changes before replacing safeguards.
   Source: operator decisions and observed lessons, 2026-10-07.
 - **No new infrastructure spend without budget.** Already authorized provisioned capacity may be used automatically. Do not resize paid hosts or provision new infrastructure without a measured bottleneck, cost and approval.
   Source: operator decisions and observed lessons, 2026-10-07.
@@ -50,7 +51,7 @@ kept for history; current behavior follows BOD-342.
 
 - **Prepare bounded worker context before dispatch.** Read AGENTS.md, ADRs/OpenSpec, source symbols/callers, tests, prior state, installed-tool help and current library docs. Brief every worker with exact owned files, AC, constraints, findings and verification.
   Source: operator decisions and observed lessons, 2026-10-11.
-- **Research before larger decisions.** Compare plausible approaches/tools with evidence before choosing a major architecture or workflow. Prefer existing code, standards and installed tools.
+- **Research before larger decisions.** Compare plausible approaches/tools with evidence before choosing a major architecture or workflow. Prefer existing code, standards and installed tools. How long to research, by lane, is in the [guide](way-of-working.md#8-research).
   Source: operator decisions and observed lessons, 2026-10-11.
 - **Classify test failures and fix the responsible mechanism.** Distinguish product defects from test design, environment leakage and obsolete assumptions. Repair the product or shared isolation/factory/interface contract as appropriate; do not weaken tests.
   Source: operator decisions and observed lessons, 2026-10-11.
