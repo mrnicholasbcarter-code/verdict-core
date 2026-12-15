@@ -86,7 +86,7 @@ def wrap_argv(
         "--proc",
         "/proc",
         "--tmpfs",
-        "/tmp",
+        "/tmp",  # nosec B108 - private tmpfs inside the bwrap sandbox, not a host temp file
     ]
 
     # Collect all paths that should be writable: worktree + XDG_* from env
