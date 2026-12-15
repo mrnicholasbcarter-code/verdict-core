@@ -13,6 +13,7 @@ import sys
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -3355,15 +3356,17 @@ def _queue_cancelled_terminal(
     keeps it (an append of a different terminal outcome is refused and ignored).  It is queued
     as lane cleanup, which a closed lane still takes, including one the close gave up on and one
     that has drained (a fresh worker takes it), so a task cancelled during or after shutdown
-    still ends its row, in order and off the event loop.  Only when no app ever started a lane
-    (tests that set the instances by hand) is it written at once, on the caller's thread.
+    still ends its row, in order and off the event loop; a queued write that fails is logged.
+    Only when no app ever started a lane (tests that set the instances by hand) is it written at
+    once, on the caller's thread.
     """
     if evidence_key is None:
         return
     event = _cancelled_event(evidence, event_prefix=event_prefix, features=features)
     lane = _cleanup_lane()
     if lane is not None:
-        lane.submit_cleanup(_finish_evidence, evidence, event, evidence_key)
+        queued = lane.submit_cleanup(_finish_evidence, evidence, event, evidence_key)
+        queued.add_done_callback(_warn_if_the_cancelled_terminal_failed)
         return
     # Without a lane the work runs inline and cannot be cancelled while it waits, so a missing
     # lane here means no job is running anywhere: write it now, never replace the cancellation
@@ -3372,6 +3375,18 @@ def _queue_cancelled_terminal(
         _finish_evidence(evidence, event, evidence_key)
     except Exception:
         logger.warning("the cancelled terminal event could not be recorded", exc_info=True)
+
+
+def _warn_if_the_cancelled_terminal_failed(queued: Future[Any]) -> None:
+    """Log a queued cancelled terminal event that could not be recorded.
+
+    Nothing awaits that write (its request task was cancelled), so a store error, or a lane that
+    could not start a worker for it, would otherwise leave the row open with no trace.  The write
+    made without a lane logs the same warning.
+    """
+    error = None if queued.cancelled() else queued.exception()
+    if error is not None:
+        logger.warning("the cancelled terminal event could not be recorded", exc_info=error)
 
 
 class _StartJob:

@@ -34,3 +34,10 @@ Test and verify: `uv run python verdict/openspec_vendor/validate_openspec_change
 
 - [x] 4.1 `openspec validate serve-request-path-off-loop --strict`
 - [ ] (post-merge) 4.2 On installed main, `/health` stays under the acceptance probe's 2 s while one OpenCode worker runs: poll `curl -s -m 2 -o /dev/null -w '%{time_total}\n' http://127.0.0.1:8000/health` every second through one `verdict orchestrate` OpenCode run and record the slowest answer
+
+## 5. Review follow-ups (#1362)
+
+- [x] 5.1 After the app shut down, a handler's write to an existing row queues on the closed lane even once it has drained (a fresh worker takes it), never on the event loop: `tests/test_serve_event_loop_responsive.py::test_a_request_still_in_upstream_io_when_the_lifespan_ends_records_on_the_lane`, `::test_a_write_after_the_lane_drained_completes_on_a_fresh_worker_without_hanging`
+- [x] 5.2 A cancelled terminal event queued on the lane that fails to be written is logged, not left in a future nobody reads: `tests/test_serve_event_loop_responsive.py::test_a_queued_cancelled_terminal_that_fails_is_logged_not_lost`
+- [x] 5.3 The spec separates a cancellation before dispatch from one during terminal bookkeeping, each with a test: `tests/test_serve_event_loop_responsive.py::test_a_task_cancelled_while_its_row_is_being_started_or_its_permit_committed_ends_the_row` (before dispatch) and `::test_a_cancel_during_terminal_bookkeeping_after_upstream_completes_writes_one_terminal_event` (baseline coverage: it runs inside a live lifespan and passes on the parent code too)
+- [x] 5.4 The durable-receipt reader and tamper tests that pass on the parent code are labelled baseline coverage: `tests/test_durable_receipts.py::test_the_public_readers_still_verify_every_call`, `::test_tamper_anywhere_in_scope_still_fails_every_read`, `::test_a_later_tamper_is_caught_by_the_next_call`

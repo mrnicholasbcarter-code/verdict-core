@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -1291,33 +1292,56 @@ def test_a_write_after_the_lane_drained_completes_on_a_fresh_worker_without_hang
     assert not [t for t in threading.enumerate() if t.name.startswith(LANE_PREFIX)]
 
 
-# Baseline coverage: passes before and after the #1362 fix (checked against origin/main api.py).
-# It runs inside a live lifespan, which that fix does not change; it guards the spec scenario
-# "A cancellation during terminal bookkeeping keeps the queued write", not the fix.
+# Baseline coverage: passes before and after the #1362 fix (it runs inside a live lifespan, which
+# that fix does not change).  It guards the spec scenario "A cancellation during terminal
+# bookkeeping keeps the queued write", not the fix.
 def test_a_cancel_during_terminal_bookkeeping_after_upstream_completes_writes_one_terminal_event(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """SB1b spec split (#1362): cancellation after the upstream call completed.
 
-    The request's upstream call returns; its terminal evidence write is queued behind a lane job
-    that is held.  The request task is cancelled while that write waits.  The queued terminal
-    event must still run in order and complete exactly once, and the upstream call is made once.
+    The upstream call returns and its attempt is recorded; the request's terminal evidence write
+    is then queued behind a lane job that is held, and the request task is cancelled while that
+    write waits.  The queued terminal event still runs, after the held job, exactly once, and no
+    cancelled event is added; the upstream call is made once.  The held job is queued from inside
+    the handler, just before the terminal write, so the cancellation always lands while the write
+    is queued, never before it or after it has run.
     """
     import httpx
 
     from tests.relay_proof_helpers import assignment_headers
 
     harness = _Harness(monkeypatch, _service(), tmp_path)
-    finished: list[tuple[str, str]] = []
+    order: list[tuple[str, str]] = []
     real_finish = api._finish_evidence
 
     def recording_finish(evidence: Any, event: Any, key: Any = None) -> Any:
-        finished.append((event.event_type, event.outcome))
+        order.append((event.event_type, event.outcome))
         return real_finish(evidence, event, key)
 
     monkeypatch.setattr(api, "_finish_evidence", recording_finish)
+    gate = threading.Event()
+    held: list[Any] = []
+    state: dict[str, asyncio.Event] = {}
+    real_write = api._write_row_on_lane
+    terminal_write = api._finish_with_observation
+
+    def held_job() -> None:
+        gate.wait(HOLD_SECONDS * 4)
+        order.append(("held_job", "released"))
+
+    async def write_spy(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        if fn is terminal_write and not held:
+            lane = api.state_lane_instance
+            assert lane is not None
+            held.append(lane.submit(held_job))  # the terminal write queues behind this job
+            state["queued"].set()  # the test runs only once the handler waits on its write
+        return await real_write(fn, *args, **kwargs)
+
+    monkeypatch.setattr(api, "_write_row_on_lane", write_spy)
 
     async def scenario() -> None:
+        state["queued"] = asyncio.Event()
         async with api.app.router.lifespan_context(api.app):
             lane = api.state_lane_instance
             assert lane is not None
@@ -1335,30 +1359,58 @@ def test_a_cancel_during_terminal_bookkeeping_after_upstream_completes_writes_on
                         headers=assignment_headers(FREE),
                     )
                 )
-                # Wait until the upstream call has completed (the transport recorded it).
-                deadline = time.monotonic() + 10
-                while not harness.transport.requests and time.monotonic() < deadline:
-                    await asyncio.sleep(0.02)
-                assert harness.transport.requests, "the upstream call never happened"
-                # Hold the lane so the terminal write queues behind this job, then cancel.
-                gate = threading.Event()
-                busy = asyncio.ensure_future(lane.run(gate.wait, HOLD_SECONDS * 4))
-                await asyncio.sleep(0.05)
-                request.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(state["queued"].wait(), 10)
+                request.cancel()  # the terminal write is queued behind the held job
+                with contextlib.suppress(asyncio.CancelledError):
                     await request
+                assert request.cancelled(), "the request task was not cancelled"
+                assert ("held_job", "released") not in order, "the held job ended too early"
                 gate.set()
-                await busy
-                deadline = time.monotonic() + 5
-                while not finished and time.monotonic() < deadline:
-                    await asyncio.sleep(0.02)
+                await asyncio.wrap_future(held[0])
+                await lane.run(lambda: None)  # everything queued before this has now run
 
     asyncio.run(scenario())
 
     assert len(harness.transport.requests) == 1, harness.transport.requests
-    # "unknown" is the row's start/attempt marker, not an ending; exactly one event ends the row.
-    terminal = [event for event in finished if event[1] != "unknown"]
-    assert len(terminal) == 1, finished
+    # "unknown" marks the row's attempt events, not an ending; exactly one event ends the row.
+    endings = [event for event in order if event[1] not in {"unknown", "released"}]
+    assert endings == [("chat_completion_buffered", "success")], order
+    assert order.index(("held_job", "released")) < order.index(endings[0]), order
+
+
+def test_a_queued_cancelled_terminal_that_fails_is_logged_not_lost(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#1362 review: nothing awaits the cancelled terminal event a cancelled task queues.
+
+    After shutdown that event now always goes to the closed lane, drained or not, so a write that
+    fails there (or a lane that cannot start a worker for it) must be logged, as the write made
+    without a lane always was, not left in a future nobody reads.  Fails at 209e852.
+    """
+
+    def failing_finish(evidence: Any, event: Any, key: str | None = None) -> Any:
+        raise RuntimeError("the evidence store is unavailable")
+
+    monkeypatch.setattr(api, "_finish_evidence", failing_finish)
+    monkeypatch.setattr(
+        api, "_cancelled_event", lambda evidence, *, event_prefix, features: f"{event_prefix}_gone"
+    )
+
+    async def scenario() -> None:
+        lane = StateLane()
+        await lane.aclose()  # the app has shut down and its lane has drained
+        assert lane.drained
+        monkeypatch.setattr(api, "state_lane_instance", None)
+        monkeypatch.setattr(api, "draining_state_lane_instance", lane)
+        api._queue_cancelled_terminal("evidence", "key", event_prefix="chat", features={})
+        await lane.run_cleanup(lambda: None)  # the failed write was queued before this one
+
+    with caplog.at_level(logging.WARNING, logger="verdict.api"):
+        asyncio.run(scenario())
+    logged = [record for record in caplog.records if record.name == "verdict.api"]
+    messages = [record.getMessage() for record in logged]
+    assert messages == ["the cancelled terminal event could not be recorded"], logged
+    assert logged[0].exc_info is not None, "the store error was not attached"
 
 
 def test_buffered_bookkeeping_keeps_its_order_in_one_lane_job(
