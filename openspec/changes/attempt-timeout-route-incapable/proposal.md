@@ -41,7 +41,22 @@ All three callers are covered, because the change is made once in the selector t
   category `timeout` (`session_feedback.py:39`) and stays machine-wide.
 - A multiprocess regression test guards the health cache's existing write lock.
 
+## How this maps to #1567's acceptance
+#1567 asks for two tests. Read on main 8c7b3441:
+- "Attempt 1 times out on route A, attempt 2 selects a different eligible route": this
+  already holds for the node. After a timeout `DagRuntime._drive` adds the route to the
+  node's `excluded_routes`, and reselection passes them as `exclude_routes`. This change
+  keeps that and also keeps the route cooled for the run's other nodes while it cools.
+- "Only route A is eligible: still dispatch and log the repeat": not met on main and not met
+  by this change. The node's excluded routes stay excluded, and the cooldown wait in
+  `DagRuntime._drive` skips routes the node already tried, so the node fails closed with
+  `no eligible model`. Sending a node back to a route that just timed out would loosen the
+  per-node exclusion, a route-selection change. It needs the operator's decision and is not
+  in this change.
+
 ## Not in this change
+- No repeat dispatch to a route that timed out for the same node, even when it is the only
+  eligible route (see "How this maps to #1567's acceptance").
 - No health check or probe is weakened.
 - The cache is not cleared and no route is marked healthy by hand.
 - No change to route admission order, tier policy or provider capacity limits.
@@ -67,8 +82,17 @@ All three callers are covered, because the change is made once in the selector t
 - Tests: new `tests/test_health_attempt_timeout.py`, new
   `tests/test_health_cache_concurrency.py`.
 - Risk tier: high. This touches route admission, so it is a slow-lane change.
+- Docs (later stories): `docs/guides/worker-session-feedback.md` says real availability
+  failures become shared health cache records; task 1.3 updates it to say a `timeout` stays
+  in the run.
 - Related: #1567 (this change), #1572 (the story whose runs supplied the evidence),
   #1557 and #1562 (parent context of #1567), #1497 (same fail-open class in the proof store).
+- Related active changes: `bod-304-session-failure-feedback` (its requirement "Durable
+  real-terminal availability feedback" projects classified availability failures into the
+  health cache; this change takes `timeout` out of that projection) and
+  `serve-denial-recovery` (its design says the run map is consulted where persisted
+  cooldowns are; today that holds at selection only, and decision 1 makes it hold at the
+  pre-dispatch recheck too).
 
 ## Evidence boundary
 - **KNOWN** (read 2026-12-15, main 8c7b3441 and `runs-1572/`):

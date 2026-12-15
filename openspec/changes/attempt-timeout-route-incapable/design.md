@@ -1,7 +1,8 @@
 # Design: attempt timeouts and the route health cache
 
 ## Context
-Verified facts (read on main 8c7b3441 and `runs-1572/`, 2026-12-15):
+Verified facts (read on main 8c7b3441 and `runs-1572/`, 2026-12-15). Line numbers are as of
+that commit and will move; `tasks.md` names symbols instead.
 - The classifier returns `category="timeout", action="REROUTE", scope="route"` with a default
   cooldown of 120 s (`verdict/orchestration/recovery.py:464-473`). `stalled` is a separate
   classifier category (`recovery.py:452-456`).
@@ -70,9 +71,10 @@ Non-goals are listed at the end.
      key, in the run map has not expired. This also makes serve-denial run cooldowns block at
      the recheck; today they block only at selection.
    - The reason reported for a run-map cooldown SHALL name its cause; `:957` no longer
-     reports every entry as `serve_denied`.
+     reports every entry as `serve_denied`. The run map holds only an expiry today
+     (`eligibility.py:522`), so it SHALL keep the cause next to the expiry.
    - Expiry: the stored value is the `now` passed by the caller at failure time plus
-     `failure.cooldown_seconds` (120 s unless the worker supplies a retry hint). Selection
+     `failure.cooldown_seconds` (120 s unless the failure carries a retry hint). Selection
      and `dispatch_blocker` compare it with the `now` they are called with. Nothing is
      written to disk, so the cooldown ends with the process.
    - The `cooldown` run event (`runtime.py:2819-2826`) is unchanged, so receipts still show
@@ -119,9 +121,27 @@ Non-goals are listed at the end.
   to the reviewer (`cli.py:1010`), to the run (`cli.py:1069`) and on to the planner
   (`run.py:1248`). The delivery review entry (`deliver_review.py:51-52`) takes its selector
   from a factory argument that was not traced. Task 1.4 asserts the orchestrate case.
-- Serve-denial run cooldowns start blocking at the pre-dispatch recheck (decision 1).
+- Serve-denial run cooldowns start blocking at the pre-dispatch recheck (decision 1). This
+  matches the `serve-denial-recovery` design, which says the run map is consulted where
+  persisted cooldowns are.
+- The active change `bod-304-session-failure-feedback` requires classified availability
+  failures to reach the health cache. After task 1.3 a `timeout` no longer does; when both
+  changes are archived, the `route-health` requirement is the narrower rule for `timeout`.
+- #1567's second acceptance test (repeat dispatch when the timed-out route is the only
+  eligible one) is not met; see the proposal. A node in that position fails closed, as it
+  does on main.
 - Route admission is a slow lane: every task needs independent review, exact-head CI and a
   human-visible design reference to this change.
+
+## Test strategy
+- Offline unit tests only, with an isolated `VERDICT_HOME` and fixture terminals; no live or
+  paid provider calls. Each task names its tests.
+- Two selectors sharing one health cache file and one state file stand in for two runs
+  (`test_two_runs_share_stores_without_cross_cooling`).
+- The write-lock guard uses real spawned processes, not two objects in one process, because
+  the existing tests of that lock do the latter (Context).
+- Fixtures cannot establish live proof. Live evidence belongs to each implementing story's
+  definition of done, not to this design.
 
 ## Security / trust implications
 - A route's health is never raised by this change; one failure category stops being shared
@@ -137,4 +157,6 @@ Non-goals are listed at the end.
   on their own. Rollback is reverting the story PRs.
 
 ## ADR impact
-No ADR is changed. The change records a decision under the existing route-health design.
+No ADR is changed or needed. The change narrows where one failure category is recorded,
+inside the existing health cache (`docs/guides/health-cache.md`) and the selector's
+cooldowns; it adds no store.

@@ -1,11 +1,16 @@
 # Spec Delta
 
+## Purpose
+Decide which attempt failures become route health evidence that every run on the machine
+reads, and which stay inside the run that saw them, so one slow attempt does not cool a
+route for other runs.
+
 ## ADDED Requirements
 
 ### Requirement: Attempt timeouts cool the route for one run only
 The system SHALL cool a route for the current run when a worker, planner or reviewer attempt
 on it is classified `timeout`. The cooldown SHALL end at the failure time plus the failure's
-cooldown duration (120 seconds when the worker supplies no retry hint) and SHALL be held in
+cooldown duration (120 seconds when the failure carries no retry hint) and SHALL be held in
 memory only. The system SHALL NOT write that failure to the shared health cache or to the
 selector state file.
 
