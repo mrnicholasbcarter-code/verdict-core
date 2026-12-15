@@ -1,6 +1,7 @@
 # Design: attempt timeouts and the route health cache
 
-## Verified facts (read on main 8c7b3441)
+## Context
+Verified facts (read on main 8c7b3441):
 - `verdict/orchestration/health_cache.py:787` `ProbeResult` carries a `category` string. The
   cache is shared by every verdict process on the machine; route cooling reads it before
   dispatch.
@@ -10,7 +11,11 @@
   negative entry, and a second run lost two routes to 885 s attempt timeouts recorded as
   category `upstream`.
 
-## Decision
+## Goals / Non-Goals
+Goals: stop one attempt's timeout cooling a route for other runs; make shared cache writes safe.
+Non-goals are listed at the end.
+
+## Decisions
 1. An attempt timeout is evidence about one attempt, not about the route. It SHALL be recorded
    under its own category (`attempt_timeout`) with run-local scope and a short expiry, and
    route cooling SHALL ignore it for other runs.
@@ -20,11 +25,24 @@
    read-modify-write, and a corrupt or unreadable file SHALL fail closed (route treated as
    unknown, never as healthy).
 
-## Non-goals
+### Non-goals
 - Do not weaken health checks or probes.
 - Do not clear the cache or mark any route healthy by hand.
 - Do not change route admission order or tier policy.
 
-## Risk
+## Risks / Trade-offs
+A timeout that is really a dead route is now found by the next probe, not by one attempt.
 Route admission is a slow lane: every task below needs independent review, exact-head CI and
 a human-visible design reference to this change.
+
+## Security / trust implications
+- A route's health is never raised by this change; only the scope of one failure kind narrows. An unreadable cache is treated as unknown, not healthy.
+
+## Routing / context / memory implications
+- Routes stop cooling on single-attempt timeouts. Provider-reported failures still cool routes machine-wide, so rate-limit protection is unchanged.
+
+## Migration / rollback
+- Existing cache entries are read as before. Rollback is reverting the story PRs; stale `attempt_timeout` entries expire on their own.
+
+## ADR impact
+No ADR is changed. The change records a decision under the existing route-health design.

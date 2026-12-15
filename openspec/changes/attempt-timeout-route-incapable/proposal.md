@@ -1,38 +1,41 @@
-# Proposal: Attempt timeouts must not be recorded as machine-wide route-incapable
+# Change: attempt timeouts must not mark a route incapable machine-wide (#1567)
 
-## Problem
+## Why
+A route that times out on one attempt is recorded as route-incapable for every verdict
+process on the machine. In #1572, one run was blocked by route cooling from such an entry and a
+second run lost two routes to 885 s attempt timeouts recorded as category `upstream`. Parallel
+runs also share one health cache, so a write from one run can cool routes for all the others.
 
-When a model attempt ends by timeout (hitting the `ATTEMPT_TIMEOUT_CLAMPED` ceiling of 900s), the failure is currently recorded in a way that can mark the route as "machine-wide route-incapable". This means subsequent attempts for the same story are prevented from using that route even when other eligible routes exist, or the route unnecessarily remains the only option without proper cooldown handling.
+## What Changes
+- Record an attempt timeout under its own category with run-local scope and an expiry.
+- Route cooling ignores attempt-timeout entries that belong to other runs.
+- Serialize health cache writes across processes and fail closed on an unreadable cache.
 
-The issue manifests as: after a timeout on route A, attempt 2 may still go to route A (even when other routes are eligible), or conversely, route A may be permanently excluded from consideration.
+## Not in this change
+- No health check or probe is weakened.
+- The cache is not cleared and no route is marked healthy by hand.
+- No change to route admission order, tier policy or provider capacity limits.
 
-## Scope
+## Capabilities
 
-- `verdict/orchestration/intelligence.py` — the `record_failure` path in `_decision_from_admit`
-- `verdict/orchestration/health_cache.py` — the health cache store and its fcntl locking
-- No changes to the model provider layer or external APIs
+### New Capabilities
 
-## High-level approach
+- `route-health`: how attempt outcomes become route health evidence, and how the shared cache
+  is written.
 
-1. **Distinct category for attempt timeouts**: When an attempt ends by timeout, record it with a narrow scope (`"route"`) and an explicit `until` expiry time in the health cache, rather than marking it as permanently incapable. The timeout category should have a bounded cooldown that expires, allowing the route to be reconsidered.
+## Impact
+- Code (later stories): `verdict/orchestration/session_feedback.py`,
+  `verdict/orchestration/health_cache.py`, route cooling in `verdict/orchestration/intelligence.py`.
+- Risk tier: high. This touches route admission, so it is a slow-lane change.
+- Related: #1567, #1572.
 
-2. **Expiry-based cooldown**: Timeout failures should store an `until` timestamp based on the attempt duration, so the cooldown naturally expires after a reasonable period (proportional to the timeout value, capped at a sensible maximum). This replaces any implicit "machine-wide incapable" signal.
+## Evidence boundary
+- **KNOWN** (read 2026-12-15): `ProbeResult` carries a category in `health_cache.py`; the cache is shared by all processes on the machine; #1572 run records show 885 s timeouts and a route-cooling block.
+- **INFERRED:** timeouts reach the cache through `session_feedback.py` category mapping; exact lines are confirmed by task 1.1.
+- **NOT AVAILABLE:** a measured rate of false route cooling across a full week of runs.
 
-3. **Logged repeat dispatch**: When a timeout occurs and only one route remains eligible, the dispatch should log that the repeat is happening because no alternative is available, rather than silently marking the route incapable.
-
-4. **Cross-process health cache locking**: The health cache already uses `fcntl` exclusive locks, but the locking must be respected throughout the full read-modify-write cycle in `merge_and_save` and `record` to prevent concurrent verdict runs from clobbering each other's timeout entries.
-
-## Open questions / design choices
-
-- What should the default cooldown duration be for timeout failures? Options:
-  - Fixed at 60s (matching the 5xx timeout backoff base)
-  - Proportional to the attempted timeout (e.g., half of the attempted timeout, capped at 15min)
-  - Configurable via an environment variable
-- Should the cooldown be stored as an `until` timestamp or as `consecutive_failures` + backoff computation? The existing health cache uses `until` for other categories, so consistency suggests using `until`.
-
-## Acceptance criteria (for the test suite)
-
-1. After attempt 1 times out on route A, attempt 2 selects a different eligible route if one exists.
-2. If only route A is eligible after a timeout, attempt 2 dispatches to route A and logs the repeat.
-3. The timeout entry in the health cache has an `until` timestamp that expires, allowing future attempts to reconsider the route.
-4. Concurrent verdict runs do not clobber each other's timeout entries (health cache fcntl locking is effective).
+## Acceptance criteria
+- An attempt timeout in one run does not cool the route for another run (`test_two_runs_share_cache_without_cross_cooling`).
+- Provider-reported failures keep machine-wide scope (`test_provider_failure_keeps_machine_scope`).
+- Two processes writing the cache at once lose no entries (`test_parallel_writers_do_not_lose_entries`).
+- A corrupt cache file never reports a route healthy (`test_corrupt_file_is_unknown_not_healthy`).
