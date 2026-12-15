@@ -1,30 +1,27 @@
-"""No verdict module may invoke a mutating gh subcommand.
+"""Tripwire: no verdict module may contain a literal mutating gh call.
 
-Statically scans every Python file under ``verdict/`` and fails if any module
-invokes a forbidden ``gh`` subcommand either as an argv list/tuple literal or as
-a shell-style string constant / f-string fragment.
+Statically scans every Python file under ``verdict/``. This catches accidental
+merge/approve/close/label calls written as literals; it is NOT a proof that verdict
+cannot mutate, since runtime-built argv is invisible to it (see
+``test_known_undetected_forms_are_pinned_not_exhaustive``).
 
-Forbidden commands
-------------------
-* ``gh pr merge``  (the primary guard)
-* ``gh pr review --approve``
-* ``gh pr close``
-* ``gh issue close``
-* ``gh pr edit --add-label``
-* ``gh issue edit --add-label``
+Flagged commands
+----------------
+* ``gh pr merge``, ``gh pr close``, ``gh pr reopen``, ``gh issue close``, ``gh issue reopen``
+* ``gh pr review`` with ``--approve`` or a short-flag cluster containing ``a``
+* ``gh pr edit`` / ``gh issue edit`` with ``--add-label`` or ``--remove-label``
+* ``gh api`` calls that are not GET and either match ``_DANGEROUS_API`` (argv-wide
+  substring, not path scoped) or send a body read from a file
 
-All six sibling commands are included because none appear in the current source
-tree (confirmed with AST scan before writing this test), so there is no risk of
-false positives on ``main``.
+Where it looks
+--------------
+* argv list/tuple literals: the first element whose basename is ``gh``; non-constant
+  elements become the placeholder ``X``.
+* call arguments to the helper names in ``_GH_WRAPPERS``.
+* string constants (docstrings excluded) and f-string literal parts, parsed as shell.
 
-Two detection forms
--------------------
-Form A - argv list/tuple literals: the string constants in the literal contain a
-forbidden ordered subsequence, allowing for interleaved non-constant elements
-(flags, variable references, etc.).
-
-Form B - string constants or f-string text fragments containing a shell-style
-forbidden command (whitespace-normalised with a word-boundary anchor).
+In every form gh global flags (``-R``, ``--repo``, ``--hostname``) are removed and the
+verb pair must then be ADJACENT tokens (``pr merge``), compared exactly.
 """
 
 from __future__ import annotations
@@ -41,8 +38,7 @@ import pytest
 # Detection configuration
 # ---------------------------------------------------------------------------
 
-#: Ordered subsequences to look for inside argv list/tuple literals.
-# A mutation is a gh verb pair (adjacent tokens) or a gh api call carrying a write flag.
+# A mutation is a gh verb pair (adjacent tokens after global flags are removed) or a gh api write.
 _VERB_PAIRS: frozenset[tuple[str, str]] = frozenset(
     {
         ("pr", "merge"),
@@ -55,20 +51,6 @@ _VERB_PAIRS: frozenset[tuple[str, str]] = frozenset(
         ("issue", "edit"),
     }
 )
-_API_WRITE_FLAGS = ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input")
-#: A GraphQL query text containing any of these names is a write, not a read.
-_GRAPHQL_WRITE_MARKERS = (
-    "mutation",
-    "mergePullRequest",
-    "closePullRequest",
-    "closeIssue",
-    "addLabelsToLabelable",
-    "addPullRequestReview",
-    "enablePullRequestAutoMerge",
-    "submitPullRequestReview",
-)
-
-
 _GLOBAL_VALUE_FLAGS = ("-R", "--repo", "--hostname")
 
 
@@ -103,13 +85,28 @@ _DANGEROUS_API = re.compile(
 
 
 def _api_write(rest: list[str]) -> str | None:
-    """A gh api call is flagged when it can write AND names a merge/approve/close/label surface.
+    """Flag a ``gh api`` call that is not a GET and either matches ``_DANGEROUS_API`` or has a body
+    this scan cannot read.
 
-    ``-F query=@file`` is flagged because gh expands ``@path`` and the text is unreadable here.
+    A call is a non-GET when it sets ``-X``/``--method`` to anything but GET, or carries a
+    ``-f``/``-F``/``--field``/``--raw-field``/``--input`` flag without an explicit GET (gh then sends a
+    POST). ``_DANGEROUS_API`` is searched over the whole argv joined by spaces: a plain substring
+    match, NOT scoped to the endpoint path, so a dangerous name in any argument counts. A non-GET call
+    with ``--input`` or an ``-F``/``--field`` value containing ``=@`` is flagged regardless (fail
+    closed: gh reads that body from a file). Lowercase ``-f``/``--raw-field`` send the literal text, so
+    ``-f query=@file`` is just a string and is judged by ``_DANGEROUS_API`` alone.
     """
     method_get = False
     writes = False
+    opaque = False
     for k, t in enumerate(rest):
+        nxt = rest[k + 1] if k + 1 < len(rest) else ""
+        if t == "--input" or t.startswith("--input="):
+            opaque = True
+        elif t in ("-F", "--field"):
+            opaque = opaque or "=@" in nxt
+        elif t.startswith(("-F", "--field=")) and "=@" in t:
+            opaque = True
         if t in ("-X", "--method"):
             nxt = rest[k + 1].upper() if k + 1 < len(rest) else ""
             method_get = method_get or nxt == "GET"
@@ -119,18 +116,17 @@ def _api_write(rest: list[str]) -> str | None:
             method_get = method_get or v == "GET"
             writes = writes or v != "GET"
         elif t.startswith("-X"):
-            v = t[2:].upper()
+            v = t[2:].removeprefix("=").upper()
             method_get = method_get or v == "GET"
             writes = writes or v != "GET"
     has_field = any(t.startswith(("-f", "-F", "--field", "--raw-field", "--input")) for t in rest)
     if has_field and not method_get:
         writes = True  # gh api turns a field into a POST unless the method is GET
-    file_query = any(t.startswith(("-F", "--field")) and "=@" in t for t in rest) or any(
-        a.startswith(("query=@", "@")) for a in rest
-    )
-    if not writes and not file_query:
+    if not writes:
         return None
-    if _DANGEROUS_API.search(" ".join(rest)) or file_query:
+    if opaque:
+        return "gh api write with a body read from a file (--input / -F x=@file)"
+    if _DANGEROUS_API.search(" ".join(rest)):
         return "gh api merge/approve/close/label write"
     return None
 
@@ -145,13 +141,13 @@ def _is_write(tokens: list[str]) -> str | None:
         verb = (words[0], words[1])
         rest = words[2:]
         if verb == ("pr", "review"):
-            if any(
-                t == "-a"
-                or t.startswith("--approve")
-                or (t.startswith("-") and not t.startswith("--") and "a" in t[1:])
-                for t in rest
-            ):
-                return "gh pr review --approve"
+            # A short-flag cluster (`-a`, `-ab`) approves when it is all letters, contains `a`
+            # and is not the value of -b/--body.
+            for k, t in enumerate(rest):
+                if k and rest[k - 1] in ("-b", "--body"):
+                    continue
+                if t.startswith("--approve") or (re.fullmatch(r"-[A-Za-z]+", t) and "a" in t):
+                    return "gh pr review --approve"
             return None
         if verb in {("pr", "edit"), ("issue", "edit")}:
             if any(t.startswith(("--add-label", "--remove-label")) for t in rest):
@@ -163,28 +159,62 @@ def _is_write(tokens: list[str]) -> str | None:
     return None
 
 
+_SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
+_CMD_PREFIXES = ("env", "sudo", "time", "command", "exec")
+
+
+def _gh_index(toks: list[str]) -> int | None:
+    """Index of ``gh`` in command position: any path ending in ``/gh``, or the first word after
+    leading ``env``/``sudo``/``time``/``command``/``exec``, ``VAR=value`` assignments and their flags."""
+    for i, t in enumerate(toks):
+        if t.endswith("/gh"):
+            return i
+    i = 0
+    while i < len(toks) and (
+        toks[i] in _CMD_PREFIXES or toks[i].startswith("-") or re.match(r"\w+=", toks[i])
+    ):
+        i += 1
+    return i if i < len(toks) and toks[i] == "gh" else None
+
+
 def _shell_findings(text: str, depth: int = 0) -> str | None:
-    """Split a shell string on command separators, recurse into ``sh -c``, then look for gh."""
+    """Scan a shell string for a mutating gh call.
+
+    Joins backslash and indented-flag continuations, splits on ``&&``, ``||``, ``;``, newline,
+    ``|``, ``&``, ``$(``, backtick and ``(``, then shlex-splits each segment (whitespace split when
+    quoting is unbalanced). A token whose basename is sh/bash/zsh/dash/ksh followed by a short-flag
+    cluster containing ``c`` (``-c``, ``-lc``, ``-ec``) has its next token scanned recursively;
+    beyond three nested levels the string is flagged rather than skipped. gh is only matched in
+    command position (see ``_gh_index``), so ``echo gh pr merge`` is not a hit.
+    """
     if depth > 3:
-        return None
+        return "sh -c nesting too deep to scan"
     text = text.replace("\\\n", " ")
     text = re.sub(r"\n\s+(?=-)", " ", text)  # an indented flag line continues the command
-    for segment in re.split(r"&&|\|\||;|\n|\|", text):
+    for segment in re.split(r"&&|\|\||;|\n|\||&|\$\(|`|\(", text):
         try:
             toks = shlex.split(segment, posix=True)
         except ValueError:
             toks = segment.split()
         for idx, tok in enumerate(toks):
-            if Path(tok).name in ("sh", "bash", "zsh") and "-c" in toks[idx:]:
-                inner = toks[toks.index("-c", idx) + 1 :]
-                if inner:
-                    hit = _shell_findings(inner[0], depth + 1)
+            if Path(tok).name in _SHELLS:
+                c_at = next(
+                    (
+                        j
+                        for j in range(idx + 1, len(toks))
+                        if re.fullmatch(r"-[a-z]*c[a-z]*", toks[j])
+                    ),
+                    None,
+                )
+                if c_at is not None and c_at + 1 < len(toks):
+                    hit = _shell_findings(toks[c_at + 1], depth + 1)
                     if hit:
                         return hit
-            if Path(tok).name == "gh":
-                hit = _is_write(toks[idx + 1 :])
-                if hit:
-                    return hit
+        gh_at = _gh_index(toks)
+        if gh_at is not None:
+            hit = _is_write(toks[gh_at + 1 :])
+            if hit:
+                return hit
     return None
 
 
@@ -524,15 +554,21 @@ def test_detector_leaves_non_merge_api_calls_alone(snippet: str) -> None:
         'import os\nos.system("echo hi;gh pr merge 1")',
         'import os\nos.system("gh pr \\\n  merge 1")',
         'import subprocess\nsubprocess.run(["gh", "api", "graphql", "-F", "query=@merge.graphql"])',
-        'import subprocess\nsubprocess.run(["gh", "api", "-X", "PUT", "repos/o/r/pulls/1/merge", "-t", "repos/o/r/actions/runs/1/rerun"])',
+        pytest.param(
+            'import subprocess\nsubprocess.run(["gh", "api", "-X", "PUT", "repos/o/r/pulls/1/merge", "-t", "repos/o/r/actions/runs/1/rerun"])',
+            id="put_merge_with_trailing_template_arg",
+        ),
     ],
 )
-def test_detector_trips_on_review_found_bypass_forms(snippet: str) -> None:
+def test_detector_trips_on_global_flag_short_cluster_shell_separator_and_put_merge_forms(
+    snippet: str,
+) -> None:
     assert find_forbidden_gh_calls(snippet), snippet
 
 
-# Known gaps a text scan cannot close. They are listed so nobody mistakes the scan for a proof;
-# if one of these ever starts passing, move it to the tripwire list above.
+# Runtime-built argv a text scan cannot see. This list is PARTIAL: it pins a few known
+# undetected forms so nobody mistakes the scan for a proof; it does not enumerate every gap.
+# If one of these ever starts being detected, move it to a tripwire list above.
 @pytest.mark.parametrize(
     "snippet",
     [
@@ -543,5 +579,51 @@ def test_detector_trips_on_review_found_bypass_forms(snippet: str) -> None:
         'import os\nos.system("gh pr " + "merge 1")',
     ],
 )
-def test_known_runtime_built_forms_are_not_detected(snippet: str) -> None:
+def test_known_undetected_forms_are_pinned_not_exhaustive(snippet: str) -> None:
+    assert not find_forbidden_gh_calls(snippet), snippet
+
+
+def _nested_sh(cmd: str, levels: int) -> str:
+    for _ in range(levels):
+        cmd = "sh -c " + shlex.quote(cmd)
+    return cmd
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "import os\nos.system(\"bash -lc 'gh pr merge 1'\")",
+        "import os\nos.system(\"sh -ec 'gh pr merge 1'\")",
+        "import os\nos.system(\"dash -c 'gh pr merge 1'\")",
+        "import os\nos.system(\"ksh -c 'gh pr merge 1'\")",
+        'import os\nos.system("x=$(gh pr merge 1)")',
+        'import os\nos.system("echo `gh pr merge 1`")',
+        'import os\nos.system("(gh pr merge 1)")',
+        'import os\nos.system("sleep 1 & gh pr merge 1")',
+        'import os\nos.system("env FOO=1 gh pr merge 1")',
+        'import os\nos.system("sudo gh pr merge 1")',
+        'import os\nos.system("echo hi /usr/bin/gh pr merge 1")',
+        f"import os\nos.system({_nested_sh('echo hi', 5)!r})",
+        'import subprocess\nsubprocess.run(["gh", "api", "-X", "POST", "repos/o/r/x", "--input", "body.json"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "repos/o/r/x", "--input=body.json"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "repos/o/r/x", "-F", "body=@f.txt"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "repos/o/r/x", "--field=body=@f.txt"])',
+    ],
+)
+def test_detector_trips_on_shell_wrapper_subshell_and_opaque_input_forms(snippet: str) -> None:
+    assert find_forbidden_gh_calls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import subprocess\nsubprocess.run(["gh", "api", "-X=GET", "repos/o/r/pulls/1/merge"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "graphql", "-f", "query=@file"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "-X", "GET", "repos/o/r/x", "-F", "q=@f"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "review", "1", "--comment", "-b", "- add a test"])',
+        "import os\nos.system(\"gh pr review 1 --comment -b '- add a test'\")",
+        'import os\nos.system("echo gh pr merge 1")',
+    ],
+)
+def test_detector_leaves_get_literal_field_comment_and_echo_forms_alone(snippet: str) -> None:
     assert not find_forbidden_gh_calls(snippet), snippet
