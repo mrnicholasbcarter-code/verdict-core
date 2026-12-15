@@ -2726,7 +2726,8 @@ def _recording_worker(tmp_path: Path, behaviour: str = "") -> tuple[str, Path]:
         "         for p in sorted(cfg.rglob('*')) if p.is_file()}\n"
         "record = {'argv': sys.argv[1:], 'stdin': sys.stdin.read(), 'config_dir': str(cfg),\n"
         "          'files': files, 'cwd_listing': sorted(os.listdir(os.getcwd()))}\n"
-        f"pathlib.Path({str(capture)!r}).write_text(json.dumps(record))\n"
+        f"pathlib.Path({str(capture) + '.tmp'!r}).write_text(json.dumps(record))\n"
+        f"os.replace({str(capture) + '.tmp'!r}, {str(capture)!r})\n"
         + (behaviour or f"sys.stdout.write({payload!r} + '\\n')\nsys.exit(0)\n")
     )
     return make_fake_opencode(tmp_path, body), capture
