@@ -29,6 +29,8 @@ HOME = Path.home()
 RULE_FILES: list[Path] = []
 OPERATOR = HOME / ".agents" / "operator"
 CAP = 40  # max lines per evidence section
+# Open PRs read for "Open PRs touching these files": gh pr list reads only 30 unless told otherwise.
+PR_LIMIT = 200
 
 
 def clip(text: str, limit: int) -> str:
@@ -62,6 +64,31 @@ def grep_hits(keys: list[str], paths: list[Path], cwd: Path) -> list[str]:
         return []
     out = sh(["grep", "-rnIiE", "--include=*.md", "|".join(keys), *present], cwd)
     return clip_lines([line for line in out.splitlines() if line], 220)
+
+
+def open_prs_touching(files: list[str], repo: Path) -> list[str]:
+    """One line per open PR that touches any of ``files``; says so when the PR list itself was cut."""
+    jq = '.[] | "#\\(.number) \\(.headRefName) \\(.title) :: \\([.files[].path] | join(","))"'
+    prs = sh(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            str(PR_LIMIT),
+            "--json",
+            "number,title,headRefName,files",
+            "--jq",
+            jq,
+        ],
+        repo,
+    ).splitlines()
+    touching = clip_lines([p for p in prs if any(f in p for f in files)], 240)
+    if len(prs) >= PR_LIMIT:
+        touching.append(f"[truncated: only the {PR_LIMIT} most recent open PRs were read]")
+    return touching
 
 
 def native_context(unit: dict, repo: Path) -> str:
@@ -181,22 +208,7 @@ def build(unit: dict, repo: Path) -> str:
     history = sh(
         ["git", "log", "-n", "12", "--date=short", "--format=%h %ad %s", "--", *files], repo
     )
-    jq = '.[] | "#\\(.number) \\(.headRefName) \\(.title) :: \\([.files[].path] | join(","))"'
-    prs = sh(
-        [
-            "gh",
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--json",
-            "number,title,headRefName,files",
-            "--jq",
-            jq,
-        ],
-        repo,
-    )
-    touching = clip_lines([p for p in prs.splitlines() if any(f in p for f in files)], 240)
+    touching = open_prs_touching(files, repo)
     rules = grep_hits(keys, [*RULE_FILES, repo / "AGENTS.md", repo / "ETHOS.md"], repo)
     base_sha = sh(["git", "rev-parse", "origin/main"], repo)
     issue_md, issue_sha = issue_section(unit, repo)

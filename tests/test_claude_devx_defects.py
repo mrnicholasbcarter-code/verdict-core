@@ -461,3 +461,24 @@ def test_pack_says_when_evidence_lines_are_cut(monkeypatch, tmp_path):
     monkeypatch.setattr(pack, "sh", lambda args, cwd: lines)
     hits = pack.grep_hits(["hit"], [tmp_path / "a.md"], tmp_path)
     assert hits[-1] == "[truncated: 5 more line(s) not shown]"
+
+
+def test_pack_says_when_the_open_pr_list_is_cut(monkeypatch, tmp_path):
+    """#1407 pack: gh pr list reads 30 PRs unless told; the pack asks for PR_LIMIT and says when it hit it."""
+    pack = _build_pack()
+    calls: list[list[str]] = []
+
+    def fake_sh(args, cwd):
+        calls.append(args)
+        return "\n".join(f"#{n} b t :: other.py" for n in range(count))
+
+    monkeypatch.setattr(pack, "sh", fake_sh)
+    count = pack.PR_LIMIT
+    assert pack.open_prs_touching(["a.py"], tmp_path) == [
+        f"[truncated: only the {pack.PR_LIMIT} most recent open PRs were read]"
+    ]
+    assert calls[0][calls[0].index("--limit") + 1] == str(pack.PR_LIMIT)
+    count = 3
+    assert pack.open_prs_touching(["other.py"], tmp_path) == [
+        f"#{n} b t :: other.py" for n in range(3)
+    ]
