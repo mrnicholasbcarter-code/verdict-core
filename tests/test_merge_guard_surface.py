@@ -34,6 +34,8 @@ import re
 import textwrap
 from pathlib import Path
 
+import pytest
+
 # ---------------------------------------------------------------------------
 # Detection configuration
 # ---------------------------------------------------------------------------
@@ -42,20 +44,29 @@ from pathlib import Path
 FORBIDDEN_SEQUENCES: list[tuple[str, ...]] = [
     ("gh", "pr", "merge"),
     ("gh", "pr", "review", "--approve"),
+    ("gh", "pr", "review", "-a"),
     ("gh", "pr", "close"),
     ("gh", "issue", "close"),
     ("gh", "pr", "edit", "--add-label"),
     ("gh", "issue", "edit", "--add-label"),
+    # gh api writes: any explicit method/field/input flag turns a read into a mutation.
+    ("gh", "api", "-X"),
+    ("gh", "api", "--method"),
+    ("gh", "api", "-f"),
+    ("gh", "api", "-F"),
+    ("gh", "api", "--field"),
+    ("gh", "api", "--raw-field"),
+    ("gh", "api", "--input"),
 ]
 
 #: Whitespace-normalised shell-string patterns for the same commands.
 _SHELL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bgh\s+pr\s+merge\b"),
-    re.compile(r"\bgh\s+pr\s+review\s+--approve\b"),
+    re.compile(r"\bgh\s+pr\s+review\b.*(--approve|\s-a\b)"),
     re.compile(r"\bgh\s+pr\s+close\b"),
     re.compile(r"\bgh\s+issue\s+close\b"),
-    re.compile(r"\bgh\s+pr\s+edit\s+--add-label\b"),
-    re.compile(r"\bgh\s+issue\s+edit\s+--add-label\b"),
+    re.compile(r"\bgh\s+(pr|issue)\s+edit\b.*--add-label"),
+    re.compile(r"\bgh\s+api\b.*(\s-X\b|--method\b|\s-[fF]\b|--field\b|--raw-field\b|--input\b)"),
 ]
 
 
@@ -112,14 +123,17 @@ def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
 
         # --- Form B: f-string text fragments -----------------------------------
         elif isinstance(node, ast.JoinedStr):
-            for part in node.values:
-                if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                    for pat in _SHELL_PATTERNS:
-                        if pat.search(part.value):
-                            findings.append(
-                                (node.lineno, f"f-string fragment matches {pat.pattern!r}")
-                            )
-                            break
+            # Join the literal parts with a placeholder so `gh pr review {n} --approve` is one string.
+            joined = "".join(
+                part.value
+                if isinstance(part, ast.Constant) and isinstance(part.value, str)
+                else "X"
+                for part in node.values
+            )
+            for pat in _SHELL_PATTERNS:
+                if pat.search(joined):
+                    findings.append((node.lineno, f"f-string matches {pat.pattern!r}"))
+                    break
 
     return findings
 
@@ -187,6 +201,29 @@ def test_detector_trips_on_argv_list_merge(tmp_path: Path) -> None:
     assert findings, "detector did not trip on argv-list gh pr merge"
     descriptions = [f[1] for f in findings]
     assert any("merge" in d for d in descriptions)
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import subprocess\nsubprocess.run(["gh", "api", "-X", "PUT", "repos/o/r/pulls/1/merge"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "--method", "POST", "repos/o/r/issues/1/labels", "-f", "labels[]=x"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "-X", "PATCH", "repos/o/r/pulls/1", "-f", "state=closed"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "repos/o/r/pulls/1/reviews", "-f", "event=APPROVE"])',
+        'import os\nos.system(f"gh pr review {n} --approve")',
+        'import os\nos.system(f"gh pr edit {n} --add-label bug")',
+        'import subprocess\nsubprocess.run(["gh", "pr", "review", "1", "-a"])',
+    ],
+)
+def test_detector_trips_on_realistic_mutation_forms(snippet: str) -> None:
+    """Each gh api write, late-flag shell form and short flag is caught."""
+    assert find_forbidden_gh_calls(snippet), snippet
+
+
+def test_detector_ignores_plain_gh_api_read() -> None:
+    assert not find_forbidden_gh_calls(
+        'import subprocess\nsubprocess.run(["gh", "api", "repos/o/r/pulls/1"])'
+    )
 
 
 def test_detector_trips_on_shell_string_merge(tmp_path: Path) -> None:
