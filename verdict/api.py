@@ -320,9 +320,9 @@ intelligence_instance: IntelligenceService | None = None
 #: The one serial worker lane for the request path's blocking state work, created and shut down
 #: with the app (``lifespan``).  ``None`` only before startup and after shutdown.
 state_lane_instance: StateLane | None = None
-#: The lane of an app that has shut down while its worker was still running earlier jobs (the
-#: close gave up on a held job).  It takes no new work, but a write to a row that already exists
-#: is still queued behind those jobs on it, off the event loop, until it has drained.
+#: The lane of an app that has shut down, drained or not.  It takes no new work, but a write to a
+#: row that already exists is still queued on it, behind any job still running there (a close
+#: that gave up on a held job), or on a fresh worker once it has drained; never on the event loop.
 draining_state_lane_instance: StateLane | None = None
 gate_instance: Gate | None = None
 proxy_instance: UpstreamProxy | None = None
@@ -3353,10 +3353,10 @@ def _queue_cancelled_terminal(
     and before any attempt could record the cancellation.  The event is queued behind the job
     the task was waiting on, so it lands after it; a request that already has a terminal event
     keeps it (an append of a different terminal outcome is refused and ignored).  It is queued
-    as lane cleanup, which a closed lane still takes while its worker runs, including one the
-    close gave up on, so a task cancelled during shutdown still ends its row, in order and off
-    the event loop.  With no lane running any job (the app never started one, or has drained)
-    it is written at once.
+    as lane cleanup, which a closed lane still takes, including one the close gave up on and one
+    that has drained (a fresh worker takes it), so a task cancelled during or after shutdown
+    still ends its row, in order and off the event loop.  Only when no app ever started a lane
+    (tests that set the instances by hand) is it written at once, on the caller's thread.
     """
     if evidence_key is None:
         return

@@ -1218,6 +1218,82 @@ def test_a_request_still_in_upstream_io_when_the_lifespan_ends_records_on_the_la
     assert all(name.startswith(LANE_PREFIX) for name in writer_threads), writer_threads
 
 
+def test_a_write_after_the_lane_drained_completes_on_a_fresh_worker_without_hanging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SB1b review (#1362): a handler that finishes after shutdown, on a drained lane.
+
+    The lifespan ends with nothing queued, so the lane drains and its worker retires.  The
+    handler's late write must not hang or raise on the closed lane: it completes, within a bound,
+    on a fresh lane worker (never the event loop thread), and that worker retires again.
+    Fails on the parent code, where a drained lane was dropped and the write ran on MainThread.
+    """
+    import httpx
+
+    from tests.relay_proof_helpers import assignment_headers
+
+    harness = _Harness(monkeypatch, _service(), tmp_path)
+    completed: list[tuple[str, str]] = []
+    real_finish = api._finish_evidence
+
+    def recording_finish(evidence: Any, event: Any, key: Any = None) -> Any:
+        result = real_finish(evidence, event, key)  # recorded only once the write returned
+        completed.append((event.outcome, threading.current_thread().name))
+        return result
+
+    monkeypatch.setattr(api, "_finish_evidence", recording_finish)
+    real_upstream = harness.transport.handle_async_request
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        await asyncio.wait_for(release.wait(), HOLD_SECONDS * 4)
+        return await real_upstream(request)
+
+    monkeypatch.setattr(harness.transport, "handle_async_request", upstream)
+
+    async def scenario() -> tuple[httpx.Response, StateLane]:
+        lifespan = contextlib.asynccontextmanager(api.lifespan)(api.app)
+        await lifespan.__aenter__()
+        lane = api.state_lane_instance
+        assert lane is not None
+        transport = httpx.ASGITransport(app=api.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            request = asyncio.ensure_future(
+                client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "messages": [{"role": "user", "content": "summarize this paragraph"}],
+                        "max_tokens": 16,
+                        "criticality": "low",
+                        "model": FREE,
+                    },
+                    headers=assignment_headers(FREE),
+                )
+            )
+            await asyncio.wait_for(entered.wait(), 10)
+            await lifespan.__aexit__(None, None, None)
+            assert lane.drained, "the lane still held a job; this test needs a drained lane"
+            release.set()
+            # Bounded: a late write that hung on the closed lane fails here, not by stalling.
+            return await asyncio.wait_for(request, 10), lane
+
+    response, lane = asyncio.run(scenario())
+    assert response.status_code == 200, response.text
+    assert [outcome for outcome, _ in completed if outcome != "unknown"], completed
+    assert all(name.startswith(LANE_PREFIX) for _, name in completed), completed
+    assert lane.drained
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any(
+        t.name.startswith(LANE_PREFIX) for t in threading.enumerate()
+    ):
+        time.sleep(0.02)
+    assert not [t for t in threading.enumerate() if t.name.startswith(LANE_PREFIX)]
+
+
+# Baseline coverage: passes before and after the #1362 fix (checked against origin/main api.py).
+# It runs inside a live lifespan, which that fix does not change; it guards the spec scenario
+# "A cancellation during terminal bookkeeping keeps the queued write", not the fix.
 def test_a_cancel_during_terminal_bookkeeping_after_upstream_completes_writes_one_terminal_event(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
