@@ -30,6 +30,7 @@ forbidden command (whitespace-normalised with a word-boundary anchor).
 from __future__ import annotations
 
 import ast
+import re
 import shlex
 import textwrap
 from pathlib import Path
@@ -68,21 +69,87 @@ _GRAPHQL_WRITE_MARKERS = (
 )
 
 
+_GLOBAL_VALUE_FLAGS = ("-R", "--repo", "--hostname")
+
+
+def _strip_globals(tokens: list[str]) -> list[str]:
+    """Remove gh global flags (-R o/r, -Ro/r, --repo o/r, --repo=o/r) wherever they appear."""
+    out: list[str] = []
+    skip = False
+    for t in tokens:
+        if skip:
+            skip = False
+            continue
+        if t in _GLOBAL_VALUE_FLAGS:
+            skip = True
+            continue
+        if (
+            t.startswith("--repo=")
+            or t.startswith("--hostname=")
+            or (t.startswith("-R") and len(t) > 2)
+        ):
+            continue
+        out.append(t)
+    return out
+
+
+# Endpoints and GraphQL names that merge, approve, close or label.
+_DANGEROUS_API = re.compile(
+    r"/merge\b|/reviews\b|/labels\b|/close\b|state=clos|event=approve|labels\[\]|labels="
+    r"|mergePullRequest|closePullRequest|closeIssue|addLabelsToLabelable|addPullRequestReview"
+    r"|enablePullRequestAutoMerge|submitPullRequestReview|\bmutation\b",
+    re.IGNORECASE,
+)
+
+
+def _api_write(rest: list[str]) -> str | None:
+    """A gh api call is flagged when it can write AND names a merge/approve/close/label surface.
+
+    ``-F query=@file`` is flagged because gh expands ``@path`` and the text is unreadable here.
+    """
+    method_get = False
+    writes = False
+    for k, t in enumerate(rest):
+        if t in ("-X", "--method"):
+            nxt = rest[k + 1].upper() if k + 1 < len(rest) else ""
+            method_get = method_get or nxt == "GET"
+            writes = writes or nxt != "GET"
+        elif t.startswith("--method="):
+            v = t.split("=", 1)[1].upper()
+            method_get = method_get or v == "GET"
+            writes = writes or v != "GET"
+        elif t.startswith("-X"):
+            v = t[2:].upper()
+            method_get = method_get or v == "GET"
+            writes = writes or v != "GET"
+    has_field = any(t.startswith(("-f", "-F", "--field", "--raw-field", "--input")) for t in rest)
+    if has_field and not method_get:
+        writes = True  # gh api turns a field into a POST unless the method is GET
+    file_query = any(t.startswith(("-F", "--field")) and "=@" in t for t in rest) or any(
+        a.startswith(("query=@", "@")) for a in rest
+    )
+    if not writes and not file_query:
+        return None
+    if _DANGEROUS_API.search(" ".join(rest)) or file_query:
+        return "gh api merge/approve/close/label write"
+    return None
+
+
 def _is_write(tokens: list[str]) -> str | None:
     """Return a description when ``tokens`` (the words after ``gh``) form a mutating call."""
     if not tokens:
         return None
     # Skip global flags that sit between gh and the verb, e.g. `gh --repo o/r pr merge`.
-    i = 0
-    while i < len(tokens) and tokens[i].startswith("-"):
-        i += 2 if "=" not in tokens[i] and i + 1 < len(tokens) else 1
-    words = tokens[i:]
+    words = _strip_globals(tokens)
     if len(words) >= 2 and (words[0], words[1]) in _VERB_PAIRS:
         verb = (words[0], words[1])
         rest = words[2:]
         if verb == ("pr", "review"):
             if any(
-                t == "--approve" or t == "-a" or (t.startswith("-a") and len(t) == 2) for t in rest
+                t == "-a"
+                or t.startswith("--approve")
+                or (t.startswith("-") and not t.startswith("--") and "a" in t[1:])
+                for t in rest
             ):
                 return "gh pr review --approve"
             return None
@@ -92,63 +159,32 @@ def _is_write(tokens: list[str]) -> str | None:
             return None
         return f"gh {verb[0]} {verb[1]}"
     if words and words[0] == "api":
-        rest = words[1:]
-        # One endpoint per call: an Actions rerun endpoint cannot merge, approve, close or label.
-        if any(
-            t.lstrip("/").startswith("repos/") and "/actions/runs/" in t and t.endswith("/rerun")
-            for t in rest
-        ):
-            return None
-        # Explicit GET: -f/-F/--input become query params, not a write.
-        get = any(
-            (t in ("-X", "--method") and k + 1 < len(rest) and rest[k + 1].upper() == "GET")
-            or t.upper() in ("-XGET", "--METHOD=GET")
-            for k, t in enumerate(rest)
-        )
-        for k, t in enumerate(rest):
-            if t in ("-X", "--method") and k + 1 < len(rest) and rest[k + 1].upper() == "GET":
-                continue
-            if t.startswith("--method="):
-                if t.split("=", 1)[1].upper() == "GET":
-                    continue
-                return "gh api write"
-            if t.startswith("-X"):
-                if t[2:].upper() == "GET":
-                    continue
-                return "gh api write"
-            if t in ("-X", "--method"):
-                return "gh api write"
-            if t in ("-f", "-F", "--field", "--raw-field", "--input") or t.startswith(
-                ("-f", "-F", "--field=", "--raw-field=", "--input=")
-            ):
-                # `gh api graphql -f query=...` is the read idiom unless the query names a write.
-                if (
-                    "graphql" in rest
-                    and t in ("-f", "-F")
-                    and rest[k + 1 : k + 2]
-                    and str(rest[k + 1]).startswith("query=")
-                ):
-                    low = rest[k + 1].lower()
-                    if any(m.lower() in low for m in _GRAPHQL_WRITE_MARKERS):
-                        return "gh api graphql mutation"
-                    continue
-                if get:
-                    continue
-                return "gh api write"
+        return _api_write(words[1:])
     return None
 
 
-def _shell_findings(text: str) -> str | None:
-    """Tokenise a shell string with shlex and look for ``gh`` followed by a mutation."""
-    try:
-        toks = shlex.split(text, posix=True)
-    except ValueError:
-        toks = text.split()
-    for idx, tok in enumerate(toks):
-        if Path(tok).name == "gh":
-            hit = _is_write(toks[idx + 1 :])
-            if hit:
-                return hit
+def _shell_findings(text: str, depth: int = 0) -> str | None:
+    """Split a shell string on command separators, recurse into ``sh -c``, then look for gh."""
+    if depth > 3:
+        return None
+    text = text.replace("\\\n", " ")
+    text = re.sub(r"\n\s+(?=-)", " ", text)  # an indented flag line continues the command
+    for segment in re.split(r"&&|\|\||;|\n|\|", text):
+        try:
+            toks = shlex.split(segment, posix=True)
+        except ValueError:
+            toks = segment.split()
+        for idx, tok in enumerate(toks):
+            if Path(tok).name in ("sh", "bash", "zsh") and "-c" in toks[idx:]:
+                inner = toks[toks.index("-c", idx) + 1 :]
+                if inner:
+                    hit = _shell_findings(inner[0], depth + 1)
+                    if hit:
+                        return hit
+            if Path(tok).name == "gh":
+                hit = _is_write(toks[idx + 1 :])
+                if hit:
+                    return hit
     return None
 
 
@@ -165,14 +201,24 @@ def _docstring_nodes(tree: ast.AST) -> set[int]:
     return ids
 
 
+def _arg_text(a: ast.AST) -> str:
+    if isinstance(a, ast.Constant) and isinstance(a.value, (str, bytes)):
+        return a.value.decode() if isinstance(a.value, bytes) else a.value
+    if isinstance(a, ast.JoinedStr):  # keep the literal parts so `/merge` in an f-string survives
+        return "".join(
+            p.value if isinstance(p, ast.Constant) and isinstance(p.value, str) else "X"
+            for p in a.values
+        )
+    return "X"
+
+
 def _str_args(node: ast.AST) -> list[str]:
-    out: list[str] = []
-    for a in getattr(node, "elts", None) or getattr(node, "args", None) or []:
-        if isinstance(a, ast.Constant) and isinstance(a.value, (str, bytes)):
-            out.append(a.value.decode() if isinstance(a.value, bytes) else a.value)
-        else:
-            out.append("X")
-    return out
+    elts = getattr(node, "elts", None) or getattr(node, "args", None) or []
+    return [_arg_text(a) for a in elts]
+
+
+# Helpers that take gh's words as positional arguments: `self._run_gh("pr", "merge", n)`.
+_GH_WRAPPERS = frozenset({"_call", "_run_gh", "run_gh", "_gh", "gh"})
 
 
 def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
@@ -180,8 +226,10 @@ def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
 
     Covers argv lists (adjacent tokens, global flags allowed), shell strings and f-strings via
     shlex, call-site argument lists passed to wrappers (``self._run_gh("pr", "merge", n)``), and
-    ``gh api`` writes. Docstrings are not scanned. Runtime-built argv cannot be seen by any text
-    scan; ``test_gh_spawn_allowlist`` bounds that gap structurally.
+    ``gh api`` writes. Docstrings are not scanned. This is a TRIPWIRE for accidental mutation, not a
+    proof: runtime-built argv (a computed verb or method, ``shutil.which('gh')``, a ``gh_api``
+    adapter call) cannot be seen by a text scan. ``test_gh_spawn_allowlist`` only notices a NEW
+    module with a literal ``"gh"`` argv; it does not bound the rest.
     """
     try:
         tree = ast.parse(source)
@@ -198,11 +246,18 @@ def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
                 if hit:
                     findings.append((node.lineno, hit))
         elif isinstance(node, ast.Call):
-            toks = _str_args(node)
-            # Wrapper call: first positional string args are the gh words themselves.
-            hit = _is_write([t for t in toks if t != "X"][: len(toks)]) if toks else None
-            if hit and "gh" not in toks:
-                findings.append((node.lineno, f"wrapper call: {hit}"))
+            callee = (
+                node.func.attr
+                if isinstance(node.func, ast.Attribute)
+                else getattr(node.func, "id", "")
+            )
+            if callee in _GH_WRAPPERS:
+                toks = _str_args(node)
+                if toks and toks[0].startswith("-"):
+                    toks = ["api", *toks]  # `_call("--method", "PUT", ...)` is gh api
+                hit = _is_write(toks)
+                if hit:
+                    findings.append((node.lineno, f"wrapper call: {hit}"))
         elif (
             isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip
         ):
@@ -453,4 +508,40 @@ def test_detector_trips_on_binary_path_and_dangerous_api_forms(snippet: str) -> 
     ],
 )
 def test_detector_leaves_non_merge_api_calls_alone(snippet: str) -> None:
+    assert not find_forbidden_gh_calls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import subprocess\nsubprocess.run(["gh", "-Ro/r", "pr", "merge", "1"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "-R", "o/r", "merge", "1"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "--repo", "o/r", "merge", "1"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "review", "1", "-ab"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "review", "1", "--approve=true"])',
+        "import subprocess\nsubprocess.run(\"sh -c 'gh pr merge 1'\", shell=True)",
+        'import os\nos.system("cd x&&gh pr merge 1")',
+        'import os\nos.system("echo hi;gh pr merge 1")',
+        'import os\nos.system("gh pr \\\n  merge 1")',
+        'import subprocess\nsubprocess.run(["gh", "api", "graphql", "-F", "query=@merge.graphql"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "-X", "PUT", "repos/o/r/pulls/1/merge", "-t", "repos/o/r/actions/runs/1/rerun"])',
+    ],
+)
+def test_detector_trips_on_review_found_bypass_forms(snippet: str) -> None:
+    assert find_forbidden_gh_calls(snippet), snippet
+
+
+# Known gaps a text scan cannot close. They are listed so nobody mistakes the scan for a proof;
+# if one of these ever starts passing, move it to the tripwire list above.
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import subprocess\nsubprocess.run(["gh", "pr", verb, "1"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "-X" + m, "repos/o/r/pulls/1/merge"])',
+        'import shutil, subprocess\nsubprocess.run([shutil.which("gh"), "pr", "merge", "1"])',
+        'import subprocess\nGH = "gh"\nsubprocess.run([GH, "pr", "merge", "1"])',
+        'import os\nos.system("gh pr " + "merge 1")',
+    ],
+)
+def test_known_runtime_built_forms_are_not_detected(snippet: str) -> None:
     assert not find_forbidden_gh_calls(snippet), snippet
