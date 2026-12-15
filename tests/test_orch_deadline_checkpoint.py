@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,14 @@ import pytest
 
 from tests.test_orch_salvage import NOW, Events, Selector, SimpleClassifier
 from verdict.orchestration.contracts import WorkGraph, WorkNode
+from verdict.orchestration.deliver import (
+    DeliverReason,
+    DeliverRefusal,
+    DeliverRequest,
+    plan_delivery,
+)
 from verdict.orchestration.executors import ScriptedExecutor
+from verdict.orchestration.receipt import EventLog
 from verdict.orchestration.runtime import DagRuntime, RuntimePolicy
 
 
@@ -33,53 +42,76 @@ def repo(tmp_path: Path) -> Path:
     _git(root, "config", "user.email", "t@t")
     _git(root, "config", "user.name", "t")
     (root / "README.md").write_text("x\n")
+    (root / ".gitignore").write_text("build/\n")
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "init")
     return root
 
 
-def _node(nid: str = "a") -> WorkNode:
+def _node(nid: str = "a", *owned: str) -> WorkNode:
     return WorkNode(
         nid,
         f"write {nid}",
-        owned_files=(f"{nid}.txt",),
+        owned_files=owned or (f"{nid}.txt",),
         verification_command=("sh", "-c", f"test -f {nid}.txt"),
     )
 
 
-def _node_branch(repo: Path) -> str:
-    """The in-flight node's branch: ``verdict/run-<run>/a-a1``. Empty if absent."""
+def _node_branch(repo: Path, nid: str = "a") -> str:
+    """The in-flight node's branch: ``verdict/run-<run>/<nid>-a1``. Empty if absent."""
     names = _git(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/verdict/").split()
-    return next((n for n in names if n.endswith("/a-a1")), "")
+    return next((n for n in names if n.endswith(f"/{nid}-a1")), "")
 
 
-def _deadline_run(repo: Path, *, unowned: bool = False) -> tuple[Any, Events, Path]:
-    """Node writes its owned file (and optionally an unowned one), then hangs past the deadline."""
+def _files(repo: Path, nid: str = "a") -> list[str]:
+    return _git(repo, "show", "--name-only", "--format=", _node_branch(repo, nid)).splitlines()
+
+
+Write = Callable[[str, Path], None]
+
+
+def _write_own(nid: str, cwd: Path) -> None:
+    (cwd / f"{nid}.txt").write_text("partial work\n")
+
+
+def _deadline_run(
+    repo: Path, *, nodes: tuple[WorkNode, ...] = (), write: Write = _write_own, events: Any = None
+) -> tuple[Any, Any, Path]:
+    """Each node writes its files, then hangs until the run deadline cancels it.
+
+    The deadline fires only once every node has written, so the test does not race
+    the wall clock however slowly the nodes are dispatched on a loaded machine.
+    """
     run_dir = repo.parent / "run"
+    graph_nodes = nodes or (_node(),)
+    written: set[str] = set()
+    runtime: DagRuntime
 
     async def script(prompt: str, route: str, cwd: Path) -> Any:
-        (cwd / "a.txt").write_text("partial work\n")
-        if unowned:
-            (cwd / "stray.txt").write_text("not mine\n")
+        nid = cwd.name.rsplit("-a", 1)[0]  # the worktree is <node>-a<attempt>
+        write(nid, cwd)
+        written.add(nid)
+        if len(written) == len(graph_nodes):
+            runtime.policy = replace(runtime.policy, run_deadline_seconds=0.0)
         await asyncio.sleep(30)  # outlives the run deadline; the runtime cancels it
         raise AssertionError("the deadline should have cancelled this node")
 
-    events = Events()
+    log = events if events is not None else Events()
     runtime = DagRuntime(
         repo=repo,
         run_dir=run_dir,
-        graph=WorkGraph("g", (_node(),)),
+        graph=WorkGraph("g", graph_nodes),
         selector=Selector(["r1/m1"]),
         executor=ScriptedExecutor(script),
         classifier=SimpleClassifier(),
-        events=events,
+        events=log,
         prompt_for=lambda n, cwd, **kw: f"{n.node_id}: {n.objective}",
         reviewer=None,
-        policy=RuntimePolicy(require_review=False, run_repo_gates=False, run_deadline_seconds=0.5),
+        policy=RuntimePolicy(require_review=False, run_repo_gates=False, run_deadline_seconds=60),
         now=lambda: NOW,
     )
     result = asyncio.run(runtime.run())
-    return result, events, run_dir
+    return result, log, run_dir
 
 
 def test_deadline_checkpoints_owned_file_on_node_branch(repo: Path) -> None:
@@ -91,9 +123,12 @@ def test_deadline_checkpoints_owned_file_on_node_branch(repo: Path) -> None:
 
 
 def test_deadline_checkpoint_commits_owned_files_only(repo: Path) -> None:
-    _deadline_run(repo, unowned=True)
-    branch = _node_branch(repo)
-    files = _git(repo, "show", "--name-only", "--format=", branch).splitlines()
+    def write(nid: str, cwd: Path) -> None:
+        _write_own(nid, cwd)
+        (cwd / "stray.txt").write_text("not mine\n")
+
+    _deadline_run(repo, write=write)
+    files = _files(repo)
     assert "a.txt" in files
     assert "stray.txt" not in files, "an unowned file must not enter the checkpoint"
 
@@ -103,13 +138,51 @@ def test_deadline_records_checkpoint_sha_in_event_log(repo: Path) -> None:
     rows = events.of("checkpoint", "a")
     assert len(rows) == 1, rows
     assert rows[0]["sha"] == _git(repo, "rev-parse", _node_branch(repo))
+    assert rows[0]["files"] == ["a.txt"] and rows[0]["file_count"] == 1
+    assert rows[0]["error"] == ""
 
 
-def test_blocked_deadline_run_is_still_refused_by_delivery(repo: Path) -> None:
-    from tests.test_deliver_gate import _make_run, _request
-    from verdict.orchestration.deliver import DeliverReason, DeliverRefusal, plan_delivery
+def test_an_owned_ignored_file_is_checkpointed_with_the_rest(repo: Path) -> None:
+    # changed_files force-adds an owned ignored file; the checkpoint must keep it, and a
+    # refused re-add must not lose the node's other files with it.
+    def write(nid: str, cwd: Path) -> None:
+        _write_own(nid, cwd)
+        (cwd / "build").mkdir()
+        (cwd / "build" / "out.txt").write_text("generated\n")
 
-    run_dir = _make_run(repo.parent, outcome="BLOCKED")
-    decision = plan_delivery(_request(run_dir))
+    _, events, _ = _deadline_run(repo, nodes=(_node("a", "a.txt", "build/out.txt"),), write=write)
+    assert sorted(_files(repo)) == ["a.txt", "build/out.txt"]
+    assert events.of("checkpoint", "a")[0]["error"] == ""
+
+
+def test_every_in_flight_node_gets_its_own_checkpoint(repo: Path) -> None:
+    _, events, _ = _deadline_run(repo, nodes=(_node("a"), _node("b")))
+    for nid in ("a", "b"):
+        assert _files(repo, nid) == [f"{nid}.txt"]
+        [row] = events.of("checkpoint", nid)
+        assert row["sha"] == _git(repo, "rev-parse", _node_branch(repo, nid))
+
+
+def test_a_failed_checkpoint_is_recorded_and_the_run_stays_blocked(repo: Path) -> None:
+    def write(nid: str, cwd: Path) -> None:
+        _write_own(nid, cwd)
+        gitdir = Path((cwd / ".git").read_text().split(":", 1)[1].strip())
+        (gitdir / "index.lock").write_text("")  # every git write in the worktree now fails
+
+    result, events, _ = _deadline_run(repo, write=write)
+    assert result.reason == "run deadline exceeded"
+    [row] = events.of("checkpoint", "a")
+    assert row["sha"] == "" and row["error"].startswith("OrchestrationError")
+
+
+def test_the_checkpointed_deadline_run_is_still_refused_by_delivery(repo: Path) -> None:
+    run_dir = repo.parent / "run"
+    run_dir.mkdir()
+    _deadline_run(repo, events=EventLog(run_dir / "events.jsonl"))
+    events = EventLog(run_dir / "events.jsonl", repair=False).read()
+    assert any(e.type == "checkpoint" and e.data.get("sha") for e in events)
+    decision = plan_delivery(
+        DeliverRequest(run_dir=run_dir, issue_number=1566, issue_title="checkpoint")
+    )
     assert isinstance(decision, DeliverRefusal)
     assert decision.code is DeliverReason.RUN_NOT_COMPLETE

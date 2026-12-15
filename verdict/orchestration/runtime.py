@@ -3189,26 +3189,37 @@ class DagRuntime:
     async def _checkpoint(self, run: NodeRun) -> None:
         """#1566: commit a deadline-interrupted node's owned files on its branch.
 
-        Local only: a commit inside the run's own worktree on the node's branch.
-        Stages owned paths via ``changed_files`` (never ``add -A``), so unowned
-        files stay out. Never raises: a failed checkpoint must not mask BLOCKED.
+        Local only: a commit inside the run's own worktree on the node's branch,
+        never pushed or merged. ``changed_files`` stages the deliverable as the
+        normal path does, owned ignored files included after its checks; only
+        the owned paths it staged are kept, so unowned files stay out. Never
+        raises: a failed checkpoint must not mask BLOCKED, so the failure is
+        recorded on the ``checkpoint`` event instead.
         """
         worktree = self.run_dir / "worktrees" / f"{run.node.node_id}-a{run.attempt}"
         if not worktree.is_dir():
             return
+        changed: list[str] = []
         try:
             base = await self._node_base(run.node)
-            changed = await self.git.changed_files(worktree, base, owned_files=run.node.owned_files)
+            staged = await self.git.changed_files(worktree, base, owned_files=run.node.owned_files)
             # changed_files stages all of add -A and does not filter by owned files,
-            # so keep only the owned paths and restage exactly those.
+            # so keep only the owned paths and restage exactly those. -f because
+            # changed_files force-added owned ignored files after its checks: a
+            # plain add refuses them and the whole checkpoint would be lost.
             owned = _safe_owned_set(run.node.owned_files)
-            changed = [p for p in changed if _is_owned(p, owned)]
+            changed = [p for p in staged if _is_owned(p, owned)]
             if not changed:
                 return
             await self.git.call("reset", "-q", cwd=worktree)
             await self.git.call(
-                "add", "-A", "--", *(f":(literal){p}" for p in changed), cwd=worktree
+                "add", "-A", "-f", "--", *(f":(literal){p}" for p in changed), cwd=worktree
             )
+            code, _ = await self.git.run(("git", "diff", "--cached", "--quiet"), worktree, 60)
+            if code == 0:
+                return  # nothing new against the branch head
+            if code != 1:
+                raise OrchestrationError(f"git diff --cached --quiet failed ({code})")
             await self.git.call(
                 "-c",
                 "user.name=verdict-worker",
@@ -3221,11 +3232,18 @@ class DagRuntime:
                 f"checkpoint {run.node.node_id} (run deadline, #1566)",
                 cwd=worktree,
             )
-            sha = await self.git.head(worktree)
-        except Exception:
-            return
+            sha, error = await self.git.head(worktree), ""
+        except Exception as exc:
+            sha, error = "", redact_text(f"{type(exc).__name__}: {exc}")[:300]
         self.events.emit(
-            "checkpoint", run.node.node_id, attempt=run.attempt, sha=sha, files=list(changed)
+            "checkpoint",
+            run.node.node_id,
+            attempt=run.attempt,
+            sha=sha,
+            files=changed[:_MAX_EVIDENCE_PATHS],
+            file_count=len(changed),
+            evidence_truncated=len(changed) > _MAX_EVIDENCE_PATHS,
+            error=error,
         )
 
     async def _node_base(self, node: WorkNode) -> str:
