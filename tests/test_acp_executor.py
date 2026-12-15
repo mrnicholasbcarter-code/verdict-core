@@ -1003,7 +1003,7 @@ async def _run_real_executor(
         clock=executor._clock,
         argv=[sys.executable, str(FAKE_AGENT)],
         idle_output_seconds=idle_output_seconds,
-        child_env={"FAKE_ACP_MODE": mode, "FAKE_ACP_PIDS": str(tmp_path / "fake_acp_pids")},
+        _test_child_env={"FAKE_ACP_MODE": mode, "FAKE_ACP_PIDS": str(tmp_path / "fake_acp_pids")},
     )
     return await executor_with_env.run(
         "do the task",
@@ -1329,7 +1329,10 @@ async def test_run_real_agent_cancelled(tmp_path: Path) -> None:
         key_provider=executor._key_provider,
         clock=executor._clock,
         argv=[sys.executable, str(FAKE_AGENT)],
-        child_env={"FAKE_ACP_MODE": "silent", "FAKE_ACP_PIDS": str(tmp_path / "fake_acp_pids")},
+        _test_child_env={
+            "FAKE_ACP_MODE": "silent",
+            "FAKE_ACP_PIDS": str(tmp_path / "fake_acp_pids"),
+        },
     )
     run_task = asyncio.create_task(
         executor_with_env.run(
@@ -1387,17 +1390,99 @@ async def test_ambient_fake_acp_variables_do_not_reach_the_child(
     assert terminal is not None
 
 
+# The ACP v1 ToolKind enum, copied by hand from the published schema, not from the module:
+# https://agentclientprotocol.com/protocol/schema#toolkind
+# (schema/v1/schema.json $defs.ToolKind in agentclientprotocol/agent-client-protocol, v1.0.0-v1.25.0).
+_ACP_V1_TOOL_KINDS = (
+    "read",
+    "edit",
+    "delete",
+    "move",
+    "search",
+    "execute",
+    "think",
+    "fetch",
+    "switch_mode",
+    "other",
+)
+
+
+def test_acp_tool_kinds_match_the_acp_v1_schema() -> None:
+    """The executor's kind set is exactly the ten ACP v1 ToolKind values (#1443 21)."""
+    assert frozenset(_ACP_V1_TOOL_KINDS) == acp_executor_module._ACP_TOOL_KINDS
+    assert len(_ACP_V1_TOOL_KINDS) == 10
+
+
+@pytest.mark.parametrize("kind", _ACP_V1_TOOL_KINDS)
+def test_permission_rule_allows_every_acp_kind_inside_the_worktree(
+    tmp_path: Path, kind: str
+) -> None:
+    """Each ACP v1 kind, switch_mode included, is allowed for a path inside the worktree."""
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    assert executor.permission_rule(_perm(kind, [inside]), cwd=tmp_path) is True
+
+
+def test_permission_rule_allows_switch_mode_and_rejects_teleport(tmp_path: Path) -> None:
+    """switch_mode is an ACP v1 ToolKind; teleport is not (#1443 21)."""
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    assert executor.permission_rule(_perm("switch_mode", [inside]), cwd=tmp_path) is True
+    assert executor.permission_rule(_perm("teleport", [inside]), cwd=tmp_path) is False
+
+
 @pytest.mark.parametrize("kind", ["teleport", "Edit", "read_file", ""])
 def test_permission_rule_rejects_a_kind_outside_the_acp_enum(tmp_path: Path, kind: str) -> None:
-    """A kind the ACP ToolKind enum does not define is rejected, even inside the worktree.
-
-    The enum is read, edit, delete, move, search, execute, think, fetch, switch_mode, other
-    (ACP schema v1). Only the listed kinds are matched; a missing or unlisted kind fails closed
-    (#1443 21).
-    """
+    """A kind the ACP ToolKind enum does not define is rejected, even inside the worktree."""
+    assert kind not in _ACP_V1_TOOL_KINDS
     executor = _make_executor()
     inside = str(tmp_path / "a.txt")
     assert executor.permission_rule(_perm(kind, [inside]), cwd=tmp_path) is False
+
+
+def test_permission_rule_without_a_kind_falls_through_to_the_path_check(tmp_path: Path) -> None:
+    """No ``kind`` is valid ACP: ToolCallUpdate.kind is optional and ToolCall.kind defaults
+    to ``other``. Such a request is judged by the path rule like any non-execute kind:
+    allowed inside the worktree, rejected outside it or with no path (#1443 review)."""
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    request = _acp_perm({"toolCallId": "c", "locations": [{"path": inside}]})
+    assert executor.permission_rule(request, cwd=tmp_path) is True
+    request = _acp_perm({"toolCallId": "c", "locations": [{"path": "/etc/hosts"}]})
+    assert executor.permission_rule(request, cwd=tmp_path) is False
+    assert executor.permission_rule(_acp_perm({"toolCallId": "c"}), cwd=tmp_path) is False
+
+
+def test_production_constructor_path_sets_no_test_child_env() -> None:
+    """The adapter builds the executor without the test-only child variables, which are
+    applied after the allowlist (#1443 review)."""
+    adapter = DEFAULT_REGISTRY.resolve("acp")
+    executor = adapter.worker_executor(
+        gateway="http://127.0.0.1:8000", api_key="k", serve_url="http://127.0.0.1:8000"
+    )
+    assert isinstance(executor, ACPExecutor)
+    assert executor._test_child_env == {}
+
+
+async def test_duration_is_real_elapsed_time_on_cancel_and_error_terminals(tmp_path: Path) -> None:
+    """A stalled (idle-cancelled) and an error terminal report wall-clock time, not the
+    0.0 / timeout_seconds placeholders _map_result writes (#1443 19)."""
+    executor = _make_executor()
+    executor._key_provider = lambda: b"k" * 32
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    started = time.monotonic()
+    stalled = await asyncio.wait_for(
+        _run_real_executor(executor, tmp_path, mode="deaf", idle_output_seconds=0.3), timeout=30
+    )
+    wall = time.monotonic() - started
+    assert stalled.stop_reason == "stalled"
+    assert 0.3 <= stalled.duration_seconds <= wall + 0.01
+
+    started = time.monotonic()
+    crashed = await _run_real_executor(executor, tmp_path, mode="exit-early")
+    wall = time.monotonic() - started
+    assert not crashed.ok and crashed.error
+    assert 0.0 < crashed.duration_seconds <= wall + 0.01
 
 
 async def test_terminal_duration_is_real_elapsed_time(tmp_path: Path) -> None:
@@ -1412,7 +1497,7 @@ async def test_terminal_duration_is_real_elapsed_time(tmp_path: Path) -> None:
         clock=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc),
         argv=[sys.executable, str(FAKE_AGENT)],
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
-        child_env={"FAKE_ACP_MODE": "empty"},
+        _test_child_env={"FAKE_ACP_MODE": "empty"},
     )
     started = time.monotonic()
     terminal = await executor.run(

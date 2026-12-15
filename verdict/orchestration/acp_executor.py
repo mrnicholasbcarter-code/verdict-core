@@ -83,7 +83,8 @@ _SERVE_REFUSAL_MESSAGE = "authentication failed"
 #: Setup-stage ACP failures (initialize, session/new, set_config_option) are
 #: non-retryable harness_configuration per ADR-054 Decision 6.
 _SETUP_STAGES = frozenset({"initialize", "session/new", "session/set_config_option"})
-# ACP ToolKind enum (agent-client-protocol schema v1). A kind outside it is rejected.
+# ACP ToolKind enum (agent-client-protocol schema v1). A kind outside it is rejected;
+# an absent kind is valid ACP (ToolCall.kind defaults to "other") and takes the path rule.
 _ACP_TOOL_KINDS = frozenset(
     {
         "read",
@@ -318,7 +319,7 @@ class ACPExecutor:
         receipts_db_provider: Callable[[], Path | str | None] | None = None,
         env: dict[str, str] | None = None,
         argv: Sequence[str] | None = None,
-        child_env: Mapping[str, str] | None = None,
+        _test_child_env: Mapping[str, str] | None = None,
     ) -> None:
         from verdict.serve_service import resolve_serve_origin
 
@@ -329,8 +330,9 @@ class ACPExecutor:
         self._receipts_db_provider = receipts_db_provider
         self._env = dict(env) if env is not None else None
         self._argv: list[str] = list(argv) if argv is not None else ["opencode", "acp"]
-        # Test-only: extra child variables (the fake agent's hooks), set explicitly.
-        self._child_env: dict[str, str] = dict(child_env or {})
+        # Test-only: extra child variables (the fake agent's hooks). Applied after the
+        # allowlist, so no production caller may pass it (ACPAdapter does not).
+        self._test_child_env: dict[str, str] = dict(_test_child_env or {})
         self.max_output_bytes: int = (
             max_output_bytes if max_output_bytes is not None else MAX_OUTPUT_BYTES
         )
@@ -523,7 +525,7 @@ class ACPExecutor:
         if facts is None:
             return False
         kind, paths = facts
-        if kind not in _ACP_TOOL_KINDS:
+        if kind is not None and kind not in _ACP_TOOL_KINDS:
             return False
         if kind == "execute":
             return True
@@ -561,7 +563,7 @@ class ACPExecutor:
         env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
         env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
-        env.update(self._child_env)
+        env.update(self._test_child_env)
 
         cancel = asyncio.Event()
 
