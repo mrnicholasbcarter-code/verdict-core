@@ -3,21 +3,35 @@
 ## Context
 Verified facts (read on main 8c7b3441 and `runs-1572/`, 2026-12-15):
 - The classifier returns `category="timeout", action="REROUTE", scope="route"` with a default
-  cooldown of 120 s (`verdict/orchestration/recovery.py:464-473`).
-- That failure is written to two stores, both machine-wide:
-  1. The shared health cache. `session_feedback.py:107-113` accepts route scope, `:38` maps
-     `timeout`, `:157-174` builds a `ProbeResult` with `failure_scope` and
-     `negative_ttl_seconds`, and `:191` writes it through `merge_and_save`.
-  2. The selector state file. `runtime.py:2812-2813` calls `selector.record_failure`;
-     `eligibility.py:2223` stores `route:<id>` and `:2233` calls `_persist`
-     (`:697-709`). The file defaults to `$VERDICT_HOME/orchestration-health.json`
-     (`eligibility_report.py:198`).
-- Readers: `eligibility.py:837-841` (pre-dispatch recheck) blocks on a state-file cooldown or
-  a negative cache lookup; `verdict/intelligence.py:2226-2230` drops routes with a negative
-  cache lookup.
-- A run-only cooldown already exists: `cool_for_run` (`eligibility.py:2206-2208`, in memory
-  only) is read during selection at `:954-958`. Serve denials use it today
-  (`runtime.py:2672-2680`). The pre-dispatch recheck does not read it.
+  cooldown of 120 s (`verdict/orchestration/recovery.py:464-473`). `stalled` is a separate
+  classifier category (`recovery.py:452-456`).
+- A failure reaches two stores, both machine-wide, through two selector methods:
+  1. `record_session_failure` (`eligibility.py:2235`) writes the shared health cache.
+     `session_feedback.py:107-113` accepts route scope, `:38` maps `timeout`, `:39` maps
+     `stalled` to the same cache category, `:157-174` builds a `ProbeResult`, and `:191`
+     writes it through `merge_and_save`.
+  2. `record_failure` (`eligibility.py:2210`) stores `route:<id>` at `:2223` and persists at
+     `:2233` (`_persist`, `:697-709`). The file defaults to
+     `$VERDICT_HOME/orchestration-health.json` (`eligibility_report.py:198`).
+- Callers of those two methods:
+  - worker attempt: `runtime.py:2783-2792` (cache) and `:2812-2813` (state file);
+  - planner: `run.py:584-590` (cache) and `:612-613` (state file);
+  - reviewer: `review.py:674` (state file only). It sets `stop_reason="timeout"` when the
+    detail contains "timed out" (`:713`) and classifies at `:715`.
+- A run-only cooldown already exists. `cool_for_run` (`eligibility.py:2206-2208`) stores
+  `now + seconds` as an absolute timestamp under `route:<id>` or `prefix:<id prefix>`, in
+  memory only. It is read in one place, during selection (`:954-958`), where the reason is
+  hard-coded as `cooldown:serve_denied` (`:957`). Serve denials use it today
+  (`runtime.py:2672-2680`).
+- The pre-dispatch recheck is `dispatch_blocker` (`eligibility.py:813-841`). It reloads the
+  cache (`:825`), merges persisted cooldowns (`:826-833`), calls `_active_cooldown` (`:838`)
+  and blocks on a negative cache lookup (`:840`). `_active_cooldown` (`:844`) reads only the
+  persisted state. Neither reads the run map. Callers: `runtime.py:1402` and `:1926` and
+  `review.py:606` through the wrapper at `contracts.py:1144`, and `eligibility.py:1993`.
+- `verdict/intelligence.py:2226-2230` sits in `_offload_free_tier` (`:2071`), called from
+  `:1136`, `:1983` and `:2522`. It drops routes with a negative shared-cache lookup. It is
+  reached through `IntelligenceService`, built in `gate.py:177` and `api.py:910`; no module
+  under `verdict/orchestration/` imports it.
 - The health cache cannot express run scope. `HealthEntry` (`health_cache.py:484-541`) and
   `ScopedCooldown` (`:988-1005`) have no run or owner field. The only trace of the run is a
   hashed provenance digest (`session_feedback.py:136-139`). The cache holds one entry per
@@ -40,24 +54,37 @@ Verified facts (read on main 8c7b3441 and `runs-1572/`, 2026-12-15):
   does not reload before writing (`eligibility.py:697-709`).
 
 ## Goals / Non-Goals
-Goals: stop one attempt's timeout cooling a route for other runs; keep the route cooled
-inside the run that saw the timeout; guard the existing health cache write lock with a test
-that uses real processes.
+Goals: stop one attempt's timeout cooling a route for other runs, whichever of the three
+callers saw it; keep the route cooled inside the run that saw the timeout; guard the existing
+health cache write lock with a test that uses real processes.
 Non-goals are listed at the end.
 
 ## Decisions
-1. A `timeout` failure is evidence about one attempt, not about the route. The runtime SHALL
-   cool the route through `cool_for_run` for `failure.cooldown_seconds` (120 s unless the
-   worker supplies a retry hint) and SHALL NOT call `record_session_failure` or
-   `record_failure` for it. The `cooldown` run event is still emitted, so receipts keep
-   showing it. The pre-dispatch recheck SHALL also read the run map.
-2. Only the classifier category `timeout` changes. These route-scope categories keep their
-   current machine-wide recording: `stalled`, `transport_temporary`, `upstream_temporary`,
-   `empty_output`, `no_final_answer`, `malformed_response`, `model_mismatch`, `bad_request`,
-   `gone`, `unsupported`, `model_unavailable`, and model-scoped `permission` and
-   `quota_exhausted`. Provider-scope `rate_limited`, `authentication` and `payment_required`
-   are unchanged. `stalled` shares the cache category `timeout`
-   (`session_feedback.py:39`) and is left alone on purpose: no run evidence covers it.
+1. A `timeout` failure is evidence about one attempt, not about the route. The change is made
+   in the selector, so the worker, planner and reviewer call sites need no edit:
+   - `record_failure` SHALL store a `timeout` failure in the run map under `route:<id>` and
+     SHALL NOT write or persist the state file for it.
+   - `record_session_failure` SHALL NOT write a `timeout` failure to the shared health cache
+     and SHALL report it as not recorded.
+   - `dispatch_blocker` SHALL block a route whose `route:<id>` key, or a matching `prefix:`
+     key, in the run map has not expired. This also makes serve-denial run cooldowns block at
+     the recheck; today they block only at selection.
+   - The reason reported for a run-map cooldown SHALL name its cause; `:957` no longer
+     reports every entry as `serve_denied`.
+   - Expiry: the stored value is the `now` passed by the caller at failure time plus
+     `failure.cooldown_seconds` (120 s unless the worker supplies a retry hint). Selection
+     and `dispatch_blocker` compare it with the `now` they are called with. Nothing is
+     written to disk, so the cooldown ends with the process.
+   - The `cooldown` run event (`runtime.py:2819-2826`) is unchanged, so receipts still show
+     the cooldown.
+2. The gate is the classifier category: `failure.category == "timeout"`. It is not the cache
+   category, because `stalled` maps to the cache category `timeout`
+   (`session_feedback.py:39`). Moved to run scope: `timeout` only. Unchanged, still
+   machine-wide: `stalled`, `transport_temporary`, `upstream_temporary`, `empty_output`,
+   `no_final_answer`, `malformed_response`, `model_mismatch`, `bad_request`, `gone`,
+   `unsupported`, `model_unavailable`, model-scoped `permission` and `quota_exhausted`, and
+   provider-scope `rate_limited`, `authentication` and `payment_required`. `stalled` is left
+   alone on purpose: no run evidence covers it.
 3. No schema field is added and `HEALTH_CACHE_SCHEMA_VERSION` stays `"1"`
    (`health_cache.py:60`). Rejected alternative: add a run field to `HealthEntry` and filter
    on read. It needs every reader to filter, it lets a per-run timeout replace the route's
@@ -65,6 +92,12 @@ Non-goals are listed at the end.
    `verified_models.py:726-729`.
 4. Behaviour on a corrupt health cache file is not changed. Writers keep failing closed and
    the admission reader keeps failing open as described under Context.
+5. `verdict/intelligence.py` is not changed. Its route cooling is off the launch path: the
+   selector, `dispatch_blocker` and the runtime do not call it. It reads only the shared
+   cache, so once `timeout` stops being written there it sees no timeout from any run. Not
+   traced: whether a worker's model calls through `verdict serve` reach it. If they do, a
+   worker still running on a route that timed out for another node keeps being served; the
+   selector stops new launches on that route.
 
 ### Non-goals
 - Do not weaken health checks or probes.
@@ -81,6 +114,12 @@ Non-goals are listed at the end.
   separately, not shared from one attempt.
 - The run map is in memory, so a restarted run forgets a timeout cooldown. The window is
   120 s by default.
+- In-run cooling across worker, planner and reviewer holds only if they share one selector
+  object. Under `verdict orchestrate` they do: the selector built at `cli.py:938` is passed
+  to the reviewer (`cli.py:1010`), to the run (`cli.py:1069`) and on to the planner
+  (`run.py:1248`). The delivery review entry (`deliver_review.py:51-52`) takes its selector
+  from a factory argument that was not traced. Task 1.4 asserts the orchestrate case.
+- Serve-denial run cooldowns start blocking at the pre-dispatch recheck (decision 1).
 - Route admission is a slow lane: every task needs independent review, exact-head CI and a
   human-visible design reference to this change.
 

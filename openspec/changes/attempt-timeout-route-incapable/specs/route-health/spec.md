@@ -3,10 +3,11 @@
 ## ADDED Requirements
 
 ### Requirement: Attempt timeouts cool the route for one run only
-The system SHALL cool a route for the current run when an attempt on it is classified
-`timeout`, for the failure's cooldown duration (120 seconds when the worker supplies no retry
-hint). The system SHALL NOT write that failure to the shared health cache or to the selector
-state file.
+The system SHALL cool a route for the current run when a worker, planner or reviewer attempt
+on it is classified `timeout`. The cooldown SHALL end at the failure time plus the failure's
+cooldown duration (120 seconds when the worker supplies no retry hint) and SHALL be held in
+memory only. The system SHALL NOT write that failure to the shared health cache or to the
+selector state file.
 
 #### Scenario: Timeout seen by another run
 - **WHEN** an attempt on a route is classified `timeout` in one run
@@ -15,18 +16,23 @@ state file.
 
 #### Scenario: Timeout seen by the same run
 - **WHEN** an attempt on a route is classified `timeout`
-- **THEN** the same run neither selects nor launches that route until the cooldown expires
+- **THEN** the same run neither selects the route nor passes it at the pre-dispatch recheck
+  until the cooldown ends
+
+#### Scenario: Planner or reviewer timeout
+- **WHEN** a planner or reviewer attempt on a route is classified `timeout`
+- **THEN** nothing is written to the shared health cache or the selector state file
 
 ### Requirement: Other failure categories keep their current scope
-The system SHALL keep recording every failure category other than `timeout` as it does
-today.
+The system SHALL keep recording every failure whose classifier category is not `timeout` as
+it does today.
 
 #### Scenario: Provider rate limit
 - **WHEN** a provider reports a rate limit for a route
 - **THEN** every run on the machine sees the route as cooling until it expires
 
-#### Scenario: Route-scope failure other than timeout
-- **WHEN** an attempt on a route is classified `empty_output`
+#### Scenario: Stalled attempt
+- **WHEN** an attempt on a route is classified `stalled`
 - **THEN** the failure is recorded in the shared health cache as before
 
 ### Requirement: Concurrent health cache writers lose no entries

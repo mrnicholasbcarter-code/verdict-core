@@ -10,9 +10,17 @@ On main a `timeout` failure is written to two machine-wide stores, so one slow a
 large task cools the route for every other run on the machine:
 - the shared health cache (`session_feedback.py:107-113` accepts it at route scope,
   `:38` maps the category, `:157-174` records it inside `merge_and_save` at `:191`);
-- the selector state file (`runtime.py:2812-2813` calls `selector.record_failure`,
-  `eligibility.py:2223` and `:2233` persist it). That file defaults to
-  `$VERDICT_HOME/orchestration-health.json` (`eligibility_report.py:198`); it is not per run.
+- the selector state file (`eligibility.py:2223` and `:2233` persist it). That file defaults
+  to `$VERDICT_HOME/orchestration-health.json` (`eligibility_report.py:198`); it is not per
+  run.
+
+Three callers reach those stores through the selector:
+
+| Caller | Health cache | State file |
+|---|---|---|
+| Worker attempt, `runtime.py:2783-2792` and `:2812-2813` | yes | yes |
+| Planner, `run.py:584-590` and `:612-613` | yes | yes |
+| Reviewer, `review.py:674` (maps "timed out" to `timeout` at `:713`) | no | yes |
 
 This change does not explain why run 1 ended BLOCKED. Run 1 had seven reassignments: one
 `timeout`, one `verification_failed`, one `permit_denied` and four `route_denied`
@@ -22,13 +30,15 @@ event says `run deadline exceeded`. The four `route_denied` reassignments are un
 this change. Run 2 has no receipt, so its outcome is unknown.
 
 ## What Changes
-- A failure classified `timeout` cools its route for the current run only, in the selector's
-  existing in-memory run map (`eligibility.py:2206-2208`), for `failure.cooldown_seconds`
-  (120 s when the worker gives no retry hint, `recovery.py:468`).
-- A `timeout` failure is no longer written to the shared health cache or to the selector
-  state file.
-- The pre-dispatch recheck honours the run map, so the route is still not launched again
-  inside the run while it cools.
+All three callers are covered, because the change is made once in the selector they share.
+- The selector's `record_failure` (`eligibility.py:2210`) puts a failure whose classifier
+  category is `timeout` in the in-memory run map (`:2206-2208`) and does not persist it.
+- The selector's `record_session_failure` (`eligibility.py:2235`) does not write a `timeout`
+  failure to the shared health cache.
+- The pre-dispatch recheck `dispatch_blocker` (`eligibility.py:813`) reads the run map, so
+  the route is not launched again inside the run while it cools.
+- The test is the classifier category, not the cache category: `stalled` shares the cache
+  category `timeout` (`session_feedback.py:39`) and stays machine-wide.
 - A multiprocess regression test guards the health cache's existing write lock.
 
 ## Not in this change
@@ -41,6 +51,7 @@ this change. Run 2 has no receipt, so its outcome is unknown.
 - No change to what dispatch does when the health cache file is corrupt (see design,
   decision 4).
 - No lock is added to the selector state file (see design, non-goals).
+- No change to `verdict/intelligence.py` (see design, decision 5).
 
 ## Capabilities
 
@@ -50,10 +61,9 @@ this change. Run 2 has no receipt, so its outcome is unknown.
   is written.
 
 ## Impact
-- Code (later stories): `verdict/orchestration/runtime.py` (failure path, `:2783-2826`),
-  `verdict/orchestration/eligibility.py` (`cool_for_run`, `dispatch_blocker`). Route cooling
-  in `verdict/intelligence.py:2226-2230` reads the health cache and needs no change once
-  timeouts stop being written there.
+- Code (later stories): `verdict/orchestration/eligibility.py` only (`record_failure`,
+  `record_session_failure`, `dispatch_blocker`, and the reason label at `:957`). The call
+  sites in `runtime.py`, `run.py` and `review.py` need no edit.
 - Tests: new `tests/test_health_attempt_timeout.py`, new
   `tests/test_health_cache_concurrency.py`.
 - Risk tier: high. This touches route admission, so it is a slow-lane change.
@@ -68,7 +78,9 @@ this change. Run 2 has no receipt, so its outcome is unknown.
     reassignments: three `route_denied`, two `timeout`, one `permit_denied`.
   - All three timeouts report `session_feedback recorded=True` (run 1 seq 24; run 2 seq 54
     and 104), so they reached the shared health cache.
-  - Both write paths named under Why, and the default path of the selector state file.
+  - The write paths in the table under Why, and the default path of the selector state file.
+  - The run map is read only during selection (`eligibility.py:954-958`); the pre-dispatch
+    recheck (`:813-841`) does not read it.
   - The health cache already serializes writers across processes (design, context).
 - **INFERRED:** a second run active inside one of the 120 s windows would have been refused
   that route. The two runs did not overlap, so no event shows a cross-run refusal; the claim
@@ -76,6 +88,12 @@ this change. Run 2 has no receipt, so its outcome is unknown.
 - **NOT AVAILABLE:**
   - The outcome of run 2: it has no `receipt.json` and no `run_finished` event.
   - A measured rate of false route cooling across a full week of runs.
+  - Run evidence of a planner or reviewer timeout: all three recorded timeouts are worker
+    attempts. Those two callers are in scope from the code alone.
+  - Whether the delivery review entry (`deliver_review.py:51-52`) gets the same selector
+    object as the run. Under `verdict orchestrate` it does (`cli.py:938`, `:1010`, `:1069`).
+  - Whether a worker's model calls through `verdict serve` reach the route cooling in
+    `verdict/intelligence.py:2226-2230` (design, decision 5).
   - What the pre-dispatch recheck does when the health cache file is corrupt
     (`eligibility.py:825` reloads it; the caller's handling was not traced).
 
@@ -84,8 +102,11 @@ this change. Run 2 has no receipt, so its outcome is unknown.
   cache and selector state file (`test_two_runs_share_stores_without_cross_cooling`).
 - Inside the run, the route is neither selected nor launched until the cooldown expires
   (`test_timeout_cools_route_for_this_run`, `test_predispatch_recheck_honours_run_cooldown`).
-- A `timeout` writes nothing to either shared store
-  (`test_timeout_writes_neither_shared_store`).
+- A `timeout` writes nothing to either shared store, from the worker, planner or reviewer
+  path (`test_timeout_not_persisted_to_state_file`, `test_timeout_not_written_to_health_cache`,
+  `test_planner_timeout_stays_in_run`, `test_reviewer_timeout_stays_in_run`).
+- A `stalled` failure is still recorded machine-wide
+  (`test_stalled_failure_still_recorded_machine_wide`).
 - Provider-reported failures keep machine-wide scope
   (`test_provider_failure_keeps_machine_scope`).
 - Processes writing the health cache at once lose no entries
