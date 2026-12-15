@@ -2,29 +2,37 @@
 
 ## ADDED Requirements
 
-### Requirement: Attempt timeouts are not route-incapable evidence
-The system SHALL record an attempt timeout as run-local evidence with an expiry and SHALL NOT
-record it as machine-wide route-incapable.
+### Requirement: Attempt timeouts cool the route for one run only
+The system SHALL cool a route for the current run when an attempt on it is classified
+`timeout`, for the failure's cooldown duration (120 seconds when the worker supplies no retry
+hint). The system SHALL NOT write that failure to the shared health cache or to the selector
+state file.
 
-#### Scenario: Timeout in one run
-- **WHEN** an attempt on a route ends by timeout
-- **THEN** other runs on the machine do not treat the route as cooling because of it
+#### Scenario: Timeout seen by another run
+- **WHEN** an attempt on a route is classified `timeout` in one run
+- **THEN** a second run sharing the same health cache and selector state file does not treat
+  the route as cooling because of it
 
-### Requirement: Provider failures keep machine scope
-The system SHALL keep machine-wide scope for probe failures and provider-reported failures.
+#### Scenario: Timeout seen by the same run
+- **WHEN** an attempt on a route is classified `timeout`
+- **THEN** the same run neither selects nor launches that route until the cooldown expires
+
+### Requirement: Other failure categories keep their current scope
+The system SHALL keep recording every failure category other than `timeout` as it does
+today.
 
 #### Scenario: Provider rate limit
 - **WHEN** a provider reports a rate limit for a route
 - **THEN** every run on the machine sees the route as cooling until it expires
 
-### Requirement: Health cache writes are serialized and fail closed
-The system SHALL hold a cross-process lock around each cache read-modify-write and SHALL treat
-an unreadable cache as unknown, never as healthy.
+#### Scenario: Route-scope failure other than timeout
+- **WHEN** an attempt on a route is classified `empty_output`
+- **THEN** the failure is recorded in the shared health cache as before
 
-#### Scenario: Two writers
-- **WHEN** two processes record results at the same time
+### Requirement: Concurrent health cache writers lose no entries
+The system SHALL keep every entry when several processes record results in the shared health
+cache at the same time.
+
+#### Scenario: Two writer processes
+- **WHEN** two processes each record a result for a different route at the same time
 - **THEN** both results are present afterwards
-
-#### Scenario: Corrupt cache file
-- **WHEN** the cache file cannot be parsed
-- **THEN** no route is reported healthy because of it

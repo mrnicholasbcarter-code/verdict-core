@@ -1,24 +1,23 @@
 # Tasks: attempt timeouts and the route health cache
 
-Each task is one PR. Tests live in `tests/` and are named in full.
+Each task is one PR. Tests live in `tests/` and are named in full. Both test files are new.
 
-## 1. Write side
-- [ ] 1.0 Prove where a timeout cooldown lands: run-local ledger only, or the shared health cache.
-      Tests: `test_health_attempt_timeout.py::test_timeout_cooldown_destination_is_asserted`.
-- [ ] 1.1 Record an attempt timeout under category `attempt_timeout` with run-local scope and
-      expiry, if task 1.0 shows it reaches the machine-wide cache.
-      Tests: `test_health_attempt_timeout.py::test_timeout_is_not_machine_wide`,
-      `::test_timeout_expires`, `::test_provider_failure_keeps_machine_scope`.
-- [ ] 1.2 Route cooling ignores `attempt_timeout` entries from other runs.
-      Tests: `::test_cooling_ignores_other_runs_timeouts`,
-      `::test_cooling_still_honours_provider_failure`.
+## 1. Attempt timeouts stay in the run
+- [ ] 1.1 Route a `timeout` failure to `cool_for_run` for `failure.cooldown_seconds` and stop
+      writing it to the shared health cache and the selector state file. Keep the `cooldown`
+      run event. Every other failure category is unchanged.
+      Tests (new `test_health_attempt_timeout.py`):
+      `::test_timeout_writes_neither_shared_store` asserts both destinations,
+      `::test_timeout_cools_route_for_this_run`, `::test_timeout_cooldown_expires`,
+      `::test_two_runs_share_stores_without_cross_cooling`,
+      `::test_provider_failure_keeps_machine_scope`,
+      `::test_other_route_scope_failure_still_recorded`.
+- [ ] 1.2 Make the pre-dispatch recheck read the run map, so a route cooled by 1.1 is not
+      launched for another node of the same run.
+      Tests: `test_health_attempt_timeout.py::test_predispatch_recheck_honours_run_cooldown`.
 
-## 2. Concurrency
-- [ ] 2.1 Verify every health cache writer uses the existing locked mutate callback, add one for any that does not, and make a corrupt file fail closed.
-      Tests: `test_health_cache_concurrency.py::test_parallel_writers_do_not_lose_entries`,
-      `::test_corrupt_file_is_unknown_not_healthy`.
-
-## 3. Acceptance
-- [ ] 3.1 Two parallel runs on a shared cache: a timeout in one does not cool the route in
-      the other.
-      Tests: `::test_two_runs_share_cache_without_cross_cooling`.
+## 2. Concurrency regression guard
+- [ ] 2.1 [independent] Tests only, no source change. Several spawned processes each record a
+      different route through `merge_and_save`; every entry is present afterwards.
+      Tests (new `test_health_cache_concurrency.py`):
+      `::test_parallel_process_writers_do_not_lose_entries`.
