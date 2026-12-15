@@ -98,6 +98,10 @@ def wrap_argv(
 
     out = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     out += ["--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", str(home)]  # nosec B108
+    # /etc/resolv.conf usually points into /run; keep the resolver socket dir readable for DNS.
+    resolve = Path("/run/systemd/resolve")
+    if resolve.is_dir():
+        out += ["--ro-bind", str(resolve), str(resolve)]
     for p in [*readonly, *_git_dirs(worktree)]:
         if p.exists():
             out += ["--ro-bind", str(p), str(p)]
