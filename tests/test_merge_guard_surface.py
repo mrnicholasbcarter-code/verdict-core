@@ -10,6 +10,8 @@ Flagged commands
 * ``gh pr merge``, ``gh pr close``, ``gh pr reopen``, ``gh issue close``, ``gh issue reopen``
 * ``gh pr review`` with ``--approve`` or a short-flag cluster containing ``a``
 * ``gh pr edit`` / ``gh issue edit`` with ``--add-label`` or ``--remove-label``
+* ``gh pr create`` / ``gh issue create`` with ``--label`` or ``-l`` (also inside a short-flag
+  cluster such as ``-dl``): a label applied at creation is still a label
 * ``gh api`` calls that are not GET and either match ``_DANGEROUS_API`` (argv-wide
   substring, not path scoped) or send a body read from a file
 
@@ -49,9 +51,57 @@ _VERB_PAIRS: frozenset[tuple[str, str]] = frozenset(
         ("pr", "review"),  # only a mutation with an approve flag; see _is_write
         ("pr", "edit"),
         ("issue", "edit"),
+        ("pr", "create"),  # only a mutation with a label flag; see _create_labels
+        ("issue", "create"),
     }
 )
 _GLOBAL_VALUE_FLAGS = ("-R", "--repo", "--hostname")
+
+# `gh pr create` / `gh issue create` flags that take a value (from `gh pr create --help`, gh 2.89).
+_CREATE_VALUE_SHORT = frozenset("aBbFHlmprTt")
+_CREATE_VALUE_LONG = frozenset(
+    {
+        "--assignee",
+        "--base",
+        "--body",
+        "--body-file",
+        "--head",
+        "--label",
+        "--milestone",
+        "--project",
+        "--recover",
+        "--reviewer",
+        "--template",
+        "--title",
+    }
+)
+
+
+def _create_labels(rest: list[str]) -> bool:
+    """True when the words after ``gh pr create`` / ``gh issue create`` apply a label.
+
+    ``--label``/``--label=`` or a short flag ``l``, alone (``-l``), with its value attached
+    (``-lbug``) or at the end of a boolean cluster (``-dl``). The value of another flag is
+    skipped, so ``--title -l`` is not a hit.
+    """
+    skip = False
+    for t in rest:
+        if skip:
+            skip = False
+            continue
+        if t.startswith("--"):
+            if t == "--label" or t.startswith("--label="):
+                return True
+            skip = t in _CREATE_VALUE_LONG
+            continue
+        if re.fullmatch(r"-[A-Za-z].*", t):
+            for k, ch in enumerate(t[1:], start=1):
+                if ch == "l":
+                    return True
+                if ch in _CREATE_VALUE_SHORT:
+                    skip = k == len(t) - 1  # value is the next word unless attached here
+                    break
+    return False
 
 
 def _strip_globals(tokens: list[str]) -> list[str]:
@@ -153,6 +203,8 @@ def _is_write(tokens: list[str]) -> str | None:
             if any(t.startswith(("--add-label", "--remove-label")) for t in rest):
                 return f"gh {verb[0]} edit labels"
             return None
+        if verb in {("pr", "create"), ("issue", "create")}:
+            return f"gh {verb[0]} create --label" if _create_labels(rest) else None
         return f"gh {verb[0]} {verb[1]}"
     if words and words[0] == "api":
         return _api_write(words[1:])
@@ -332,12 +384,8 @@ def test_no_verdict_module_invokes_gh_pr_merge() -> None:
         except OSError as exc:
             violations.append(f"{path}: could not read file: {exc}")
             continue
-        try:
-            findings = find_forbidden_gh_calls(source)
-        except SyntaxError:
-            # A syntax error in a source file is itself suspicious but not a
-            # merge-guard violation; skip and let other CI checks catch it.
-            continue
+        # An unparsable file is reported as a finding, so the walk fails closed.
+        findings = find_forbidden_gh_calls(source)
         for line, description in findings:
             rel = path.relative_to(_VERDICT_DIR.parent)
             violations.append(f"{rel}:{line}: {description}")
@@ -626,4 +674,36 @@ def test_detector_trips_on_shell_wrapper_subshell_and_opaque_input_forms(snippet
     ],
 )
 def test_detector_leaves_get_literal_field_comment_and_echo_forms_alone(snippet: str) -> None:
+    assert not find_forbidden_gh_calls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import subprocess\nsubprocess.run(["gh", "pr", "create", "--draft", "--label", "merge:auto"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "create", "--label=merge:auto"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "create", "-l", "merge:auto"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "create", "-dl", "merge:auto"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "create", "-lmerge:auto"])',
+        'import subprocess\nsubprocess.run(["gh", "--repo", "o/r", "issue", "create", "-t", "x", "-l", "bug"])',
+        'import os\nos.system(f"gh pr create --draft --title {t} --label merge:auto")',
+        'class A:\n    def go(self, b):\n        self._run_gh("issue", "create", "--label", b)',
+    ],
+)
+def test_detector_trips_on_label_at_create(snippet: str) -> None:
+    """A label applied by ``gh pr create`` / ``gh issue create`` is a label call."""
+    assert find_forbidden_gh_calls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # The argv shape verdict deliver uses today (deliver_publish.create_draft_pr).
+        'import subprocess\nsubprocess.run(["gh", "pr", "create", "--draft", "--base", b, "--head", h, "--title", t, "--body-file", f])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "create", "--title", "-l", "--body-file", "b.md"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "create", "-tlabel", "-dfw"])',
+        "import os\nos.system(\"gh issue create -t bug -b '-l is a flag'\")",
+    ],
+)
+def test_detector_leaves_create_without_label_alone(snippet: str) -> None:
     assert not find_forbidden_gh_calls(snippet), snippet

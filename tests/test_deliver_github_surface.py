@@ -1,7 +1,8 @@
 """The GitHub surface used by ``verdict deliver`` has no merge, approve, close or label verb.
 
 Deny-list only: new methods (for example a mark-ready call) are allowed, but nothing
-whose name contains a forbidden verb, and no ``gh`` argv literal for those verbs.
+whose name contains a forbidden verb, public, private or nested, and no ``gh`` argv
+literal for those verbs, including ``--label`` (a label applied at ``gh pr create``).
 This test only imports and inspects; it runs no command and touches no network or home.
 """
 
@@ -17,7 +18,9 @@ import pytest
 from verdict.orchestration import deliver_publish, ready_gate
 
 FORBIDDEN_NAME_PARTS = ("merge", "approve", "close", "label")
-FORBIDDEN_ARGV_LITERALS = frozenset({"merge", "--approve", "close", "--add-label", "add-label"})
+FORBIDDEN_ARGV_LITERALS = frozenset(
+    {"merge", "--approve", "close", "--add-label", "add-label", "--label"}
+)
 MODULES = (deliver_publish, ready_gate)
 
 
@@ -57,6 +60,15 @@ def forbidden_names(names: list[str]) -> list[str]:
     ]
 
 
+def defined_names(source: str) -> list[str]:
+    """Every function, method and class name defined in ``source``, private and nested included."""
+    return [
+        node.name
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    ]
+
+
 def forbidden_literals(source: str) -> list[str]:
     tree = ast.parse(source)
     return sorted(
@@ -74,6 +86,14 @@ def forbidden_literals(source: str) -> list[str]:
 def test_public_surface_has_no_forbidden_verb(module: ModuleType) -> None:
     names = _public_callable_names(module)
     assert names, f"no public callables found in {module.__name__}"
+    assert forbidden_names(names) == []
+
+
+@pytest.mark.parametrize("module", MODULES, ids=lambda m: m.__name__)
+def test_no_defined_name_has_a_forbidden_verb(module: ModuleType) -> None:
+    """Private and nested helpers count too: a ``_merge_pr`` method is still a merge method."""
+    names = defined_names(inspect.getsource(module))
+    assert names, f"no definitions found in {module.__name__}"
     assert forbidden_names(names) == []
 
 
@@ -106,3 +126,14 @@ def test_deny_list_allows_a_mark_ready_method() -> None:
 def test_literal_check_catches_forbidden_gh_argv(verb: str) -> None:
     source = f'cmd = ["gh", "pr", "{verb}", "1"]\n'
     assert forbidden_literals(source) == [verb]
+
+
+@pytest.mark.parametrize("verb", ["_merge_pr", "_approve", "_close_issue", "_add_label"])
+def test_name_check_catches_a_private_method(verb: str) -> None:
+    source = f"class Client:\n    def mark_ready(self): ...\n    def {verb}(self): ...\n"
+    assert forbidden_names(defined_names(source)) == [verb]
+
+
+def test_name_check_catches_a_nested_function() -> None:
+    source = "def publish() -> None:\n    def _merge() -> None: ...\n"
+    assert forbidden_names(defined_names(source)) == ["_merge"]
