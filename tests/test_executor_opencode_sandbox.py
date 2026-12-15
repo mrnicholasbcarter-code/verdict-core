@@ -1,124 +1,114 @@
+"""Worker sandbox: bwrap argv, fail-closed gating and real write/credential denial."""
+
 from __future__ import annotations
 
 import os
+import pwd
 import shutil
 import subprocess
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from verdict.orchestration.worker_sandbox import SandboxUnavailableError, wrap_argv
+from verdict.orchestration import worker_sandbox
+from verdict.orchestration.worker_sandbox import SandboxUnavailableError, sandbox_mode, wrap_argv
+
+needs_bwrap = pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
 
 
-def test_wrap_argv_binds_only_worktree_and_attempt_dirs():
-    """wrap_argv must bind the worktree and env XDG dirs, never the operator checkout."""
-    worktree = Path("/tmp/sbx-worktree")
-    writable = [Path("/tmp/sbx-config"), Path("/tmp/sbx-data"), Path("/tmp/sbx-state")]
-    env = {
-        "OPENCODE_CONFIG_DIR": str(Path("/tmp/sbx-config")),
-        "XDG_DATA_HOME": str(Path("/tmp/sbx-data")),
-        "XDG_STATE_HOME": str(Path("/tmp/sbx-state")),
-    }
-
-    # Make the directories exist so --bind is emitted
-    for p in [worktree, *writable]:
-        p.mkdir(parents=True, exist_ok=True)
-
-    try:
-        result = wrap_argv(
-            ["opencode", "run", "--standalone"], worktree=worktree, writable=writable, env=env
-        )
-
-        # Read-only root mount always present
-        assert "--ro-bind" in result
-        assert result[result.index("--ro-bind") + 1] == "/"
-        assert result[result.index("--ro-bind") + 2] == "/"
-
-        # Worktree is bind-mounted read-write
-        assert str(worktree) in result
-        worktree_idx = result.index(str(worktree))
-        assert result[worktree_idx - 1] == "--bind"
-
-        # The operator checkout path must NOT be bound
-        assert "/home/nick/dev/verdict-core" not in result
-    finally:
-        import shutil
-
-        shutil.rmtree(str(worktree), ignore_errors=True)
-        for p in writable:
-            shutil.rmtree(str(p), ignore_errors=True)
+@pytest.fixture
+def base() -> Iterator[Path]:
+    """A scratch dir outside /tmp: the sandbox masks /tmp, which would make denial vacuous."""
+    root = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".cache" / "verdict-sandbox-tests"
+    root.mkdir(parents=True, exist_ok=True)
+    d = Path(tempfile.mkdtemp(dir=root))
+    yield d
+    shutil.rmtree(d, ignore_errors=True)
 
 
-def test_required_without_bwrap_fails_closed(monkeypatch):
-    """VERDICT_WORKER_SANDBOX=required with bwrap missing must raise SandboxUnavailableError."""
-    monkeypatch.setattr(shutil, "which", lambda _cmd: None)
-    os.environ["VERDICT_WORKER_SANDBOX"] = "required"
-
-    try:
-        with pytest.raises(SandboxUnavailableError):
-            wrap_argv(["opencode", "run"], worktree=Path("/tmp/sbx-worktree"), writable=[], env={})
-    finally:
-        os.environ.pop("VERDICT_WORKER_SANDBOX", None)
+def _run(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
 
 
-def test_off_leaves_argv_unchanged():
-    """VERDICT_WORKER_SANDBOX=off returns argv unchanged."""
-    os.environ["VERDICT_WORKER_SANDBOX"] = "off"
-    try:
-        original = ["opencode", "run", "--standalone", "--auto"]
-        result = wrap_argv(
-            original,
-            worktree=Path("/tmp/sbx-worktree"),
-            writable=[Path("/tmp/sbx-config")],
-            env={"OPENCODE_CONFIG_DIR": str(Path("/tmp/sbx-config"))},
-        )
-        # The bwrap spec plus original argv appended after "--"
-        assert "--" in result
-        dash_dash_idx = result.index("--")
-        assert result[dash_dash_idx + 1 :] == original
-    finally:
-        os.environ.pop("VERDICT_WORKER_SANDBOX", None)
+@pytest.mark.parametrize("raw", ["require", "Required", "required ", "on", "1", ""])
+def test_unknown_mode_raises_instead_of_failing_open(raw: str) -> None:
+    with pytest.raises(SandboxUnavailableError):
+        sandbox_mode({"VERDICT_WORKER_SANDBOX": raw})
 
 
-@pytest.mark.skipif(shutil.which("bwrap") is None, reason="bwrap not installed")
-def test_real_bwrap_denies_write_outside_worktree(tmp_path: Path):
-    """With real bwrap, writes outside the worktree fail; writes inside succeed."""
-    worktree = tmp_path / "worktree"
+def test_mode_defaults_to_off_and_accepts_required() -> None:
+    assert sandbox_mode({}) == "off"
+    assert sandbox_mode({"VERDICT_WORKER_SANDBOX": "required"}) == "required"
+
+
+def test_missing_bwrap_raises(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr(worker_sandbox.shutil, "which", lambda _n: None)
+    with pytest.raises(SandboxUnavailableError, match="bwrap"):
+        wrap_argv(["true"], worktree=tmp_path, home=tmp_path)
+
+
+@needs_bwrap
+@pytest.mark.parametrize("bad", [Path("."), Path("relative/dir"), Path("/")])
+def test_rejects_relative_and_root_paths(tmp_path: Path, bad: Path) -> None:
+    with pytest.raises(SandboxUnavailableError):
+        wrap_argv(["true"], worktree=tmp_path, writable=[bad], home=tmp_path)
+
+
+@needs_bwrap
+def test_refuses_a_full_checkout_as_the_writable_worktree(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
+    with pytest.raises(SandboxUnavailableError, match="full checkout"):
+        wrap_argv(["true"], worktree=tmp_path, home=tmp_path)
+
+
+@needs_bwrap
+def test_write_outside_worktree_is_denied_and_inside_is_allowed(base: Path) -> None:
+    worktree = base / "wt"
     worktree.mkdir()
+    outside = base / "outside"
+    outside.mkdir()
+    control = _run(["sh", "-c", f"touch {outside}/control"])
+    assert control.returncode == 0, "unsandboxed control must be able to write"
+    (base / "home").mkdir()
+    argv = wrap_argv(
+        ["sh", "-c", f"touch {worktree}/ok; touch {outside}/denied"],
+        worktree=worktree,
+        home=base / "home",
+    )
+    result = _run(argv)
+    assert result.returncode != 0
+    assert "Read-only file system" in result.stderr
+    assert (worktree / "ok").exists()
+    assert not (outside / "denied").exists()
 
-    # Try to write outside the worktree → must fail
-    outside = "/home/nick/dev/verdict-core/PWNED_TEST"
-    result = subprocess.run(
-        wrap_argv(
-            ["sh", "-c", f"touch {outside} 2>&1; echo $?"],
-            worktree=worktree,
-            writable=[worktree],
-            env={},
-        ),
-        capture_output=True,
-        text=True,
-    )
-    # Touch outside the worktree failed: exit code captured by echo $?
-    exit_code_line = result.stdout.strip().splitlines()[-1]
-    assert exit_code_line != "0", (
-        f"expected touch outside worktree to fail, got exit code {exit_code_line}: "
-        f"{result.stdout!r} {result.stderr!r}"
-    )
-    assert not Path(outside).exists(), f"{outside} should not exist after sandboxed touch"
 
-    # Try to write inside the worktree → must succeed
-    inside = worktree / "ALLOWED_TEST"
-    result2 = subprocess.run(
-        wrap_argv(
-            ["sh", "-c", f"touch {inside} 2>&1; echo $?"],
-            worktree=worktree,
-            writable=[worktree],
-            env={},
-        ),
-        capture_output=True,
-        text=True,
+@needs_bwrap
+def test_home_credentials_are_not_visible_inside(base: Path) -> None:
+    home = base / "home"
+    (home / ".config" / "gh").mkdir(parents=True)
+    (home / ".config" / "gh" / "hosts.yml").write_text("token", encoding="utf-8")
+    worktree = base / "wt"
+    worktree.mkdir()
+    argv = wrap_argv(
+        ["sh", "-c", f"test ! -e {home}/.config/gh/hosts.yml"], worktree=worktree, home=home
     )
-    assert result2.returncode == 0, (
-        f"expected success, got {result2.returncode}: {result2.stdout!r} {result2.stderr!r}"
+    assert _run(argv).returncode == 0
+
+
+@needs_bwrap
+def test_readonly_binary_dir_is_visible_but_not_writable(base: Path) -> None:
+    home = base / "home"
+    bindir = home / ".opencode"
+    bindir.mkdir(parents=True)
+    (bindir / "tool").write_text("x", encoding="utf-8")
+    worktree = base / "wt"
+    worktree.mkdir()
+    argv = wrap_argv(
+        ["sh", "-c", f"test -e {bindir}/tool; ! touch {bindir}/new"],
+        worktree=worktree,
+        home=home,
+        readonly=[bindir],
     )
-    assert inside.exists(), f"{inside} should exist after sandboxed touch"
+    assert _run(argv).returncode == 0

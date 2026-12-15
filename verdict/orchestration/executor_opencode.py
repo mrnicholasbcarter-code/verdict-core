@@ -80,7 +80,7 @@ from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, Wor
 from verdict.orchestration.executors import idle_output_seconds_from_env
 from verdict.orchestration.opencode_denial import DenialWatch
 from verdict.orchestration.serve_evidence import EvidenceMark, SeenDatabases, take_mark
-from verdict.orchestration.worker_sandbox import SandboxUnavailableError, wrap_argv
+from verdict.orchestration.worker_sandbox import SandboxUnavailableError, sandbox_mode, wrap_argv
 from verdict.worker_assignment import (
     MAX_LIFETIME_SECONDS,
     AssignmentError,
@@ -95,8 +95,6 @@ __all__ = ["PINNED_VERSION", "OpenCodeExecutor"]
 PINNED_VERSION = "2.4.4"
 #: Env var to override the opencode binary path.
 OPENCODE_BIN_ENV = "VERDICT_OPENCODE_BIN"
-#: Env var controlling worker filesystem sandboxing ("off" | "required").
-SANDBOX_ENV = "VERDICT_WORKER_SANDBOX"
 #: Env var the per-attempt config references for the worker API key.
 WORKER_API_KEY_ENV = "VERDICT_WORKER_API_KEY"
 #: The instructions file that carries the task text, written beside ``opencode.json`` in the
@@ -1756,9 +1754,8 @@ class OpenCodeExecutor:
                 f"verdict {session_id}",
             ]
 
-            sandbox_mode = os.environ.get(SANDBOX_ENV, "off")
-            if sandbox_mode == "required":
-                try:
+            try:
+                if sandbox_mode(os.environ) == "required":
                     argv = wrap_argv(
                         argv,
                         worktree=cwd,
@@ -1767,10 +1764,11 @@ class OpenCodeExecutor:
                             for k in ("OPENCODE_CONFIG_DIR", "XDG_DATA_HOME", "XDG_STATE_HOME")
                             if child_env.get(k)
                         ],
-                        env=child_env,
+                        home=Path.home(),
+                        readonly=[Path.home() / ".opencode"],
                     )
-                except SandboxUnavailableError as exc:
-                    return self._failure(route_id, started, f"spawn_failed: {exc}")
+            except SandboxUnavailableError as exc:
+                return self._failure(route_id, started, f"spawn_failed: {exc}")
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *argv,
