@@ -226,6 +226,31 @@ const specGaps = (sc) =>
     ? sc.gaps
     : [...sc.gaps, { kind: 'validator_failure', path: '(validators)', text: `validators_pass is ${sc.validators_pass}, not true` }]
 
+// The spec check and the review must name one commit (#1407): two full 40-character SHAs, equal ignoring case.
+// A missing, abbreviated or malformed SHA never matches, so the caller fails closed.
+const FULL_SHA = /^[0-9a-f]{40}$/
+
+const sameHead = (a, b) => {
+  const x = String(a ?? '').trim().toLowerCase()
+  return FULL_SHA.test(x) && x === String(b ?? '').trim().toLowerCase()
+}
+
+// The review's completeness and head come from review_pr.sh's own summary line ("PR #N head <full sha>
+// review=<status> ... files=<done>/<selected> ... tool_failures=<n>"), not from the agent's copy of them:
+// on 2026-11-25 an agent returned complete:false beside a line that said review=complete files=3/3, and an
+// agent's head_sha is a transcription that can be cut short or mistyped (#1407). No full SHA on the line, no head.
+const readReview = (rv) => {
+  if (!rv) return rv
+  const line = typeof rv.raw_first_line === 'string' ? rv.raw_first_line : ''
+  const m = line.match(/review=(\w+).*files=(\d+)\/(\d+).*tool_failures=(\d+)/)
+  const head = line.match(/\bhead ([0-9a-fA-F]{40})\b/)
+  return {
+    ...rv,
+    complete: !!m && m[1] === 'complete' && m[2] === m[3] && Number(m[3]) > 0 && m[4] === '0',
+    head_sha: head ? head[1].toLowerCase() : '',
+  }
+}
+
 const runCi = (s, pr) =>
   agent(
     `Wait for GitHub checks on verdict-core PR #${pr} and report the result. Do nothing else: no edits, no pushes, no reruns.\n\n` +
@@ -384,14 +409,9 @@ const reviewAndFix = async (prev) => {
   const rounds = []
   for (let round = 0; round <= MAX_FIX_ROUNDS; round++) {
     // The cross-family review and the spec check need each other's head, not each other's result: run both, then merge.
-    const [rv0, sc] = await parallel([() => runReview(s, pr, reviewContext(s)), () => runSpecCheck(s, pr)])
-    // Completeness is read from the script's own summary line, not from the agent's boolean: on
-    // 2026-11-25 an agent returned complete:false beside a line that said review=complete files=3/3,
-    // and the story stopped with a finding it should have gone on to fix.
-    if (rv0 && typeof rv0.raw_first_line === 'string') {
-      const m = rv0.raw_first_line.match(/review=(\w+).*files=(\d+)\/(\d+).*tool_failures=(\d+)/)
-      rv0.complete = !!m && m[1] === 'complete' && m[2] === m[3] && Number(m[3]) > 0 && m[4] === '0'
-    }
+    const [review, sc] = await parallel([() => runReview(s, pr, reviewContext(s)), () => runSpecCheck(s, pr)])
+    // Completeness and the reviewed head are read from the script's own summary line (readReview).
+    const rv0 = readReview(review)
     if (!rv0 || !rv0.complete || rv0.exit_code !== 0) {
       // Fail closed: an incomplete or missing review, or a non-zero exit from the review script, is never a pass.
       return { ...prev, reviews: rounds, stopped: 'review incomplete or missing (fail closed)' }
@@ -401,7 +421,7 @@ const reviewAndFix = async (prev) => {
       return { ...prev, reviews: rounds, stopped: 'spec check incomplete or missing (fail closed)' }
     }
     // The spec check and the review must have looked at the same commit (#1407).
-    if (!sc.head_sha || sc.head_sha !== rv0.head_sha) {
+    if (!sameHead(sc.head_sha, rv0.head_sha)) {
       return { ...prev, reviews: rounds, stopped: `spec check head ${sc.head_sha} is not the reviewed head ${rv0.head_sha} (fail closed)` }
     }
     const gaps = specGaps(sc)
@@ -455,9 +475,10 @@ const ci = async (prev) => {
     )
     if (repair && repair.status === 'pr_open') {
       // A new head needs a new review as well as new CI.
-      const [rv, sc] = await parallel([() => runReview(s, pr, reviewContext(s)), () => runSpecCheck(s, pr)])
+      const [review, sc] = await parallel([() => runReview(s, pr, reviewContext(s)), () => runSpecCheck(s, pr)])
+      const rv = readReview(review)
       if (!rv || !rv.complete || rv.exit_code !== 0 || rv.findings.length || !sc || !sc.checked ||
-          specGaps(sc).length || !sc.head_sha || sc.head_sha !== rv.head_sha) {
+          specGaps(sc).length || !sameHead(sc.head_sha, rv.head_sha)) {
         return { ...prev, ci: result, stopped: 'CI repair pushed a head that is not cleanly reviewed and spec-checked' }
       }
       result = await runCi(s, pr)

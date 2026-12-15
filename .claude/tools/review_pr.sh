@@ -128,7 +128,15 @@ import json, sys
 rec, pr, sha, family = sys.argv[1:5]
 d = json.load(open(rec))
 cov = (d.get("manifest") or {}).get("coverage") or {}
-done, sel = len(cov.get("completed") or []), len(cov.get("selected") or [])
+# Coverage is compared by path, as verify_ready.sh does (#1407): entries are {"path": ...} objects (ocr) or
+# plain paths, and done counts the selected files that were completed, so equal counts of different files
+# never print as files=N/N (the story-pipeline workflow reads completeness from that field).
+path = lambda x: x.get("path") if isinstance(x, dict) else x
+entries = [*(cov.get("selected") or []), *(cov.get("completed") or [])]
+pathless = {json.dumps(x, sort_keys=True) for x in entries if not isinstance(path(x), str) or not path(x)}
+sel_paths = {path(x) for x in cov.get("selected") or []}
+done_paths = {path(x) for x in cov.get("completed") or []}
+done, sel = len(sel_paths & done_paths), len(sel_paths)
 comments = d.get("comments") or []
 tc = d.get("tool_calls") if isinstance(d.get("tool_calls"), dict) else {}
 calls, failed = int(tc.get("total") or 0), int(tc.get("failure") or 0)
@@ -139,8 +147,14 @@ if failed:
     for f in (tc.get("failure_details") or [])[:5]:
         print("  ! reviewer tool call failed:", f.get("tool_name"), str(f.get("error"))[:200])
     print(f"NOT a pass: {failed} reviewer tool call(s) failed, so the reviewer could not look at what it asked for.")
+undone = sorted(p for p in sel_paths - done_paths if isinstance(p, str))
+if undone:
+    print(f"NOT a pass: the review did not complete {len(undone)} selected file(s): " + ", ".join(undone[:8]))
+if pathless:
+    print(f"NOT a pass: the review record has {len(pathless)} coverage entr{'y' if len(pathless) == 1 else 'ies'} without a file path.")
 # Fail closed: an incomplete or empty-coverage review, or one with failed tool calls, is not a pass.
-sys.exit(0 if d.get("status") == "complete" and sel > 0 and done == sel and not failed else 3)
+ok = d.get("status") == "complete" and sel > 0 and done_paths == sel_paths and not pathless and not failed
+sys.exit(0 if ok else 3)
 EOF
 }
 

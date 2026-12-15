@@ -104,22 +104,134 @@ def test_readiness_accepts_full_path_coverage(review_tools):
     assert result.stdout.startswith("READY ")
 
 
+GREEN = {"name": "lint", "status": "completed", "conclusion": "success"}
+
+
+def _green_runs(count: int) -> list[dict[str, str]]:
+    return [{**GREEN, "name": f"c{i}"} for i in range(count)]
+
+
 def test_readiness_reads_check_runs_past_the_first_page(review_tools):
     """#1407 readiness: a failed check on page 2 (runs 101+) makes the head NOT READY."""
-    green = {"name": "lint", "status": "completed", "conclusion": "success"}
-    pages = [
-        {"check_runs": [{**green, "name": f"c{i}"} for i in range(100)]},
-        {"check_runs": [{"name": "tests", "status": "completed", "conclusion": "failure"}]},
-    ]
+    runs = [*_green_runs(100), {"name": "tests", "status": "completed", "conclusion": "failure"}]
     result = _ready(
         review_tools,
         selected=["changed.py"],
         completed=["changed.py"],
-        STUB_CHECK_PAGES=json.dumps(pages),
+        STUB_CHECK_RUNS=json.dumps(runs),
     )
     assert result.returncode == 1, result.stdout
-    assert "tests" in result.stdout
+    assert "1 check(s) not green: tests" in result.stdout
     assert "of 101" in result.stdout
+
+
+def test_readiness_reads_changed_files_past_the_first_page(review_tools):
+    """#1407 readiness: a changed file listed on page 2 (files 101+) that the review missed is NOT READY."""
+    files = [f"f{i:03}.py" for i in range(101)]
+    result = _ready(
+        review_tools, selected=files[:100], completed=files[:100], STUB_PR_FILES=json.dumps(files)
+    )
+    assert result.returncode == 1, result.stdout
+    assert "did not cover 1 changed file(s): f100.py" in result.stdout
+
+
+def test_readiness_accepts_full_coverage_and_green_checks_over_several_pages(review_tools):
+    files = [f"f{i:03}.py" for i in range(250)]
+    result = _ready(
+        review_tools,
+        selected=files,
+        completed=files,
+        STUB_PR_FILES=json.dumps(files),
+        STUB_CHECK_RUNS=json.dumps(_green_runs(230)),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "checks_not_green=0 of 230" in result.stdout
+
+
+def test_readiness_fails_closed_when_paging_stops_early(review_tools):
+    """#1407 readiness: pages that never arrive are not read as "no more checks" or "no more files"."""
+    files = [f"f{i:03}.py" for i in range(101)]
+    result = _ready(
+        review_tools,
+        selected=files,
+        completed=files,
+        STUB_PR_FILES=json.dumps(files),
+        STUB_CHECK_RUNS=json.dumps(_green_runs(101)),
+        STUB_PAGES_SERVED="1",
+    )
+    assert result.returncode == 1, result.stdout
+    assert "read 100 of 101 check runs" in result.stdout
+    assert "listed 100 of 101 changed files" in result.stdout
+
+
+def test_readiness_fails_closed_past_githubs_3000_file_list_limit(review_tools):
+    """#1407 readiness: GitHub lists at most 3000 files of a PR; a longer PR cannot be checked by path."""
+    files = [f"f{i:04}.py" for i in range(3001)]
+    result = _ready(review_tools, selected=files, completed=files, STUB_PR_FILES=json.dumps(files))
+    assert result.returncode == 1, result.stdout
+    assert "listed 3000 of 3001 changed files" in result.stdout
+
+
+@pytest.mark.parametrize("entry", [{"item_id": "1"}, {"path": ""}, 7])
+def test_readiness_rejects_coverage_entries_without_a_file_path(review_tools, entry):
+    """#1407 readiness: an entry with no path is not a reviewed file, even when the sets agree."""
+    entries = ["changed.py", entry]
+    result = _ready(review_tools, selected=entries, completed=entries)
+    assert result.returncode == 1, result.stdout
+    assert "1 coverage entr" in result.stdout and "without a file path" in result.stdout
+
+
+# --- the fake gh: it must page like the real one, or the pagination tests prove nothing ---------
+
+
+def _fake_gh(setup, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+    tools, environment, _ = setup
+    return subprocess.run(
+        [str(tools.parents[1] / "bin" / "gh"), *args],
+        env={**environment, **env},
+        cwd=tools,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_fake_gh_pages_check_runs_like_gh(review_tools):
+    runs = json.dumps(_green_runs(101))
+    endpoint = f"repos/{{owner}}/{{repo}}/commits/{SHA}/check-runs?per_page=100"
+    first = _fake_gh(review_tools, "api", endpoint, STUB_CHECK_RUNS=runs)
+    assert len(json.loads(first.stdout)["check_runs"]) == 100
+    assert json.loads(first.stdout)["total_count"] == 101
+    # Object pages are printed one after another: not one JSON document.
+    joined = _fake_gh(review_tools, "api", "--paginate", endpoint, STUB_CHECK_RUNS=runs)
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(joined.stdout)
+    slurped = _fake_gh(review_tools, "api", "--paginate", "--slurp", endpoint, STUB_CHECK_RUNS=runs)
+    assert [len(page["check_runs"]) for page in json.loads(slurped.stdout)] == [100, 1]
+    refused = _fake_gh(review_tools, "api", "--slurp", endpoint, STUB_CHECK_RUNS=runs)
+    assert refused.returncode != 0
+
+
+def test_fake_gh_pages_pull_request_files_like_gh(review_tools):
+    files = json.dumps([f"f{i}.py" for i in range(3001)])
+    endpoint = "repos/{owner}/{repo}/pulls/1427/files"
+    assert (
+        len(json.loads(_fake_gh(review_tools, "api", endpoint, STUB_PR_FILES=files).stdout)) == 30
+    )
+    # Array pages are joined into one array, and GitHub stops listing at 3000 files.
+    joined = _fake_gh(
+        review_tools, "api", "--paginate", endpoint + "?per_page=100", STUB_PR_FILES=files
+    )
+    assert len(json.loads(joined.stdout)) == 3000
+    slurped = _fake_gh(
+        review_tools,
+        "api",
+        "--paginate",
+        "--slurp",
+        endpoint + "?per_page=100",
+        STUB_PR_FILES=files,
+    )
+    assert len(json.loads(slurped.stdout)) == 30
 
 
 # --- review_pr.sh -----------------------------------------------------------------------------
@@ -157,6 +269,25 @@ def test_review_says_plainly_when_the_head_cannot_be_fetched(review_tools):
     assert "cannot fetch this head" in result.stdout
     assert "NOT a pass" in result.stdout
     assert not review_tools[2].exists()
+
+
+def test_review_is_not_a_pass_when_it_completed_other_files_than_it_selected(review_tools):
+    """#1407 review: equal counts are not coverage. The summary line counts selected files that were
+    completed, so the workflow (which reads files=done/selected from it) sees the gap too."""
+    coverage = {"selected": ["a.py", "c.py"], "completed": ["a.py", "b.py"]}
+    result = _review_pr(review_tools, STUB_COVERAGE=json.dumps(coverage))
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "files=1/2" in result.stdout
+    assert "NOT a pass: the review did not complete 1 selected file(s): c.py" in result.stdout
+
+
+def test_review_is_not_a_pass_with_coverage_entries_without_a_file_path(review_tools):
+    entries = ["changed.py", {"item_id": "2"}]
+    result = _review_pr(
+        review_tools, STUB_COVERAGE=json.dumps({"selected": entries, "completed": entries})
+    )
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "without a file path" in result.stdout
 
 
 # --- .gitignore -------------------------------------------------------------------------------
@@ -207,19 +338,89 @@ def test_directory_named_like_a_tracked_file_does_not_unignore_its_contents():
 # --- story-pipeline.js ------------------------------------------------------------------------
 
 
+FULL = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _pipeline_helper(name: str) -> str:
+    """The source of one top-level helper of the workflow, from ``const <name> =`` to the next blank line."""
+    found = re.findall(rf"^const {name} = .*?(?=\n\n)", PIPELINE.read_text(), re.M | re.S)
+    assert len(found) == 1, f"{name}: {len(found)} definitions"
+    return found[0]
+
+
+def _js(expression: str, *helpers: str):
+    """``expression`` evaluated by node against the workflow's own helpers, as JSON."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    script = "\n".join(_pipeline_helper(h) for h in helpers)
+    script += f"\nprocess.stdout.write(JSON.stringify({expression}))\n"
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+    return json.loads(result.stdout)
+
+
 def test_spec_check_is_bound_to_the_reviewed_head():
     """#1407 workflow: head_sha is required of the spec check and compared with the review's head."""
     source = PIPELINE.read_text()
     required = re.search(r"^  required: \[([^\]]*)\],\n\}\nconst CI_RESULT", source, re.M)
     assert required and "'head_sha'" in required.group(1)
-    assert "sc.head_sha !== rv0.head_sha" in source
-    assert "sc.head_sha !== rv.head_sha" in source
+    # Both places that accept a spec check (the review loop and the CI repair) bind it through sameHead.
+    assert "!sameHead(sc.head_sha, rv0.head_sha)" in source
+    assert "!sameHead(sc.head_sha, rv.head_sha)" in source
+    assert "sc.head_sha !==" not in source
+    # Both read the review's head and completeness from the script's own line.
+    assert "const rv0 = readReview(" in source
+    assert "const rv = readReview(" in source
 
 
-def test_failed_validator_without_gaps_is_not_verified():
+@pytest.mark.parametrize(
+    ("a", "b", "same"),
+    [
+        (FULL, FULL, True),
+        (FULL, FULL.upper(), True),
+        (f" {FULL}\n", FULL, True),
+        (FULL, FULL[:8], False),
+        (FULL[:8], FULL[:8], False),
+        (FULL, "f" * 40, False),
+        ("g" * 40, "g" * 40, False),
+        ("", "", False),
+        (None, None, False),
+    ],
+)
+def test_same_head_needs_one_full_sha_ignoring_case(a, b, same):
+    """#1407 workflow: one commit means two full 40-character SHAs equal ignoring case; anything else fails closed."""
+    assert _js(f"sameHead({json.dumps(a)}, {json.dumps(b)})", "FULL_SHA", "sameHead") is same
+
+
+def _read_review(line: str, **fields) -> dict:
+    review = {"raw_first_line": line, "complete": False, "exit_code": 0, "findings": [], **fields}
+    return _js(f"readReview({json.dumps(review)})", "readReview")
+
+
+def test_review_head_and_completeness_come_from_the_script_line():
+    """#1407 workflow: the reviewed head is the one review_pr.sh printed, not the agent's copy of it."""
+    line = (
+        f"PR #7 head {FULL.upper()} review=complete model=cx/gpt-6.2-sol files=3/3 findings=0 "
+        "tool_calls=4 tool_failures=0 reviewer_family=codex"
+    )
+    review = _read_review(line, head_sha="f" * 40)
+    assert review["complete"] is True
+    assert review["head_sha"] == FULL
+    assert _read_review(line.replace("files=3/3", "files=2/3"), complete=True)["complete"] is False
+    # A line without a full head SHA leaves no head, so the spec check cannot be bound to it.
+    assert _read_review(line.replace(FULL.upper(), FULL[:8]), head_sha=FULL)["head_sha"] == ""
+
+
+@pytest.mark.parametrize(
+    ("validators_pass", "gaps", "count"),
+    [(True, 0, 0), (False, 0, 1), (None, 0, 1), (True, 1, 1), (False, 1, 2)],
+)
+def test_failed_validator_without_gaps_is_not_verified(validators_pass, gaps, count):
     """#1407 workflow: validators_pass !== true adds a gap; raw sc.gaps no longer decides alone."""
+    gap = {"kind": "scenario_without_test", "path": "a.py", "text": "t"}
+    spec_check = {"validators_pass": validators_pass, "gaps": [gap] * gaps}
+    assert _js(f"specGaps({json.dumps(spec_check)}).length", "specGaps") == count
     source = PIPELINE.read_text()
-    assert re.search(r"sc\.validators_pass === true\s*\?\s*sc\.gaps\s*:", source)
     assert "sc.gaps.length" not in source
     assert "sc.gaps.map" not in source
 
