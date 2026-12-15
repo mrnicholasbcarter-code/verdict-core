@@ -6,6 +6,7 @@ Nothing in production writes the marker yet; every test here creates it by hand.
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from verdict.orchestration.contracts import (
     FailureClassification,
     NodeKind,
     NodeState,
+    OrchestrationError,
     WorkerTerminal,
     WorkGraph,
     WorkNode,
@@ -196,12 +198,10 @@ async def test_ok_terminal_with_marker_publishes_nothing(
     assert rt.nodes["a"].history[0]["outcome"] == "containment_unverified"
     assert not [r for r in events.of("integrate") if first.name in str(r)]
     assert len(events.of("acp_worker_quarantined", "a")) == 1
-    # 1.5: the quarantine never reaches the SessionLedger.
-    assert not [
-        i
-        for i in SessionLedger(ledger_env).load()
-        if getattr(i, "failure_class", None) == "containment_unverified"
-    ]
+    # 1.5: the quarantine never reaches the SessionLedger. The ledger only knows its fixed
+    # failure classes (a containment failure would land as wrong_result), so nothing at all
+    # may be written: this run has one node and one attempt.
+    assert list(SessionLedger(ledger_env).load()) == []
 
 
 async def test_salvage_is_not_taken_from_a_marked_worktree(repo: Path, tmp_path: Path) -> None:
@@ -304,11 +304,58 @@ async def test_cancel_during_executor_keeps_only_marked_worktree(
     with pytest.raises(asyncio.CancelledError):
         await task
     wt = run_dir / "worktrees" / "a-a1"
-    # Marked: kept. Unmarked: unchanged pre-existing behaviour, only asserted to stay unmarked.
+    # A cancel while the executor runs reaches no removal in _attempt, so this passes with
+    # or without the guard; the test below goes through the outer finally instead.
     if marked:
         assert wt.exists()
     else:
         assert not Path(f"{wt}.containment").exists()
+
+
+@pytest.mark.parametrize("marked", [True, False])
+async def test_cancel_after_the_executor_returns_keeps_only_marked_worktree(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marked: bool
+) -> None:
+    """A cancellation that unwinds through _attempt's outer finally (the path the guard
+    protects) keeps a marked checkout and still removes an unmarked one."""
+    run_dir = tmp_path / "run"
+    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor(marked=marked))
+    run = rt.nodes["a"]
+    run.attempt, run.route_id = 1, "cc/s"
+    rt._base_sha = await rt.git.head()
+
+    def cancelled(*_args: Any, **_kwargs: Any) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(rt, "_save_attempt", cancelled)
+    with pytest.raises(asyncio.CancelledError):
+        await rt._attempt(run, run.failures)
+    assert (run_dir / "worktrees" / "a-a1").exists() is marked
+
+
+async def test_a_marker_that_cannot_be_checked_counts_as_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = Recorder()
+    dangling = tmp_path / "dangling"
+    dangling.mkdir()
+    Path(f"{dangling}.containment").symlink_to(tmp_path / "gone")
+    assert await Git(tmp_path, runner).remove_worktree(dangling) is False
+    assert dangling.exists()
+
+    unreadable = tmp_path / "unreadable"
+    unreadable.mkdir()
+    real_lstat = os.lstat
+
+    def denied(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if str(path).endswith(".containment"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "lstat", denied)
+    assert await Git(tmp_path, runner).remove_worktree(unreadable) is False
+    assert unreadable.exists()
+    assert runner.calls == []
 
 
 # ------------------------------------------------------------------ callers (1.4)
@@ -324,6 +371,8 @@ async def test_attempt_add_on_marked_path_blocks_node_cleanly(repo: Path, tmp_pa
     assert rt.nodes["a"].state is NodeState.BLOCKED
     assert rt.nodes["a"].reason.startswith("quarantined:")
     assert wt.exists()
+    # The driver stopped before its dispatch block: its route slot is freed, not leaked.
+    assert rt.route_load("cc/s") == 0
 
 
 async def test_post_commit_removal_of_marked_worktree_fails_node(
@@ -378,6 +427,46 @@ async def test_merge_commits_marked_worktree_raises(
     with pytest.raises(CheckoutQuarantined):
         await rt._merge_commits([], label="x")
     assert path.exists()
+
+
+async def test_merge_error_on_a_marked_path_is_not_replaced(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A quarantined path keeps its checkout but never hides the error already propagating
+    (here the failed merge that _integrate_node turns into a merge_conflict block)."""
+    run_dir = tmp_path / "run"
+    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor())
+    rt._base_sha = await rt.git.head()
+    path = run_dir / "worktrees" / "_x"
+    real_add = Git.add_worktree
+
+    async def add_then_mark(self: Git, where: Path, branch: str, base: str) -> None:
+        await real_add(self, where, branch, base)
+        mark(where)
+
+    monkeypatch.setattr(Git, "add_worktree", add_then_mark)
+    with pytest.raises(OrchestrationError):
+        await rt._merge_commits(["0" * 40], label="x")
+    assert path.exists()
+
+
+async def test_cancel_in_integrate_node_is_not_replaced_by_quarantine(
+    repo: Path, tmp_path: Path
+) -> None:
+    """A cancellation that unwinds through a quarantined checkout stays a cancellation."""
+    run_dir = tmp_path / "run"
+    integ = WorkNode("i", "integrate", kind=NodeKind.INTEGRATE, verification_command=("true",))
+    rt, _ = make(repo, run_dir, WorkGraph("g", (integ,)), MarkingExecutor(marked=False))
+    rt._base_sha = await rt.git.head()
+
+    async def mark_then_cancel(argv: Any, cwd: Path, timeout: float) -> tuple[int, str]:
+        mark(cwd)
+        raise asyncio.CancelledError
+
+    rt.runner = mark_then_cancel
+    with pytest.raises(asyncio.CancelledError):
+        await rt._integrate_node(rt.nodes["i"])
+    assert (run_dir / "worktrees" / "i-a1").exists()
 
 
 @pytest.mark.parametrize("which", ["integration-base", "gate-base"])

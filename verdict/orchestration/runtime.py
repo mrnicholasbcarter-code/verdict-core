@@ -443,7 +443,19 @@ class CheckoutQuarantined(RuntimeError):  # noqa: N818 - name fixed by ADR-056 t
 
 
 def _quarantined(path: Path) -> bool:
-    return Path(f"{path}.containment").exists()
+    """Whether ``path`` carries an ADR-056 ``<path>.containment`` marker.
+
+    Fails closed: a marker that cannot be checked (a dangling symlink, a stat that
+    fails for any reason other than absence) counts as present, because the marker
+    is the only thing that keeps the checkout from being removed or published.
+    """
+    try:
+        os.lstat(f"{path}.containment")
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
 
 
 class Git:
@@ -1114,6 +1126,10 @@ class DagRuntime:
                         exc = task.exception()
                         if exc is not None:  # isolation: a crashed driver blocks only its node
                             run = self.nodes[node_id]
+                            # A driver that stopped before its dispatch block (for example
+                            # the attempt's own checkout is quarantined, ADR-056) still
+                            # holds its route slot; free it so route_load stays true.
+                            self.inflight.pop(node_id, None)
                             run.reason = (
                                 f"quarantined: {exc}"
                                 if isinstance(exc, CheckoutQuarantined)
@@ -1739,6 +1755,7 @@ class DagRuntime:
         tag = secrets.token_hex(4)
         scratch = self.run_dir / "worktrees" / f"integration-base-{tag}"
         branch = f"verdict/integration-base-{tag}"
+        failing = False
         try:
             try:
                 await self.git.add_worktree(scratch, branch, self._base_sha)
@@ -1756,11 +1773,13 @@ class DagRuntime:
             return None
         except (FileNotFoundError, ValueError):
             return None
+        except BaseException:
+            failing = True
+            raise
         finally:
-            if not await self.git.remove_worktree(scratch):
-                raise CheckoutQuarantined(f"checkout quarantined: {scratch}")
-            with contextlib.suppress(OrchestrationError):
-                await self.git.call("branch", "-D", branch)
+            if await self._drop_worktree(scratch, failing=failing):
+                with contextlib.suppress(OrchestrationError):
+                    await self.git.call("branch", "-D", branch)
 
     async def _integrate_node(self, run: NodeRun) -> None:
         """Mechanical integration barrier: merge, run combined tests and repo quality gates."""
@@ -1798,6 +1817,7 @@ class DagRuntime:
         await self.git.add_worktree(
             worktree, f"verdict/run-{self.run_dir.name}/{node.node_id}", base
         )
+        failing = False
         try:
             ok = True
             reason = ""
@@ -1832,9 +1852,11 @@ class DagRuntime:
                 ok=ok,
                 detail=reason[:300] if reason else "combined verification and repo gates passed",
             )
+        except BaseException:
+            failing = True
+            raise
         finally:
-            if not await self.git.remove_worktree(worktree):
-                raise CheckoutQuarantined(f"checkout quarantined: {worktree}")
+            await self._drop_worktree(worktree, failing=failing)
         if not ok:
             run.reason = reason
             if reason.startswith("environment_error:"):
@@ -2973,6 +2995,19 @@ class DagRuntime:
         except Exception:
             return None
 
+    async def _drop_worktree(self, path: Path, *, failing: bool) -> bool:
+        """Remove a runtime-owned worktree from a ``finally``; True when it was removed.
+
+        A quarantined one (ADR-056) stays on disk and fails the caller with
+        ``CheckoutQuarantined``, except when the caller is already failing: an error that
+        is already propagating, a cancellation included, is never replaced.
+        """
+        if await self.git.remove_worktree(path):
+            return True
+        if not failing:
+            raise CheckoutQuarantined(f"checkout quarantined: {path}")
+        return False
+
     def _emit_quarantined(self, run: NodeRun, worktree: Path) -> None:
         """At most one event per (node, attempt); the marker on disk stays authoritative."""
         key = (run.node.node_id, run.attempt)
@@ -3120,6 +3155,7 @@ class DagRuntime:
         await self.git.add_worktree(
             path, f"verdict/run-{self.run_dir.name}/_{label}", self._base_sha
         )
+        failing = False
         try:
             for sha in commits:
                 await self.git.call(
@@ -3135,9 +3171,11 @@ class DagRuntime:
                     cwd=path,
                 )
             return await self.git.head(path)
+        except BaseException:
+            failing = True
+            raise
         finally:
-            if not await self.git.remove_worktree(path):
-                raise CheckoutQuarantined(f"checkout quarantined: {path}")
+            await self._drop_worktree(path, failing=failing)
 
     async def _apply_lint_autofix(self, run: NodeRun, worktree: Path, changed: list[str]) -> None:
         """Run ``ruff check --fix`` then ``ruff format`` on this node's changed files.
@@ -3271,6 +3309,7 @@ class DagRuntime:
         tag = secrets.token_hex(4)
         scratch = self.run_dir / "worktrees" / f"gate-base-{tag}"
         await self.git.add_worktree(scratch, f"verdict/gate-base-{tag}", base)
+        failing = False
         try:
             for gate in discover_repo_gates(scratch):
                 if gate.name == name:
@@ -3282,11 +3321,13 @@ class DagRuntime:
             return False
         except (FileNotFoundError, ValueError):
             return False
+        except BaseException:
+            failing = True
+            raise
         finally:
-            if not await self.git.remove_worktree(scratch):
-                raise CheckoutQuarantined(f"checkout quarantined: {scratch}")
-            with contextlib.suppress(OrchestrationError):
-                await self.git.call("branch", "-D", f"verdict/gate-base-{tag}")
+            if await self._drop_worktree(scratch, failing=failing):
+                with contextlib.suppress(OrchestrationError):
+                    await self.git.call("branch", "-D", f"verdict/gate-base-{tag}")
 
     async def _validate(self, run: NodeRun, worktree: Path, base: str) -> str | None:
         node = run.node
