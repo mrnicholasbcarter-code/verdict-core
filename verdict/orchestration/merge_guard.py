@@ -18,9 +18,8 @@ class Decision:
 
 
 # ---------------------------------------------------------------------------
-# Eight guard names (registry tuple) - correspond to the A5 guard families
-# defined in design.md.  Each entry is a human-readable name; the actual
-# guard callables are built in later stories.
+# Guard registry: GUARDS below holds the eight guard callables (A5 families in design.md).
+# Each is a stub that refuses until its own story lands.
 # ---------------------------------------------------------------------------
 
 

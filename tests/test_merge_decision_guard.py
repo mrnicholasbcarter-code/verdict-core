@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import pytest
+
+from verdict.orchestration import merge_guard
 from verdict.orchestration.merge_guard import evaluate
 
 # ---------------------------------------------------------------------------
@@ -88,3 +91,19 @@ def test_only_literal_true_enables_the_switch() -> None:
     for value in ("true", "yes", 1, [1]):
         decision = evaluate(_VALID_EVIDENCE, {"merge_enable": value})
         assert decision.refusals == ("merge_guard: switch off",), value
+
+
+@pytest.mark.parametrize("slot", range(8))
+def test_a_raising_guard_refuses_and_never_escapes(
+    monkeypatch: pytest.MonkeyPatch, slot: int
+) -> None:
+    def boom(_evidence: object) -> str | None:
+        raise RuntimeError("guard exploded")
+
+    guards = list(merge_guard.GUARDS)
+    guards[slot] = boom
+    monkeypatch.setattr(merge_guard, "GUARDS", tuple(guards))
+    decision = evaluate(_VALID_EVIDENCE, {"merge_enable": True})
+    assert decision.allowed is False
+    assert any("raised RuntimeError" in r for r in decision.refusals)
+    assert len(decision.refusals) == 8
