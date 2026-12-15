@@ -992,7 +992,7 @@ def _imports(out: str, root: Path, argv: Sequence[str] = _MYPY_ARGV, code: int =
 def test_unresolved_third_party_imports_are_read_from_the_mypy_output(tmp_path: Path) -> None:
     imports = _imports(_MYPY_ENV_OUTPUT, _first_party_tree(tmp_path))
     assert imports is not None
-    assert imports.packages == ("fastapi", "prompt_toolkit", "yaml")
+    assert imports.packages == ("fastapi", "prompt_toolkit", "prompt_toolkit.history", "yaml")
     assert imports.error_count == 50
     # 7 error lines are kept of the 50 the summary counts: the runner cut the head off
     assert imports.complete is False
@@ -1080,6 +1080,24 @@ def test_an_import_that_the_base_resolves_is_not_the_environment() -> None:
     # one new name next to the base's own is still a new unresolved import
     mixed = verification.environment_fault_refusal(_fault("yaml", "reqeusts"), _fault("yaml"))
     assert mixed is not None and "reqeusts" in mixed and "yaml" not in mixed
+
+
+def test_a_submodule_the_base_lacks_is_not_the_environment(tmp_path: Path) -> None:
+    """The base misses ``yaml``; the candidate also misses ``yaml.nonexistent``, which reduced to
+    the top-level ``yaml`` and was accepted as the same environment fault.  The comparison uses
+    the full module name, so the new submodule refuses the classification."""
+    root = _first_party_tree(tmp_path)
+    base = _imports(
+        _import_error("yaml") + "Found 1 error in 1 file (checked 1 source file)\n", root
+    )
+    candidate = _imports(
+        _import_error("yaml")
+        + _import_error("yaml.nonexistent")
+        + "Found 2 errors in 1 file (checked 1 source file)\n",
+        root,
+    )
+    refusal = verification.environment_fault_refusal(candidate, base)
+    assert refusal is not None and "yaml.nonexistent" in refusal
 
 
 def test_other_errors_are_compared_by_file_code_and_message_not_by_line(tmp_path: Path) -> None:
