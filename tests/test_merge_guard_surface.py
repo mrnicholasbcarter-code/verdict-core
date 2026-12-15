@@ -55,6 +55,17 @@ _VERB_PAIRS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 _API_WRITE_FLAGS = ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input")
+#: A GraphQL query text containing any of these names is a write, not a read.
+_GRAPHQL_WRITE_MARKERS = (
+    "mutation",
+    "mergePullRequest",
+    "closePullRequest",
+    "closeIssue",
+    "addLabelsToLabelable",
+    "addPullRequestReview",
+    "enablePullRequestAutoMerge",
+    "submitPullRequestReview",
+)
 
 
 def _is_write(tokens: list[str]) -> str | None:
@@ -82,6 +93,18 @@ def _is_write(tokens: list[str]) -> str | None:
         return f"gh {verb[0]} {verb[1]}"
     if words and words[0] == "api":
         rest = words[1:]
+        # One endpoint per call: an Actions rerun endpoint cannot merge, approve, close or label.
+        if any(
+            t.lstrip("/").startswith("repos/") and "/actions/runs/" in t and t.endswith("/rerun")
+            for t in rest
+        ):
+            return None
+        # Explicit GET: -f/-F/--input become query params, not a write.
+        get = any(
+            (t in ("-X", "--method") and k + 1 < len(rest) and rest[k + 1].upper() == "GET")
+            or t.upper() in ("-XGET", "--METHOD=GET")
+            for k, t in enumerate(rest)
+        )
         for k, t in enumerate(rest):
             if t in ("-X", "--method") and k + 1 < len(rest) and rest[k + 1].upper() == "GET":
                 continue
@@ -98,13 +121,18 @@ def _is_write(tokens: list[str]) -> str | None:
             if t in ("-f", "-F", "--field", "--raw-field", "--input") or t.startswith(
                 ("-f", "-F", "--field=", "--raw-field=", "--input=")
             ):
-                # `gh api graphql -f query=...` is the documented read idiom.
+                # `gh api graphql -f query=...` is the read idiom unless the query names a write.
                 if (
                     "graphql" in rest
                     and t in ("-f", "-F")
                     and rest[k + 1 : k + 2]
                     and str(rest[k + 1]).startswith("query=")
                 ):
+                    low = rest[k + 1].lower()
+                    if any(m.lower() in low for m in _GRAPHQL_WRITE_MARKERS):
+                        return "gh api graphql mutation"
+                    continue
+                if get:
                     continue
                 return "gh api write"
     return None
@@ -117,7 +145,7 @@ def _shell_findings(text: str) -> str | None:
     except ValueError:
         toks = text.split()
     for idx, tok in enumerate(toks):
-        if tok == "gh":
+        if Path(tok).name == "gh":
             hit = _is_write(toks[idx + 1 :])
             if hit:
                 return hit
@@ -164,8 +192,9 @@ def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
     for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple)):
             toks = _str_args(node)
-            if "gh" in toks:
-                hit = _is_write(toks[toks.index("gh") + 1 :])
+            gh_at = next((i for i, t in enumerate(toks) if Path(t).name == "gh"), None)
+            if gh_at is not None:
+                hit = _is_write(toks[gh_at + 1 :])
                 if hit:
                     findings.append((node.lineno, hit))
         elif isinstance(node, ast.Call):
@@ -400,3 +429,28 @@ def test_gh_spawn_allowlist() -> None:
         "new_modules_spawning_gh": sorted(found - _GH_SPAWN_ALLOWLIST),
         "allowlisted_but_gone": sorted(_GH_SPAWN_ALLOWLIST - found),
     }
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import subprocess\nsubprocess.run(["/usr/bin/gh", "pr", "merge", "1"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "-X", "POST", "repos/o/r/issues/1/labels", "-f", "labels[]=x"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "graphql", "-f", "query=mutation{mergePullRequest(input:{})}"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "repos/o/r/pulls/1/reviews", "-f", "event=APPROVE"])',
+    ],
+)
+def test_detector_trips_on_binary_path_and_dangerous_api_forms(snippet: str) -> None:
+    assert find_forbidden_gh_calls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import subprocess\nsubprocess.run(["gh", "api", "repos/o/r/actions/runs/1/rerun", "-X", "POST"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "-X", "GET", "repos/o/r/pulls/1", "-f", "per_page=1"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "graphql", "-f", "query=query{viewer{login}}"])',
+    ],
+)
+def test_detector_leaves_non_merge_api_calls_alone(snippet: str) -> None:
+    assert not find_forbidden_gh_calls(snippet), snippet
