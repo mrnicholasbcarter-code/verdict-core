@@ -42,6 +42,22 @@ def _git_dirs(worktree: Path) -> list[Path]:
     return [d for d in dirs if d.is_dir()]
 
 
+def _is_linked_worktree(worktree: Path) -> bool:
+    marker = worktree / ".git"
+    return marker.is_file() and marker.read_text(
+        encoding="utf-8", errors="replace"
+    ).lstrip().startswith("gitdir:")
+
+
+def _common_checkout(worktree: Path) -> Path | None:
+    """The main checkout a linked worktree belongs to (parent of its common .git directory)."""
+    dirs = _git_dirs(worktree)
+    for d in dirs:
+        if d.name == ".git":
+            return d.parent.resolve()
+    return None
+
+
 def wrap_argv(
     argv: Sequence[str],
     *,
@@ -54,17 +70,31 @@ def wrap_argv(
 
     ``worktree`` and ``writable`` are the only read-write paths; ``readonly`` paths are re-exposed
     inside the empty ``home`` (for example the opencode binary directory). Raises
-    ``SandboxUnavailableError`` when bwrap is missing, when a path is relative or ``/``, or when
-    ``worktree`` is a full checkout (a ``.git`` directory) rather than a linked worktree.
+    ``SandboxUnavailableError`` when bwrap is missing, when a path is relative or ``/``, when a writable path resolves to ``/``, ``$HOME`` or an ancestor of it, when
+    ``worktree`` is not a linked worktree, or when a writable path overlaps the checkout it was
+    created from. Git metadata is read-only, so a worker inside the sandbox cannot commit.
     """
     if shutil.which("bwrap") is None:
         raise SandboxUnavailableError("sandbox required but bwrap is not installed")
     rw = [worktree, *writable]
     for p in [*rw, *readonly, home]:
-        if not p.is_absolute() or p == Path("/"):
-            raise SandboxUnavailableError(f"sandbox path must be absolute and not '/': {p}")
-    if (worktree / ".git").is_dir():
-        raise SandboxUnavailableError(f"refusing to make a full checkout writable: {worktree}")
+        if not p.is_absolute():
+            raise SandboxUnavailableError(f"sandbox path must be absolute: {p}")
+    home_r = home.resolve()
+    for p in rw:
+        r = p.resolve()
+        if r == Path("/") or r == home_r or r in home_r.parents:
+            raise SandboxUnavailableError(f"writable path covers the root or home: {p}")
+    if not _is_linked_worktree(worktree):
+        raise SandboxUnavailableError(
+            f"worktree must be a linked git worktree (.git file), not a full checkout: {worktree}"
+        )
+    common = _common_checkout(worktree)
+    if common is not None:
+        for p in rw:
+            r = p.resolve()
+            if r == common or r in common.parents or common in r.parents:
+                raise SandboxUnavailableError(f"writable path overlaps the operator checkout: {p}")
 
     out = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
     out += ["--tmpfs", "/tmp", "--tmpfs", "/run", "--tmpfs", str(home)]  # nosec B108
