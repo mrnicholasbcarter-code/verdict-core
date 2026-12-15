@@ -83,6 +83,21 @@ _SERVE_REFUSAL_MESSAGE = "authentication failed"
 #: Setup-stage ACP failures (initialize, session/new, set_config_option) are
 #: non-retryable harness_configuration per ADR-054 Decision 6.
 _SETUP_STAGES = frozenset({"initialize", "session/new", "session/set_config_option"})
+# ACP ToolKind enum (agent-client-protocol schema v1). A kind outside it is rejected.
+_ACP_TOOL_KINDS = frozenset(
+    {
+        "read",
+        "edit",
+        "delete",
+        "move",
+        "search",
+        "execute",
+        "think",
+        "fetch",
+        "switch_mode",
+        "other",
+    }
+)
 # What the agent did, as opposed to Verdict's own deadline, cancel, spawn or rule:
 # a refusal the rule recorded outranks these (#1443).
 _AGENT_FAILURES = frozenset(
@@ -303,6 +318,7 @@ class ACPExecutor:
         receipts_db_provider: Callable[[], Path | str | None] | None = None,
         env: dict[str, str] | None = None,
         argv: Sequence[str] | None = None,
+        child_env: Mapping[str, str] | None = None,
     ) -> None:
         from verdict.serve_service import resolve_serve_origin
 
@@ -313,6 +329,8 @@ class ACPExecutor:
         self._receipts_db_provider = receipts_db_provider
         self._env = dict(env) if env is not None else None
         self._argv: list[str] = list(argv) if argv is not None else ["opencode", "acp"]
+        # Test-only: extra child variables (the fake agent's hooks), set explicitly.
+        self._child_env: dict[str, str] = dict(child_env or {})
         self.max_output_bytes: int = (
             max_output_bytes if max_output_bytes is not None else MAX_OUTPUT_BYTES
         )
@@ -367,6 +385,7 @@ class ACPExecutor:
             )
         except Exception as exc:
             terminal = self._failure(route_id, started, f"worker_error: {type(exc).__name__}")
+        terminal = replace(terminal, duration_seconds=time.monotonic() - started)
         if not terminal.harness:
             terminal = replace(terminal, harness="acp")
         if attempt.launched and attempt.digest and attempt.mark is not None:
@@ -504,6 +523,8 @@ class ACPExecutor:
         if facts is None:
             return False
         kind, paths = facts
+        if kind not in _ACP_TOOL_KINDS:
+            return False
         if kind == "execute":
             return True
         worktree_resolved = os.path.realpath(str(cwd))
@@ -540,13 +561,7 @@ class ACPExecutor:
         env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
         env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
-        # Pass through the fake-agent mode indicator for executor-level tests.
-        fake_mode = os.environ.get("FAKE_ACP_MODE")
-        if fake_mode:
-            env["FAKE_ACP_MODE"] = fake_mode
-        fake_pids = os.environ.get("FAKE_ACP_PIDS")
-        if fake_pids:
-            env["FAKE_ACP_PIDS"] = fake_pids
+        env.update(self._child_env)
 
         cancel = asyncio.Event()
 

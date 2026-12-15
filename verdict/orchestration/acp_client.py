@@ -842,8 +842,8 @@ async def run_turn(
             async def reap_spawn() -> None:
                 try:
                     spawned = await spawn_task
-                except OSError:
-                    return  # spawn failed: there is no process to reap
+                except Exception:
+                    return  # spawn failed, whatever the error: there is no process to reap
                 cleanup = _Run(
                     spawned, sink, permission_rule, cancel, secrets, cancel_grace, exit_grace
                 )

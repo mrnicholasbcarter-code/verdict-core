@@ -770,3 +770,39 @@ async def test_cancellation_during_spawn_reaps_the_new_process_group(
             if _alive(proc.pid):
                 os.killpg(proc.pid, signal.SIGKILL)
                 await proc.communicate()
+
+
+async def test_a_non_oserror_from_spawn_during_cancel_keeps_the_cancellation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spawn that raises a non-OSError after the caller cancelled still ends CancelledError.
+
+    The spawn's own exception must not replace the cancellation the caller asked for
+    (#1443 review finding 13).
+    """
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def failing_spawn(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        started.set()
+        await release.wait()
+        raise RuntimeError("spawn failed after the caller cancelled")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", failing_spawn)
+    task = asyncio.create_task(
+        run_turn(
+            [sys.executable, str(FAKE)],
+            cwd=str(tmp_path),
+            env={},
+            prompt="do it",
+            sink=lambda record: None,
+            turn_timeout=10.0,
+        )
+    )
+    await started.wait()
+    task.cancel()
+    release.set()
+    done, _ = await asyncio.wait({task}, timeout=5)
+    assert task in done, "spawn cleanup waited indefinitely"
+    with pytest.raises(asyncio.CancelledError):
+        await task

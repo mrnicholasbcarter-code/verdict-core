@@ -15,6 +15,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -996,36 +997,22 @@ async def _run_real_executor(
     executor, tmp_path, *, mode: str, timeout: float = 900.0, idle_output_seconds=None
 ):
     """Drive the executor against the real fake agent subprocess in the given mode."""
-    old_mode = os.environ.pop("FAKE_ACP_MODE", None)
-    old_pids = os.environ.pop("FAKE_ACP_PIDS", None)
-    pids_file = tmp_path / "fake_acp_pids"
-    os.environ["FAKE_ACP_MODE"] = mode
-    os.environ["FAKE_ACP_PIDS"] = str(pids_file)
-    try:
-        executor_with_env = ACPExecutor(
-            serve_base_url=executor._serve_base_url,
-            key_provider=executor._key_provider,
-            clock=executor._clock,
-            argv=[sys.executable, str(FAKE_AGENT)],
-            idle_output_seconds=idle_output_seconds,
-        )
-        return await executor_with_env.run(
-            "do the task",
-            route_id=FAKE_ROUTE,
-            cwd=tmp_path,
-            timeout_seconds=timeout,
-            run_id=RUN_ID,
-            node_id=NODE_ID,
-        )
-    finally:
-        if old_mode is None:
-            os.environ.pop("FAKE_ACP_MODE", None)
-        else:
-            os.environ["FAKE_ACP_MODE"] = old_mode
-        if old_pids is None:
-            os.environ.pop("FAKE_ACP_PIDS", None)
-        else:
-            os.environ["FAKE_ACP_PIDS"] = old_pids
+    executor_with_env = ACPExecutor(
+        serve_base_url=executor._serve_base_url,
+        key_provider=executor._key_provider,
+        clock=executor._clock,
+        argv=[sys.executable, str(FAKE_AGENT)],
+        idle_output_seconds=idle_output_seconds,
+        child_env={"FAKE_ACP_MODE": mode, "FAKE_ACP_PIDS": str(tmp_path / "fake_acp_pids")},
+    )
+    return await executor_with_env.run(
+        "do the task",
+        route_id=FAKE_ROUTE,
+        cwd=tmp_path,
+        timeout_seconds=timeout,
+        run_id=RUN_ID,
+        node_id=NODE_ID,
+    )
 
 
 async def test_run_reports_non_default_serve_url() -> None:
@@ -1337,32 +1324,27 @@ async def test_run_real_agent_cancelled(tmp_path: Path) -> None:
     executor._key_provider = lambda: key
     executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
 
-    os.environ["FAKE_ACP_MODE"] = "silent"
-    os.environ["FAKE_ACP_PIDS"] = str(tmp_path / "fake_acp_pids")
-    try:
-        executor_with_env = ACPExecutor(
-            serve_base_url=executor._serve_base_url,
-            key_provider=executor._key_provider,
-            clock=executor._clock,
-            argv=[sys.executable, str(FAKE_AGENT)],
+    executor_with_env = ACPExecutor(
+        serve_base_url=executor._serve_base_url,
+        key_provider=executor._key_provider,
+        clock=executor._clock,
+        argv=[sys.executable, str(FAKE_AGENT)],
+        child_env={"FAKE_ACP_MODE": "silent", "FAKE_ACP_PIDS": str(tmp_path / "fake_acp_pids")},
+    )
+    run_task = asyncio.create_task(
+        executor_with_env.run(
+            "do the task",
+            route_id=FAKE_ROUTE,
+            cwd=tmp_path,
+            timeout_seconds=900.0,
+            run_id=RUN_ID,
+            node_id=NODE_ID,
         )
-        run_task = asyncio.create_task(
-            executor_with_env.run(
-                "do the task",
-                route_id=FAKE_ROUTE,
-                cwd=tmp_path,
-                timeout_seconds=900.0,
-                run_id=RUN_ID,
-                node_id=NODE_ID,
-            )
-        )
-        await asyncio.sleep(0.3)
-        run_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await run_task
-    finally:
-        os.environ.pop("FAKE_ACP_MODE", None)
-        os.environ.pop("FAKE_ACP_PIDS", None)
+    )
+    await asyncio.sleep(0.3)
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
 
 
 # --------------------------------------------------------------------------- constants
@@ -1374,3 +1356,73 @@ def test_constants_match_adrd054() -> None:
     assert MAX_IDENTITY_BUMP_SECONDS == 30
     assert MAX_OUTPUT_BYTES == 16 * 1024 * 1024
     assert REDACTED == "[REDACTED]"
+
+
+async def test_ambient_fake_acp_variables_do_not_reach_the_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A FAKE_ACP_* variable in the parent's os.environ never reaches the agent (#1443 16).
+
+    Test hooks belong in the constructor ``env``, not in an ambient read in production code,
+    so an inherited ``FAKE_ACP_MODE`` must not change the child's behaviour.
+    """
+    monkeypatch.setenv("FAKE_ACP_MODE", "silent")
+    monkeypatch.setenv("FAKE_ACP_PIDS", str(tmp_path / "ambient_pids"))
+    executor = ACPExecutor(
+        serve_base_url="http://127.0.0.1:8000",
+        key_provider=lambda: b"k" * 32,
+        clock=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc),
+        argv=[sys.executable, str(FAKE_AGENT)],
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+    )
+    terminal = await executor.run(
+        "do the task",
+        route_id=FAKE_ROUTE,
+        cwd=tmp_path,
+        timeout_seconds=30.0,
+        run_id=RUN_ID,
+        node_id=NODE_ID,
+    )
+    assert not (tmp_path / "ambient_pids").exists(), "the ambient FAKE_ACP_PIDS reached the child"
+    assert terminal is not None
+
+
+@pytest.mark.parametrize("kind", ["teleport", "Edit", "read_file", ""])
+def test_permission_rule_rejects_a_kind_outside_the_acp_enum(tmp_path: Path, kind: str) -> None:
+    """A kind the ACP ToolKind enum does not define is rejected, even inside the worktree.
+
+    The enum is read, edit, delete, move, search, execute, think, fetch, switch_mode, other
+    (ACP schema v1). Only the listed kinds are matched; a missing or unlisted kind fails closed
+    (#1443 21).
+    """
+    executor = _make_executor()
+    inside = str(tmp_path / "a.txt")
+    assert executor.permission_rule(_perm(kind, [inside]), cwd=tmp_path) is False
+
+
+async def test_terminal_duration_is_real_elapsed_time(tmp_path: Path) -> None:
+    """A terminal reports the wall-clock time the attempt took, not the 0.0 default (#1443 19).
+
+    The fake agent holds the turn open briefly, so a real run takes measurable time; the
+    recorded duration must be positive and bounded by the deadline, not left at 0.0.
+    """
+    executor = ACPExecutor(
+        serve_base_url="http://127.0.0.1:8000",
+        key_provider=lambda: b"k" * 32,
+        clock=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc),
+        argv=[sys.executable, str(FAKE_AGENT)],
+        env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+        child_env={"FAKE_ACP_MODE": "empty"},
+    )
+    started = time.monotonic()
+    terminal = await executor.run(
+        "do the task",
+        route_id=FAKE_ROUTE,
+        cwd=tmp_path,
+        timeout_seconds=30.0,
+        run_id=RUN_ID,
+        node_id=NODE_ID,
+    )
+    wall = time.monotonic() - started
+    assert terminal.duration_seconds > 0.0, "duration left at the 0.0 default"
+    assert terminal.duration_seconds <= wall + 0.01
