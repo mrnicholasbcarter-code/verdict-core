@@ -108,6 +108,8 @@ from verdict.orchestration.research_metrics import (
 )
 from verdict.orchestration.salvage import (
     _MAX_EVIDENCE_PATHS,
+    _is_owned,
+    _safe_owned_set,
     clear_salvage_dir,
     restore_salvaged_files,
     salvage_owned_files,
@@ -1101,10 +1103,13 @@ class DagRuntime:
         try:
             while True:
                 if time.monotonic() - started > self.policy.run_deadline_seconds:
+                    inflight = list(pending)
                     for task in pending.values():
                         task.cancel()
                     await asyncio.gather(*pending.values(), return_exceptions=True)
                     pending.clear()
+                    for node_id in inflight:
+                        await self._checkpoint(self.nodes[node_id])
                     return await self._finish(RunOutcome.BLOCKED, "run deadline exceeded")
                 # Poll external control channel
                 cancel = self._poll_controls(pending)
@@ -3180,6 +3185,48 @@ class DagRuntime:
         finally:
             await self.git.remove_worktree(worktree)
         return False
+
+    async def _checkpoint(self, run: NodeRun) -> None:
+        """#1566: commit a deadline-interrupted node's owned files on its branch.
+
+        Local only: a commit inside the run's own worktree on the node's branch.
+        Stages owned paths via ``changed_files`` (never ``add -A``), so unowned
+        files stay out. Never raises: a failed checkpoint must not mask BLOCKED.
+        """
+        worktree = self.run_dir / "worktrees" / f"{run.node.node_id}-a{run.attempt}"
+        if not worktree.is_dir():
+            return
+        try:
+            base = await self._node_base(run.node)
+            changed = await self.git.changed_files(worktree, base, owned_files=run.node.owned_files)
+            # changed_files stages all of add -A and does not filter by owned files,
+            # so keep only the owned paths and restage exactly those.
+            owned = _safe_owned_set(run.node.owned_files)
+            changed = [p for p in changed if _is_owned(p, owned)]
+            if not changed:
+                return
+            await self.git.call("reset", "-q", cwd=worktree)
+            await self.git.call(
+                "add", "-A", "--", *(f":(literal){p}" for p in changed), cwd=worktree
+            )
+            await self.git.call(
+                "-c",
+                "user.name=verdict-worker",
+                "-c",
+                "user.email=verdict-worker@localhost",
+                "commit",
+                "-q",
+                "--no-verify",
+                "-m",
+                f"checkpoint {run.node.node_id} (run deadline, #1566)",
+                cwd=worktree,
+            )
+            sha = await self.git.head(worktree)
+        except Exception:
+            return
+        self.events.emit(
+            "checkpoint", run.node.node_id, attempt=run.attempt, sha=sha, files=list(changed)
+        )
 
     async def _node_base(self, node: WorkNode) -> str:
         deps = [self.nodes[d].commit for d in node.depends_on if self.nodes[d].commit]
