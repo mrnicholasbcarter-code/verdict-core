@@ -244,3 +244,24 @@ Process shutdown and group signalling are #1452; these tasks do not change them.
   `tests/test_acp_client.py::test_the_idle_bound_does_not_run_during_setup`.
 - [x] 14.7 The refusal-precedence test covers a protocol error after the refusal. Verify:
   `tests/test_acp_executor.py::test_a_recorded_refusal_outranks_a_later_agent_failure`.
+
+## 15. Review follow-ups 13, 16, 19 and 21 (#1443)
+
+Process shutdown and group signalling are #1452; these tasks do not change them.
+
+- [x] 15.1 A spawn that fails with any error, not only `OSError`, after the caller cancelled leaves
+  `CancelledError` to propagate (item 13). Verify:
+  `tests/test_acp_client.py::test_a_non_oserror_from_spawn_during_cancel_keeps_the_cancellation`.
+- [x] 15.2 No `FAKE_ACP_*` variable reaches the agent from the parent's environment or from the
+  executor's base environment, and production code adds nothing past the allowlist: the fake
+  agent's test hooks ride on its command line (item 16). Verify:
+  `tests/test_acp_executor.py::test_ambient_fake_acp_variables_do_not_reach_the_child`,
+  `tests/test_acp_executor.py::test_a_fake_acp_variable_in_the_base_env_is_stripped_by_the_allowlist`.
+- [x] 15.3 A terminal reports the wall-clock time the attempt took, not 0.0 or the deadline
+  (item 19). Verify: `tests/test_acp_executor.py::test_terminal_duration_is_real_elapsed_time`,
+  `tests/test_acp_executor.py::test_duration_is_real_elapsed_time_on_cancel_and_error_terminals`.
+- [x] 15.4 The permission rule rejects a kind outside the ten ACP v1 `ToolKind` values and judges a
+  request without a kind like `other` (item 21). Verify:
+  `tests/test_acp_executor.py::test_acp_tool_kinds_match_the_acp_v1_schema`,
+  `tests/test_acp_executor.py::test_permission_rule_rejects_a_kind_outside_the_acp_enum`,
+  `tests/test_acp_executor.py::test_permission_rule_without_a_kind_falls_through_to_the_path_check`.

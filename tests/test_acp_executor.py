@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -53,6 +54,19 @@ NODE_ID = "node-4"
 
 FAKE_ROUTE = "m-a"
 FAKE_AGENT = Path(__file__).parent / "helpers" / "acp_fake_agent.py"
+_ENV_COMMAND = shutil.which("env") or "/usr/bin/env"
+
+
+def _fake_agent_argv(**hooks: str) -> list[str]:
+    """The fake agent's command line, its test hooks set by ``env`` (#1443 item 16).
+
+    The executor builds the child's environment from an allowlist and adds nothing past it,
+    so the hooks (``FAKE_ACP_MODE`` and the like) ride on the command line instead:
+    ``env FAKE_ACP_MODE=... python acp_fake_agent.py``. ``env`` execs the agent, so the
+    agent keeps the pid and process group the executor started.
+    """
+    assignments = [f"{name}={value}" for name, value in hooks.items()]
+    return [_ENV_COMMAND, *assignments, sys.executable, str(FAKE_AGENT)]
 
 
 def test_acp_registered_under_own_name_default_unchanged() -> None:
@@ -1001,9 +1015,8 @@ async def _run_real_executor(
         serve_base_url=executor._serve_base_url,
         key_provider=executor._key_provider,
         clock=executor._clock,
-        argv=[sys.executable, str(FAKE_AGENT)],
+        argv=_fake_agent_argv(FAKE_ACP_MODE=mode, FAKE_ACP_PIDS=str(tmp_path / "fake_acp_pids")),
         idle_output_seconds=idle_output_seconds,
-        _test_child_env={"FAKE_ACP_MODE": mode, "FAKE_ACP_PIDS": str(tmp_path / "fake_acp_pids")},
     )
     return await executor_with_env.run(
         "do the task",
@@ -1328,11 +1341,9 @@ async def test_run_real_agent_cancelled(tmp_path: Path) -> None:
         serve_base_url=executor._serve_base_url,
         key_provider=executor._key_provider,
         clock=executor._clock,
-        argv=[sys.executable, str(FAKE_AGENT)],
-        _test_child_env={
-            "FAKE_ACP_MODE": "silent",
-            "FAKE_ACP_PIDS": str(tmp_path / "fake_acp_pids"),
-        },
+        argv=_fake_agent_argv(
+            FAKE_ACP_MODE="silent", FAKE_ACP_PIDS=str(tmp_path / "fake_acp_pids")
+        ),
     )
     run_task = asyncio.create_task(
         executor_with_env.run(
@@ -1366,8 +1377,8 @@ async def test_ambient_fake_acp_variables_do_not_reach_the_child(
 ) -> None:
     """A FAKE_ACP_* variable in the parent's os.environ never reaches the agent (#1443 16).
 
-    Test hooks belong in the constructor ``env``, not in an ambient read in production code,
-    so an inherited ``FAKE_ACP_MODE`` must not change the child's behaviour.
+    Production code reads no test hook: the fake agent's hooks ride on its command line
+    (``_fake_agent_argv``), so an inherited ``FAKE_ACP_MODE`` must not change the child.
     """
     monkeypatch.setenv("FAKE_ACP_MODE", "silent")
     monkeypatch.setenv("FAKE_ACP_PIDS", str(tmp_path / "ambient_pids"))
@@ -1387,7 +1398,7 @@ async def test_ambient_fake_acp_variables_do_not_reach_the_child(
         node_id=NODE_ID,
     )
     assert not (tmp_path / "ambient_pids").exists(), "the ambient FAKE_ACP_PIDS reached the child"
-    assert terminal is not None
+    assert not terminal.ok  # the agent started without its mode and exited at once
 
 
 # The ACP v1 ToolKind enum, copied by hand from the published schema, not from the module:
@@ -1431,7 +1442,7 @@ def test_permission_rule_allows_switch_mode_and_rejects_teleport(tmp_path: Path)
     assert executor.permission_rule(_perm("teleport", [inside]), cwd=tmp_path) is False
 
 
-@pytest.mark.parametrize("kind", ["teleport", "Edit", "read_file", ""])
+@pytest.mark.parametrize("kind", ["teleport", "Edit", "read_file", "_custom", ""])
 def test_permission_rule_rejects_a_kind_outside_the_acp_enum(tmp_path: Path, kind: str) -> None:
     """A kind the ACP ToolKind enum does not define is rejected, even inside the worktree."""
     assert kind not in _ACP_V1_TOOL_KINDS
@@ -1453,15 +1464,34 @@ def test_permission_rule_without_a_kind_falls_through_to_the_path_check(tmp_path
     assert executor.permission_rule(_acp_perm({"toolCallId": "c"}), cwd=tmp_path) is False
 
 
-def test_production_constructor_path_sets_no_test_child_env() -> None:
-    """The adapter builds the executor without the test-only child variables, which are
-    applied after the allowlist (#1443 review)."""
-    adapter = DEFAULT_REGISTRY.resolve("acp")
-    executor = adapter.worker_executor(
-        gateway="http://127.0.0.1:8000", api_key="k", serve_url="http://127.0.0.1:8000"
+async def test_a_fake_acp_variable_in_the_base_env_is_stripped_by_the_allowlist(
+    tmp_path: Path,
+) -> None:
+    """The executor adds nothing past the allowlist (#1443 item 16): a ``FAKE_ACP_*``
+    variable in the base environment it was given does not reach the agent either, so
+    the only way a test hook reaches the fake agent is its own command line."""
+    executor = ACPExecutor(
+        serve_base_url="http://127.0.0.1:8000",
+        key_provider=lambda: b"k" * 32,
+        clock=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc),
+        argv=[sys.executable, str(FAKE_AGENT)],
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": str(tmp_path),
+            "FAKE_ACP_MODE": "silent",
+            "FAKE_ACP_PIDS": str(tmp_path / "base_env_pids"),
+        },
     )
-    assert isinstance(executor, ACPExecutor)
-    assert executor._test_child_env == {}
+    terminal = await executor.run(
+        "do the task",
+        route_id=FAKE_ROUTE,
+        cwd=tmp_path,
+        timeout_seconds=30.0,
+        run_id=RUN_ID,
+        node_id=NODE_ID,
+    )
+    assert not (tmp_path / "base_env_pids").exists(), "a base-env FAKE_ACP_PIDS reached the child"
+    assert not terminal.ok  # the agent started without its mode and exited at once
 
 
 async def test_duration_is_real_elapsed_time_on_cancel_and_error_terminals(tmp_path: Path) -> None:
@@ -1495,9 +1525,8 @@ async def test_terminal_duration_is_real_elapsed_time(tmp_path: Path) -> None:
         serve_base_url="http://127.0.0.1:8000",
         key_provider=lambda: b"k" * 32,
         clock=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc),
-        argv=[sys.executable, str(FAKE_AGENT)],
+        argv=_fake_agent_argv(FAKE_ACP_MODE="empty"),
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
-        _test_child_env={"FAKE_ACP_MODE": "empty"},
     )
     started = time.monotonic()
     terminal = await executor.run(

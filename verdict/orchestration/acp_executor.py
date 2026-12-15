@@ -319,7 +319,6 @@ class ACPExecutor:
         receipts_db_provider: Callable[[], Path | str | None] | None = None,
         env: dict[str, str] | None = None,
         argv: Sequence[str] | None = None,
-        _test_child_env: Mapping[str, str] | None = None,
     ) -> None:
         from verdict.serve_service import resolve_serve_origin
 
@@ -330,9 +329,6 @@ class ACPExecutor:
         self._receipts_db_provider = receipts_db_provider
         self._env = dict(env) if env is not None else None
         self._argv: list[str] = list(argv) if argv is not None else ["opencode", "acp"]
-        # Test-only: extra child variables (the fake agent's hooks). Applied after the
-        # allowlist, so no production caller may pass it (ACPAdapter does not).
-        self._test_child_env: dict[str, str] = dict(_test_child_env or {})
         self.max_output_bytes: int = (
             max_output_bytes if max_output_bytes is not None else MAX_OUTPUT_BYTES
         )
@@ -514,7 +510,9 @@ class ACPExecutor:
         ``execute`` (the shell) is allowed without a path rule. Every other kind
         is allowed only when at least one path is named and every path, resolved
         with realpath, is inside the node's worktree. A request with no path is
-        rejected.
+        rejected. A kind outside the ten ACP v1 ``ToolKind`` values (``_ACP_TOOL_KINDS``,
+        custom ``_``-prefixed kinds included) is rejected wherever its paths point; a
+        request with no kind is judged like ``other``, the ACP default.
 
         The client passes the request as the agent sent it, so the tool details
         can sit at the top level, under ``toolCall``, or both. Every path field
@@ -563,7 +561,8 @@ class ACPExecutor:
         env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
         env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
-        env.update(self._test_child_env)
+        # Nothing is added past the allowlist: no test hook lives here (#1443 item 16). The
+        # fake agent's hooks ride on its command line (``env K=V ...`` in ``argv``).
 
         cancel = asyncio.Event()
 
