@@ -30,7 +30,7 @@ forbidden command (whitespace-normalised with a word-boundary anchor).
 from __future__ import annotations
 
 import ast
-import re
+import shlex
 import textwrap
 from pathlib import Path
 
@@ -41,122 +41,157 @@ import pytest
 # ---------------------------------------------------------------------------
 
 #: Ordered subsequences to look for inside argv list/tuple literals.
-FORBIDDEN_SEQUENCES: list[tuple[str, ...]] = [
-    ("gh", "pr", "merge"),
-    ("gh", "pr", "review", "--approve"),
-    ("gh", "pr", "review", "-a"),
-    ("gh", "pr", "close"),
-    ("gh", "issue", "close"),
-    ("gh", "pr", "edit", "--add-label"),
-    ("gh", "issue", "edit", "--add-label"),
-    ("gh", "issue", "edit", "--add-labels"),
-    ("gh", "pr", "edit", "--add-labels"),
-    # gh api writes: any explicit method/field/input flag turns a read into a mutation.
-    ("gh", "api", "-X"),
-    ("gh", "api", "--method"),
-    ("gh", "api", "-f"),
-    ("gh", "api", "-F"),
-    ("gh", "api", "--field"),
-    ("gh", "api", "--raw-field"),
-    ("gh", "api", "--input"),
-]
-
-#: Whitespace-normalised shell-string patterns for the same commands.
-_SHELL_PATTERNS: list[re.Pattern[str]] = [
-    re.compile(r"\bgh\s+pr\s+merge\b"),
-    re.compile(r"\bgh\s+pr\s+review\b.*(--approve|\s-a\b)"),
-    re.compile(r"\bgh\s+pr\s+close\b"),
-    re.compile(r"\bgh\s+issue\s+close\b"),
-    re.compile(r"\bgh\s+(pr|issue)\s+edit\b.*--add-label"),
-    re.compile(r"\bgh\s+api\b.*(\s-X|--method\b|\s-[fF]\b|--field\b|--raw-field\b|--input\b)"),
-]
+# A mutation is a gh verb pair (adjacent tokens) or a gh api call carrying a write flag.
+_VERB_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("pr", "merge"),
+        ("pr", "close"),
+        ("pr", "reopen"),
+        ("issue", "close"),
+        ("issue", "reopen"),
+        ("pr", "review"),  # only a mutation with an approve flag; see _is_write
+        ("pr", "edit"),
+        ("issue", "edit"),
+    }
+)
+_API_WRITE_FLAGS = ("-X", "--method", "-f", "-F", "--field", "--raw-field", "--input")
 
 
-# ---------------------------------------------------------------------------
-# Detector
-# ---------------------------------------------------------------------------
+def _is_write(tokens: list[str]) -> str | None:
+    """Return a description when ``tokens`` (the words after ``gh``) form a mutating call."""
+    if not tokens:
+        return None
+    # Skip global flags that sit between gh and the verb, e.g. `gh --repo o/r pr merge`.
+    i = 0
+    while i < len(tokens) and tokens[i].startswith("-"):
+        i += 2 if "=" not in tokens[i] and i + 1 < len(tokens) else 1
+    words = tokens[i:]
+    if len(words) >= 2 and (words[0], words[1]) in _VERB_PAIRS:
+        verb = (words[0], words[1])
+        rest = words[2:]
+        if verb == ("pr", "review"):
+            if any(
+                t == "--approve" or t == "-a" or (t.startswith("-a") and len(t) == 2) for t in rest
+            ):
+                return "gh pr review --approve"
+            return None
+        if verb in {("pr", "edit"), ("issue", "edit")}:
+            if any(t.startswith(("--add-label", "--remove-label")) for t in rest):
+                return f"gh {verb[0]} edit labels"
+            return None
+        return f"gh {verb[0]} {verb[1]}"
+    if words and words[0] == "api":
+        rest = words[1:]
+        for k, t in enumerate(rest):
+            if t in ("-X", "--method") and k + 1 < len(rest) and rest[k + 1].upper() == "GET":
+                continue
+            if t.startswith("--method="):
+                if t.split("=", 1)[1].upper() == "GET":
+                    continue
+                return "gh api write"
+            if t.startswith("-X"):
+                if t[2:].upper() == "GET":
+                    continue
+                return "gh api write"
+            if t in ("-X", "--method"):
+                return "gh api write"
+            if t in ("-f", "-F", "--field", "--raw-field", "--input") or t.startswith(
+                ("-f", "-F", "--field=", "--raw-field=", "--input=")
+            ):
+                # `gh api graphql -f query=...` is the documented read idiom.
+                if (
+                    "graphql" in rest
+                    and t in ("-f", "-F")
+                    and rest[k + 1 : k + 2]
+                    and str(rest[k + 1]).startswith("query=")
+                ):
+                    continue
+                return "gh api write"
+    return None
 
 
-def _is_subsequence(needle: tuple[str, ...], haystack: list[str]) -> bool:
-    """Return True when *needle* appears as an ordered subsequence of *haystack*."""
+def _shell_findings(text: str) -> str | None:
+    """Tokenise a shell string with shlex and look for ``gh`` followed by a mutation."""
+    try:
+        toks = shlex.split(text, posix=True)
+    except ValueError:
+        toks = text.split()
+    for idx, tok in enumerate(toks):
+        if tok == "gh":
+            hit = _is_write(toks[idx + 1 :])
+            if hit:
+                return hit
+    return None
 
-    # Flag elements also match their joined forms: -X -> -XPUT, --method -> --method=PUT.
-    def same(want: str, got: str) -> bool:
-        if (
-            want.startswith("-")
-            and not want.startswith("--")
-            and len(want) == 2
-            and want in "-X-f-F-a"
+
+def _docstring_nodes(tree: ast.AST) -> set[int]:
+    ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and (
+            node.body
+            and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
         ):
-            return got == want or (want == "-X" and got.startswith("-X"))
-        if want.startswith("--"):
-            return got == want or got.startswith(want + "=")
-        return got == want
+            ids.add(id(node.body[0].value))
+    return ids
 
-    it = iter(haystack)
-    return all(any(same(elem, got) for got in it) for elem in needle)
+
+def _str_args(node: ast.AST) -> list[str]:
+    out: list[str] = []
+    for a in getattr(node, "elts", None) or getattr(node, "args", None) or []:
+        if isinstance(a, ast.Constant) and isinstance(a.value, (str, bytes)):
+            out.append(a.value.decode() if isinstance(a.value, bytes) else a.value)
+        else:
+            out.append("X")
+    return out
 
 
 def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
-    """Parse *source* and return ``(line, description)`` for each forbidden gh call.
+    """Return (line, description) for every mutating gh call found in ``source``.
 
-    Two forms are detected:
-
-    * **Form A** - list/tuple literals whose string-constant elements contain a
-      forbidden ordered subsequence such as ``('gh', 'pr', 'merge')``.  Non-string
-      or non-constant elements (flags, variable names, computed values) are allowed
-      to appear between the matched constants.
-
-    * **Form B** - plain string constants or f-string text fragments that match one
-      of ``_SHELL_PATTERNS`` (whitespace-normalised, word-boundary anchored).
-
-    Returns an empty list when no violation is found.
+    Covers argv lists (adjacent tokens, global flags allowed), shell strings and f-strings via
+    shlex, call-site argument lists passed to wrappers (``self._run_gh("pr", "merge", n)``), and
+    ``gh api`` writes. Docstrings are not scanned. Runtime-built argv cannot be seen by any text
+    scan; ``test_gh_spawn_allowlist`` bounds that gap structurally.
     """
-    tree = ast.parse(source)
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return [(exc.lineno or 0, f"unparsable source: {exc.msg}")]
+    skip = _docstring_nodes(tree)
     findings: list[tuple[int, str]] = []
-
     for node in ast.walk(tree):
-        # --- Form A: argv list / tuple -----------------------------------------
         if isinstance(node, (ast.List, ast.Tuple)):
-            str_consts = [
-                elt.value
-                for elt in node.elts
-                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
-            ]
-            for seq in FORBIDDEN_SEQUENCES:
-                if _is_subsequence(seq, str_consts):
-                    findings.append(
-                        (node.lineno, f"argv literal contains forbidden sequence {seq!r}")
-                    )
-                    break  # one report per list node is enough
-
-        # --- Form B: plain string constant -------------------------------------
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            for pat in _SHELL_PATTERNS:
-                if pat.search(node.value):
-                    findings.append((node.lineno, f"string constant matches {pat.pattern!r}"))
-                    break
-
-        # --- Form B: f-string text fragments -----------------------------------
+            toks = _str_args(node)
+            if "gh" in toks:
+                hit = _is_write(toks[toks.index("gh") + 1 :])
+                if hit:
+                    findings.append((node.lineno, hit))
+        elif isinstance(node, ast.Call):
+            toks = _str_args(node)
+            # Wrapper call: first positional string args are the gh words themselves.
+            hit = _is_write([t for t in toks if t != "X"][: len(toks)]) if toks else None
+            if hit and "gh" not in toks:
+                findings.append((node.lineno, f"wrapper call: {hit}"))
+        elif (
+            isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip
+        ):
+            hit = _shell_findings(node.value)
+            if hit:
+                findings.append((node.lineno, hit))
         elif isinstance(node, ast.JoinedStr):
-            # Join the literal parts with a placeholder so `gh pr review {n} --approve` is one string.
             joined = "".join(
                 part.value
                 if isinstance(part, ast.Constant) and isinstance(part.value, str)
                 else "X"
                 for part in node.values
             )
-            for pat in _SHELL_PATTERNS:
-                if pat.search(joined):
-                    findings.append((node.lineno, f"f-string matches {pat.pattern!r}"))
-                    break
-
+            hit = _shell_findings(joined)
+            if hit:
+                findings.append((node.lineno, f"f-string: {hit}"))
     return findings
 
-
-# ---------------------------------------------------------------------------
-# Main guard test
-# ---------------------------------------------------------------------------
 
 _VERDICT_DIR = Path(__file__).parent.parent / "verdict"
 _MIN_MODULES = 50  # sanity-check: a vacuous empty walk must not pass
@@ -301,3 +336,67 @@ def test_detector_trips_on_shell_string_approve() -> None:
     snippet = 'run(f"gh pr review --approve {pr}")\n'
     findings = find_forbidden_gh_calls(snippet)
     assert findings, "detector did not trip on shell-string gh pr review --approve"
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import subprocess\nsubprocess.run(["gh", "pr", "list", "--search", "merge"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "list", "--label", "close"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "-X", "GET", "repos/o/r/pulls/1"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "graphql", "-f", "query=query{viewer{login}}"])',
+        'def f():\n    """Never run gh pr merge from here."""\n    return 1',
+    ],
+)
+def test_detector_has_no_false_positive_on_read_forms(snippet: str) -> None:
+    assert not find_forbidden_gh_calls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'class A:\n    def go(self, n):\n        self._run_gh("pr", "merge", n)',
+        'class A:\n    def go(self, p):\n        self._call("api", "--method", "PUT", f"repos/o/r/pulls/{p}/merge")',
+        'import subprocess\nsubprocess.run(["gh", "api", "p", "-fstate=closed"])',
+        'import os\nos.system("gh --repo o/r pr merge 1")',
+        'import os\nos.system("""gh pr review 1\n  -a""")',
+        'import subprocess\nsubprocess.run(["gh", "--repo", "o/r", "pr", "merge", "1"])',
+    ],
+)
+def test_detector_trips_on_wrapper_and_attached_flag_forms(snippet: str) -> None:
+    assert find_forbidden_gh_calls(snippet), snippet
+
+
+# Modules that may build a literal `gh` argv today. A new module spawning gh fails this test
+# and needs a reviewed decision; this bounds the runtime-built-argv gap a text scan cannot see.
+_GH_SPAWN_ALLOWLIST = frozenset(
+    {
+        "verdict/closeout/execute.py",
+        "verdict/closeout/identity.py",
+        "verdict/closeout/onmain.py",
+        "verdict/credentials_registry.py",
+        "verdict/doctor_diagnostics.py",
+        "verdict/orchestration/deliver_publish.py",
+        "verdict/orchestration/ready_gate.py",
+        "verdict/pr_watcher_github.py",
+        "verdict/provider_detection.py",
+        "verdict/worktree_registry.py",
+    }
+)
+
+
+def test_gh_spawn_allowlist() -> None:
+    root = Path(__file__).resolve().parents[1]
+    found: set[str] = set()
+    for path in sorted((root / "verdict").rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.List, ast.Tuple)) and any(
+                isinstance(e, ast.Constant) and e.value == "gh" for e in node.elts
+            ):
+                found.add(path.relative_to(root).as_posix())
+                break
+    assert found == set(_GH_SPAWN_ALLOWLIST), {
+        "new_modules_spawning_gh": sorted(found - _GH_SPAWN_ALLOWLIST),
+        "allowlisted_but_gone": sorted(_GH_SPAWN_ALLOWLIST - found),
+    }
