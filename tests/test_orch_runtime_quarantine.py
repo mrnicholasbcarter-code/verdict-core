@@ -1,0 +1,407 @@
+"""ADR-056 merge 1: the runtime honours a hand-made ``<worktree>.containment`` marker.
+
+Nothing in production writes the marker yet; every test here creates it by hand.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.test_orch_session_ledger_outcomes import (
+    LEDGER_ENV,
+    NOW,
+    Classifier,
+    Events,
+    Reviewer,
+    Selector,
+    node,
+)
+from verdict.orchestration.contracts import (
+    FailureClassification,
+    NodeKind,
+    NodeState,
+    WorkerTerminal,
+    WorkGraph,
+    WorkNode,
+)
+from verdict.orchestration.runtime import CheckoutQuarantined, DagRuntime, Git, RuntimePolicy
+from verdict.orchestration.session_evidence import SessionLedger
+
+
+def mark(worktree: Path) -> Path:
+    marker = Path(f"{worktree}.containment")
+    marker.write_text('{"v": 1, "phase": "launched"}')
+    return marker
+
+
+@pytest.fixture()
+def repo(tmp_path: Path) -> Path:
+    root = tmp_path / "repo"
+    root.mkdir()
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "t@t"],
+        ["config", "user.name", "t"],
+    ):
+        subprocess.run(["git", *args], cwd=root, check=True)
+    (root / "README.md").write_text("x\n")
+    subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=root, check=True)
+    return root
+
+
+@pytest.fixture(autouse=True)
+def ledger_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "session-evidence.jsonl"
+    monkeypatch.setenv(LEDGER_ENV, str(path))
+    return path
+
+
+class Recorder:
+    """Git runner that records argv and never touches disk."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, ...]] = []
+
+    async def __call__(self, argv: Any, cwd: Path, timeout: float) -> tuple[int, str]:
+        self.calls.append(tuple(argv))
+        return 1, "refused"
+
+
+def _marked_dir(tmp_path: Path) -> Path:
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / "keep.txt").write_text("work")
+    mark(wt)
+    return wt
+
+
+# ------------------------------------------------------------------ Git (1.1, 1.2)
+
+
+async def test_remove_worktree_leaves_a_marked_worktree(tmp_path: Path) -> None:
+    runner = Recorder()
+    wt = _marked_dir(tmp_path)
+    assert await Git(tmp_path, runner).remove_worktree(wt) is False
+    assert (wt / "keep.txt").read_text() == "work"
+    assert runner.calls == []
+
+
+async def test_remove_unlocked_runs_no_git_and_no_rmtree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = Recorder()
+    wt = _marked_dir(tmp_path)
+    monkeypatch.setattr("shutil.rmtree", lambda *a, **k: pytest.fail("rmtree on marked tree"))
+    assert await Git(tmp_path, runner)._remove_worktree_unlocked(wt) is False
+    assert runner.calls == []
+    assert wt.exists()
+
+
+async def test_add_worktree_refuses_a_marked_path_before_git_add(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = Recorder()
+    wt = _marked_dir(tmp_path)
+    monkeypatch.setattr("shutil.rmtree", lambda *a, **k: pytest.fail("rmtree on marked tree"))
+    with pytest.raises(CheckoutQuarantined):
+        await Git(tmp_path, runner).add_worktree(wt, "b", "HEAD")
+    assert runner.calls == []
+    assert (wt / "keep.txt").read_text() == "work"
+
+
+def test_checkout_quarantined_is_not_an_orchestration_error() -> None:
+    from verdict.orchestration.contracts import OrchestrationError
+
+    assert not issubclass(CheckoutQuarantined, OrchestrationError)
+
+
+async def test_unmarked_worktree_is_still_removed(repo: Path, tmp_path: Path) -> None:
+    git = Git(repo)
+    wt = tmp_path / "plain"
+    await git.add_worktree(wt, "plain", "HEAD")
+    assert await git.remove_worktree(wt) is True
+    assert not wt.exists()
+
+
+# ------------------------------------------------------------------ runtime (1.1, 1.3, 1.5)
+
+
+class MarkingExecutor:
+    """Writes owned output, drops the marker, returns ``terminal_output``."""
+
+    def __init__(self, output: str = "RESULT: DONE", marked: bool = True) -> None:
+        self.output = output
+        self.marked = marked
+        self.calls = 0
+
+    async def run(self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float):
+        self.calls += 1
+        nid = prompt.split(":", 1)[0]
+        (cwd / f"{nid}.txt").write_text("ok")
+        if self.marked and self.calls == 1:
+            mark(cwd)
+        return WorkerTerminal(ok=True, output=self.output, model=route_id)
+
+
+def make(repo: Path, run_dir: Path, graph: WorkGraph, executor: Any, **policy: Any):
+    events = Events()
+    rt = DagRuntime(
+        repo=repo,
+        run_dir=run_dir,
+        graph=graph,
+        selector=Selector(["cc/s"]),
+        executor=executor,
+        classifier=Classifier(),
+        events=events,
+        prompt_for=lambda n, cwd: f"{n.node_id}: {n.objective}",
+        reviewer=Reviewer(),
+        policy=RuntimePolicy(**policy),
+        now=lambda: NOW,
+    )
+    return rt, events
+
+
+@pytest.mark.parametrize("output", ["RESULT: DONE", "RESULT: BLOCKED cannot proceed"])
+async def test_ok_terminal_with_marker_publishes_nothing(
+    repo: Path, tmp_path: Path, ledger_env: Path, monkeypatch: pytest.MonkeyPatch, output: str
+) -> None:
+    calls: list[Path] = []
+    real = Git.commit_all
+
+    async def spy(self: Git, cwd: Path, message: str) -> str:
+        calls.append(cwd)
+        return await real(self, cwd, message)
+
+    monkeypatch.setattr(Git, "commit_all", spy)
+    run_dir = tmp_path / "run"
+    rt, events = make(
+        repo,
+        run_dir,
+        WorkGraph("g", (node("a"),)),
+        MarkingExecutor(output),
+        max_attempts_per_node=1,
+    )
+    await rt.run()
+    first = run_dir / "worktrees" / "a-a1"
+    assert first.exists() and Path(f"{first}.containment").exists()
+    assert first not in calls
+    cats = [r["category"] for r in events.of("failure", "a")]
+    assert cats[0] == "containment_unverified"
+    assert rt.nodes["a"].history[0]["outcome"] == "containment_unverified"
+    assert not [r for r in events.of("integrate") if first.name in str(r)]
+    assert len(events.of("acp_worker_quarantined", "a")) == 1
+    # 1.5: the quarantine never reaches the SessionLedger.
+    assert not [
+        i
+        for i in SessionLedger(ledger_env).load()
+        if getattr(i, "failure_class", None) == "containment_unverified"
+    ]
+
+
+async def test_salvage_is_not_taken_from_a_marked_worktree(repo: Path, tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor())
+    run = rt.nodes["a"]
+    run.attempt = 2
+    run.route_id = "cc/s"
+    salvage = run_dir / "salvage" / "a"
+    salvage.mkdir(parents=True)
+    (salvage / "earlier").write_text("attempt-1")
+    wt = run_dir / "worktrees" / "a-a2"
+    await rt.git.add_worktree(wt, "b2", "HEAD")
+    (wt / "a.txt").write_text("partial")
+    mark(wt)
+    run.state = NodeState.RUNNING
+    terminal = WorkerTerminal(ok=False, error="timeout", model="cc/s")
+    await rt._fail(run, terminal, run.failures, wt)
+    assert (salvage / "earlier").read_text() == "attempt-1"
+    assert not (salvage / "a.txt").exists()
+    assert (wt / "a.txt").exists()
+
+
+@pytest.mark.parametrize("category", ["containment_unavailable", "containment_unverified"])
+async def test_fail_with_containment_category_leaves_ledger_unchanged(
+    repo: Path, tmp_path: Path, ledger_env: Path, category: str
+) -> None:
+    rt, _ = make(repo, tmp_path / "run", WorkGraph("g", (node("a"),)), MarkingExecutor())
+    rt.classifier = type(
+        "C",
+        (),
+        {
+            "classify": lambda self, t, now: FailureClassification(
+                category, "BLOCK", 0, "none", t.error
+            )
+        },
+    )()
+    run = rt.nodes["a"]
+    run.attempt, run.route_id, run.state = 1, "cc/s", NodeState.RUNNING
+    await rt._fail(
+        run,
+        WorkerTerminal(ok=False, error=f"{category}: x", model="cc/s"),
+        run.failures,
+        tmp_path / "none",
+    )
+    assert list(SessionLedger(ledger_env).load()) == []
+
+
+async def test_ordinary_fail_still_writes_wrong_result(
+    repo: Path, tmp_path: Path, ledger_env: Path
+) -> None:
+    rt, _ = make(repo, tmp_path / "run", WorkGraph("g", (node("a"),)), MarkingExecutor())
+    run = rt.nodes["a"]
+    run.attempt, run.route_id, run.state = 1, "cc/s", NodeState.RUNNING
+    await rt._fail(
+        run,
+        WorkerTerminal(ok=False, error="verification_failed: x", model="cc/s"),
+        run.failures,
+        tmp_path / "none",
+    )
+    assert [i.failure_class for i in SessionLedger(ledger_env).load()] == ["wrong_result"]
+
+
+def test_quarantine_event_emitted_once_per_node_attempt(repo: Path, tmp_path: Path) -> None:
+    rt, events = make(repo, tmp_path / "run", WorkGraph("g", (node("a"),)), MarkingExecutor())
+    run = rt.nodes["a"]
+    run.attempt = 1
+    rt._emit_quarantined(run, tmp_path / "wt")
+    rt._emit_quarantined(run, tmp_path / "wt")
+    run.attempt = 2
+    rt._emit_quarantined(run, tmp_path / "wt")
+    assert [r["attempt"] for r in events.of("acp_worker_quarantined")] == [1, 2]
+
+
+class BlockingExecutor:
+    def __init__(self, marked: bool) -> None:
+        self.marked = marked
+        self.entered = asyncio.Event()
+
+    async def run(self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float):
+        if self.marked:
+            mark(cwd)
+        self.entered.set()
+        await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize("marked", [True, False])
+async def test_cancel_during_executor_keeps_only_marked_worktree(
+    repo: Path, tmp_path: Path, marked: bool
+) -> None:
+    ex = BlockingExecutor(marked)
+    run_dir = tmp_path / "run"
+    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), ex)
+    run = rt.nodes["a"]
+    run.attempt, run.route_id = 1, "cc/s"
+    rt._base_sha = await rt.git.head()
+    task = asyncio.create_task(rt._attempt(run, run.failures))
+    await asyncio.wait_for(ex.entered.wait(), 10)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    wt = run_dir / "worktrees" / "a-a1"
+    # Marked: kept. Unmarked: unchanged pre-existing behaviour, only asserted to stay unmarked.
+    if marked:
+        assert wt.exists()
+    else:
+        assert not Path(f"{wt}.containment").exists()
+
+
+# ------------------------------------------------------------------ callers (1.4)
+
+
+async def test_attempt_add_on_marked_path_blocks_node_cleanly(repo: Path, tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    wt = run_dir / "worktrees" / "a-a1"
+    wt.mkdir(parents=True)
+    mark(wt)
+    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor(marked=False))
+    await rt.run()
+    assert rt.nodes["a"].state is NodeState.BLOCKED
+    assert rt.nodes["a"].reason.startswith("quarantined:")
+    assert wt.exists()
+
+
+async def test_post_commit_removal_of_marked_worktree_fails_node(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = Git.commit_all
+
+    async def commit_then_mark(self: Git, cwd: Path, message: str) -> str:
+        sha = await real(self, cwd, message)
+        mark(cwd)
+        return sha
+
+    monkeypatch.setattr(Git, "commit_all", commit_then_mark)
+    run_dir = tmp_path / "run"
+    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor(marked=False))
+    await rt.run()
+    assert rt.nodes["a"].state is NodeState.BLOCKED
+    assert rt.nodes["a"].reason.startswith("quarantined:")
+    assert (run_dir / "worktrees" / "a-a1").exists()
+
+
+async def test_integrate_node_marked_worktree_blocks(repo: Path, tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    integ = WorkNode(
+        "i",
+        "integrate",
+        kind=NodeKind.INTEGRATE,
+        verification_command=("sh", "-c", f"touch '{run_dir}/worktrees/i-a1.containment'"),
+    )
+    rt, _ = make(repo, run_dir, WorkGraph("g", (integ,)), MarkingExecutor(marked=False))
+    rt._base_sha = await rt.git.head()
+    with pytest.raises(CheckoutQuarantined):
+        await rt._integrate_node(rt.nodes["i"])
+    assert (run_dir / "worktrees" / "i-a1").exists()
+
+
+async def test_merge_commits_marked_worktree_raises(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor())
+    rt._base_sha = await rt.git.head()
+    path = run_dir / "worktrees" / "_x"
+    real = Git.head
+
+    async def head_then_mark(self: Git, cwd: Path | None = None) -> str:
+        if cwd == path:
+            mark(path)
+        return await real(self, cwd)
+
+    monkeypatch.setattr(Git, "head", head_then_mark)
+    with pytest.raises(CheckoutQuarantined):
+        await rt._merge_commits([], label="x")
+    assert path.exists()
+
+
+@pytest.mark.parametrize("which", ["integration-base", "gate-base"])
+async def test_scratch_worktree_marked_raises_not_swallowed(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    from verdict.orchestration.repo_gates import RepoGate
+
+    run_dir = tmp_path / "run"
+    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor())
+    rt._base_sha = await rt.git.head()
+    seen: list[Path] = []
+    real_add = Git.add_worktree
+
+    async def add_then_mark(self: Git, path: Path, branch: str, base: str) -> None:
+        await real_add(self, path, branch, base)
+        seen.append(path)
+        mark(path)
+
+    monkeypatch.setattr(Git, "add_worktree", add_then_mark)
+    monkeypatch.setattr("verdict.orchestration.runtime.discover_repo_gates", lambda p: [])
+    with pytest.raises(CheckoutQuarantined):
+        if which == "integration-base":
+            await rt._base_gate_imports(RepoGate("ruff", ("ruff",), "x"))
+        else:
+            await rt._gate_fails_on_base("repo_gate_failed: ruff x", rt._base_sha)
+    assert seen and seen[0].exists()

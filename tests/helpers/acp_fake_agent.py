@@ -346,7 +346,11 @@ def main() -> None:
         if os.environ.get("FAKE_ACP_CHILD_PIPES", "1") == "1"
         else {"stdin": -3, "stdout": -3, "stderr": -3}
     )
-    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], **stdio)
+    # FAKE_ACP_CHILD_SETSID=1: the helper leaves the agent's group, as a daemonising helper does.
+    setsid = {"start_new_session": True} if os.environ.get("FAKE_ACP_CHILD_SETSID") == "1" else {}
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(300)"], **stdio, **setsid
+    )
     with open(os.environ["FAKE_ACP_PIDS"], "a", encoding="utf-8") as pids:
         pids.write(f"{os.getpid()}\n{child.pid}\n")
     cwd = ""

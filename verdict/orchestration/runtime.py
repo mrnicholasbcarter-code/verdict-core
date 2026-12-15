@@ -150,6 +150,8 @@ _REVOKING_CATEGORIES = frozenset({"authentication", "permission", "model_mismatc
 # TERMINAL_FAILURE (validated=False).  Together with validated=True these form the full
 # set of "rejected" outcomes that must start the next attempt from a clean base.
 _JUDGED_WORK_CATEGORIES = frozenset({"diff_rejected"})
+# ADR-056: infrastructure facts about the host; never written to the SessionLedger.
+_CONTAINMENT_CATEGORIES = frozenset({"containment_unavailable", "containment_unverified"})
 # Capability escalation: categories that count as judged failures for the escalation
 # counter.  Extends _JUDGED_WORK_CATEGORIES with verification_failed (can arrive via
 # either validated=True or validated=False).  repo_gate_failed is wrapped into
@@ -433,6 +435,17 @@ class OwnedIgnoredReport:
     refused: tuple[tuple[str, str], ...] = ()
 
 
+class CheckoutQuarantined(RuntimeError):  # noqa: N818 - name fixed by ADR-056 tasks
+    """A worktree carries an ADR-056 ``<worktree>.containment`` marker: never reuse or remove it.
+
+    Deliberately not an ``OrchestrationError`` so no existing handler swallows it.
+    """
+
+
+def _quarantined(path: Path) -> bool:
+    return Path(f"{path}.containment").exists()
+
+
 class Git:
     """Minimal git worktree operations for node isolation and integration."""
 
@@ -451,22 +464,29 @@ class Git:
     async def head(self, cwd: Path | None = None) -> str:
         return await self.call("rev-parse", "HEAD", cwd=cwd)
 
-    async def _remove_worktree_unlocked(self, path: Path) -> None:
-        """Internal unlocked version to avoid deadlock when called from add_worktree."""
+    async def _remove_worktree_unlocked(self, path: Path) -> bool:
+        """Internal unlocked version to avoid deadlock when called from add_worktree.
+
+        Returns False, touching nothing, when the worktree is quarantined (ADR-056)."""
+        if _quarantined(path):
+            return False
         code, _ = await self.run(("git", "worktree", "remove", "--force", str(path)), self.repo, 60)
         if code != 0 and path.exists():
             shutil.rmtree(path, ignore_errors=True)
             await self.run(("git", "worktree", "prune"), self.repo, 60)
+        return True
 
     async def add_worktree(self, path: Path, branch: str, base: str) -> None:
         async with self._worktree_lock:
+            if _quarantined(path):
+                raise CheckoutQuarantined(f"checkout quarantined: {path}")
             if path.exists():
                 await self._remove_worktree_unlocked(path)
             await self.call("worktree", "add", "-f", "-B", branch, str(path), base)
 
-    async def remove_worktree(self, path: Path) -> None:
+    async def remove_worktree(self, path: Path) -> bool:
         async with self._worktree_lock:
-            await self._remove_worktree_unlocked(path)
+            return await self._remove_worktree_unlocked(path)
 
     async def changed_files(
         self, cwd: Path, base: str, *, owned_files: Sequence[str] = ()
@@ -667,6 +687,8 @@ class DagRuntime:
         self._events_closed = False
         self._processed_controls: set[str] = set()
         self._recovery_budget = RecoveryBudget(max_attempts_per_node=policy.max_attempts_per_node)
+        # ADR-056: (node, attempt) pairs whose acp_worker_quarantined event was emitted.
+        self._quarantine_events: set[tuple[str, int]] = set()
         # The 900s attempt timeout ceiling (see _execute's min(..., 900.0)) is a
         # hard operational limit. A configured value above it would otherwise be
         # silently unusable; make the clamp an explicit, one-time event per run,
@@ -1092,7 +1114,11 @@ class DagRuntime:
                         exc = task.exception()
                         if exc is not None:  # isolation: a crashed driver blocks only its node
                             run = self.nodes[node_id]
-                            run.reason = f"driver crash: {type(exc).__name__}: {exc}"
+                            run.reason = (
+                                f"quarantined: {exc}"
+                                if isinstance(exc, CheckoutQuarantined)
+                                else f"driver crash: {type(exc).__name__}: {exc}"
+                            )
                             if run.state not in {NodeState.VALIDATED, NodeState.BLOCKED}:
                                 run.state = NodeState.BLOCKED
                             self.events.emit(
@@ -1731,7 +1757,8 @@ class DagRuntime:
         except (FileNotFoundError, ValueError):
             return None
         finally:
-            await self.git.remove_worktree(scratch)
+            if not await self.git.remove_worktree(scratch):
+                raise CheckoutQuarantined(f"checkout quarantined: {scratch}")
             with contextlib.suppress(OrchestrationError):
                 await self.git.call("branch", "-D", branch)
 
@@ -1806,7 +1833,8 @@ class DagRuntime:
                 detail=reason[:300] if reason else "combined verification and repo gates passed",
             )
         finally:
-            await self.git.remove_worktree(worktree)
+            if not await self.git.remove_worktree(worktree):
+                raise CheckoutQuarantined(f"checkout quarantined: {worktree}")
         if not ok:
             run.reason = reason
             if reason.startswith("environment_error:"):
@@ -2318,6 +2346,21 @@ class DagRuntime:
                     terminal,
                     research_metrics=research_metrics,
                 )
+                if _quarantined(worktree):
+                    # ADR-056: the worker is not proven gone; whatever the terminal
+                    # says, nothing from this checkout is committed or integrated.
+                    self._emit_quarantined(run, worktree)
+                    reason = "containment_unverified: worker checkout is quarantined"
+                    self._record_failure(
+                        run,
+                        replace(terminal, ok=False, error=reason),
+                        failures,
+                        failure=FailureClassification(
+                            "containment_unverified", "RETRY_INFRA", 0, "none", reason
+                        ),
+                    )
+                    run.reason = reason
+                    return False
                 blocked_line = _blocked_report(terminal.output) if terminal.ok else ""
                 if blocked_line:
                     terminal = WorkerTerminal(
@@ -2408,7 +2451,8 @@ class DagRuntime:
                 forced_report = self.git.owned_ignored.get(str(worktree))
                 force_staged = list(forced_report.forced) if forced_report is not None else []
                 # The commit is durable on its branch; the checkout is no longer needed.
-                await self.git.remove_worktree(worktree)
+                if not await self.git.remove_worktree(worktree):
+                    raise CheckoutQuarantined(f"checkout quarantined: {worktree}")
                 self.selector.record_success(run.route_id, now=self.now())
                 run.history.append(
                     {
@@ -2929,6 +2973,18 @@ class DagRuntime:
         except Exception:
             return None
 
+    def _emit_quarantined(self, run: NodeRun, worktree: Path) -> None:
+        """At most one event per (node, attempt); the marker on disk stays authoritative."""
+        key = (run.node.node_id, run.attempt)
+        if key not in self._quarantine_events:
+            self._quarantine_events.add(key)
+            self.events.emit(
+                "acp_worker_quarantined",
+                run.node.node_id,
+                attempt=run.attempt,
+                worktree=str(worktree),
+            )
+
     async def _fail(
         self,
         run: NodeRun,
@@ -2943,7 +2999,9 @@ class DagRuntime:
             # A validated=True _fail is a checker/verification failure: the
             # worker's terminal was accepted but independent checks rejected it.
             # That is a verified fail for session evidence, never a pass.
-            self._record_session_outcome(run, terminal, outcome="fail")
+            # ADR-056: containment failures are host facts, never route evidence.
+            if failures[-1].category not in _CONTAINMENT_CATEGORIES:
+                self._record_session_outcome(run, terminal, outcome="fail")
             permit = run.permit
             if permit is not None and failures[-1].category in _REVOKING_CATEGORIES:
                 event_id = f"{self.run_dir.name}:{permit.permit_id}:{failures[-1].category}"
@@ -2964,6 +3022,7 @@ class DagRuntime:
             if (
                 run.node.owned_files
                 and worktree.exists()
+                and not _quarantined(worktree)
                 and terminal.executor_kind != "fault-injected"
             ):
                 salvage_dir = self.run_dir / "salvage" / run.node.node_id
@@ -3077,7 +3136,8 @@ class DagRuntime:
                 )
             return await self.git.head(path)
         finally:
-            await self.git.remove_worktree(path)
+            if not await self.git.remove_worktree(path):
+                raise CheckoutQuarantined(f"checkout quarantined: {path}")
 
     async def _apply_lint_autofix(self, run: NodeRun, worktree: Path, changed: list[str]) -> None:
         """Run ``ruff check --fix`` then ``ruff format`` on this node's changed files.
@@ -3223,7 +3283,8 @@ class DagRuntime:
         except (FileNotFoundError, ValueError):
             return False
         finally:
-            await self.git.remove_worktree(scratch)
+            if not await self.git.remove_worktree(scratch):
+                raise CheckoutQuarantined(f"checkout quarantined: {scratch}")
             with contextlib.suppress(OrchestrationError):
                 await self.git.call("branch", "-D", f"verdict/gate-base-{tag}")
 
