@@ -31,6 +31,23 @@ OPERATOR = HOME / ".agents" / "operator"
 CAP = 40  # max lines per evidence section
 
 
+def clip(text: str, limit: int) -> str:
+    """``text`` cut to ``limit`` characters, with a visible note in the pack when anything was cut."""
+    if len(text) <= limit:
+        return text
+    return (
+        text[:limit] + f"\n\n[truncated: {len(text) - limit} of {len(text)} characters not shown]"
+    )
+
+
+def clip_lines(lines: list[str], width: int) -> list[str]:
+    """At most CAP lines of at most ``width`` characters; every cut is marked in the pack."""
+    out = [line if len(line) <= width else line[:width] + " [line truncated]" for line in lines]
+    if len(out) > CAP:
+        out = [*out[:CAP], f"[truncated: {len(out) - CAP} more line(s) not shown]"]
+    return out
+
+
 def sh(args: list[str], cwd: Path) -> str:
     try:
         r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=90)
@@ -44,7 +61,7 @@ def grep_hits(keys: list[str], paths: list[Path], cwd: Path) -> list[str]:
     if not keys or not present:
         return []
     out = sh(["grep", "-rnIiE", "--include=*.md", "|".join(keys), *present], cwd)
-    return [line[:220] for line in out.splitlines() if line][:CAP]
+    return clip_lines([line for line in out.splitlines() if line], 220)
 
 
 def native_context(unit: dict, repo: Path) -> str:
@@ -92,7 +109,7 @@ def issue_section(unit: dict, repo: Path) -> tuple[str, str]:
     labels = ", ".join(lab.get("name", "") for lab in d.get("labels") or [])
     body = (d.get("body") or "").strip()
     head = f"#{num} {d.get('title', '')} [{d.get('state', '')}] labels: {labels}"
-    return head + "\n\n" + body[:6000], issue_text_digest(d)
+    return head + "\n\n" + clip(body, 6000), issue_text_digest(d)
 
 
 def files_digest(unit: dict, repo: Path, ref: str = "origin/main") -> str:
@@ -134,10 +151,11 @@ def openspec_section(unit: dict, repo: Path) -> tuple[str, str]:
             text = f.read_text(encoding="utf-8", errors="replace")
             if rel == "tasks.md":
                 digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            parts.append(f"### {rel}\n" + text[:5000])
+            parts.append(f"### {rel}\n" + clip(text, 5000))
     for f in sorted(base.glob("specs/**/spec.md")):
         parts.append(
-            f"### {f.relative_to(base)}\n" + f.read_text(encoding="utf-8", errors="replace")[:5000]
+            f"### {f.relative_to(base)}\n"
+            + clip(f.read_text(encoding="utf-8", errors="replace"), 5000)
         )
     return "\n\n".join(parts) or "(change directory is empty)", digest
 
@@ -149,7 +167,7 @@ def research_section(unit: dict) -> str:
     f = Path(path)
     if not f.is_file():
         return f"(research file {path} not found)"
-    return f.read_text(encoding="utf-8", errors="replace")[:8000]
+    return clip(f.read_text(encoding="utf-8", errors="replace"), 8000)
 
 
 def bullets(items: list[str], empty: str = "(none)") -> str:
@@ -178,7 +196,7 @@ def build(unit: dict, repo: Path) -> str:
         ],
         repo,
     )
-    touching = [p[:240] for p in prs.splitlines() if any(f in p for f in files)][:CAP]
+    touching = clip_lines([p for p in prs.splitlines() if any(f in p for f in files)], 240)
     rules = grep_hits(keys, [*RULE_FILES, repo / "AGENTS.md", repo / "ETHOS.md"], repo)
     base_sha = sh(["git", "rev-parse", "origin/main"], repo)
     issue_md, issue_sha = issue_section(unit, repo)

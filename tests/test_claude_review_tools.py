@@ -38,7 +38,12 @@ def review_tools(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
 args = sys.argv[1:]
 name = pathlib.Path(sys.argv[0]).name
 if name == "git":
-    if "rev-parse" in args:
+    if os.environ.get("STUB_GIT_CALLS"):
+        with open(os.environ["STUB_GIT_CALLS"], "a") as stream:
+            stream.write(" ".join(args) + "\\n")
+    if "cat-file" in args:
+        sys.exit(1 if os.environ.get("STUB_MISSING_HEAD") == "1" else 0)
+    elif "rev-parse" in args:
         print("a" * 40)
     elif "diff" in args:
         print("changed.py")
@@ -52,8 +57,14 @@ elif name == "gh":
         print("a" * 40)
     elif "state" in args:
         print("OPEN")
+    elif any("/files" in a for a in args):
+        files = json.loads(os.environ.get("STUB_PR_FILES") or '["changed.py"]')
+        print(json.dumps([[{"filename": f, "status": "modified"} for f in files]]))
     else:
-        print(json.dumps({"check_runs": [{"name": "lint", "status": "completed", "conclusion": "success"}]}))
+        green = {"name": "lint", "status": "completed", "conclusion": "success"}
+        pages = json.loads(os.environ.get("STUB_CHECK_PAGES") or "null") or [{"check_runs": [green]}]
+        # --paginate --slurp returns every page in a list; without it, gh returns page 1 only.
+        print(json.dumps(pages if "--paginate" in args else pages[0]))
 else:
     if args[:2] == ["-I", "-"]:
         sys.exit(0 if os.environ.get("STUB_EXHAUSTED") == "1" else 1)

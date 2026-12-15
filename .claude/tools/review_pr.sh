@@ -99,6 +99,12 @@ if [ -d "$PR" ]; then
   PR="local"
 else
   SHA=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+  # A fork's head is on none of origin's branches; GitHub serves every PR head as pull/<n>/head (#1407).
+  git fetch -q origin "pull/$PR/head" 2>/dev/null || true
+  if ! git cat-file -e "$SHA^{commit}" 2>/dev/null; then
+    echo "PR #$PR head ${SHA:0:8}: cannot fetch this head (not on origin and not as pull/$PR/head); review not obtained. NOT a pass."
+    exit 4
+  fi
 fi
 REC=$(record_for "$MODEL")
 # The reviewer route the record at $REC must come from: the requested one, or the fallback that ran.
