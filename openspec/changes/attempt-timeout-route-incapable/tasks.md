@@ -1,8 +1,9 @@
 # Tasks: attempt timeouts and the route health cache
 
 Each task is one PR. Tests live in `tests/` and are named in full. Both test files are new.
-All source edits in group 1 are in `verdict/orchestration/eligibility.py`. Order matters:
-1.1 lands first so 1.2 never leaves a timed-out route launchable inside its run.
+Tasks 1.1 to 1.3 edit `verdict/orchestration/eligibility.py`; task 1.5 edits
+`verdict/orchestration/runtime.py`. Order matters: 1.1 lands first so 1.2 never leaves a
+timed-out route launchable inside its run, and 1.5 needs both.
 Code is named by symbol, not line, because line numbers move; the design records the lines
 as read on main 8c7b3441.
 
@@ -38,6 +39,15 @@ as read on main 8c7b3441.
       Tests: `test_health_attempt_timeout.py::test_planner_timeout_stays_in_run`,
       `::test_reviewer_timeout_stays_in_run`,
       `::test_reviewer_shares_the_run_selector`.
+- [ ] 1.5 [after 1.1 and 1.2] In `DagRuntime._drive`, when selection returns no route,
+      select once more with the node's timed-out, not yet repeated routes allowed again; let
+      the existing short cooldown wait cover them; on a pick, emit the `timeout_repeat`
+      controller event and record the route as repeated in a new `NodeRun` field. Every other
+      exclusion and the attempt limit are unchanged (design, decision 6).
+      Tests: `test_health_attempt_timeout.py::test_next_attempt_avoids_timed_out_route`,
+      `::test_only_eligible_timed_out_route_repeats_once_and_logs`,
+      `::test_second_timeout_on_repeated_route_fails_closed`,
+      `::test_repeat_keeps_other_exclusions`.
 
 ## 2. Concurrency regression guard
 - [ ] 2.1 [independent] Tests only, no source change. Several spawned processes each record a

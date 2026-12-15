@@ -40,6 +40,8 @@ All three callers are covered, because the change is made once in the selector t
 - The test is the classifier category, not the cache category: `stalled` shares the cache
   category `timeout` (`session_feedback.py:39`) and stays machine-wide.
 - A multiprocess regression test guards the health cache's existing write lock.
+- A work node whose only eligible route timed out sends its next attempt to that route once,
+  after the run cooldown, and the run logs the repeat (design, decision 6).
 
 ## How this maps to #1567's acceptance
 #1567 asks for two tests. Read on main 8c7b3441:
@@ -47,16 +49,15 @@ All three callers are covered, because the change is made once in the selector t
   already holds for the node. After a timeout `DagRuntime._drive` adds the route to the
   node's `excluded_routes`, and reselection passes them as `exclude_routes`. This change
   keeps that and also keeps the route cooled for the run's other nodes while it cools.
-- "Only route A is eligible: still dispatch and log the repeat": not met on main and not met
-  by this change. The node's excluded routes stay excluded, and the cooldown wait in
-  `DagRuntime._drive` skips routes the node already tried, so the node fails closed with
-  `no eligible model`. Sending a node back to a route that just timed out would loosen the
-  per-node exclusion, a route-selection change. It needs the operator's decision and is not
-  in this change.
+- "Only route A is eligible: still dispatch and log the repeat": not met on main. The node's
+  excluded routes stay excluded, and the cooldown wait in `DagRuntime._drive` skips routes
+  the node already tried, so the node fails closed with `no eligible model`. Decision 6 of
+  the design adds it: one repeat of a timed-out route per node, only when no other route is
+  eligible, after the run cooldown, logged, and inside the node's attempt limit. #1567's
+  evidence supports it: after a first attempt hit the 900 s ceiling under load, a later
+  attempt on the same story finished.
 
 ## Not in this change
-- No repeat dispatch to a route that timed out for the same node, even when it is the only
-  eligible route (see "How this maps to #1567's acceptance").
 - No health check or probe is weakened.
 - The cache is not cleared and no route is marked healthy by hand.
 - No change to route admission order, tier policy or provider capacity limits.
@@ -76,8 +77,9 @@ All three callers are covered, because the change is made once in the selector t
   is written.
 
 ## Impact
-- Code (later stories): `verdict/orchestration/eligibility.py` only (`record_failure`,
-  `record_session_failure`, `dispatch_blocker`, and the reason label at `:957`). The call
+- Code (later stories): `verdict/orchestration/eligibility.py` (`record_failure`,
+  `record_session_failure`, `dispatch_blocker`, and the reason label at `:957`) and, for the
+  repeat only, `DagRuntime._drive` in `verdict/orchestration/runtime.py`. The failure call
   sites in `runtime.py`, `run.py` and `review.py` need no edit.
 - Tests: new `tests/test_health_attempt_timeout.py`, new
   `tests/test_health_cache_concurrency.py`.
@@ -135,3 +137,8 @@ All three callers are covered, because the change is made once in the selector t
   (`test_provider_failure_keeps_machine_scope`).
 - Processes writing the health cache at once lose no entries
   (`test_parallel_process_writers_do_not_lose_entries`).
+- #1567: after a timeout on route A the node's next attempt goes to another eligible route
+  (`test_next_attempt_avoids_timed_out_route`); when only A is eligible the node repeats A
+  once, after its run cooldown, and the run logs the repeat
+  (`test_only_eligible_timed_out_route_repeats_once_and_logs`); a second timeout on A for the
+  same node is not repeated (`test_second_timeout_on_repeated_route_fails_closed`).

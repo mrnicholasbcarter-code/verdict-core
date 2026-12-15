@@ -56,8 +56,9 @@ that commit and will move; `tasks.md` names symbols instead.
 
 ## Goals / Non-Goals
 Goals: stop one attempt's timeout cooling a route for other runs, whichever of the three
-callers saw it; keep the route cooled inside the run that saw the timeout; guard the existing
-health cache write lock with a test that uses real processes.
+callers saw it; keep the route cooled inside the run that saw the timeout; let a work node
+repeat its only eligible route once after a timeout, as #1567 asks; guard the existing health
+cache write lock with a test that uses real processes.
 Non-goals are listed at the end.
 
 ## Decisions
@@ -100,6 +101,34 @@ Non-goals are listed at the end.
    traced: whether a worker's model calls through `verdict serve` reach it. If they do, a
    worker still running on a route that timed out for another node keeps being served; the
    selector stops new launches on that route.
+6. A work node whose only eligible route timed out repeats it once (#1567's second acceptance
+   test). On main a timed-out route joins the node's tried set (`runtime.py:1583`, the
+   `tried` set is `run.excluded_routes`, `:1162`), reselection excludes it (`:1268`), the short
+   cooldown wait skips tried routes (`:1321`), and the node fails closed with
+   `no eligible model` (`:1346-1350`). The change is in `DagRuntime._drive` only:
+   - When selection returns no route, the runtime SHALL select once more with the node's
+     timed-out routes allowed again: routes whose latest entry in the node's history
+     (`runtime.py:2827-2835`) has outcome `timeout` and that the node has not repeated.
+     Every other exclusion stays: the node's other tried routes, its excluded pools,
+     admission exclusions (serve denials included), health, pool and provider cooldowns and
+     the pre-dispatch recheck.
+   - The route's run cooldown (decision 1) still applies. The node waits for it with the
+     existing short wait (`max_cooldown_wait_seconds`, 120 s, `runtime.py:222`); if it cannot
+     wait within that bound, it fails closed as today.
+   - When that selection picks a timed-out route, the runtime SHALL emit a `controller` event
+     with `phase="timeout_repeat"`, the route, the attempt that timed out and
+     `reason="only_eligible_route"`, and SHALL record the route as repeated for the node (a
+     new `NodeRun` field). A route is repeated at most once per node, so a second timeout on
+     it leaves the node failing closed.
+   - The repeat counts against `max_attempts_per_node` (4 by default, `runtime.py:215`,
+     checked at `:1171`) and the run deadline, so attempts stay bounded.
+   - Planner and reviewer are unchanged: they fail over to another route and stop when none
+     is left. #1567 is about a story's attempts, which are work nodes.
+   Why it is safe: the repeat lifts only the node's own exclusion of a route after a
+   `timeout`, never an admission exclusion, and #1567's evidence (comments of 2026-12-14)
+   shows a later attempt on the same story finishing after the first hit the 900 s ceiling
+   under load. Rejected alternative: repeat without a per-route limit; a route that times
+   out twice for one node would then use up the whole attempt limit.
 
 ### Non-goals
 - Do not weaken health checks or probes.
@@ -127,9 +156,8 @@ Non-goals are listed at the end.
 - The active change `bod-304-session-failure-feedback` requires classified availability
   failures to reach the health cache. After task 1.3 a `timeout` no longer does; when both
   changes are archived, the `route-health` requirement is the narrower rule for `timeout`.
-- #1567's second acceptance test (repeat dispatch when the timed-out route is the only
-  eligible one) is not met; see the proposal. A node in that position fails closed, as it
-  does on main.
+- A repeat (decision 6) can spend another full attempt, up to the 900 s ceiling, on a slow
+  route. The per-route limit, the node's attempt limit and the run deadline bound it.
 - Route admission is a slow lane: every task needs independent review, exact-head CI and a
   human-visible design reference to this change.
 
