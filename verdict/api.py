@@ -350,17 +350,12 @@ async def _on_state_lane(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) ->
 def _cleanup_lane() -> StateLane | None:
     """The lane that takes a write to a decision row that already exists, or ``None``.
 
-    The app's own lane, or, once the app has shut down, the lane that is still finishing earlier
-    jobs: a write must queue behind them on it, never run on the caller's thread.  ``None`` means
-    no lane is running any job (an app that never started one, or one that has drained).
+    The app's own lane, or, once the app has shut down, the lane it closed: a write must queue on
+    it behind any job still running there, and a drained lane starts a fresh worker for it, so the
+    write never runs on the caller's thread.  ``None`` only when no app ever started a lane (tests
+    that set the instances by hand).
     """
-    lane = state_lane_instance
-    if lane is not None:
-        return lane
-    draining = draining_state_lane_instance
-    if draining is not None and not draining.drained:
-        return draining
-    return None
+    return state_lane_instance or draining_state_lane_instance
 
 
 async def _write_row_on_lane(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
@@ -1106,9 +1101,9 @@ async def lifespan(app: FastAPI) -> Any:
         finally:
             state_lane_instance = None
             service.state_lane = None
-            # A close that gave up on a held job leaves its worker running: a write to an
-            # existing row still queues behind that job there (``_cleanup_lane``).
-            draining_state_lane_instance = None if lane.drained else lane
+            # Kept after shutdown, drained or not: a handler still finishing writes to an existing
+            # row queues on it (``_cleanup_lane``), and a drained lane starts a fresh worker.
+            draining_state_lane_instance = lane
     intelligence_instance = None
     gate_instance = None
     proxy_instance = None

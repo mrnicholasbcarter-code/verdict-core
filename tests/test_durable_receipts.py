@@ -233,6 +233,7 @@ def test_find_by_selector_and_missing_key_walk_once(
     assert walks == [_SCOPE]
 
 
+# Baseline coverage: passes before and after the SB1b fix (checked at 7a92e863).
 def test_the_public_readers_still_verify_every_call(
     tmp_path: Path, walks: list[str | None]
 ) -> None:
@@ -301,6 +302,7 @@ def test_public_readers_take_no_skip_argument_and_always_walk(
     ],
     ids=["payload", "chain_link", "metadata"],
 )
+# Baseline coverage: passes before and after the SB1b fix (checked at 7a92e863).
 def test_tamper_anywhere_in_scope_still_fails_every_read(
     tmp_path: Path, victim: int, damage: str
 ) -> None:
@@ -340,6 +342,7 @@ def test_verified_reads_refuse_a_tampered_scope_before_any_read(tmp_path: Path) 
     assert entered is False
 
 
+# Baseline coverage: passes before and after the SB1b fix (checked at 7a92e863).
 def test_a_later_tamper_is_caught_by_the_next_call(tmp_path: Path) -> None:
     """No cache outlives its call: a row damaged after a good read fails the next."""
     store, keys, path = _evidence_store(tmp_path)
