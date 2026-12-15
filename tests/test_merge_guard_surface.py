@@ -49,6 +49,8 @@ FORBIDDEN_SEQUENCES: list[tuple[str, ...]] = [
     ("gh", "issue", "close"),
     ("gh", "pr", "edit", "--add-label"),
     ("gh", "issue", "edit", "--add-label"),
+    ("gh", "issue", "edit", "--add-labels"),
+    ("gh", "pr", "edit", "--add-labels"),
     # gh api writes: any explicit method/field/input flag turns a read into a mutation.
     ("gh", "api", "-X"),
     ("gh", "api", "--method"),
@@ -66,7 +68,7 @@ _SHELL_PATTERNS: list[re.Pattern[str]] = [
     re.compile(r"\bgh\s+pr\s+close\b"),
     re.compile(r"\bgh\s+issue\s+close\b"),
     re.compile(r"\bgh\s+(pr|issue)\s+edit\b.*--add-label"),
-    re.compile(r"\bgh\s+api\b.*(\s-X\b|--method\b|\s-[fF]\b|--field\b|--raw-field\b|--input\b)"),
+    re.compile(r"\bgh\s+api\b.*(\s-X|--method\b|\s-[fF]\b|--field\b|--raw-field\b|--input\b)"),
 ]
 
 
@@ -77,8 +79,22 @@ _SHELL_PATTERNS: list[re.Pattern[str]] = [
 
 def _is_subsequence(needle: tuple[str, ...], haystack: list[str]) -> bool:
     """Return True when *needle* appears as an ordered subsequence of *haystack*."""
+
+    # Flag elements also match their joined forms: -X -> -XPUT, --method -> --method=PUT.
+    def same(want: str, got: str) -> bool:
+        if (
+            want.startswith("-")
+            and not want.startswith("--")
+            and len(want) == 2
+            and want in "-X-f-F-a"
+        ):
+            return got == want or (want == "-X" and got.startswith("-X"))
+        if want.startswith("--"):
+            return got == want or got.startswith(want + "=")
+        return got == want
+
     it = iter(haystack)
-    return all(elem in it for elem in needle)
+    return all(any(same(elem, got) for got in it) for elem in needle)
 
 
 def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
@@ -217,6 +233,18 @@ def test_detector_trips_on_argv_list_merge(tmp_path: Path) -> None:
 )
 def test_detector_trips_on_realistic_mutation_forms(snippet: str) -> None:
     """Each gh api write, late-flag shell form and short flag is caught."""
+    assert find_forbidden_gh_calls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import subprocess\nsubprocess.run(["gh", "api", "--method=PUT", "repos/o/r/pulls/1/merge"])',
+        'import subprocess\nsubprocess.run(["gh", "api", "-XPUT", "repos/o/r/pulls/1/merge"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "edit", "1", "--add-label=bug"])',
+    ],
+)
+def test_detector_trips_on_joined_flag_forms(snippet: str) -> None:
     assert find_forbidden_gh_calls(snippet), snippet
 
 
