@@ -38,7 +38,8 @@ def test_unbuilt_guard_refuses() -> None:
     assert decision.allowed is False
     # Every guard stub returns a refusal containing "not built yet";
     # assert on the specific text present in the tuple.
-    assert any("not built yet" in r for r in decision.refusals)
+    assert len(decision.refusals) == 8
+    assert all("not built yet" in r for r in decision.refusals)
 
 
 # ---------------------------------------------------------------------------

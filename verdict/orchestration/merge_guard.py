@@ -23,17 +23,6 @@ class Decision:
 # guard callables are built in later stories.
 # ---------------------------------------------------------------------------
 
-GUARD_NAMES: tuple[str, ...] = (
-    "merge_origin",
-    "merge_trust",
-    "merge_binding",
-    "merge_checks",
-    "merge_review",
-    "merge_scope",
-    "merge_submit",
-    "merge_isolation",
-)
-
 
 # ---------------------------------------------------------------------------
 # Stub guard functions - each returns a refusal string because the real
@@ -181,10 +170,16 @@ def evaluate(evidence: dict[str, Any], policy: dict[str, Any] | None = None) -> 
     # 3.  Run all eight guards; collect refusals
     all_refusals: tuple[str, ...] = ()
     for guard in GUARDS:
-        refusal = guard(evidence)
-        all_refusals += (refusal,)
+        try:
+            refusal = guard(evidence)
+        except Exception as exc:  # a guard that cannot answer refuses; it never allows
+            refusal = f"{getattr(guard, '__name__', 'guard')}: raised {type(exc).__name__}"
+        if refusal is not None:
+            all_refusals += (refusal,)
 
-    if all_refusals:
-        return Decision(allowed=False, refusals=all_refusals)
+    if all_refusals or not GUARDS:
+        return Decision(
+            allowed=False, refusals=all_refusals or ("merge_guard: no guards registered",)
+        )
 
     return Decision(allowed=True, refusals=())

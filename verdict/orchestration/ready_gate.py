@@ -210,7 +210,8 @@ class PrReadyOutcome:
     review_ran: bool = False
     polls: int = 0
     extra_review: ExtraReviewSummary | None = None
-    #: Merge-guard decision recorded for the report; it never changes whether the PR is marked ready.
+    #: Merge-guard decision, returned to the caller only (not yet persisted; see task 2.x of #1436).
+    #: It never changes whether the PR is marked ready.
     merge_guard: str | None = None
 
 
@@ -514,8 +515,12 @@ def run_pr_ready_gate(
         return replace(moved, extra_review=summary)
     try:
         # Switch off (the default) refuses, so this only records; it never blocks or merges.
-        decision = evaluate_merge_guard({}, None)
-        guard_note = "allowed" if decision.allowed else "; ".join(decision.refusals)
+        decision = evaluate_merge_guard({"head_sha": sha}, None)
+        guard_note = (
+            "allowed"
+            if decision.allowed
+            else "refused (skeleton, no evidence collected): " + "; ".join(decision.refusals)
+        )
     except Exception as exc:
         return _stop(
             PrReadyReason.MERGE_GUARD_FAILED,
