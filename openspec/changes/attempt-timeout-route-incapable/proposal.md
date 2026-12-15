@@ -1,10 +1,13 @@
 # Change: attempt timeouts must not mark a route incapable machine-wide (#1567)
 
 ## Why
-A route that times out on one attempt is recorded as route-incapable for every verdict
-process on the machine. In #1572, one run was blocked by route cooling from such an entry and a
-second run lost two routes to 885 s attempt timeouts recorded as category `upstream`. Parallel
-runs also share one health cache, so a write from one run can cool routes for all the others.
+In run #1572 attempt timeouts were written to the route cooldown as `category: timeout, scope: route`
+(three events: claude-opus-4-8 for 120 s, claude-sonnet-4-6 and claude-opus-4-6 until the next
+hour), and the node was reassigned across seven attempts before the run ended BLOCKED with a node
+still RUNNING. The cooldown belongs to the run, but a route is then treated as incapable for the
+whole route key, so one slow attempt on a large task removes a route that is healthy for
+other work. Whether these timeouts also reach the machine-wide health cache is not yet proven
+and is task 1.0.
 
 ## What Changes
 - Record an attempt timeout under its own category with run-local scope and an expiry.
@@ -30,8 +33,8 @@ runs also share one health cache, so a write from one run can cool routes for al
 - Related: #1567, #1572.
 
 ## Evidence boundary
-- **KNOWN** (read 2026-12-15): `ProbeResult` carries a category in `health_cache.py`; the cache is shared by all processes on the machine; #1572 run records show 885 s timeouts and a route-cooling block.
-- **INFERRED:** timeouts reach the cache through `session_feedback.py` category mapping; exact lines are confirmed by task 1.1.
+- **KNOWN** (read 2026-12-15): #1572 run events hold three `cooldown` records with `category: timeout, scope: route`; the run ended BLOCKED with `node deliver_github_surface_extension not VALIDATED (final_state=RUNNING)` after seven attempts; `session_feedback.py` already writes cache entries through a locked mutate callback.
+- **INFERRED:** timeout cooldowns may also be persisted to the shared health cache; task 1.0 must prove or refute this before 1.1 starts.
 - **NOT AVAILABLE:** a measured rate of false route cooling across a full week of runs.
 
 ## Acceptance criteria

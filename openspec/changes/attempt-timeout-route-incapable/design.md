@@ -7,9 +7,10 @@ Verified facts (read on main 8c7b3441):
   dispatch.
 - `verdict/orchestration/session_feedback.py` maps worker session outcomes to cache
   categories and writes them through `HealthCache.record`.
-- Run evidence (`#1572`): one run was BLOCKED by route cooling that came from a machine-wide
-  negative entry, and a second run lost two routes to 885 s attempt timeouts recorded as
-  category `upstream`.
+- Run evidence (`#1572`): cooldowns were recorded as `category: timeout, scope: route`; the first
+  run ended BLOCKED with the node still RUNNING after seven attempts.
+- `session_feedback.py` already writes cache entries through a locked mutate callback; the
+  concurrency requirement therefore starts with an audit of writers, not a new lock.
 
 ## Goals / Non-Goals
 Goals: stop one attempt's timeout cooling a route for other runs; make shared cache writes safe.
