@@ -6,6 +6,7 @@ Nothing in production writes the marker yet; every test here creates it by hand.
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
 import subprocess
 from pathlib import Path
@@ -27,6 +28,7 @@ from verdict.orchestration.contracts import (
     NodeKind,
     NodeState,
     OrchestrationError,
+    RunOutcome,
     WorkerTerminal,
     WorkGraph,
     WorkNode,
@@ -288,28 +290,40 @@ class BlockingExecutor:
         await asyncio.Event().wait()
 
 
-@pytest.mark.parametrize("marked", [True, False])
-async def test_cancel_during_executor_keeps_only_marked_worktree(
-    repo: Path, tmp_path: Path, marked: bool
+async def test_cancel_during_executor_touches_nothing_in_a_marked_worktree(
+    repo: Path, tmp_path: Path
 ) -> None:
-    ex = BlockingExecutor(marked)
+    """A cancel while the executor runs must neither commit in nor remove a marked checkout.
+
+    Main runs nothing on this path today, so the test guards what is added to it later (a
+    cancel-time checkpoint or cleanup, for example): any git commit or worktree removal in
+    the marked checkout fails it. The unmarked case has no quarantine rule to check here;
+    the test below covers both cases on the path that does remove a checkout.
+    """
+    ex = BlockingExecutor(marked=True)
     run_dir = tmp_path / "run"
     rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), ex)
     run = rt.nodes["a"]
     run.attempt, run.route_id = 1, "cc/s"
-    rt._base_sha = await rt.git.head()
+    rt._base_sha = base = await rt.git.head()
+    wt = run_dir / "worktrees" / "a-a1"
+    calls: list[tuple[tuple[str, ...], Path]] = []
+    real_run = rt.git.run
+
+    async def recording(argv: Any, cwd: Path, timeout: float) -> tuple[int, str]:
+        calls.append((tuple(argv), Path(cwd)))
+        return await real_run(argv, cwd, timeout)
+
+    rt.git.run = recording
     task = asyncio.create_task(rt._attempt(run, run.failures))
     await asyncio.wait_for(ex.entered.wait(), 10)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    wt = run_dir / "worktrees" / "a-a1"
-    # A cancel while the executor runs reaches no removal in _attempt, so this passes with
-    # or without the guard; the test below goes through the outer finally instead.
-    if marked:
-        assert wt.exists()
-    else:
-        assert not Path(f"{wt}.containment").exists()
+    assert not [argv for argv, cwd in calls if cwd == wt and "commit" in argv]
+    assert not [argv for argv, _ in calls if "remove" in argv and str(wt) in argv]
+    assert wt.exists() and Path(f"{wt}.containment").exists()
+    assert await rt.git.head(wt) == base
 
 
 @pytest.mark.parametrize("marked", [True, False])
@@ -358,6 +372,20 @@ async def test_a_marker_that_cannot_be_checked_counts_as_present(
     assert runner.calls == []
 
 
+async def test_a_marker_name_too_long_for_the_filesystem_counts_as_absent(tmp_path: Path) -> None:
+    """Node ids have no length limit. A worktree name that fits the filesystem while its
+    marker name does not cannot carry a marker, so it must not read as quarantined."""
+    runner = Recorder()
+    name_max = os.pathconf(tmp_path, "PC_NAME_MAX")
+    wt = tmp_path / ("n" * (name_max - 3) + "-a1")
+    wt.mkdir()
+    with pytest.raises(OSError) as too_long:
+        os.lstat(f"{wt}.containment")
+    assert too_long.value.errno == errno.ENAMETOOLONG
+    assert await Git(tmp_path, runner).remove_worktree(wt) is True
+    assert runner.calls[0][:4] == ("git", "worktree", "remove", "--force")
+
+
 # ------------------------------------------------------------------ callers (1.4)
 
 
@@ -366,13 +394,16 @@ async def test_attempt_add_on_marked_path_blocks_node_cleanly(repo: Path, tmp_pa
     wt = run_dir / "worktrees" / "a-a1"
     wt.mkdir(parents=True)
     mark(wt)
-    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor(marked=False))
+    rt, events = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor(marked=False))
     await rt.run()
     assert rt.nodes["a"].state is NodeState.BLOCKED
     assert rt.nodes["a"].reason.startswith("quarantined:")
     assert wt.exists()
     # The driver stopped before its dispatch block: its route slot is freed, not leaked.
     assert rt.route_load("cc/s") == 0
+    assert [r["worktree"] for r in events.of("acp_worker_quarantined", "a")] == [str(wt)]
+    failures = [(r["category"], r["action"]) for r in events.of("failure", "a")]
+    assert failures == [("containment_unverified", "BLOCK")]
 
 
 async def test_post_commit_removal_of_marked_worktree_fails_node(
@@ -387,11 +418,34 @@ async def test_post_commit_removal_of_marked_worktree_fails_node(
 
     monkeypatch.setattr(Git, "commit_all", commit_then_mark)
     run_dir = tmp_path / "run"
-    rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor(marked=False))
+    rt, events = make(repo, run_dir, WorkGraph("g", (node("a"),)), MarkingExecutor(marked=False))
     await rt.run()
     assert rt.nodes["a"].state is NodeState.BLOCKED
     assert rt.nodes["a"].reason.startswith("quarantined:")
     assert (run_dir / "worktrees" / "a-a1").exists()
+    # The commit made before the stop is dropped, and the receipt shows why.
+    assert rt.nodes["a"].commit == ""
+    assert len(events.of("acp_worker_quarantined", "a")) == 1
+    failures = [(r["category"], r["action"]) for r in events.of("failure", "a")]
+    assert failures == [("containment_unverified", "BLOCK")]
+
+
+async def test_a_quarantined_integration_checkout_still_finishes_the_run(
+    repo: Path, tmp_path: Path
+) -> None:
+    """_conclude merges two leaves in worktrees/_integration; a marker there ends the run
+    BLOCKED with run_finished, instead of escaping run()."""
+    run_dir = tmp_path / "run"
+    (run_dir / "worktrees").mkdir(parents=True)
+    mark(run_dir / "worktrees" / "_integration")
+    graph = WorkGraph("g", (node("a"), node("b")))
+    rt, events = make(repo, run_dir, graph, MarkingExecutor(marked=False))
+    result = await rt.run()
+    assert rt.nodes["a"].state is NodeState.VALIDATED
+    assert rt.nodes["b"].state is NodeState.VALIDATED
+    assert result.outcome is RunOutcome.BLOCKED
+    assert "quarantined" in result.reason
+    assert [r["outcome"] for r in events.of("run_finished")] == ["BLOCKED"]
 
 
 async def test_integrate_node_marked_worktree_blocks(repo: Path, tmp_path: Path) -> None:

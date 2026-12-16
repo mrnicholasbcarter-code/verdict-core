@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
 import inspect
 import json
@@ -441,20 +442,25 @@ class CheckoutQuarantined(RuntimeError):  # noqa: N818 - name fixed by ADR-056 t
     Deliberately not an ``OrchestrationError`` so no existing handler swallows it.
     """
 
+    def __init__(self, path: Path) -> None:
+        super().__init__(f"checkout quarantined: {path}")
+        self.path = path
+
 
 def _quarantined(path: Path) -> bool:
     """Whether ``path`` carries an ADR-056 ``<path>.containment`` marker.
 
     Fails closed: a marker that cannot be checked (a dangling symlink, a stat that
     fails for any reason other than absence) counts as present, because the marker
-    is the only thing that keeps the checkout from being removed or published.
+    is the only thing that keeps the checkout from being removed or published. A
+    marker name too long for the filesystem cannot exist, so it counts as absent.
     """
     try:
         os.lstat(f"{path}.containment")
     except (FileNotFoundError, NotADirectoryError):
         return False
-    except OSError:
-        return True
+    except OSError as exc:
+        return exc.errno != errno.ENAMETOOLONG
     return True
 
 
@@ -491,7 +497,7 @@ class Git:
     async def add_worktree(self, path: Path, branch: str, base: str) -> None:
         async with self._worktree_lock:
             if _quarantined(path):
-                raise CheckoutQuarantined(f"checkout quarantined: {path}")
+                raise CheckoutQuarantined(path)
             if path.exists():
                 await self._remove_worktree_unlocked(path)
             await self.call("worktree", "add", "-f", "-B", branch, str(path), base)
@@ -1135,6 +1141,10 @@ class DagRuntime:
                                 if isinstance(exc, CheckoutQuarantined)
                                 else f"driver crash: {type(exc).__name__}: {exc}"
                             )
+                            if isinstance(exc, CheckoutQuarantined) and (
+                                run.state is not NodeState.VALIDATED
+                            ):
+                                self._record_kept_checkout(run, exc)
                             if run.state not in {NodeState.VALIDATED, NodeState.BLOCKED}:
                                 run.state = NodeState.BLOCKED
                             self.events.emit(
@@ -2474,7 +2484,7 @@ class DagRuntime:
                 force_staged = list(forced_report.forced) if forced_report is not None else []
                 # The commit is durable on its branch; the checkout is no longer needed.
                 if not await self.git.remove_worktree(worktree):
-                    raise CheckoutQuarantined(f"checkout quarantined: {worktree}")
+                    raise CheckoutQuarantined(worktree)
                 self.selector.record_success(run.route_id, now=self.now())
                 run.history.append(
                     {
@@ -3005,7 +3015,7 @@ class DagRuntime:
         if await self.git.remove_worktree(path):
             return True
         if not failing:
-            raise CheckoutQuarantined(f"checkout quarantined: {path}")
+            raise CheckoutQuarantined(path)
         return False
 
     def _emit_quarantined(self, run: NodeRun, worktree: Path) -> None:
@@ -3019,6 +3029,25 @@ class DagRuntime:
                 attempt=run.attempt,
                 worktree=str(worktree),
             )
+
+    def _record_kept_checkout(self, run: NodeRun, exc: CheckoutQuarantined) -> None:
+        """A driver stopped on a quarantined checkout (ADR-056): the node publishes nothing.
+
+        Covers the paths that raise instead of returning a failure (the attempt's own add,
+        the removal after ``commit_all``, an integrate node's checkout): the receipt gets
+        the quarantine and a failure, and a commit made before the stop is dropped.
+        """
+        run.commit = ""
+        self._emit_quarantined(run, exc.path)
+        self.events.emit(
+            "failure",
+            run.node.node_id,
+            category="containment_unverified",
+            action="BLOCK",
+            route_id=run.route_id,
+            evidence=str(exc)[:300],
+            attempt=run.attempt,
+        )
 
     async def _fail(
         self,
@@ -3535,11 +3564,15 @@ class DagRuntime:
             )
         commits = [r.commit for r in self.nodes.values() if r.commit]
         leaves = self._leaf_commits()
-        integration = (
-            leaves[0]
-            if len(leaves) == 1
-            else await self._merge_commits(leaves, label="integration")
-        )
+        try:
+            integration = (
+                leaves[0]
+                if len(leaves) == 1
+                else await self._merge_commits(leaves, label="integration")
+            )
+        except CheckoutQuarantined as exc:
+            # ADR-056: the run still ends with run_finished and a receipt, never an escape.
+            return await self._finish(RunOutcome.BLOCKED, f"integration: {exc}")
         self.events.emit("integrate", ok=True, commits=commits, ref=integration, commit=integration)
         self.events.emit(
             "barrier",
