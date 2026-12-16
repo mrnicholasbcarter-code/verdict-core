@@ -45,7 +45,8 @@ from ADR-053. The existing OpenCode executor remains `default=True`.
 - **Permission requests are answered by tool kind** (ADR-054 Decision 5): `execute` (shell) is
   allowed without a path rule; every other kind is allowed only when at least one path is named and
   every path, resolved with `realpath`, is inside the node's worktree. A request with no path is
-  rejected. The client never picks `allow_always`.
+  rejected. A kind outside the ten ACP v1 `ToolKind` values is rejected; a request with no kind is
+  judged like `other`, the ACP default (#1443 item 21). The client never picks `allow_always`.
 - **Stop reason and JSON-RPC error map to Verdict's failure classes** (ADR-054 Decision 6). Verdict's
   own deadline, idle bound or caller cancel comes first; then a refusal the permission rule
   recorded; then what the agent did: its exit, a malformed line, a JSON-RPC or protocol error, and

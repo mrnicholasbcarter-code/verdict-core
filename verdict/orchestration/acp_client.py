@@ -842,15 +842,31 @@ async def run_turn(
             async def reap_spawn() -> None:
                 try:
                     spawned = await spawn_task
-                except OSError:
-                    return  # spawn failed: there is no process to reap
-                cleanup = _Run(
-                    spawned, sink, permission_rule, cancel, secrets, cancel_grace, exit_grace
-                )
-                cleanup.start()
-                # Reuse bounded pipe draining and group reaping, not communicate():
-                # an inherited pipe can stay open after the group has been killed.
-                await cleanup.shutdown(polite=False)
+                except Exception:
+                    return  # spawn failed, whatever the error: there is no process to reap
+                cleanup: _Run | None = None
+                try:
+                    cleanup = _Run(
+                        spawned, sink, permission_rule, cancel, secrets, cancel_grace, exit_grace
+                    )
+                    cleanup.start()
+                    # Reuse bounded pipe draining and group reaping, not communicate():
+                    # an inherited pipe can stay open after the group has been killed.
+                    await cleanup.shutdown(polite=False)
+                except Exception:
+                    # A reap that fails must not replace the caller's cancellation either
+                    # (#1443): kill the group and reap the leader, bounded, then let it through.
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(spawned.pid, signal.SIGKILL)
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(spawned.wait(), 5)
+                    # Nor leave behind the tasks the reaper started: the cancel waiter would
+                    # wait on the caller's event forever.
+                    started = list(cleanup.tasks) if cleanup is not None else []
+                    for task in started:
+                        task.cancel()
+                    if started:
+                        await asyncio.wait(started, timeout=1)
 
             cleanup_task = asyncio.create_task(reap_spawn())
             while not cleanup_task.done():

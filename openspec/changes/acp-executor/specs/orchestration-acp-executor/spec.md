@@ -151,7 +151,10 @@ returns an `ACPExecutor`. `OpenCodeExecutor` SHALL remain `default=True`.
 
 The executor's permission rule SHALL allow `execute` (shell) without a path rule, and SHALL allow
 every other kind only when at least one path is named and every path, resolved with `realpath`, is
-inside the node's worktree. A request with no path SHALL be rejected. The rule SHALL read the tool
+inside the node's worktree. A request with no path SHALL be rejected. A kind outside the ten ACP v1
+`ToolKind` values (`read`, `edit`, `delete`, `move`, `search`, `execute`, `think`, `fetch`,
+`switch_mode`, `other`) SHALL be rejected wherever its paths point, and a request that names no kind
+SHALL be judged like `other`, the ACP default. The rule SHALL read the tool
 details both at the top level of the request and under `toolCall`, where ACP sends them: the kind,
 every `locations` entry and every `rawInput` path field (`path`, `paths`, `filePath`, `file_path`
 and the like, down to a depth limit). The walk through `rawInput` SHALL be bounded and fail closed:
@@ -165,6 +168,18 @@ rejected. A path SHALL be a non-empty string that `os.fsencode` can encode (no l
 and that holds no NUL byte; any other path value SHALL make the
 rule reject the request rather than raise, so the client answers a refusal instead of failing the
 turn with a callback error.
+
+#### Scenario: a kind outside the ACP enum is rejected
+
+- **WHEN** a request names a path inside the worktree and a kind the ACP v1 `ToolKind` enum does not
+  define (for example `teleport`, `Edit` or a custom `_`-prefixed kind)
+- **THEN** the rule rejects it
+
+#### Scenario: a request without a kind is judged like other
+
+- **WHEN** a request names no kind and a path inside the worktree, and another names no kind and a
+  path outside it
+- **THEN** the rule allows the first and rejects the second
 
 #### Scenario: a nested path outside the worktree is rejected
 

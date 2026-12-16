@@ -83,6 +83,22 @@ _SERVE_REFUSAL_MESSAGE = "authentication failed"
 #: Setup-stage ACP failures (initialize, session/new, set_config_option) are
 #: non-retryable harness_configuration per ADR-054 Decision 6.
 _SETUP_STAGES = frozenset({"initialize", "session/new", "session/set_config_option"})
+# ACP ToolKind enum (agent-client-protocol schema v1). A kind outside it is rejected;
+# an absent kind is valid ACP (ToolCall.kind defaults to "other") and takes the path rule.
+_ACP_TOOL_KINDS = frozenset(
+    {
+        "read",
+        "edit",
+        "delete",
+        "move",
+        "search",
+        "execute",
+        "think",
+        "fetch",
+        "switch_mode",
+        "other",
+    }
+)
 # What the agent did, as opposed to Verdict's own deadline, cancel, spawn or rule:
 # a refusal the rule recorded outranks these (#1443).
 _AGENT_FAILURES = frozenset(
@@ -367,6 +383,7 @@ class ACPExecutor:
             )
         except Exception as exc:
             terminal = self._failure(route_id, started, f"worker_error: {type(exc).__name__}")
+        terminal = replace(terminal, duration_seconds=time.monotonic() - started)
         if not terminal.harness:
             terminal = replace(terminal, harness="acp")
         if attempt.launched and attempt.digest and attempt.mark is not None:
@@ -493,7 +510,9 @@ class ACPExecutor:
         ``execute`` (the shell) is allowed without a path rule. Every other kind
         is allowed only when at least one path is named and every path, resolved
         with realpath, is inside the node's worktree. A request with no path is
-        rejected.
+        rejected. A kind outside the ten ACP v1 ``ToolKind`` values (``_ACP_TOOL_KINDS``,
+        custom ``_``-prefixed kinds included) is rejected wherever its paths point; a
+        request with no kind is judged like ``other``, the ACP default.
 
         The client passes the request as the agent sent it, so the tool details
         can sit at the top level, under ``toolCall``, or both. Every path field
@@ -504,6 +523,8 @@ class ACPExecutor:
         if facts is None:
             return False
         kind, paths = facts
+        if kind is not None and kind not in _ACP_TOOL_KINDS:
+            return False
         if kind == "execute":
             return True
         worktree_resolved = os.path.realpath(str(cwd))
@@ -540,13 +561,8 @@ class ACPExecutor:
         env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
         env["OPENCODE_DISABLE_FREE_MODELS"] = "1"
         env["OPENCODE_DISABLE_AUTOUPDATE"] = "1"
-        # Pass through the fake-agent mode indicator for executor-level tests.
-        fake_mode = os.environ.get("FAKE_ACP_MODE")
-        if fake_mode:
-            env["FAKE_ACP_MODE"] = fake_mode
-        fake_pids = os.environ.get("FAKE_ACP_PIDS")
-        if fake_pids:
-            env["FAKE_ACP_PIDS"] = fake_pids
+        # Nothing is added past the allowlist: no test hook lives here (#1443 item 16). The
+        # fake agent's hooks ride on its command line (``env K=V ...`` in ``argv``).
 
         cancel = asyncio.Event()
 
@@ -579,6 +595,8 @@ class ACPExecutor:
     def _map_result(
         self, turn: AcpTurn, route_id: str, timeout_seconds: float, *, secrets: Sequence[str] = ()
     ) -> WorkerTerminal:
+        # Durations are left at the default: ``run`` sets every terminal's to the attempt's
+        # wall-clock time (#1443 item 19), so none is written here.
         # The local cancellation origin decides before any client failure (#1443):
         # when Verdict cancelled the turn for the idle bound or for its caller, an
         # agent that then ignores session/cancel makes the client report a cancel
@@ -626,7 +644,6 @@ class ACPExecutor:
                     error=f"harness_configuration: acp setup failure ({kind.value}: {message})",
                     status_code=None,
                     retry_after_seconds=None,
-                    duration_seconds=0.0,
                     stop_reason="",
                 )
 
@@ -639,7 +656,6 @@ class ACPExecutor:
                     error="timeout: the attempt deadline passed",
                     status_code=None,
                     retry_after_seconds=None,
-                    duration_seconds=timeout_seconds,
                     stop_reason="timeout",
                 )
             if kind == FailureKind.CANCELLED:
@@ -651,7 +667,6 @@ class ACPExecutor:
                     error="cancelled: the attempt was cancelled",
                     status_code=None,
                     retry_after_seconds=None,
-                    duration_seconds=timeout_seconds,
                     stop_reason="cancelled",
                 )
             if kind == FailureKind.SPAWN:
@@ -663,7 +678,6 @@ class ACPExecutor:
                     error=f"worker_error: acp kind=spawn_failed {message}",
                     status_code=None,
                     retry_after_seconds=None,
-                    duration_seconds=0.0,
                     stop_reason="",
                 )
             return WorkerTerminal(
@@ -674,7 +688,6 @@ class ACPExecutor:
                 error=f"worker_error: acp kind={kind.value} {message}",
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason="",
             )
 
@@ -714,7 +727,6 @@ class ACPExecutor:
                 error=error,
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason=stop_reason,
                 output=output,
                 usage=usage,
@@ -738,7 +750,6 @@ class ACPExecutor:
                 error=f"worker_blocked: {kind_str} {path_str}".strip(),
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason=stop_reason,
                 output=output,
                 usage=usage,
@@ -755,7 +766,6 @@ class ACPExecutor:
                 error="",
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason="end_turn",
                 output="",
                 usage=usage,
@@ -772,7 +782,6 @@ class ACPExecutor:
                 error="",
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason=stop_reason,
                 output=output,
                 usage=usage,
@@ -786,7 +795,6 @@ class ACPExecutor:
             error="no_final_answer",
             status_code=None,
             retry_after_seconds=None,
-            duration_seconds=0.0,
             stop_reason=stop_reason or "end_turn",
             output=output,
             usage=usage,
