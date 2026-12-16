@@ -97,7 +97,8 @@ request, `/health` 16 to 32 s.
   app shut down) commits its next dispatch permit on the event loop. Only a handler that
   outlives the lifespan gets there; the server is no longer serving `/health` by then, and the
   permit commit takes the health cache's own lock. While the app is shutting down (its lane
-  closed but still its own) the closed lane refuses that commit instead.
+  closed but still its own) the closed lane refuses that commit instead: the request fails, and
+  its row ends with a `cancelled` event queued on the closed lane.
 - The lane references are process-wide, like `intelligence_instance` and the other globals the
   lifespan replaces. A handler that outlives its own lifespan and then meets a later lifespan in
   the same process resolves its lane and its evidence store, like its service, from the later

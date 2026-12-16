@@ -2517,7 +2517,8 @@ async def _relay_completion(request: Request, *, surface: str) -> Response:
         fn: Callable[..., _T], /, *args: Any, row_write: bool = False, **kwargs: Any
     ) -> _T:
         """``_on_state_lane`` for the steps after the decision row exists and before an attempt's
-        own cancellation handler: a task cancelled while it waits still ends its row.
+        own cancellation handler: a task cancelled while it waits still ends its row, and so
+        does one whose step the app's closed lane refuses.
         ``row_write`` marks a write to the row itself (taken by a closed lane as cleanup)."""
         run = _write_row_on_lane if row_write else _on_state_lane
         try:
@@ -2526,6 +2527,15 @@ async def _relay_completion(request: Request, *, surface: str) -> Response:
             _queue_cancelled_terminal(
                 route_evidence, evidence_key, event_prefix=event_prefix, features=features
             )
+            raise
+        except RuntimeError:
+            # The app closed its lane while shutting down and the lane refused new work (a
+            # permit commit): the request fails, but its row still ends, as for a cancellation.
+            lane = state_lane_instance
+            if not row_write and lane is not None and lane.closed:
+                _queue_cancelled_terminal(
+                    route_evidence, evidence_key, event_prefix=event_prefix, features=features
+                )
             raise
 
     async def record_attempt_event(

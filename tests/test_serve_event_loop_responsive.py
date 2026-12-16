@@ -1449,6 +1449,64 @@ def test_a_queued_cancelled_terminal_that_fails_is_logged_not_lost(
     assert logged[0].exc_info is not None, "the store error was not attached"
 
 
+def test_a_permit_commit_refused_by_the_closing_lane_still_ends_the_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#1362 review: the app closes its lane while shutting down, before a request's permit commit.
+
+    The closed lane, still the app's own, refuses the commit (new work), so the request fails
+    with no upstream call; its decision row must still end, with a ``cancelled`` event queued on
+    the closed lane, in the store.  Fails at 6e640b8, where the row kept ``execution_started``.
+    """
+    import httpx
+
+    from tests.relay_proof_helpers import assignment_headers
+
+    harness = _Harness(monkeypatch, _service(), tmp_path)
+    rows = _rows_the_store_started(monkeypatch)
+    real_on_state_lane = api._on_state_lane
+    permit_commit = api._commit_dispatch_permit
+    refused: list[BaseException] = []
+
+    async def close_before_the_permit(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        if fn is permit_commit:
+            lane = api.state_lane_instance
+            assert lane is not None
+            await lane.aclose(timeout=5)  # the app starts shutting down; the lane is still its own
+            try:
+                return await real_on_state_lane(fn, *args, **kwargs)
+            except RuntimeError as error:
+                refused.append(error)
+                raise
+        return await real_on_state_lane(fn, *args, **kwargs)
+
+    monkeypatch.setattr(api, "_on_state_lane", close_before_the_permit)
+
+    async def scenario() -> None:
+        async with api.app.router.lifespan_context(api.app):
+            transport = httpx.ASGITransport(app=api.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                with contextlib.suppress(Exception):
+                    await client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "messages": [{"role": "user", "content": "summarize this paragraph"}],
+                            "max_tokens": 16,
+                            "criticality": "low",
+                            "model": FREE,
+                        },
+                        headers=assignment_headers(FREE),
+                    )
+        # The lifespan's own close has waited for the cleanup the refusal queued.
+
+    asyncio.run(scenario())
+
+    assert refused, "the closed lane did not refuse the permit commit"
+    assert harness.transport.requests == [], "a refused request reached the upstream"
+    events = _stored_events(rows)
+    assert events[-1] == ("chat_completion_cancelled", "cancelled"), events
+
+
 def test_buffered_bookkeeping_keeps_its_order_in_one_lane_job(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:

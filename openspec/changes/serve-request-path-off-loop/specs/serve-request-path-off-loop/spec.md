@@ -74,6 +74,10 @@ queue after that bound and retire only when nothing is pending.
 - **WHEN** the app has shut down because its close gave up waiting for a held job, and a request handler then writes to its existing decision row (a terminal event, or the cancelled event of a cancelled task)
 - **THEN** the write is queued behind the held job on the lane's worker and runs after it, in submission order, on the worker's thread and not on the event loop
 
+#### Scenario: A permit commit refused by the closing lane still ends the row
+- **WHEN** the app closes its lane while shutting down and a request then reaches its dispatch permit commit
+- **THEN** the lane refuses the commit, no upstream call is made, the request fails, and its decision row gets a `cancelled` terminal event queued on the closed lane
+
 #### Scenario: A cleanup submitted to a drained lane gets a fresh worker
 - **WHEN** a cleanup is submitted to a lane that was closed and has drained (its worker retired)
 - **THEN** it runs on a fresh single worker of the lane, never on the caller's thread, and that worker retires again when idle; a handler's write to an existing row after shutdown is queued on the closed lane the same way, even once the lane has drained, never runs on the event loop, and lands in the evidence store the app was using; a write runs where it is called only when the app never started a lane (no lifespan, as in tests that set the instances by hand), where no job is running anywhere to overtake
