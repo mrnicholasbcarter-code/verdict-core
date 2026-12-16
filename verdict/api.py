@@ -3930,6 +3930,18 @@ def start_server(port: int = 8000, host: str | None = None, reload: bool = False
         os.getenv("VERDICT_RECEIPTS_DB") or os.getenv("VERDICT_EVIDENCE_DB")
     ):
         raise ValueError("VERDICT_RECEIPTS_DB must be configured for authenticated API mode")
+    # Fail closed: without a resolved OmniRoute gateway key every proxied
+    # request fails with 401 (gateway key half rotated). Surface it at startup
+    # instead of serving silently with a stale or missing key.
+    if not allow_anonymous:
+        from verdict.credentials_store import resolve_gateway_key
+
+        if resolve_gateway_key() is None:
+            raise ValueError(
+                "no OmniRoute gateway key resolved; complete the gateway key "
+                "rotation (set OMNIROUTE_API_KEY or write "
+                "~/.config/verdict/omniroute-api-key)"
+            )
     kwargs: dict[str, Any] = {"port": port}
     if unix_socket:
         kwargs["uds"] = unix_socket
