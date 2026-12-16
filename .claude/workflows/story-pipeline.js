@@ -317,7 +317,8 @@ const spec = async (prev) => {
     `the current code, workflow or configuration is true (compare with the source on main).`
   const rounds = []
   for (let round = 0; round <= MAX_FIX_ROUNDS; round++) {
-    const rv = await runReview(s, pr, specContext)
+    // Completeness and the reviewed head come from the script's own summary line here too (readReview, #1407).
+    const rv = readReview(await runReview(s, pr, specContext))
     if (!rv || !rv.complete || rv.exit_code !== 0) {
       return { ...prev, build: b, reviews: rounds, stopped: `spec PR #${pr} open, but its independent review is incomplete or missing (fail closed)` }
     }

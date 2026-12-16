@@ -7,8 +7,13 @@
 #   With a worktree path, reviews that worktree's committed HEAD before it is pushed
 #   (the tree must be clean). Records are keyed by commit SHA, so a head reviewed
 #   locally and then pushed unchanged is not reviewed again.
-# - Reviews the PR head in a throwaway detached worktree (never an agent's worktree).
+# - Reviews the PR head in a throwaway detached worktree (never an agent's worktree). A head that is on
+#   none of origin's branches (a PR from a fork) is fetched first as pull/<n>/head (#1407).
 # - Scope = files changed against origin/main.
+# - Exit codes: 0 the review is complete and passes; 2 the review produced no result; 3 the review was not
+#   obtained or is not a pass (no or same-family author/reviewer, incomplete coverage, failed reviewer tool
+#   calls, a result from another model); 4 there is no commit to review: the worktree has uncommitted
+#   changes, or the PR head cannot be fetched (#1407); 5 a stored record from another reviewer is in the way.
 # - Records the result under reviews/<sha><suffix>.json; a head that was already
 #   reviewed to completion under the same suffix, by the same reviewer route, is not reviewed again
 #   (prints the stored result). A stored record whose recorded model is not the requested reviewer
@@ -182,6 +187,8 @@ trap 'git -C "$REPO" worktree remove --force "$WT" >/dev/null 2>&1 || true' EXIT
 # to review a large change in parts when one run cannot finish. Use a distinct REVIEW_RECORD_SUFFIX
 # per part, and check by hand that the parts together cover every changed file (the operator-local
 # verify_parts.sh in the pipeline state directory does this; it is not versioned).
+# A part record never makes verify_ready.sh print READY: readiness needs ONE record that covers every
+# file the PR changes, by path (#1407). Parts are review evidence for the operator, not a readiness pass.
 git diff --name-only "origin/main...$SHA" | REVIEW_INCLUDE_FILE="${REVIEW_INCLUDE_FILE:-}" python3 -I -c "
 import sys,json,os
 changed=[l.strip() for l in sys.stdin if l.strip()]

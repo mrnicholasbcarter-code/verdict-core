@@ -8,6 +8,8 @@
 #   2. at least one check run exists and every check run is completed with success, skipped or neutral;
 #   3. every check run and every changed file was read: a short read (a lost page, or a PR over GitHub's
 #      3000-file list limit) is NOT READY, never "nothing more to check".
+# A part review (review_pr.sh with REVIEW_INCLUDE_FILE) covers a subset of the changed files, so its record
+# is never READY here; records are not combined.
 # REVIEW_RECORD_SUFFIX picks the record (default ".independent", the story-pipeline workflow's own review;
 # for a PR that was not built by the workflow, set it to the reviewer's record name, for example
 # ".cx-gpt-6.2-sol": review_pr.sh names each record after its reviewer route since #1445).

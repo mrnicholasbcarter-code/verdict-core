@@ -31,6 +31,8 @@ OPERATOR = HOME / ".agents" / "operator"
 CAP = 40  # max lines per evidence section
 # Open PRs read for "Open PRs touching these files": gh pr list reads only 30 unless told otherwise.
 PR_LIMIT = 200
+HISTORY = 12  # commits shown under "Recent history of these files"
+TIMEOUT = 90  # seconds for each command the pack runs
 
 
 def clip(text: str, limit: int) -> str:
@@ -52,10 +54,20 @@ def clip_lines(lines: list[str], width: int) -> list[str]:
 
 def sh(args: list[str], cwd: Path) -> str:
     try:
-        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=90)
+        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"(unavailable: {type(exc).__name__})"
     return r.stdout.strip()
+
+
+def sh_ok(args: list[str], cwd: Path) -> str | None:
+    """The command's output, or None when it could not run, timed out or exited non-zero (#1407):
+    for a section where an empty answer would otherwise read as "nothing there"."""
+    try:
+        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def grep_hits(keys: list[str], paths: list[Path], cwd: Path) -> list[str]:
@@ -67,9 +79,9 @@ def grep_hits(keys: list[str], paths: list[Path], cwd: Path) -> list[str]:
 
 
 def open_prs_touching(files: list[str], repo: Path) -> list[str]:
-    """One line per open PR that touches any of ``files``; says so when the PR list itself was cut."""
+    """One line per open PR that touches any of ``files``; says so when the PR list was cut or not read."""
     jq = '.[] | "#\\(.number) \\(.headRefName) \\(.title) :: \\([.files[].path] | join(","))"'
-    prs = sh(
+    listed = sh_ok(
         [
             "gh",
             "pr",
@@ -84,11 +96,28 @@ def open_prs_touching(files: list[str], repo: Path) -> list[str]:
             jq,
         ],
         repo,
-    ).splitlines()
+    )
+    if listed is None:
+        return ["[unavailable: PR list not read]"]
+    prs = listed.splitlines()
     touching = clip_lines([p for p in prs if any(f in p for f in files)], 240)
     if len(prs) >= PR_LIMIT:
         touching.append(f"[truncated: only the {PR_LIMIT} most recent open PRs were read]")
     return touching
+
+
+def recent_history(files: list[str], repo: Path) -> str:
+    """The last HISTORY commits that touched ``files``, saying so when there were more or git failed."""
+    out = sh_ok(
+        ["git", "log", "-n", str(HISTORY + 1), "--date=short", "--format=%h %ad %s", "--", *files],
+        repo,
+    )
+    if out is None:
+        return "(unavailable: history not read)"
+    lines = out.splitlines()
+    if len(lines) > HISTORY:
+        lines = [*lines[:HISTORY], "[truncated: older commits not shown]"]
+    return "\n".join(lines) or "(none)"
 
 
 def native_context(unit: dict, repo: Path) -> str:
@@ -205,9 +234,7 @@ def build(unit: dict, repo: Path) -> str:
     files = [*unit.get("owned_files", []), *unit.get("context_files", [])]
     keys = unit.get("keywords", [])
     head = sh(["git", "rev-parse", "--short", "HEAD"], repo)
-    history = sh(
-        ["git", "log", "-n", "12", "--date=short", "--format=%h %ad %s", "--", *files], repo
-    )
+    history = recent_history(files, repo)
     touching = open_prs_touching(files, repo)
     rules = grep_hits(keys, [*RULE_FILES, repo / "AGENTS.md", repo / "ETHOS.md"], repo)
     base_sha = sh(["git", "rev-parse", "origin/main"], repo)
@@ -237,7 +264,7 @@ def build(unit: dict, repo: Path) -> str:
         + spec_md,
         "\n## Research findings\n" + research_section(unit),
         "\n## Symbols, callers, tests (controller fills from the code graph)\n_TODO_",
-        "\n## Recent history of these files\n```\n" + (history or "(none)") + "\n```",
+        "\n## Recent history of these files\n```\n" + history + "\n```",
         "\n## Open PRs touching these files\n" + bullets(touching),
         "\n## ADR hits\n" + bullets(grep_hits(keys, [repo / "docs" / "adr"], repo)),
         "\n## Project rule hits\n" + bullets(rules),

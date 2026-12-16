@@ -55,7 +55,7 @@ if name == "git":
 elif name == "gh":
     files = json.loads(os.environ.get("STUB_PR_FILES") or '["changed.py"]')
     if "headRefOid" in args:
-        print("a" * 40)
+        print(os.environ.get("STUB_HEAD_SHA") or "a" * 40)
     elif "changedFiles" in args:
         print(len(files))
     elif "state" in args:
