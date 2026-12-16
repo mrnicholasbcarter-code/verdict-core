@@ -1,9 +1,9 @@
 # Tasks: attempt timeouts and the route health cache
 
 Each task is one PR. Tests live in `tests/` and are named in full. Both test files are new.
-Task 1.0 edits the classifier (`contracts.py`, `recovery.py`, `review.py`), tasks 1.1 to 1.3
-edit `verdict/orchestration/eligibility.py` and task 1.5 edits
-`verdict/orchestration/runtime.py`, all under `verdict/orchestration/`. Order matters: 1.0
+Task 1.0 edits the classifier (`contracts.py`, `recovery.py`, `review.py`,
+`acp_executor.py`), tasks 1.1 to 1.3 edit `verdict/orchestration/eligibility.py` and task 1.5
+edits `verdict/orchestration/runtime.py`, all under `verdict/orchestration/`. Order matters: 1.0
 lands first because 1.1 to 1.5 key on its flag, 1.1 lands before 1.2 so 1.2 never leaves a
 route that hit the ceiling launchable inside its run, and 1.5 needs 1.1 and 1.2.
 Code is named by symbol, not line, because line numbers move; the design records the lines
@@ -15,12 +15,16 @@ as read on main 8c7b3441.
       terminal's `stop_reason` is `timeout` or its error is exactly `timeout`; every other
       text-matched timeout keeps `attempt_ceiling=False`. In
       `OpenCodeReviewer._classify_failure`, set `stop_reason="timeout"` only for the detail
-      `ocr review timed out` (design, decision 2).
+      `ocr review timed out`. In `ACPExecutor._map_result`, return a setup-stage timeout
+      (stage in `_SETUP_STAGES`) with an empty `stop_reason` and the error
+      `timeout: acp setup <stage> did not answer` (design, decision 2).
       Tests (new `test_health_attempt_timeout.py`):
       `::test_ceiling_signal_set_only_by_attempt_deadline` (one case per executor form:
       CLI cut, OpenCode cut and spent budget, `DirectGatewayExecutor`, ACP, the whole-call
       bound), `::test_text_matched_timeout_stays_machine_wide` (status-less
-      "connect timed out"), `::test_reviewer_idle_or_provider_timeout_is_not_ceiling`.
+      "connect timed out"), `::test_reviewer_idle_or_provider_timeout_is_not_ceiling`,
+      `::test_acp_setup_timeout_is_not_ceiling` (a `FailureKind.TIMEOUT` at `initialize`
+      and at `session/new`).
 - [ ] 1.1 Make `EligibilityLadder.dispatch_blocker` block a route whose `route:<id>` or
       matching `prefix:` key in the run map has not expired, and make the run-map reason in
       `EligibilityLadder._assess` (today always `cooldown:serve_denied`) name its cause:

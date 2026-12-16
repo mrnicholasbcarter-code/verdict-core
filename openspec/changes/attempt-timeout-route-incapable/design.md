@@ -19,7 +19,11 @@ that commit and will move; `tasks.md` names symbols instead.
     in `bounded_executor_call` (`controller_operations.py:401-405`), which the worker and
     planner calls go through;
   - `stop_reason` `timeout`: ACP (`acp_executor.py:639-643`, error
-    `timeout: the attempt deadline passed`).
+    `timeout: the attempt deadline passed`). ACP writes that same terminal when a setup
+    request (`initialize`, `session/new`, `session/set_config_option`) does not answer
+    within its setup timeout (30 s by default, `acp_client.py`), because `_map_result`
+    sends every `FailureKind.TIMEOUT` to that branch whatever its stage. A setup timeout is
+    not the attempt ceiling: the agent never started the turn.
   The reviewer's own deadline gives the detail `ocr review timed out` exactly
   (`review.py:626`, `:851`); `_classify_failure` turns any detail containing "timed out" into
   `stop_reason="timeout"` (`review.py:713`), including its idle cut
@@ -111,7 +115,13 @@ Non-goals are listed at the end.
    `attempt_ceiling=False` and is recorded machine-wide as today, because it can come from a
    dead route. `OpenCodeReviewer._classify_failure` SHALL set `stop_reason="timeout"` only
    for its own deadline detail `ocr review timed out`; its idle cut, like a worker's
-   `stalled`, and any provider text keep today's classification and scope. Moved to run
+   `stalled`, and any provider text keep today's classification and scope.
+   `ACPExecutor._map_result` SHALL return a setup-stage timeout (stage in `_SETUP_STAGES`)
+   with `stop_reason` empty and an error that names the stage
+   (`timeout: acp setup <stage> did not answer`), so an agent that never answers
+   `initialize` stays a text-matched timeout, shared machine-wide, and never qualifies for
+   the repeat in decision 6. Its own-deadline timeout during the turn keeps
+   `stop_reason="timeout"`. Moved to run
    scope: attempt-ceiling timeouts only. Unchanged, still machine-wide: text-matched
    `timeout`, `stalled` (it maps to the cache category `timeout`,
    `session_feedback.py:39`, so the gate cannot be the cache category either),
@@ -199,8 +209,11 @@ Non-goals are listed at the end.
   reports itself (a connect error, any provider text mentioning a timeout, a status code)
   is still shared, because only the ceiling signal moves to run scope (decision 2).
 - If an executor added later reports its own deadline in a third form, that timeout stays
-  machine-wide until the classifier learns the form: the safe direction. Task 1.0 pins the
-  forms each current executor writes.
+  machine-wide until the classifier learns the form: the safe direction. The opposite
+  case is not safe: an executor that writes one of the two ceiling forms for something
+  other than its attempt deadline would move that failure to run scope. ACP's setup
+  timeout is such a case today, and decision 2 changes it. Task 1.0 pins the forms each
+  current executor writes, setup timeouts included.
 - The run map is in memory, so a restarted run forgets a timeout cooldown. The window is
   120 s by default.
 - In-run cooling across worker, planner and reviewer holds only if they share one selector

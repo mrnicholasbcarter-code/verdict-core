@@ -77,6 +77,13 @@ timeout.
 - **THEN** the failure is recorded in the shared health cache as before
 - **AND** a node whose only eligible route this was is not sent to it again
 
+#### Scenario: An ACP agent does not answer setup
+- **WHEN** an ACP agent does not answer `initialize`, `session/new` or a config request
+  within the setup timeout
+- **THEN** the failure is a timeout that is not the attempt ceiling, recorded in the shared
+  health cache as before
+- **AND** a node whose only eligible route this was is not sent to it again
+
 #### Scenario: Provider rate limit
 - **WHEN** a provider reports a rate limit for a route
 - **THEN** every run on the machine sees the route as cooling until it expires

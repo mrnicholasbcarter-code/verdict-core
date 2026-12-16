@@ -103,22 +103,24 @@ text is not read as the contract:
 
 ## Impact
 - Code (later stories), all in `verdict/orchestration/`: the `attempt_ceiling` flag in
-  `contracts.py` and `recovery.py`, and the reviewer's deadline detail in `review.py`
-  (`_classify_failure`); `eligibility.py` (`record_failure`, `record_session_failure`,
-  `dispatch_blocker`, and the reason label at `:957`); and, for the repeat only,
-  `DagRuntime._drive` in `runtime.py`. The failure call sites in `runtime.py`, `run.py` and
-  `review.py` need no edit.
+  `contracts.py` and `recovery.py`, the reviewer's deadline detail in `review.py`
+  (`_classify_failure`) and ACP's setup timeout in `acp_executor.py` (`_map_result`);
+  `eligibility.py` (`record_failure`, `record_session_failure`, `dispatch_blocker`, and the
+  reason label at `:957`); and, for the repeat only, `DagRuntime._drive` in `runtime.py`.
+  The failure call sites in `runtime.py`, `run.py` and `review.py` need no edit.
 - Tests: new `tests/test_health_attempt_timeout.py`, new
   `tests/test_health_cache_concurrency.py`.
-- Risk tier: high. This touches route admission, so it is a slow-lane change.
+- Risk tier: high. This changes where route health evidence is kept and when a cooled
+  route is refused before dispatch, so it is a slow-lane change. Which routes are admitted
+  does not change.
 - Docs (later stories): `docs/guides/worker-session-feedback.md` says real availability
-  failures become shared health cache records; task 1.3 updates it to say a `timeout` stays
-  in the run.
+  failures become shared health cache records; task 1.3 updates it to say an
+  attempt-ceiling timeout stays in the run.
 - Related: #1567 (this change), #1572 (the story whose runs supplied the evidence),
   #1557 and #1562 (parent context of #1567), #1497 (same fail-open class in the proof store).
 - Related active changes: `bod-304-session-failure-feedback` (its requirement "Durable
   real-terminal availability feedback" projects classified availability failures into the
-  health cache; this change takes `timeout` out of that projection) and
+  health cache; this change takes attempt-ceiling timeouts out of that projection) and
   `serve-denial-recovery` (its design says the run map is consulted where persisted
   cooldowns are; today that holds at selection only, and decision 1 makes it hold at the
   pre-dispatch recheck too).
