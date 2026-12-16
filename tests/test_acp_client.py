@@ -777,8 +777,9 @@ async def test_a_reap_that_fails_during_cancel_keeps_the_cancellation_and_kills_
 ) -> None:
     """The spawn succeeds after the caller cancelled, but reaping it fails (#1443 review).
 
-    The failed reap must not replace the cancellation the caller asked for, and the new
-    process group is still killed and its leader reaped before ``CancelledError`` propagates.
+    The failed reap must not replace the cancellation the caller asked for, the new process
+    group is still killed and its leader reaped, and no task the reaper started is left running
+    before ``CancelledError`` propagates.
     """
     original = asyncio.create_subprocess_exec
     spawned = asyncio.Event()
@@ -792,12 +793,16 @@ async def test_a_reap_that_fails_during_cancel_keeps_the_cancellation_and_kills_
         await release.wait()
         return proc
 
+    reapers: list[Any] = []
+
     async def failing_shutdown(self: Any, *, polite: bool) -> None:
+        reapers.append(self)
         raise RuntimeError("the reap failed")
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed)
     monkeypatch.setattr("verdict.orchestration.acp_client._Run.shutdown", failing_shutdown)
-    task = asyncio.create_task(drive("silent"))
+    # A caller's cancel event gives the reaper a task that only that event would end.
+    task = asyncio.create_task(drive("silent", cancel=asyncio.Event()))
     try:
         await asyncio.wait_for(spawned.wait(), 5)
         task.cancel()
@@ -810,6 +815,8 @@ async def test_a_reap_that_fails_during_cancel_keeps_the_cancellation_and_kills_
         assert not _alive(processes[0].pid)
         with pytest.raises(ProcessLookupError):
             os.killpg(processes[0].pid, 0)
+        assert len(reapers) == 1 and reapers[0].cancel_task is not None
+        assert all(started.done() for started in reapers[0].tasks), "the reaper left tasks running"
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)

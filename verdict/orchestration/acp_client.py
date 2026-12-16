@@ -844,6 +844,7 @@ async def run_turn(
                     spawned = await spawn_task
                 except Exception:
                     return  # spawn failed, whatever the error: there is no process to reap
+                cleanup: _Run | None = None
                 try:
                     cleanup = _Run(
                         spawned, sink, permission_rule, cancel, secrets, cancel_grace, exit_grace
@@ -859,6 +860,13 @@ async def run_turn(
                         os.killpg(spawned.pid, signal.SIGKILL)
                     with contextlib.suppress(Exception):
                         await asyncio.wait_for(spawned.wait(), 5)
+                    # Nor leave behind the tasks the reaper started: the cancel waiter would
+                    # wait on the caller's event forever.
+                    started = list(cleanup.tasks) if cleanup is not None else []
+                    for task in started:
+                        task.cancel()
+                    if started:
+                        await asyncio.wait(started, timeout=1)
 
             cleanup_task = asyncio.create_task(reap_spawn())
             while not cleanup_task.done():
