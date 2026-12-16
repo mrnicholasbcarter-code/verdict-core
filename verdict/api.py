@@ -13,6 +13,7 @@ import sys
 import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
+from concurrent.futures import Future
 from contextlib import suppress
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -320,9 +321,9 @@ intelligence_instance: IntelligenceService | None = None
 #: The one serial worker lane for the request path's blocking state work, created and shut down
 #: with the app (``lifespan``).  ``None`` only before startup and after shutdown.
 state_lane_instance: StateLane | None = None
-#: The lane of an app that has shut down while its worker was still running earlier jobs (the
-#: close gave up on a held job).  It takes no new work, but a write to a row that already exists
-#: is still queued behind those jobs on it, off the event loop, until it has drained.
+#: The lane of an app that has shut down, drained or not.  It takes no new work, but a write to a
+#: row that already exists is still queued on it, behind any job still running there (a close
+#: that gave up on a held job), or on a fresh worker once it has drained; never on the event loop.
 draining_state_lane_instance: StateLane | None = None
 gate_instance: Gate | None = None
 proxy_instance: UpstreamProxy | None = None
@@ -350,17 +351,12 @@ async def _on_state_lane(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) ->
 def _cleanup_lane() -> StateLane | None:
     """The lane that takes a write to a decision row that already exists, or ``None``.
 
-    The app's own lane, or, once the app has shut down, the lane that is still finishing earlier
-    jobs: a write must queue behind them on it, never run on the caller's thread.  ``None`` means
-    no lane is running any job (an app that never started one, or one that has drained).
+    The app's own lane, or, once the app has shut down, the lane it closed: a write must queue on
+    it behind any job still running there, and a drained lane starts a fresh worker for it, so the
+    write never runs on the caller's thread.  ``None`` only when no app ever started a lane (tests
+    that set the instances by hand).
     """
-    lane = state_lane_instance
-    if lane is not None:
-        return lane
-    draining = draining_state_lane_instance
-    if draining is not None and not draining.drained:
-        return draining
-    return None
+    return state_lane_instance or draining_state_lane_instance
 
 
 async def _write_row_on_lane(fn: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
@@ -449,6 +445,10 @@ def _public_models_clock() -> datetime:
 availability_cache_instance: AvailabilityCache | None = None
 eligibility_gate_instance: EligibilityGate | None = None
 evidence_store_instance: EvidenceStore | DurableEvidenceStore | None = None
+#: The evidence store of an app that has shut down, kept with its closed lane
+#: (``draining_state_lane_instance``): a handler still finishing writes its row's ending there,
+#: so a row the app started still ends in the store it was started in (``_row_store``).
+draining_evidence_store_instance: EvidenceStore | DurableEvidenceStore | None = None
 guidance_plane_instance: GuidanceControlPlane | None = None
 model_passport_store_instance: ModelPassportStore | None = None
 #: Startup bootstrap classification recorded by ``lifespan``.
@@ -943,6 +943,7 @@ def _build_model_passport_store() -> ModelPassportStore:
 async def lifespan(app: FastAPI) -> Any:
     global intelligence_instance, gate_instance, proxy_instance, evidence_store_instance
     global guidance_plane_instance, state_lane_instance, draining_state_lane_instance
+    global draining_evidence_store_instance
     validate_server_security(host=os.getenv("LLMGATE_HOST", "127.0.0.1"))
     global server_bootstrap_report
     server_bootstrap_report = server_bootstrap_diagnostics()
@@ -1086,6 +1087,7 @@ async def lifespan(app: FastAPI) -> Any:
     lane = StateLane()
     state_lane_instance = lane
     draining_state_lane_instance = None  # an earlier app's lane is no longer this process's concern
+    draining_evidence_store_instance = None  # nor is its store
     service = intelligence_instance
     service.state_lane = lane
     try:
@@ -1106,14 +1108,16 @@ async def lifespan(app: FastAPI) -> Any:
         finally:
             state_lane_instance = None
             service.state_lane = None
-            # A close that gave up on a held job leaves its worker running: a write to an
-            # existing row still queues behind that job there (``_cleanup_lane``).
-            draining_state_lane_instance = None if lane.drained else lane
+            # Kept after shutdown, drained or not: a handler still finishing writes to an existing
+            # row queues on it (``_cleanup_lane``), and a drained lane starts a fresh worker.
+            draining_state_lane_instance = lane
     intelligence_instance = None
     gate_instance = None
     proxy_instance = None
     availability_cache_instance = None
     eligibility_gate_instance = None
+    # Kept with the closed lane: a handler still finishing writes its row's ending to it.
+    draining_evidence_store_instance = evidence_store_instance
     evidence_store_instance = None
     guidance_plane_instance = None
     model_passport_store_instance = None
@@ -2513,7 +2517,8 @@ async def _relay_completion(request: Request, *, surface: str) -> Response:
         fn: Callable[..., _T], /, *args: Any, row_write: bool = False, **kwargs: Any
     ) -> _T:
         """``_on_state_lane`` for the steps after the decision row exists and before an attempt's
-        own cancellation handler: a task cancelled while it waits still ends its row.
+        own cancellation handler: a task cancelled while it waits still ends its row, and so
+        does one whose step the app's closed lane refuses.
         ``row_write`` marks a write to the row itself (taken by a closed lane as cleanup)."""
         run = _write_row_on_lane if row_write else _on_state_lane
         try:
@@ -2522,6 +2527,15 @@ async def _relay_completion(request: Request, *, surface: str) -> Response:
             _queue_cancelled_terminal(
                 route_evidence, evidence_key, event_prefix=event_prefix, features=features
             )
+            raise
+        except RuntimeError:
+            # The app closed its lane while shutting down and the lane refused new work (a
+            # permit commit): the request fails, but its row still ends, as for a cancellation.
+            lane = state_lane_instance
+            if not row_write and lane is not None and lane.closed:
+                _queue_cancelled_terminal(
+                    route_evidence, evidence_key, event_prefix=event_prefix, features=features
+                )
             raise
 
     async def record_attempt_event(
@@ -3285,6 +3299,17 @@ def _start_evidence(
     return evidence, evidence_key
 
 
+def _row_store() -> EvidenceStore | DurableEvidenceStore | None:
+    """The store that takes an event for a decision row that already exists, or ``None``.
+
+    The app's own store, or, once the app has shut down, the store it was using: a handler that
+    outlives the app still ends the row in the store the row was started in, as its write still
+    queues on the closed lane (``_cleanup_lane``).  ``None`` when no app ever set one.
+    """
+    store = evidence_store_instance
+    return store if store is not None else draining_evidence_store_instance
+
+
 def _finish_evidence(
     evidence: ExplainEvidence, event: Any, evidence_key: str | None = None
 ) -> ExplainEvidence:
@@ -3292,8 +3317,9 @@ def _finish_evidence(
 
     events = evidence.events or (evidence.outcome_event,)
     updated = ExplainEvidence(evidence.routing_decision, event, events=(*events, event))
-    if evidence_store_instance is not None and evidence_key is not None:
-        stored = evidence_store_instance.update_outcome(evidence_key, event, scope=evidence.scope)
+    store = _row_store()
+    if store is not None and evidence_key is not None:
+        stored = store.update_outcome(evidence_key, event, scope=evidence.scope)
         if stored is not None:
             return stored
     return updated
@@ -3358,17 +3384,19 @@ def _queue_cancelled_terminal(
     and before any attempt could record the cancellation.  The event is queued behind the job
     the task was waiting on, so it lands after it; a request that already has a terminal event
     keeps it (an append of a different terminal outcome is refused and ignored).  It is queued
-    as lane cleanup, which a closed lane still takes while its worker runs, including one the
-    close gave up on, so a task cancelled during shutdown still ends its row, in order and off
-    the event loop.  With no lane running any job (the app never started one, or has drained)
-    it is written at once.
+    as lane cleanup, which a closed lane still takes, including one the close gave up on and one
+    that has drained (a fresh worker takes it), so a task cancelled during or after shutdown
+    still ends its row, in order and off the event loop; a queued write that fails is logged.
+    Only when no app ever started a lane (tests that set the instances by hand) is it written at
+    once, on the caller's thread.
     """
     if evidence_key is None:
         return
     event = _cancelled_event(evidence, event_prefix=event_prefix, features=features)
     lane = _cleanup_lane()
     if lane is not None:
-        lane.submit_cleanup(_finish_evidence, evidence, event, evidence_key)
+        queued = lane.submit_cleanup(_finish_evidence, evidence, event, evidence_key)
+        queued.add_done_callback(_warn_if_the_cancelled_terminal_failed)
         return
     # Without a lane the work runs inline and cannot be cancelled while it waits, so a missing
     # lane here means no job is running anywhere: write it now, never replace the cancellation
@@ -3377,6 +3405,18 @@ def _queue_cancelled_terminal(
         _finish_evidence(evidence, event, evidence_key)
     except Exception:
         logger.warning("the cancelled terminal event could not be recorded", exc_info=True)
+
+
+def _warn_if_the_cancelled_terminal_failed(queued: Future[Any]) -> None:
+    """Log a queued cancelled terminal event that could not be recorded.
+
+    Nothing awaits that write (its request task was cancelled), so a store error, or a lane that
+    could not start a worker for it, would otherwise leave the row open with no trace.  The write
+    made without a lane logs the same warning.
+    """
+    error = None if queued.cancelled() else queued.exception()
+    if error is not None:
+        logger.warning("the cancelled terminal event could not be recorded", exc_info=error)
 
 
 class _StartJob:

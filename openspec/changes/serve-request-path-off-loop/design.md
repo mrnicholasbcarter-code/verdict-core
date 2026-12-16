@@ -69,10 +69,14 @@ request, `/health` 16 to 32 s.
    only when the lane is closed and nothing is pending, so a close that gave up on a held job
    leaves the worker running its queue and any cleanup that arrives, in order; a cleanup that
    arrives after the worker retired gets a fresh worker, which retires again when idle. The
-   lifespan clears the app's lane references at shutdown (new work then has no lane), but keeps
-   a lane that has not drained reachable for cleanup only (`draining_state_lane_instance`), so a
-   handler that is still finishing writes behind the held job instead of inline. A cleanup that
-   cannot be queued (no worker can be started) fails its future and is never run inline.
+   lifespan clears the app's lane reference at shutdown (new work then has no lane), but keeps
+   the closed lane reachable for cleanup only (`draining_state_lane_instance`), drained or not,
+   so a handler that is still finishing writes behind any held job, or starts a fresh worker
+   once the lane has drained, instead of inline. It keeps the app's evidence store reachable the
+   same way (`draining_evidence_store_instance`), so that write lands in the store the row was
+   started in instead of finding no store. A cleanup that cannot be queued (no worker can be
+   started) fails its future and is never run inline; a cancelled terminal event queued that way
+   is logged when it fails, since nothing awaits it.
 6. **Never hold the lane across an upstream call.** The lane runs the decision before the call
    and the bookkeeping after it; streaming and the upstream call stay on the loop.
 7. **Lifecycle.** The lifespan creates the lane as its last startup step (a failed startup leaves
@@ -84,13 +88,21 @@ request, `/health` 16 to 32 s.
 
 ## Risks / Trade-offs
 
-- A write to an existing row made when no lane is running any job runs on the caller's thread:
-  an app whose lifespan never started (tests that set the instances by hand), or one that has
-  shut down and drained. Nothing is queued for it to overtake, and after the lifespan has ended
-  there is no `/health` left to stall.
+- A write to an existing row runs on the caller's thread only when the app's lifespan never
+  started (tests that set the instances by hand): no lane exists, so nothing is queued for it to
+  overtake. After the lifespan has ended, the write queues on the closed lane, including once it
+  has drained (a fresh worker takes it), so it never runs on the event loop.
+- After the lifespan has ended, new work is not refused but runs on the caller's thread, as a
+  lane step with no lane always did: a request still retrying then (an attempt failed after the
+  app shut down) commits its next dispatch permit on the event loop. Only a handler that
+  outlives the lifespan gets there; the server is no longer serving `/health` by then, and the
+  permit commit takes the health cache's own lock. While the app is shutting down (its lane
+  closed but still its own) the closed lane refuses that commit instead: the request fails, and
+  its row ends with a `cancelled` event queued on the closed lane.
 - The lane references are process-wide, like `intelligence_instance` and the other globals the
   lifespan replaces. A handler that outlives its own lifespan and then meets a later lifespan in
-  the same process resolves its lane, like its service, from the later one. `verdict serve` has
+  the same process resolves its lane and its evidence store, like its service, from the later
+  one. `verdict serve` has
   one lifespan per process (`uvicorn.run`; `reload=True` restarts the process), so this arises
   only in a test that starts the app twice, where no request outlives its lifespan. Lane
   ownership per request is not built.

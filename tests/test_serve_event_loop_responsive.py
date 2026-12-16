@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -1114,6 +1115,7 @@ def test_a_start_job_abandoned_after_it_finished_ends_its_row_once_whatever_the_
         await asyncio.wrap_future(lane.submit(job, object()))
         if lane_state != "open":
             await lane.aclose(timeout=0.05)
+        monkeypatch.setattr(api, "draining_state_lane_instance", None, raising=False)
         monkeypatch.setattr(api, "state_lane_instance", None if lane_state == "gone" else lane)
         job.abandon()
         if lane_state != "gone":
@@ -1155,6 +1157,354 @@ def test_a_cancelled_lifespan_teardown_still_clears_the_lane_references(
     lane = asyncio.run(scenario())
     assert lane.closed
     assert api.state_lane_instance is None and service.state_lane is None
+
+
+def _rows_the_store_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[DurableEvidenceStore, str, str]]:
+    """Each decision row the real evidence store starts, as (store, key, scope), so a test can
+    read back from the store itself how the row ended, not only which thread wrote it."""
+    rows: list[tuple[DurableEvidenceStore, str, str]] = []
+    real_put = DurableEvidenceStore.put
+
+    def put(store: DurableEvidenceStore, evidence: Any, *, scope: str) -> str:
+        key = real_put(store, evidence, scope=scope)
+        rows.append((store, key, scope))
+        return key
+
+    monkeypatch.setattr(DurableEvidenceStore, "put", put)
+    return rows
+
+
+def _stored_events(rows: list[tuple[DurableEvidenceStore, str, str]]) -> list[tuple[str, str]]:
+    """The events the store holds for the one row a test started, oldest first."""
+    assert len(rows) == 1, rows
+    store, key, scope = rows[0]
+    stored = store.find(evidence_id=key, scope=scope)
+    assert stored is not None, "the store has no such row"
+    return [(event.event_type or "", event.outcome) for event in stored.events]
+
+
+def test_a_request_still_in_upstream_io_when_the_lifespan_ends_records_on_the_lane(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SB1b review (#1362): the app ends while a request awaits its upstream call.
+
+    The request's terminal write must still run on the lane's worker, never on the event loop,
+    and must land in the store the row was started in (the app's store is gone by then).
+    """
+    import httpx
+
+    from tests.relay_proof_helpers import assignment_headers
+
+    harness = _Harness(monkeypatch, _service(), tmp_path)
+    rows = _rows_the_store_started(monkeypatch)
+    writer_threads: list[str] = []
+    real_finish = api._finish_evidence
+
+    def recording_finish(evidence: Any, event: Any, key: Any = None) -> Any:
+        writer_threads.append(threading.current_thread().name)
+        return real_finish(evidence, event, key)
+
+    monkeypatch.setattr(api, "_finish_evidence", recording_finish)
+    real_upstream = harness.transport.handle_async_request
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        await asyncio.wait_for(release.wait(), HOLD_SECONDS * 4)
+        return await real_upstream(request)
+
+    monkeypatch.setattr(harness.transport, "handle_async_request", upstream)
+
+    async def scenario() -> httpx.Response:
+        lifespan = contextlib.asynccontextmanager(api.lifespan)(api.app)
+        await lifespan.__aenter__()
+        transport = httpx.ASGITransport(app=api.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            request = asyncio.ensure_future(
+                client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "messages": [{"role": "user", "content": "summarize this paragraph"}],
+                        "max_tokens": 16,
+                        "criticality": "low",
+                        "model": FREE,
+                    },
+                    headers=assignment_headers(FREE),
+                )
+            )
+            await asyncio.wait_for(entered.wait(), 10)
+            # The app ends while the upstream call is still in flight.
+            await lifespan.__aexit__(None, None, None)
+            assert api.state_lane_instance is None
+            release.set()
+            return await request
+
+    response = asyncio.run(scenario())
+    assert response.status_code == 200, response.text
+    assert writer_threads, "the request never recorded how it ended"
+    assert all(name.startswith(LANE_PREFIX) for name in writer_threads), writer_threads
+    events = _stored_events(rows)
+    assert events[-1] == ("chat_completion_buffered", "success"), events
+
+
+def test_a_write_after_the_lane_drained_completes_on_a_fresh_worker_without_hanging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SB1b review (#1362): a handler that finishes after shutdown, on a drained lane.
+
+    The lifespan ends with nothing queued, so the lane drains and its worker retires.  The
+    handler's late write must not hang or raise on the closed lane: it completes, within a bound,
+    on a fresh lane worker (never the event loop thread), and that worker retires again, and the
+    row's ending is in the store the row was started in.
+    Fails on the parent code, where a drained lane was dropped and the write ran on MainThread,
+    and at 6298904, where the write found no store after shutdown and was never stored.
+    """
+    import httpx
+
+    from tests.relay_proof_helpers import assignment_headers
+
+    harness = _Harness(monkeypatch, _service(), tmp_path)
+    rows = _rows_the_store_started(monkeypatch)
+    completed: list[tuple[str, str]] = []
+    real_finish = api._finish_evidence
+
+    def recording_finish(evidence: Any, event: Any, key: Any = None) -> Any:
+        result = real_finish(evidence, event, key)  # recorded only once the write returned
+        completed.append((event.outcome, threading.current_thread().name))
+        return result
+
+    monkeypatch.setattr(api, "_finish_evidence", recording_finish)
+    real_upstream = harness.transport.handle_async_request
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def upstream(request: httpx.Request) -> httpx.Response:
+        entered.set()
+        await asyncio.wait_for(release.wait(), HOLD_SECONDS * 4)
+        return await real_upstream(request)
+
+    monkeypatch.setattr(harness.transport, "handle_async_request", upstream)
+
+    async def scenario() -> tuple[httpx.Response, StateLane]:
+        lifespan = contextlib.asynccontextmanager(api.lifespan)(api.app)
+        await lifespan.__aenter__()
+        lane = api.state_lane_instance
+        assert lane is not None
+        transport = httpx.ASGITransport(app=api.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            request = asyncio.ensure_future(
+                client.post(
+                    "/v1/chat/completions",
+                    json={
+                        "messages": [{"role": "user", "content": "summarize this paragraph"}],
+                        "max_tokens": 16,
+                        "criticality": "low",
+                        "model": FREE,
+                    },
+                    headers=assignment_headers(FREE),
+                )
+            )
+            await asyncio.wait_for(entered.wait(), 10)
+            await lifespan.__aexit__(None, None, None)
+            assert lane.drained, "the lane still held a job; this test needs a drained lane"
+            release.set()
+            # Bounded: a late write that hung on the closed lane fails here, not by stalling.
+            return await asyncio.wait_for(request, 10), lane
+
+    response, lane = asyncio.run(scenario())
+    assert response.status_code == 200, response.text
+    assert [outcome for outcome, _ in completed if outcome != "unknown"], completed
+    assert all(name.startswith(LANE_PREFIX) for _, name in completed), completed
+    events = _stored_events(rows)
+    assert events[0] == ("execution_started", "unknown"), events
+    assert events[-1] == ("chat_completion_buffered", "success"), events
+    assert lane.drained
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any(
+        t.name.startswith(LANE_PREFIX) for t in threading.enumerate()
+    ):
+        time.sleep(0.02)
+    assert not [t for t in threading.enumerate() if t.name.startswith(LANE_PREFIX)]
+
+
+# Baseline coverage: passes before and after the #1362 fix (it runs inside a live lifespan, which
+# that fix does not change).  It guards the spec scenario "A cancellation during terminal
+# bookkeeping keeps the queued write", not the fix.
+def test_a_cancel_during_terminal_bookkeeping_after_upstream_completes_writes_one_terminal_event(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """SB1b spec split (#1362): cancellation after the upstream call completed.
+
+    The upstream call returns and its attempt is recorded; the request's terminal evidence write
+    is then queued behind a lane job that is held, and the request task is cancelled while that
+    write waits.  The queued terminal event still runs, after the held job, exactly once, and no
+    cancelled event is added; the upstream call is made once.  The held job is queued from inside
+    the handler, just before the terminal write, so the cancellation always lands while the write
+    is queued, never before it or after it has run.
+    """
+    import httpx
+
+    from tests.relay_proof_helpers import assignment_headers
+
+    harness = _Harness(monkeypatch, _service(), tmp_path)
+    order: list[tuple[str, str]] = []
+    real_finish = api._finish_evidence
+
+    def recording_finish(evidence: Any, event: Any, key: Any = None) -> Any:
+        order.append((event.event_type, event.outcome))
+        return real_finish(evidence, event, key)
+
+    monkeypatch.setattr(api, "_finish_evidence", recording_finish)
+    gate = threading.Event()
+    held: list[Any] = []
+    state: dict[str, asyncio.Event] = {}
+    real_write = api._write_row_on_lane
+    terminal_write = api._finish_with_observation
+
+    def held_job() -> None:
+        gate.wait(HOLD_SECONDS * 4)
+        order.append(("held_job", "released"))
+
+    async def write_spy(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        if fn is terminal_write and not held:
+            lane = api.state_lane_instance
+            assert lane is not None
+            held.append(lane.submit(held_job))  # the terminal write queues behind this job
+            state["queued"].set()  # the test runs only once the handler waits on its write
+        return await real_write(fn, *args, **kwargs)
+
+    monkeypatch.setattr(api, "_write_row_on_lane", write_spy)
+
+    async def scenario() -> None:
+        state["queued"] = asyncio.Event()
+        async with api.app.router.lifespan_context(api.app):
+            lane = api.state_lane_instance
+            assert lane is not None
+            transport = httpx.ASGITransport(app=api.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                request = asyncio.ensure_future(
+                    client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "messages": [{"role": "user", "content": "summarize this paragraph"}],
+                            "max_tokens": 16,
+                            "criticality": "low",
+                            "model": FREE,
+                        },
+                        headers=assignment_headers(FREE),
+                    )
+                )
+                await asyncio.wait_for(state["queued"].wait(), 10)
+                request.cancel()  # the terminal write is queued behind the held job
+                with contextlib.suppress(asyncio.CancelledError):
+                    await request
+                assert request.cancelled(), "the request task was not cancelled"
+                assert ("held_job", "released") not in order, "the held job ended too early"
+                gate.set()
+                await asyncio.wrap_future(held[0])
+                await lane.run(lambda: None)  # everything queued before this has now run
+
+    asyncio.run(scenario())
+
+    assert len(harness.transport.requests) == 1, harness.transport.requests
+    # "unknown" marks the row's attempt events, not an ending; exactly one event ends the row.
+    endings = [event for event in order if event[1] not in {"unknown", "released"}]
+    assert endings == [("chat_completion_buffered", "success")], order
+    assert order.index(("held_job", "released")) < order.index(endings[0]), order
+
+
+def test_a_queued_cancelled_terminal_that_fails_is_logged_not_lost(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#1362 review: nothing awaits the cancelled terminal event a cancelled task queues.
+
+    After shutdown that event now always goes to the closed lane, drained or not, so a write that
+    fails there (or a lane that cannot start a worker for it) must be logged, as the write made
+    without a lane always was, not left in a future nobody reads.  Fails at 209e852.
+    """
+
+    def failing_finish(evidence: Any, event: Any, key: str | None = None) -> Any:
+        raise RuntimeError("the evidence store is unavailable")
+
+    monkeypatch.setattr(api, "_finish_evidence", failing_finish)
+    monkeypatch.setattr(
+        api, "_cancelled_event", lambda evidence, *, event_prefix, features: f"{event_prefix}_gone"
+    )
+
+    async def scenario() -> None:
+        lane = StateLane()
+        await lane.aclose()  # the app has shut down and its lane has drained
+        assert lane.drained
+        monkeypatch.setattr(api, "state_lane_instance", None)
+        monkeypatch.setattr(api, "draining_state_lane_instance", lane)
+        api._queue_cancelled_terminal("evidence", "key", event_prefix="chat", features={})
+        await lane.run_cleanup(lambda: None)  # the failed write was queued before this one
+
+    with caplog.at_level(logging.WARNING, logger="verdict.api"):
+        asyncio.run(scenario())
+    logged = [record for record in caplog.records if record.name == "verdict.api"]
+    messages = [record.getMessage() for record in logged]
+    assert messages == ["the cancelled terminal event could not be recorded"], logged
+    assert logged[0].exc_info is not None, "the store error was not attached"
+
+
+def test_a_permit_commit_refused_by_the_closing_lane_still_ends_the_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#1362 review: the app closes its lane while shutting down, before a request's permit commit.
+
+    The closed lane, still the app's own, refuses the commit (new work), so the request fails
+    with no upstream call; its decision row must still end, with a ``cancelled`` event queued on
+    the closed lane, in the store.  Fails at 6e640b8, where the row kept ``execution_started``.
+    """
+    import httpx
+
+    from tests.relay_proof_helpers import assignment_headers
+
+    harness = _Harness(monkeypatch, _service(), tmp_path)
+    rows = _rows_the_store_started(monkeypatch)
+    real_on_state_lane = api._on_state_lane
+    permit_commit = api._commit_dispatch_permit
+    refused: list[BaseException] = []
+
+    async def close_before_the_permit(fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+        if fn is permit_commit:
+            lane = api.state_lane_instance
+            assert lane is not None
+            await lane.aclose(timeout=5)  # the app starts shutting down; the lane is still its own
+            try:
+                return await real_on_state_lane(fn, *args, **kwargs)
+            except RuntimeError as error:
+                refused.append(error)
+                raise
+        return await real_on_state_lane(fn, *args, **kwargs)
+
+    monkeypatch.setattr(api, "_on_state_lane", close_before_the_permit)
+
+    async def scenario() -> None:
+        async with api.app.router.lifespan_context(api.app):
+            transport = httpx.ASGITransport(app=api.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                with contextlib.suppress(Exception):
+                    await client.post(
+                        "/v1/chat/completions",
+                        json={
+                            "messages": [{"role": "user", "content": "summarize this paragraph"}],
+                            "max_tokens": 16,
+                            "criticality": "low",
+                            "model": FREE,
+                        },
+                        headers=assignment_headers(FREE),
+                    )
+        # The lifespan's own close has waited for the cleanup the refusal queued.
+
+    asyncio.run(scenario())
+
+    assert refused, "the closed lane did not refuse the permit commit"
+    assert harness.transport.requests == [], "a refused request reached the upstream"
+    events = _stored_events(rows)
+    assert events[-1] == ("chat_completion_cancelled", "cancelled"), events
 
 
 def test_buffered_bookkeeping_keeps_its_order_in_one_lane_job(

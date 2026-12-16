@@ -50,9 +50,13 @@ queue after that bound and retire only when nothing is pending.
 - **WHEN** a request is denied, or the decision raises `ExecutionPathError` or another error
 - **THEN** no upstream call is made and no proof is minted for a denial, `ExecutionPathError` is the same 400 and another error the same 500
 
-#### Scenario: A cancelled waiter does not drop its job, and a started row is ended
-- **WHEN** a request task is cancelled while its terminal evidence write is queued behind a busy lane, or while its decision row is being started or its permit committed
-- **THEN** the queued write still runs in order, and the cancelled request's decision row gets a `cancelled` terminal event, with no upstream call made
+#### Scenario: A cancellation before dispatch ends the row with no upstream call
+- **WHEN** a request task is cancelled while its decision row is being started or its dispatch permit committed, before any upstream call
+- **THEN** no upstream call is made, and the cancelled request's decision row gets a `cancelled` terminal event
+
+#### Scenario: A cancellation during terminal bookkeeping keeps the queued write
+- **WHEN** a request task is cancelled after its upstream call completed, while its terminal evidence write is queued behind a busy lane
+- **THEN** the queued terminal event still runs in order and completes exactly once, and the request's row ends with that one terminal event (no second `cancelled` event is recorded)
 
 #### Scenario: A row is ended even when the lane closed first
 - **WHEN** the lane is closed (also after the close gave up waiting for a held job) and then a request task is cancelled while its start job or its permit commit is still held, or while it awaits its upstream call
@@ -70,6 +74,10 @@ queue after that bound and retire only when nothing is pending.
 - **WHEN** the app has shut down because its close gave up waiting for a held job, and a request handler then writes to its existing decision row (a terminal event, or the cancelled event of a cancelled task)
 - **THEN** the write is queued behind the held job on the lane's worker and runs after it, in submission order, on the worker's thread and not on the event loop
 
+#### Scenario: A permit commit refused by the closing lane still ends the row
+- **WHEN** the app closes its lane while shutting down and a request then reaches its dispatch permit commit
+- **THEN** the lane refuses the commit, no upstream call is made, the request fails, and its decision row gets a `cancelled` terminal event queued on the closed lane
+
 #### Scenario: A cleanup submitted to a drained lane gets a fresh worker
 - **WHEN** a cleanup is submitted to a lane that was closed and has drained (its worker retired)
-- **THEN** it runs on a fresh single worker of the lane, never on the caller's thread, and that worker retires again when idle; a handler's write made when no lane is running any job (the app never started one, or its lane has drained) runs where it is called, with no job to overtake
+- **THEN** it runs on a fresh single worker of the lane, never on the caller's thread, and that worker retires again when idle; a handler's write to an existing row after shutdown is queued on the closed lane the same way, even once the lane has drained, never runs on the event loop, and lands in the evidence store the app was using; a write runs where it is called only when the app never started a lane (no lifespan, as in tests that set the instances by hand), where no job is running anywhere to overtake
