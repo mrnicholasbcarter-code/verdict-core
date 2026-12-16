@@ -341,6 +341,8 @@ class NodeRun:
     # #1461: the node's single opt-in confirmation batch (None = not authorized).
     reroute_batch: Any | None = None
     dispatched_attempt: int = 0
+    # #1566: the commit the current attempt's checkout was created on ("" = none yet).
+    worktree_base: str = ""
     # BOD-433: the permit the current attempt was sent under (None = no send yet).
     permit: DispatchPermit | None = None
     # Per-attempt chosen effort. Reset on every reselection so a replaced
@@ -509,7 +511,7 @@ class Git:
             return await self._remove_worktree_unlocked(path)
 
     async def changed_files(
-        self, cwd: Path, base: str, *, owned_files: Sequence[str] = ()
+        self, cwd: Path, base: str, *, owned_files: Sequence[str] = (), renames: bool = True
     ) -> list[str]:
         """``git diff`` of the deliverable, excluding tool byproducts.
 
@@ -611,12 +613,18 @@ class Git:
         self.owned_ignored[str(cwd)] = OwnedIgnoredReport(
             forced=tuple(forced), refused=tuple(refused)
         )
-        # quotepath off: a non-ASCII path must come back as itself, not as a quoted
-        # escape that no ownership check can match.
-        out = await self.call(
-            "-c", "core.quotepath=off", "diff", "--cached", "--name-only", base, cwd=cwd
-        )
-        return [line for line in out.splitlines() if line.strip()]
+        # -z: every path comes back as itself. Without it git quotes non-ASCII names
+        # and names with quotes, backslashes or tabs, and no ownership check can
+        # match the quoted form; call() would also strip a leading or trailing space.
+        # renames=False lists both halves of a rename, so a caller that restages the
+        # paths it is given keeps the deletion too.
+        argv = ["git", "diff", "--cached", "--name-only", "-z"]
+        if not renames:
+            argv.append("--no-renames")
+        code, out = await self.run((*argv, base), cwd, 120)
+        if code != 0:
+            raise OrchestrationError(f"{' '.join(argv)} failed ({code}): {out[-600:]}")
+        return [path for path in out.split("\0") if path]
 
     async def commit_all(self, cwd: Path, message: str) -> str:
         await self.call("add", "-A", cwd=cwd)
@@ -2009,6 +2017,7 @@ class DagRuntime:
             self._set(run, NodeState.ADMITTED)
             base = await self._node_base(node)
             await self.git.add_worktree(worktree, branch, base)
+            run.worktree_base = await self.git.head(worktree)
             # BOD-308: restore salvaged partial work from a previous attempt.
             # fix(retry-clean-base): after a REJECTED attempt (work was judged wrong)
             # start from the clean base instead of restoring stale partial files.
@@ -3194,7 +3203,10 @@ class DagRuntime:
                             }
                         )
         finally:
-            await self.git.remove_worktree(worktree)
+            # #1566: a deadline cancel that lands here leaves the checkout for
+            # _checkpoint, as the attempt's own cleanup does.
+            if not self._deadline_reached:
+                await self.git.remove_worktree(worktree)
         return False
 
     async def _checkpoint(self, run: NodeRun) -> None:
@@ -3212,14 +3224,24 @@ class DagRuntime:
         if not worktree.is_dir():
             return
         changed: list[str] = []
-        worker_committed = False
+        worker_committed = lock_removed = False
         try:
-            base = await self._node_base(run.node)
+            # Every node task has been awaited, so a lock left in this checkout's git
+            # directory is from a git process the cancel killed, and would fail the add.
+            gitdir = Path(await self.git.call("rev-parse", "--absolute-git-dir", cwd=worktree))
+            if (gitdir / "index.lock").is_file():
+                (gitdir / "index.lock").unlink()
+                lock_removed = True
+            # The commit the checkout was created on. Recomputing _node_base here would
+            # build a fresh merge for a node with several dependencies.
+            base = run.worktree_base or await self._node_base(run.node)
             head = await self.git.head(worktree)
             worker_committed = head != await self.git.call(
                 "rev-parse", "--verify", f"{base}^{{commit}}", cwd=worktree
             )
-            staged = await self.git.changed_files(worktree, base, owned_files=run.node.owned_files)
+            staged = await self.git.changed_files(
+                worktree, base, owned_files=run.node.owned_files, renames=False
+            )
             # changed_files stages all of add -A and does not filter by owned files,
             # so keep only the owned paths and restage exactly those. -f because
             # changed_files force-added owned ignored files after its checks: a
@@ -3232,15 +3254,12 @@ class DagRuntime:
             # changed_files diffs against the node base, but the commit goes on the
             # branch head. A path the worker already deleted in its own commit is
             # neither in the index nor on disk, and naming it makes the add fail.
-            listed = await self.git.call(
-                "-c",
-                "core.quotepath=off",
-                "ls-files",
-                "--",
-                *(f":(literal){p}" for p in changed),
-                cwd=worktree,
+            code, listed = await self.git.run(
+                ("git", "ls-files", "-z", "--", *(f":(literal){p}" for p in changed)), worktree, 60
             )
-            tracked = set(listed.splitlines())
+            if code != 0:
+                raise OrchestrationError(f"git ls-files failed ({code}): {listed[-600:]}")
+            tracked = {p for p in listed.split("\0") if p}
             present = [
                 p
                 for p in changed
@@ -3282,6 +3301,7 @@ class DagRuntime:
             file_count=len(changed),
             evidence_truncated=len(changed) > _MAX_EVIDENCE_PATHS,
             worker_committed=worker_committed,
+            stale_index_lock_removed=lock_removed,
             error=error,
         )
 

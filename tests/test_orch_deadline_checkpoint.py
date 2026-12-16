@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -25,7 +26,7 @@ from verdict.orchestration.deliver import (
 )
 from verdict.orchestration.executors import ScriptedExecutor
 from verdict.orchestration.receipt import EventLog
-from verdict.orchestration.runtime import DagRuntime, RuntimePolicy
+from verdict.orchestration.runtime import DagRuntime, RuntimePolicy, subprocess_runner
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -49,12 +50,15 @@ def repo(tmp_path: Path) -> Path:
     return root
 
 
-def _node(nid: str = "a", *owned: str, verify: str = "") -> WorkNode:
+def _node(
+    nid: str = "a", *owned: str, verify: str = "", depends_on: tuple[str, ...] = ()
+) -> WorkNode:
     return WorkNode(
         nid,
         f"write {nid}",
         owned_files=owned or (f"{nid}.txt",),
         verification_command=("sh", "-c", verify or f"test -f {nid}.txt"),
+        depends_on=depends_on,
     )
 
 
@@ -77,7 +81,12 @@ def _write_own(nid: str, cwd: Path) -> None:
 
 
 def _deadline_run(
-    repo: Path, *, nodes: tuple[WorkNode, ...] = (), write: Write = _write_own, events: Any = None
+    repo: Path,
+    *,
+    nodes: tuple[WorkNode, ...] = (),
+    write: Write = _write_own,
+    events: Any = None,
+    runner: Any = subprocess_runner,
 ) -> tuple[Any, Any, Path]:
     """Each node writes its files, then hangs until the run deadline cancels it.
 
@@ -112,6 +121,7 @@ def _deadline_run(
         prompt_for=lambda n, cwd, **kw: f"{n.node_id}: {n.objective}",
         reviewer=None,
         policy=RuntimePolicy(require_review=False, run_repo_gates=False, run_deadline_seconds=60),
+        runner=runner,
         now=lambda: NOW,
     )
     result = asyncio.run(runtime.run())
@@ -168,12 +178,12 @@ def test_every_in_flight_node_gets_its_own_checkpoint(repo: Path) -> None:
 
 
 def test_a_failed_checkpoint_is_recorded_and_the_run_stays_blocked(repo: Path) -> None:
-    def write(nid: str, cwd: Path) -> None:
-        _write_own(nid, cwd)
-        gitdir = Path((cwd / ".git").read_text().split(":", 1)[1].strip())
-        (gitdir / "index.lock").write_text("")  # every git write in the worktree now fails
+    async def failing_commit(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
+        if "commit" in argv and any(str(a).startswith("checkpoint ") for a in argv):
+            return 1, "simulated commit failure"
+        return await subprocess_runner(argv, cwd, timeout)
 
-    result, events, _ = _deadline_run(repo, write=write)
+    result, events, _ = _deadline_run(repo, runner=failing_commit)
     assert result.reason == "run deadline exceeded"
     [row] = events.of("checkpoint", "a")
     assert row["sha"] == "" and row["error"].startswith("OrchestrationError")
@@ -246,3 +256,79 @@ def test_a_non_ascii_owned_path_is_checkpointed(repo: Path) -> None:
     [row] = events.of("checkpoint", "a")
     assert row["files"] == ["résumé.txt"] and row["error"] == ""
     assert _git(repo, "show", f"{_node_branch(repo)}:résumé.txt") == "partial work"
+
+
+def _gitdir(cwd: Path) -> Path:
+    return Path((cwd / ".git").read_text().split(":", 1)[1].strip())
+
+
+def test_a_stale_index_lock_from_a_killed_git_does_not_fail_the_checkpoint(repo: Path) -> None:
+    # A git process the cancel killed leaves index.lock behind in the checkout.
+    def write(nid: str, cwd: Path) -> None:
+        _write_own(nid, cwd)
+        (_gitdir(cwd) / "index.lock").write_text("")
+
+    _, events, _ = _deadline_run(repo, write=write)
+    [row] = events.of("checkpoint", "a")
+    assert row["error"] == "" and row["stale_index_lock_removed"] is True
+    assert _git(repo, "show", f"{_node_branch(repo)}:a.txt") == "partial work"
+
+
+def test_an_uncommitted_rename_keeps_both_halves(repo: Path) -> None:
+    def write(nid: str, cwd: Path) -> None:
+        (cwd / "old.txt").rename(cwd / "a.txt")
+
+    _, events, _ = _deadline_run(repo, nodes=(_node("a", "a.txt", "old.txt"),), write=write)
+    [row] = events.of("checkpoint", "a")
+    assert sorted(row["files"]) == ["a.txt", "old.txt"]
+    assert "old.txt" not in _git(repo, "ls-tree", "--name-only", _node_branch(repo)).split()
+
+
+def test_an_owned_path_git_would_quote_is_checkpointed(repo: Path) -> None:
+    name = 'q"uote\tab.txt'  # git C-quotes a double quote and a tab even with quotepath off
+
+    def write(nid: str, cwd: Path) -> None:
+        (cwd / name).write_text("partial work\n")
+
+    _, events, _ = _deadline_run(repo, nodes=(_node("a", name),), write=write)
+    [row] = events.of("checkpoint", "a")
+    assert row["files"] == [name] and row["error"] == ""
+
+
+def test_a_node_with_two_dependencies_is_not_marked_worker_committed(repo: Path) -> None:
+    # c starts on a merge of a and b. Rebuilding that merge at the deadline, a second
+    # later, gives another SHA, which must not read as a commit by the worker.
+    def write(nid: str, cwd: Path) -> WorkerTerminal | None:
+        if nid != "c":
+            return _done(nid, cwd)
+        time.sleep(1.1)  # the merge commit's timestamp moves on
+        _write_own(nid, cwd)
+        return None
+
+    nodes = (_node("a"), _node("b"), _node("c", depends_on=("a", "b")))
+    _, events, _ = _deadline_run(repo, nodes=nodes, write=write)
+    [row] = events.of("checkpoint", "c")
+    assert row["error"] == "" and row["worker_committed"] is False
+    assert _files(repo, "c") == ["c.txt"]
+
+
+def test_a_deadline_during_salvage_of_a_failed_attempt_keeps_its_work(repo: Path) -> None:
+    # The worker fails, and the deadline cancels the node while the failure path is
+    # listing the files to salvage. The checkout must survive for the checkpoint.
+    held = False
+
+    async def slow_first_listing(argv: Sequence[str], cwd: Path, timeout: float) -> tuple[int, str]:
+        nonlocal held
+        if "--name-only" in argv and not held:
+            held = True
+            await asyncio.sleep(5)  # the run loop's deadline check cancels this
+        return await subprocess_runner(argv, cwd, timeout)
+
+    def write(nid: str, cwd: Path) -> WorkerTerminal:
+        _write_own(nid, cwd)
+        return WorkerTerminal(ok=False, model="r1/m1", error="worker failed")
+
+    _, events, _ = _deadline_run(repo, write=write, runner=slow_first_listing)
+    assert held, "the failure path never listed files"
+    [row] = events.of("checkpoint", "a")
+    assert row["error"] == "" and _files(repo) == ["a.txt"]

@@ -7,10 +7,13 @@ When a run reaches its deadline, the system SHALL cancel each in-flight node, wa
 it to stop, and then commit that node's changed owned files on the node's own branch
 in the node's worktree. The system SHALL NOT commit a file the node does not own, and
 SHALL NOT push, merge or move any other branch. An owned file that the normal path
-would commit, including an owned file that is git-ignored or has a non-ASCII name,
-SHALL be committed. A node cancelled after its worker returned, during verification,
-lint autofix, review or repo gates, SHALL be checkpointed the same way. An owned file
-the worker already deleted in its own commit SHALL NOT make the checkpoint fail.
+would commit, including an owned file that is git-ignored or whose name git would
+quote (non-ASCII, a double quote, a tab), SHALL be committed, and an uncommitted rename
+between owned paths SHALL keep both halves. A node cancelled after its worker returned
+(verification, lint autofix, review, repo gates) or while a failed attempt is being
+salvaged SHALL be checkpointed the same way. An owned file the worker already deleted
+in its own commit SHALL NOT make the checkpoint fail, and neither SHALL an
+`index.lock` left in the checkout by a git process the cancel killed.
 
 #### Scenario: Owned work at the deadline
 - **WHEN** node `a`, owning `a.txt`, has written `a.txt` and the run reaches its deadline
@@ -40,9 +43,9 @@ the worker already deleted in its own commit SHALL NOT make the checkpoint fail.
 ### Requirement: Each checkpoint is recorded in the event log
 The system SHALL record one `checkpoint` event per checkpointed node, carrying the
 attempt, the commit SHA, the committed paths (at most 50, with `file_count` and
-`evidence_truncated`), a `worker_committed` flag and an `error` field.
-`worker_committed` SHALL be true when the branch head differs from the node base
-before the checkpoint. When the worker's own commit already holds every owned change,
+`evidence_truncated`), a `worker_committed` flag, a `stale_index_lock_removed` flag
+and an `error` field. `worker_committed` SHALL be true when the branch head differs
+from the commit the checkout was created on. When the worker's own commit already holds every owned change,
 the event SHALL record the branch head without a new commit. A checkpoint that fails
 SHALL be recorded with an empty SHA and the redacted error, and SHALL NOT change the
 run's BLOCKED outcome. A node with no changed owned files SHALL get no commit and no

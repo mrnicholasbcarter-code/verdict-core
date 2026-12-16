@@ -21,6 +21,15 @@
       on disk. Test: `::test_a_worker_committed_deletion_does_not_lose_the_checkpoint`.
 - [x] 1.8 Record a worker's own commit with `worker_committed` and the branch head.
       Test: `::test_a_worker_commit_with_nothing_left_is_recorded_as_the_checkpoint`.
-- [x] 1.9 Read changed paths with `core.quotepath=off`.
-      Test: `::test_a_non_ascii_owned_path_is_checkpointed`.
+- [x] 1.9 Read changed paths with `-z`.
+      Tests: `::test_a_non_ascii_owned_path_is_checkpointed`,
+      `::test_an_owned_path_git_would_quote_is_checkpointed`.
+- [x] 1.10 Remove a stale `index.lock` before staging and record it.
+      Test: `::test_a_stale_index_lock_from_a_killed_git_does_not_fail_the_checkpoint`.
+- [x] 1.11 List the checkpoint's changes with `--no-renames`.
+      Test: `::test_an_uncommitted_rename_keeps_both_halves`.
+- [x] 1.12 Compare the head with the commit the checkout was created on, recorded on
+      `NodeRun`. Test: `::test_a_node_with_two_dependencies_is_not_marked_worker_committed`.
+- [x] 1.13 Keep the checkout when the deadline lands in the failure path's salvage.
+      Test: `::test_a_deadline_during_salvage_of_a_failed_attempt_keeps_its_work`.
 - [ ] (post-merge) On the operator's installed main, a real `verdict orchestrate` run that hits its deadline with a node mid-attempt leaves a commit with that node's owned files on its node branch and a `checkpoint` event with the same SHA in `events.jsonl`, and `verdict deliver` refuses the run.

@@ -22,10 +22,17 @@ run's salvage directory).
 ## Decisions
 - The checkpoint runs after the cancelled tasks are awaited, so no cancelled worker
   is still writing through the runtime.
-- The run loop sets `_deadline_reached` before it cancels the nodes, and the
-  attempt's cleanup then leaves the checkout in place, so a node cancelled after its
-  worker returned is checkpointed too. Other cancels (operator cancel, shutdown)
-  still remove it.
+- The run loop sets `_deadline_reached` before it cancels the nodes. The attempt's
+  cleanup and the failure path's cleanup then leave the checkout in place, so a node
+  cancelled after its worker returned, or while a failed attempt is being salvaged,
+  is checkpointed too. Other cancels (operator cancel, shutdown) still remove it.
+- Every node task has been awaited before the checkpoint, so an `index.lock` in the
+  checkout's git directory is from a git process the cancel killed. It is removed
+  before staging and the event says so (`stale_index_lock_removed`).
+- The base is the commit the checkout was created on, recorded on `NodeRun` when the
+  attempt starts. Recomputing `_node_base` at the deadline would build a fresh merge
+  commit for a node with several dependencies, so `worker_committed` would read true
+  for a worker that committed nothing.
 - It stages with `changed_files`, keeps only the paths the node owns (`_is_owned`
   over `_safe_owned_set`, the same helpers salvage uses), resets the index and
   re-adds exactly those paths with `-f`. `-f` is required: without it git refuses an
@@ -34,8 +41,11 @@ run's salvage directory).
   can enter. A path that is neither in the branch head nor on disk (an owned file
   the worker deleted in its own commit) is left out of the re-add, because naming
   it makes git fail.
-- `changed_files` and the re-add list read git with `core.quotepath=off`, so a
-  non-ASCII path comes back as itself and passes the ownership check.
+- `changed_files` and the re-add list read git with `-z`, so every path comes back
+  as itself: git otherwise quotes non-ASCII names and names with a double quote or a
+  tab, and the quoted form fails the ownership check. The checkpoint also lists with
+  `--no-renames`, so an uncommitted rename between owned paths keeps its deletion
+  half; the normal path keeps rename pairing.
 - A worker that committed on its own sets `worker_committed` on the event (branch
   head differs from the node base). When nothing is left to stage, its commit is
   the checkpoint and the event records the branch head; that commit was not
@@ -58,7 +68,10 @@ their own checkpoint; a failed checkpoint (a held `index.lock`) is recorded and 
 run stays BLOCKED; delivery refuses the real checkpointed run; a node cancelled
 while its verification hangs keeps its work; an owned file deleted in the worker's
 own commit does not fail the checkpoint; a worker's own commit with nothing left is
-recorded with `worker_committed`; a non-ASCII owned path is committed.
+recorded with `worker_committed`; a non-ASCII owned path and one git would quote are
+committed; a stale `index.lock` is removed; an uncommitted rename keeps both halves;
+a node with two dependencies is not marked `worker_committed`; a deadline during the
+salvage of a failed attempt keeps the work.
 
 ## Risks / Trade-offs
 - The checkpoint runs one node at a time after the cancel, so a slow git call adds to
