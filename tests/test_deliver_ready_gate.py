@@ -289,6 +289,26 @@ def test_failed_gh_pr_ready_is_gh_failed() -> None:
     assert outcome.reason is PrReadyReason.GH_FAILED
 
 
+def test_merge_guard_switch_off_is_recorded_and_does_not_block_ready() -> None:
+    gh = FakeGh()
+    outcome = _gate(_plan_at("family"), gh)
+    assert outcome.ready is True
+    assert outcome.merge_guard is not None
+    assert "switch off" in outcome.merge_guard
+
+
+def test_merge_guard_that_raises_keeps_the_pr_a_draft(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*_a: object, **_k: object) -> None:
+        raise RuntimeError("guard exploded")
+
+    monkeypatch.setattr(ready_gate, "evaluate_merge_guard", boom)
+    gh = FakeGh()
+    outcome = _gate(_plan_at("family"), gh)
+    assert outcome.ready is False
+    assert outcome.reason is PrReadyReason.MERGE_GUARD_FAILED
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in gh.calls)
+
+
 def test_invalid_request_runs_nothing() -> None:
     gh = FakeGh()
     outcome = run_pr_ready_gate(_plan_at("family"), pr_ref=" ", head_sha=HEAD, runner=gh)
