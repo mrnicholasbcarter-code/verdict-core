@@ -12,7 +12,7 @@ Landing (ADR-056 Decision 6):
 
 Files: `verdict/orchestration/runtime.py`, `verdict/orchestration/contracts.py` (the `acp_worker_quarantined` event type), `tests/test_orch_runtime_quarantine.py` (new). Verification: the tests below, each shown failing before the change.
 
-- [ ] 1.1 Tests first, shown failing on main, all with a hand-made `<worktree>.containment` marker:
+- [x] 1.1 Tests first, shown failing on main, all with a hand-made `<worktree>.containment` marker:
   - `Git.remove_worktree` leaves the worktree;
   - `Git._remove_worktree_unlocked` does not run `git worktree remove --force` or `shutil.rmtree` on it, called directly and through `add_worktree`;
   - `Git.add_worktree` raises `CheckoutQuarantined` before `git worktree add -f -B` runs, and the marked directory is untouched;
@@ -20,11 +20,12 @@ Files: `verdict/orchestration/runtime.py`, `verdict/orchestration/contracts.py` 
   - **a plain OK terminal with output and no blocked report, with the marker present, publishes nothing:** `commit_all` is never called, nothing is integrated, the attempt is charged as `containment_unverified`, and the worktree stays;
   - a terminal rebuilt by the `worker_blocked` path gives the same result, because the decision is on disk;
   - the cancellation path (`finally`) keeps the worktree. The cancel is injected by cancelling the task that runs `_attempt` while it awaits the executor (a fake executor that blocks on an event), once with the marker present and once without.
-- [ ] 1.2 In `Git._remove_worktree_unlocked`, under the worktree lock, check the marker first and do nothing to a marked worktree. In `Git.add_worktree` check before `git worktree add -f -B` and raise `CheckoutQuarantined`. `Git.remove_worktree` returns without removing.
-- [ ] 1.3 In `DagRuntime._attempt`, right after the executor returns and before `if not terminal.ok or not output.strip()` and before `commit_all`, check the marker and turn the attempt into a `containment_unverified` failure whatever the terminal says. `DagRuntime._fail` takes no salvage from a marked worktree. Emit at most one `acp_worker_quarantined` event per `(node, attempt)` from a set held in the run, never retried under cancellation.
-- [ ] 1.4 Caller coverage: a test per caller that reaches a removal or an add (`_attempt`'s outer `finally`, its post-commit removal, `_fail`, `_integrate_node`, the scratch and gate-base worktrees) shows a marked path survives and the caller fails the attempt or node instead of continuing.
-- [ ] 1.5 Ledger guard (R4-7): in `DagRuntime._fail` (`runtime.py`), skip `_record_session_outcome` when the failure category is `containment_unavailable` or `containment_unverified`, and when the marker check of task 1.3 fails the attempt. `session_feedback._NON_AVAILABILITY_ERRORS` is not the mechanism: it only gates the health cache. Test first, shown failing: a `_fail` for each category leaves the SessionLedger unchanged and an ordinary failure still writes `wrong_result`.
-- [ ] 1.6 Run `uv run python scripts/check_lint_gates.py --wip` and the slice's tests on Python 3.10 and 3.12. Put both outputs in the slice's pull request.
+  - As built: a cancel while the executor runs reaches no removal or commit in `_attempt`, so with the marker absent there is nothing to check on that path, and with it present the test asserts that the marked checkout is not removed and its refs, index, stash and working tree are unchanged. The present-and-absent pair runs on the cancellation that unwinds through `_attempt`'s outer `finally`, the path that removes an unmarked checkout.
+- [x] 1.2 In `Git._remove_worktree_unlocked`, under the worktree lock, check the marker first and do nothing to a marked worktree. In `Git.add_worktree` check before `git worktree add -f -B` and raise `CheckoutQuarantined`. `Git.remove_worktree` returns without removing.
+- [x] 1.3 In `DagRuntime._attempt`, right after the executor returns and before `if not terminal.ok or not output.strip()` and before `commit_all`, check the marker and turn the attempt into a `containment_unverified` failure whatever the terminal says. `DagRuntime._fail` takes no salvage from a marked worktree. Emit at most one `acp_worker_quarantined` event per `(node, attempt)` from a set held in the run, never retried under cancellation.
+- [x] 1.4 Caller coverage: a test per caller that reaches a removal or an add (`_attempt`'s outer `finally`, its post-commit removal, `_fail`, `_integrate_node`, the scratch and gate-base worktrees) shows a marked path survives and the caller fails the attempt or node instead of continuing.
+- [x] 1.5 Ledger guard (R4-7): in `DagRuntime._fail` (`runtime.py`), skip `_record_session_outcome` when the failure category is `containment_unavailable` or `containment_unverified`, and when the marker check of task 1.3 fails the attempt. `session_feedback._NON_AVAILABILITY_ERRORS` is not the mechanism: it only gates the health cache. Test first, shown failing: a `_fail` for each category leaves the SessionLedger unchanged and an ordinary failure still writes `wrong_result`.
+- [x] 1.6 Run `uv run python scripts/check_lint_gates.py --wip` and the slice's tests on Python 3.10 and 3.12. Put both outputs in the slice's pull request.
 
 ## 2. Slice 2 (merge 2, part 1): the containment mechanism
 

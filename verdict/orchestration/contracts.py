@@ -662,6 +662,7 @@ EVENT_TYPES = frozenset(
         "openspec_conformance",  # BOD-205: strict OpenSpec validation evidence
         "operator_policy_denied",  # BOD-340: approved policy refused the run
         "salvage_clear_error",  # BOD-308: clear_salvage_dir failed after a rejected attempt
+        "acp_worker_quarantined",  # ADR-056: a checkout kept because its worker is not proven gone
         "escalation",  # capability escalation: next attempt must use a stronger route
         "escalation_exhausted",  # capability escalation: already at strongest known tier
         "lint_autofix",  # safe lint + format applied to owned changed files before gates

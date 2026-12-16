@@ -623,6 +623,22 @@ async def test_spawn_failure_and_bad_arguments_never_start_a_process(tmp_path: P
         await run_turn([], cwd=str(tmp_path), **common)
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="#1452 merge 2: needs the systemd-scope containment (acp_containment.py, ADR-056)",
+)
+async def test_a_helper_that_left_the_agent_group_is_gone_when_the_turn_returns(
+    drive: Drive, tmp_path: Path
+) -> None:
+    """Issue #1452: the group id does not reach a helper that called setsid. On main the
+    client signals the group by number only, so the helper survives run_turn."""
+    turn, _ = await drive("normal", env={"FAKE_ACP_CHILD_SETSID": "1"})
+    assert turn.failure is None
+    agent_pid, helper_pid = (int(p) for p in (tmp_path / "pids").read_text().split())
+    assert not _alive(agent_pid)
+    assert not _alive(helper_pid), "helper outlived the attempt it was started by"
+
+
 @pytest.mark.parametrize("mode", ["cancel-eof", "cancel-malformed", "cancel-bad-result"])
 async def test_timeout_cause_survives_cancel_teardown(drive: Drive, mode: str) -> None:
     turn, _ = await drive(mode, turn_timeout=0.2)
