@@ -1398,7 +1398,9 @@ async def test_ambient_fake_acp_variables_do_not_reach_the_child(
         node_id=NODE_ID,
     )
     assert not (tmp_path / "ambient_pids").exists(), "the ambient FAKE_ACP_PIDS reached the child"
-    assert not terminal.ok  # the agent started without its mode and exited at once
+    # The agent was started and left at once for want of its mode: the run got as far as the
+    # spawn, so the check above is not passed by a run that failed before it.
+    assert "acp kind=early_exit" in terminal.error, terminal.error
 
 
 # The ACP v1 ToolKind enum, copied by hand from the published schema, not from the module:
@@ -1491,7 +1493,8 @@ async def test_a_fake_acp_variable_in_the_base_env_is_stripped_by_the_allowlist(
         node_id=NODE_ID,
     )
     assert not (tmp_path / "base_env_pids").exists(), "a base-env FAKE_ACP_PIDS reached the child"
-    assert not terminal.ok  # the agent started without its mode and exited at once
+    # The agent was started and left at once for want of its mode (not a run that failed first).
+    assert "acp kind=early_exit" in terminal.error, terminal.error
 
 
 async def test_duration_is_real_elapsed_time_on_cancel_and_error_terminals(tmp_path: Path) -> None:
@@ -1516,16 +1519,18 @@ async def test_duration_is_real_elapsed_time_on_cancel_and_error_terminals(tmp_p
 
 
 async def test_terminal_duration_is_real_elapsed_time(tmp_path: Path) -> None:
-    """A terminal reports the wall-clock time the attempt took, not the 0.0 default (#1443 19).
+    """An ok terminal reports the wall-clock time the attempt took, not the 0.0 default (#1443 19).
 
-    The fake agent holds the turn open briefly, so a real run takes measurable time; the
-    recorded duration must be positive and bounded by the deadline, not left at 0.0.
+    The fake agent answers the turn (``empty``: ``end_turn`` with no text), so the attempt is a
+    real, successful one that takes measurable time; the recorded duration must be positive and
+    bounded by the wall time, not left at 0.0.  The agent needs its pid file: without it, it
+    exits before ``initialize`` and the test would be timing an early exit instead.
     """
     executor = ACPExecutor(
         serve_base_url="http://127.0.0.1:8000",
         key_provider=lambda: b"k" * 32,
         clock=lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc),
-        argv=_fake_agent_argv(FAKE_ACP_MODE="empty"),
+        argv=_fake_agent_argv(FAKE_ACP_MODE="empty", FAKE_ACP_PIDS=str(tmp_path / "pids")),
         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
     )
     started = time.monotonic()
@@ -1538,5 +1543,28 @@ async def test_terminal_duration_is_real_elapsed_time(tmp_path: Path) -> None:
         node_id=NODE_ID,
     )
     wall = time.monotonic() - started
+    assert terminal.ok and terminal.stop_reason == "end_turn", terminal.error
     assert terminal.duration_seconds > 0.0, "duration left at the 0.0 default"
     assert terminal.duration_seconds <= wall + 0.01
+
+
+async def test_a_deadline_terminal_reports_the_elapsed_time_not_the_deadline(
+    tmp_path: Path,
+) -> None:
+    """A timeout terminal reports how long the attempt really took (#1443 item 19).
+
+    The agent ignores the turn and its cancel (``deaf``), so the attempt runs to its deadline
+    and then through the cancel grace: the real time is longer than the deadline, which is the
+    value a placeholder would report.
+    """
+    executor = _make_executor()
+    executor._key_provider = lambda: b"k" * 32
+    executor._clock = lambda: datetime(2026, 11, 28, 12, 0, 0, tzinfo=timezone.utc)
+    deadline = 0.5
+    started = time.monotonic()
+    timed_out = await asyncio.wait_for(
+        _run_real_executor(executor, tmp_path, mode="deaf", timeout=deadline), timeout=30
+    )
+    wall = time.monotonic() - started
+    assert timed_out.stop_reason == "timeout", timed_out.error
+    assert deadline < timed_out.duration_seconds <= wall + 0.01, timed_out.duration_seconds

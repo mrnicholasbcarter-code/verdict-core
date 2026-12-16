@@ -265,3 +265,14 @@ Process shutdown and group signalling are #1452; these tasks do not change them.
   `tests/test_acp_executor.py::test_acp_tool_kinds_match_the_acp_v1_schema`,
   `tests/test_acp_executor.py::test_permission_rule_rejects_a_kind_outside_the_acp_enum`,
   `tests/test_acp_executor.py::test_permission_rule_without_a_kind_falls_through_to_the_path_check`.
+- [x] 15.5 An ok terminal and a deadline terminal each report the attempt's wall-clock time: the
+  ok-terminal test gives the fake agent its pid file (without it the agent exited before
+  `initialize`) and asserts an ok `end_turn` terminal, and a `deaf` agent cut at a 0.5 s deadline
+  reports more than the deadline (the cancel grace included). Verify:
+  `tests/test_acp_executor.py::test_terminal_duration_is_real_elapsed_time`,
+  `tests/test_acp_executor.py::test_a_deadline_terminal_reports_the_elapsed_time_not_the_deadline`.
+- [x] 15.6 The ambient and base-env `FAKE_ACP_*` tests assert the agent was started and left early
+  (`acp kind=early_exit`), so they cannot pass on a run that failed before the spawn. Verify:
+  `tests/test_acp_executor.py::test_ambient_fake_acp_variables_do_not_reach_the_child`,
+  `tests/test_acp_executor.py::test_a_fake_acp_variable_in_the_base_env_is_stripped_by_the_allowlist`.
+- [x] 15.7 `_map_result` writes no placeholder duration; `run` sets every terminal's duration.

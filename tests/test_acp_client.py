@@ -772,6 +772,53 @@ async def test_cancellation_during_spawn_reaps_the_new_process_group(
                 await proc.communicate()
 
 
+async def test_a_reap_that_fails_during_cancel_keeps_the_cancellation_and_kills_the_group(
+    drive: Drive, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The spawn succeeds after the caller cancelled, but reaping it fails (#1443 review).
+
+    The failed reap must not replace the cancellation the caller asked for, and the new
+    process group is still killed and its leader reaped before ``CancelledError`` propagates.
+    """
+    original = asyncio.create_subprocess_exec
+    spawned = asyncio.Event()
+    release = asyncio.Event()
+    processes: list[asyncio.subprocess.Process] = []
+
+    async def delayed(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await original(*args, **kwargs)
+        processes.append(proc)
+        spawned.set()
+        await release.wait()
+        return proc
+
+    async def failing_shutdown(self: Any, *, polite: bool) -> None:
+        raise RuntimeError("the reap failed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", delayed)
+    monkeypatch.setattr("verdict.orchestration.acp_client._Run.shutdown", failing_shutdown)
+    task = asyncio.create_task(drive("silent"))
+    try:
+        await asyncio.wait_for(spawned.wait(), 5)
+        task.cancel()
+        release.set()
+        done, _ = await asyncio.wait({task}, timeout=10)
+        assert task in done, "the failed reap held the cancellation"
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert processes[0].returncode is not None, "the leader was not reaped"
+        assert not _alive(processes[0].pid)
+        with pytest.raises(ProcessLookupError):
+            os.killpg(processes[0].pid, 0)
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        for proc in processes:
+            if _alive(proc.pid):
+                os.killpg(proc.pid, signal.SIGKILL)
+                await proc.wait()
+
+
 async def test_a_non_oserror_from_spawn_during_cancel_keeps_the_cancellation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

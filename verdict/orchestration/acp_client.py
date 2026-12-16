@@ -844,13 +844,21 @@ async def run_turn(
                     spawned = await spawn_task
                 except Exception:
                     return  # spawn failed, whatever the error: there is no process to reap
-                cleanup = _Run(
-                    spawned, sink, permission_rule, cancel, secrets, cancel_grace, exit_grace
-                )
-                cleanup.start()
-                # Reuse bounded pipe draining and group reaping, not communicate():
-                # an inherited pipe can stay open after the group has been killed.
-                await cleanup.shutdown(polite=False)
+                try:
+                    cleanup = _Run(
+                        spawned, sink, permission_rule, cancel, secrets, cancel_grace, exit_grace
+                    )
+                    cleanup.start()
+                    # Reuse bounded pipe draining and group reaping, not communicate():
+                    # an inherited pipe can stay open after the group has been killed.
+                    await cleanup.shutdown(polite=False)
+                except Exception:
+                    # A reap that fails must not replace the caller's cancellation either
+                    # (#1443): kill the group and reap the leader, bounded, then let it through.
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        os.killpg(spawned.pid, signal.SIGKILL)
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(spawned.wait(), 5)
 
             cleanup_task = asyncio.create_task(reap_spawn())
             while not cleanup_task.done():

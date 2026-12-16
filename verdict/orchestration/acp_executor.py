@@ -595,6 +595,8 @@ class ACPExecutor:
     def _map_result(
         self, turn: AcpTurn, route_id: str, timeout_seconds: float, *, secrets: Sequence[str] = ()
     ) -> WorkerTerminal:
+        # Durations are left at the default: ``run`` sets every terminal's to the attempt's
+        # wall-clock time (#1443 item 19), so none is written here.
         # The local cancellation origin decides before any client failure (#1443):
         # when Verdict cancelled the turn for the idle bound or for its caller, an
         # agent that then ignores session/cancel makes the client report a cancel
@@ -642,7 +644,6 @@ class ACPExecutor:
                     error=f"harness_configuration: acp setup failure ({kind.value}: {message})",
                     status_code=None,
                     retry_after_seconds=None,
-                    duration_seconds=0.0,
                     stop_reason="",
                 )
 
@@ -655,7 +656,6 @@ class ACPExecutor:
                     error="timeout: the attempt deadline passed",
                     status_code=None,
                     retry_after_seconds=None,
-                    duration_seconds=timeout_seconds,
                     stop_reason="timeout",
                 )
             if kind == FailureKind.CANCELLED:
@@ -667,7 +667,6 @@ class ACPExecutor:
                     error="cancelled: the attempt was cancelled",
                     status_code=None,
                     retry_after_seconds=None,
-                    duration_seconds=timeout_seconds,
                     stop_reason="cancelled",
                 )
             if kind == FailureKind.SPAWN:
@@ -679,7 +678,6 @@ class ACPExecutor:
                     error=f"worker_error: acp kind=spawn_failed {message}",
                     status_code=None,
                     retry_after_seconds=None,
-                    duration_seconds=0.0,
                     stop_reason="",
                 )
             return WorkerTerminal(
@@ -690,7 +688,6 @@ class ACPExecutor:
                 error=f"worker_error: acp kind={kind.value} {message}",
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason="",
             )
 
@@ -730,7 +727,6 @@ class ACPExecutor:
                 error=error,
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason=stop_reason,
                 output=output,
                 usage=usage,
@@ -754,7 +750,6 @@ class ACPExecutor:
                 error=f"worker_blocked: {kind_str} {path_str}".strip(),
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason=stop_reason,
                 output=output,
                 usage=usage,
@@ -771,7 +766,6 @@ class ACPExecutor:
                 error="",
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason="end_turn",
                 output="",
                 usage=usage,
@@ -788,7 +782,6 @@ class ACPExecutor:
                 error="",
                 status_code=None,
                 retry_after_seconds=None,
-                duration_seconds=0.0,
                 stop_reason=stop_reason,
                 output=output,
                 usage=usage,
@@ -802,7 +795,6 @@ class ACPExecutor:
             error="no_final_answer",
             status_code=None,
             retry_after_seconds=None,
-            duration_seconds=0.0,
             stop_reason=stop_reason or "end_turn",
             output=output,
             usage=usage,

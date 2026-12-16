@@ -87,7 +87,7 @@ The client SHALL end every turn in a result or a typed failure: `initialize` and
 #### Scenario: cancellation while the process handle is still being acquired
 
 - **WHEN** the awaiting task is cancelled during spawn, including another cancellation while spawn cleanup is pending
-- **THEN** the client waits for the spawn outcome, kills the new process group and reaps the process before `CancelledError` propagates; a failed spawn leaves no process and cancellation still propagates
+- **THEN** the client waits for the spawn outcome, kills the new process group and reaps the process before `CancelledError` propagates; a spawn that fails with any error leaves no process and cancellation still propagates, and a reap that itself fails still kills the group and reaps the leader, bounded, before the same `CancelledError` propagates
 
 #### Scenario: pipe EOF is unavailable during spawn cancellation
 
