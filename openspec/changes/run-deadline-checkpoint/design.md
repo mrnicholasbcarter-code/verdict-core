@@ -32,11 +32,14 @@ run's salvage directory).
   checkout is recorded as `acp_worker_quarantined`, because a cancelled attempt never
   reaches the attempt's own quarantine check. This builds on PR 1594 (#1452), which
   merges first.
-- An `index.lock` in the checkout's git directory that is older than the deadline was
-  left by a git process the cancel killed, and would fail every add. It is removed and
-  the event says so (`stale_index_lock_removed`), even when nothing else is saved. A
-  lock dated after the deadline may belong to a live process, so it is left in place
-  and the failure is recorded.
+- The deadline instant for lock checks is taken once every cancelled node task has
+  ended. The runner kills a cancelled child's process group and waits for it, so an
+  `index.lock` in the checkout's git directory older than that instant was left by a
+  git process that is gone (including one that took the lock while it was being
+  killed), and would fail every add. It is removed and the event says so
+  (`stale_index_lock_removed`), even when nothing else is saved. A lock dated after
+  that instant may belong to a live process, so it is left in place and the failure
+  is recorded.
 - The base is the commit the checkout was created on, recorded on `NodeRun` when the
   attempt starts. Recomputing `_node_base` at the deadline would build a fresh merge
   commit for a node with several dependencies, so `worker_committed` would read true
@@ -53,10 +56,13 @@ run's salvage directory).
   anything new to commit is `git diff --cached --quiet`.
 - `changed_files` reads git with `-z`, so every path comes back as itself (git
   otherwise quotes non-ASCII names and names with a double quote or a tab, and the
-  quoted form fails the ownership check). The checkpoint lists with `--no-renames`,
-  so the event names both halves of a rename; the normal path keeps rename pairing.
-  The list feeds the event only. When it may have been cut, its first entry is
-  dropped and `evidence_truncated` is set.
+  quoted form fails the ownership check).
+- The event's list is read after unstaging, limited to the owned paths, with
+  `--no-renames`, so the event names both halves of a rename and unowned churn cannot
+  push owned names out of it; the normal path keeps rename pairing. The list feeds
+  the event only. When it may have been cut, its first entry is dropped. The count
+  comes from `--shortstat`, which is never long enough to be cut, and
+  `evidence_truncated` is set whenever the event shows fewer names than the count.
 - A worker that committed on its own sets `worker_committed` on the event (branch
   head differs from the base). When nothing is left to stage, its commit is the
   checkpoint and the event records the branch head; that commit was not filtered by
@@ -96,9 +102,13 @@ limit is committed whole.
 - `changed_files` reads git output through the runner, which keeps the last 4000
   characters. The checkpoint no longer depends on that list, but the normal path's
   ownership check still does; that is not changed here.
-- Removing a stale lock relies on the executor having stopped its worker's process
+- Removing a stale lock relies on the runner having stopped each child's process
   group. A worker child in its own session could outlive it; ADR-056's marker, once
-  the executor writes it, is what keeps such a checkout untouched.
+  the executor writes it, is what keeps such a checkout untouched. A lock's age is
+  read from wall-clock time, so a clock step at the deadline could misjudge it.
+- `GIT_LITERAL_PATHSPECS` set in the controller's environment turns the pathspecs into
+  plain names, so the checkpoint finds no owned work and saves nothing (it never
+  commits an unowned file). The runner does not clear it; not changed here.
 
 ## Security / trust implications
 The commit is local to the run's worktree and is never pushed. Owned entries keep

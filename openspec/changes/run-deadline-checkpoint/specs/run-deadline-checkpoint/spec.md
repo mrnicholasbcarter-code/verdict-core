@@ -13,9 +13,9 @@ between owned paths SHALL keep both halves. A node cancelled after its worker re
 (verification, lint autofix, review, repo gates) or while a failed attempt is being
 salvaged SHALL be checkpointed the same way. An owned file the worker already deleted
 in its own commit SHALL NOT make the checkpoint fail, and neither SHALL an
-`index.lock` left in the checkout, before the deadline, by a git process the cancel
-killed. A lock dated after the deadline SHALL be left in place and the failure
-recorded. A checkout quarantined under ADR-056 (a `<worktree>.containment` marker)
+`index.lock` left in the checkout by a git process the cancel killed, even one that
+took the lock while it was being killed. A lock dated after every cancelled node task
+ended SHALL be left in place and the failure recorded. A checkout quarantined under ADR-056 (a `<worktree>.containment` marker)
 SHALL NOT be touched, and the kept checkout SHALL be recorded as
 `acp_worker_quarantined`. What is committed SHALL NOT depend on a listing of changed
 files, so a node with a long change list is checkpointed whole.
@@ -55,8 +55,9 @@ files, so a node with a long change list is checkpointed whole.
 
 ### Requirement: Each checkpoint is recorded in the event log
 The system SHALL record one `checkpoint` event per checkpointed node, carrying the
-attempt, the commit SHA, the committed paths (at most 50, with `file_count` and
-`evidence_truncated`), a `worker_committed` flag, a `stale_index_lock_removed` flag
+attempt, the commit SHA, the owned paths it holds against the checkout's base (at most
+50, with `file_count`, the true count, and `evidence_truncated`, true whenever fewer
+names are shown than counted), a `worker_committed` flag, a `stale_index_lock_removed` flag
 and an `error` field. `worker_committed` SHALL be true when the branch head differs
 from the commit the checkout was created on. When the worker's own commit already holds every owned change,
 the event SHALL record the branch head without a new commit. A checkpoint that fails
@@ -76,6 +77,10 @@ event unless a stale lock was removed from its checkout.
 - **WHEN** git cannot write in node `a`'s worktree at the deadline
 - **THEN** the `checkpoint` event for `a` has an empty `sha` and a non-empty `error`
 - **AND** the run still ends BLOCKED with reason `run deadline exceeded`
+
+#### Scenario: The event names owned files despite unowned churn
+- **WHEN** node `a`, owning `a.txt`, has written `a.txt` and 200 unowned files whose names together exceed the 4000 characters the git runner keeps
+- **THEN** the checkpoint commit holds only `a.txt`, and the event lists `a.txt` with `file_count` 1 and `evidence_truncated` false
 
 ### Requirement: Delivery still refuses a run that ended at its deadline
 The system SHALL keep refusing delivery of a run whose `run_finished` outcome is not

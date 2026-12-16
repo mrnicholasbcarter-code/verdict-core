@@ -41,4 +41,10 @@
       `::test_a_removed_stale_lock_is_recorded_even_with_nothing_to_save`.
 - [x] 1.17 Record a skipped quarantined checkout as `acp_worker_quarantined`.
       Test: `::test_a_quarantined_checkout_is_never_checkpointed`.
+- [x] 1.18 Take the deadline instant for lock checks after every cancelled task has
+      ended. Test: `::test_a_lock_left_by_a_git_the_cancel_killed_is_removed`.
+- [x] 1.19 List the event's files after unstaging, limited to owned paths, and count
+      them with `--shortstat`.
+      Tests: `::test_a_list_cut_exactly_at_an_entry_boundary_is_still_counted_whole`,
+      `::test_unowned_churn_does_not_push_the_owned_files_out_of_the_event`.
 - [ ] (post-merge) On the operator's installed main, a real `verdict orchestrate` run that hits its deadline with a node mid-attempt leaves a commit with that node's owned files on its node branch and a `checkpoint` event with the same SHA in `events.jsonl`, and `verdict deliver` refuses the run.

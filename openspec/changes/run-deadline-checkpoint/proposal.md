@@ -58,7 +58,10 @@ a name git quotes, a node with two dependencies, a deadline during salvage) fail
 against the third version; a second review on Dec 16 reproduced each. Four more (a
 quarantined checkout left unrecorded, a lock newer than the deadline, a lock removed
 with nothing else saved, a change list past the git output limit) fail against the
-fourth version; a third review reproduced the last.
+fourth version; a third review reproduced the last. Three more (a lock taken by a git
+while the cancel killed it, a list cut exactly at an entry boundary, unowned churn
+hiding the owned names) fail against the fifth version; a fourth review reproduced
+each.
 
 INFERRED: real worker executors stop their process group when the node task is
 cancelled, so no worker is still writing when the checkpoint runs. The tests use a

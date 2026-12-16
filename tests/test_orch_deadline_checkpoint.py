@@ -88,6 +88,7 @@ def _deadline_run(
     write: Write = _write_own,
     events: Any = None,
     runner: Any = subprocess_runner,
+    on_cancel: Callable[[str, Path], None] | None = None,
 ) -> tuple[Any, Any, Path]:
     """Each node writes its files, then hangs until the run deadline cancels it.
 
@@ -107,7 +108,12 @@ def _deadline_run(
             runtime.policy = replace(runtime.policy, run_deadline_seconds=0.0)
         if terminal is not None:
             return terminal  # the deadline then lands in the phase after the worker
-        await asyncio.sleep(30)  # outlives the run deadline; the runtime cancels it
+        try:
+            await asyncio.sleep(30)  # outlives the run deadline; the runtime cancels it
+        except asyncio.CancelledError:
+            if on_cancel is not None:
+                on_cancel(nid, cwd)
+            raise
         raise AssertionError("the deadline should have cancelled this node")
 
     log = events if events is not None else Events()
@@ -393,3 +399,47 @@ def test_a_change_list_longer_than_the_git_output_limit_is_checkpointed_whole(re
     assert row["error"] == "" and row["evidence_truncated"] is True
     tree = _git(repo, "ls-tree", "-r", "--name-only", _node_branch(repo), "many").splitlines()
     assert sorted(tree) == names
+
+
+def test_a_lock_left_by_a_git_the_cancel_killed_is_removed(repo: Path) -> None:
+    # The cancel lands after the deadline instant, so a git it kills may have taken
+    # index.lock after that instant. Its lock is still stale once every task has ended.
+    def take_lock(nid: str, cwd: Path) -> None:
+        time.sleep(0.05)
+        (_gitdir(cwd) / "index.lock").write_text("")
+
+    _, events, _ = _deadline_run(repo, on_cancel=take_lock)
+    [row] = events.of("checkpoint", "a")
+    assert row["error"] == "" and row["stale_index_lock_removed"] is True
+    assert _git(repo, "show", f"{_node_branch(repo)}:a.txt") == "partial work"
+
+
+def test_a_list_cut_exactly_at_an_entry_boundary_is_still_counted_whole(repo: Path) -> None:
+    # 48 names of 92 characters, each followed by a NUL: 4464 characters, so the
+    # runner's last 4000 start right on a NUL and hold 43 whole names.
+    names = [f"many/{'n' * 80}{i:03d}.txt" for i in range(48)]
+
+    def write(nid: str, cwd: Path) -> None:
+        (cwd / "many").mkdir()
+        for name in names:
+            (cwd / name).write_text("partial work\n")
+
+    _, events, _ = _deadline_run(repo, nodes=(_node("a", "many"),), write=write)
+    [row] = events.of("checkpoint", "a")
+    assert row["error"] == "" and row["file_count"] == 48
+    assert row["evidence_truncated"] is True
+    assert set(row["files"]) <= set(names)
+
+
+def test_unowned_churn_does_not_push_the_owned_files_out_of_the_event(repo: Path) -> None:
+    def write(nid: str, cwd: Path) -> None:
+        _write_own(nid, cwd)
+        (cwd / "junk").mkdir()
+        for i in range(200):
+            (cwd / "junk" / f"{'j' * 40}{i:03d}.txt").write_text("noise\n")
+
+    _, events, _ = _deadline_run(repo, write=write)
+    [row] = events.of("checkpoint", "a")
+    assert row["files"] == ["a.txt"] and row["file_count"] == 1
+    assert row["evidence_truncated"] is False
+    assert _files(repo) == ["a.txt"]

@@ -108,7 +108,6 @@ from verdict.orchestration.research_metrics import (
 )
 from verdict.orchestration.salvage import (
     _MAX_EVIDENCE_PATHS,
-    _is_owned,
     _safe_owned_set,
     clear_salvage_dir,
     restore_salvaged_files,
@@ -511,7 +510,7 @@ class Git:
             return await self._remove_worktree_unlocked(path)
 
     async def changed_files(
-        self, cwd: Path, base: str, *, owned_files: Sequence[str] = (), renames: bool = True
+        self, cwd: Path, base: str, *, owned_files: Sequence[str] = ()
     ) -> list[str]:
         """``git diff`` of the deliverable, excluding tool byproducts.
 
@@ -616,11 +615,7 @@ class Git:
         # -z: every path comes back as itself. Without it git quotes non-ASCII names
         # and names with quotes, backslashes or tabs, and no ownership check can
         # match the quoted form; call() would also strip a leading or trailing space.
-        # renames=False lists both halves of a rename, so a caller that restages the
-        # paths it is given keeps the deletion too.
         argv = ["git", "diff", "--cached", "--name-only", "-z"]
-        if not renames:
-            argv.append("--no-renames")
         code, out = await self.run((*argv, base), cwd, 120)
         if code != 0:
             raise OrchestrationError(f"{' '.join(argv)} failed ({code}): {out[-600:]}")
@@ -1123,11 +1118,14 @@ class DagRuntime:
                 if time.monotonic() - started > self.policy.run_deadline_seconds:
                     inflight = list(pending)
                     self._deadline_reached = True
-                    self._deadline_at = time.time()
                     for task in pending.values():
                         task.cancel()
                     await asyncio.gather(*pending.values(), return_exceptions=True)
                     pending.clear()
+                    # Taken once every task has ended: the runner kills a cancelled
+                    # child's process group and waits for it, so any index.lock older
+                    # than this was left by a git process that is gone.
+                    self._deadline_at = time.time()
                     for node_id in inflight:
                         await self._checkpoint(self.nodes[node_id])
                     return await self._finish(RunOutcome.BLOCKED, "run deadline exceeded")
@@ -3232,8 +3230,7 @@ class DagRuntime:
             # no commit, no lock removal. The kept checkout is recorded instead.
             self._emit_quarantined(run, worktree)
             return
-        owned_set = _safe_owned_set(run.node.owned_files)
-        owned = sorted(owned_set)
+        owned = sorted(_safe_owned_set(run.node.owned_files))
         if not owned:
             return
 
@@ -3244,10 +3241,12 @@ class DagRuntime:
             return code == 1
 
         changed: list[str] = []
-        worker_committed = lock_removed = truncated = False
+        file_count = 0
+        worker_committed = lock_removed = False
         try:
-            # Every node task has been awaited, so a lock older than the deadline was
-            # left by a git process the cancel killed, and would fail every add.
+            # A lock older than the moment every node task ended was left by a git
+            # process the cancel killed, and would fail every add. A process outside
+            # the runner, such as an ACP agent, is covered by the quarantine marker.
             gitdir = Path(await self.git.call("rev-parse", "--absolute-git-dir", cwd=worktree))
             with contextlib.suppress(FileNotFoundError):
                 if (gitdir / "index.lock").stat().st_mtime <= self._deadline_at:
@@ -3260,25 +3259,20 @@ class DagRuntime:
             worker_committed = head != await self.git.call(
                 "rev-parse", "--verify", f"{base}^{{commit}}", cwd=worktree
             )
-            staged = await self.git.changed_files(
-                worktree, base, owned_files=run.node.owned_files, renames=False
-            )
-            # The list is for the event only. The runner keeps the last part of a long
-            # output, so the first entry may be cut; staging below never relies on it.
-            truncated = sum(len(p) + 1 for p in staged) >= VERIFY_OUTPUT_TAIL_CHARS
-            changed = [p for p in staged[int(truncated) :] if _is_owned(p, owned_set)]
-            # Unstage every path the node does not own, by pathspec rather than by the
+            await self.git.changed_files(worktree, base, owned_files=run.node.owned_files)
+            # Unstage every path the node does not own, by pathspec rather than by a
             # list: owned entries keep what changed_files staged (ignored files it
             # accepted, both halves of a rename), and a path the worker deleted in its
             # own commit is never named.
             await self.git.call(
                 "reset", "-q", "--", ":/", *(f":(exclude,literal){p}" for p in owned), cwd=worktree
             )
-            owned_work = await differs(
-                "diff", "--cached", "--quiet", base, "--", *(f":(literal){p}" for p in owned)
-            )
+            literal = [f":(literal){p}" for p in owned]
+            owned_work = await differs("diff", "--cached", "--quiet", base, "--", *literal)
             if not owned_work and not lock_removed:
                 return  # nothing owned changed since the base
+            if owned_work:
+                changed, file_count = await self._owned_changes(worktree, base, literal)
             if owned_work and await differs("diff", "--cached", "--quiet"):
                 await self.git.call(
                     "-c",
@@ -3304,12 +3298,32 @@ class DagRuntime:
             attempt=run.attempt,
             sha=sha,
             files=changed[:_MAX_EVIDENCE_PATHS],
-            file_count=len(changed),
-            evidence_truncated=truncated or len(changed) > _MAX_EVIDENCE_PATHS,
+            file_count=file_count,
+            evidence_truncated=file_count > len(changed[:_MAX_EVIDENCE_PATHS]),
             worker_committed=worker_committed,
             stale_index_lock_removed=lock_removed,
             error=error,
         )
+
+    async def _owned_changes(
+        self, worktree: Path, base: str, literal: Sequence[str]
+    ) -> tuple[list[str], int]:
+        """The owned paths staged against ``base``, for the checkpoint event only.
+
+        Returns the names and their true count. The runner keeps only the last part
+        of a long output, so a cut list drops its first, possibly partial, entry;
+        ``--shortstat`` is short enough never to be cut and gives the count.
+        """
+        diff = ("diff", "--cached", "--no-renames")
+        code, out = await self.git.run(
+            ("git", *diff, "--name-only", "-z", base, "--", *literal), worktree, 120
+        )
+        if code != 0:
+            raise OrchestrationError(f"git diff --name-only failed ({code}): {out[-300:]}")
+        cut = len(out) >= VERIFY_OUTPUT_TAIL_CHARS
+        names = [p for p in out.split("\0")[int(cut) :] if p]
+        stat = await self.git.call(*diff, "--shortstat", base, "--", *literal, cwd=worktree)
+        return names, int(stat.split()[0]) if stat else len(names)
 
     async def _node_base(self, node: WorkNode) -> str:
         deps = [self.nodes[d].commit for d in node.depends_on if self.nodes[d].commit]
