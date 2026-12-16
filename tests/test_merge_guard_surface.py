@@ -62,6 +62,8 @@ _VERB_PAIRS: frozenset[tuple[str, str]] = frozenset(
         ("issue", "create"),
         ("issue", "delete"),
         ("repo", "edit"),  # only a mutation with --enable-auto-merge; see _is_write
+        ("pr", "lock"),
+        ("issue", "lock"),
     }
 )
 _GLOBAL_VALUE_FLAGS = ("-R", "--repo", "--hostname")
@@ -143,29 +145,47 @@ _DANGEROUS_API = re.compile(
     re.IGNORECASE,
 )
 
-# GitHub GraphQL mutations that merge, approve, close or label (docs.github.com GraphQL
-# reference: pulls, issues and branches). Searched in every non-docstring string, because a
-# query can be a module constant handed to a helper by name.
+# GitHub GraphQL mutations that merge, approve, close, reopen, lock or label
+# (docs.github.com GraphQL reference: pulls, issues, branches and labels). Searched in every
+# non-docstring string, because a query can be a module constant handed to a helper by name.
+# The state check stops at the argument list's `)`, so quoted values before `state` count.
 _DANGEROUS_MUTATION = re.compile(
     r"\b(?:mergePullRequest|mergeBranch|enqueuePullRequest|enablePullRequestAutoMerge"
-    r"|closePullRequest|archivePullRequest|closeIssue|deleteIssue|addPullRequestReview"
-    r"|submitPullRequestReview|addLabelsToLabelable|removeLabelsFromLabelable"
-    r"|clearLabelsFromLabelable)\b"
-    r"|\bupdate(?:PullRequest|Issue)\b[^\"]*\bstate\s*:\s*CLOSED\b",
+    r"|closePullRequest|reopenPullRequest|archivePullRequest|closeIssue|reopenIssue"
+    r"|deleteIssue|lockLockable|addPullRequestReview|submitPullRequestReview"
+    r"|addLabelsToLabelable|removeLabelsFromLabelable|clearLabelsFromLabelable"
+    r"|createLabel|updateLabel|deleteLabel)\b"
+    r"|\bupdate(?:PullRequest|Issue)\b[^)]*?\bstate\s*:\s*CLOSED\b",
     re.DOTALL,
 )
 # A REST URL on api.github.com with a merge, merges, review or label path.
 _GITHUB_REST_WRITE = re.compile(
     r"api\.github\.com/\S*?/(?:merges?|reviews|labels)\b", re.IGNORECASE
 )
+# A merge URL whatever the host: the base may be a variable or a module constant
+# (`f"{base}/pulls/{n}/merge"` reads as `X/pulls/X/merge`). The string must start with a base
+# (a URL or an f-string field), so a bare `repos/...` path, which `gh api` takes and the argv
+# check judges with its method, is left to that check: `GET .../pulls/{n}/merge` is a read.
+# Only merge paths, because reviews and labels have GET reads too.
+_GITHUB_MERGE_PATH = re.compile(
+    r"^(?:https?://\S*?|X)/(?:\S*?/)?(?:pulls/[^/\s]+/merge|repos/[^/\s]+/[^/\s]+/merges)\b",
+    re.IGNORECASE,
+)
+# A close sent as a JSON body in the same string as a GitHub URL, as in a curl command.
+_GITHUB_JSON_CLOSE = re.compile(
+    r"(?:api\.github\.com|/pulls/|/issues/)[\s\S]*?[\"']?state[\"']?\s*:\s*[\"']closed",
+    re.IGNORECASE,
+)
 
 
 def _string_findings(text: str) -> str | None:
-    """Flag a GraphQL mutation or an api.github.com URL that merges, approves, closes or labels."""
+    """Flag a GraphQL mutation, or a GitHub URL, that merges, approves, closes or labels."""
     if _DANGEROUS_MUTATION.search(text):
         return "GitHub GraphQL merge/approve/close/label mutation"
-    if _GITHUB_REST_WRITE.search(text):
-        return "api.github.com merge/review/label URL (method not visible to a text scan)"
+    if _GITHUB_REST_WRITE.search(text) or _GITHUB_MERGE_PATH.search(text):
+        return "GitHub merge/review/label URL (method not visible to a text scan)"
+    if _GITHUB_JSON_CLOSE.search(text):
+        return "GitHub URL with a JSON state=closed body"
     return None
 
 
@@ -704,6 +724,9 @@ def test_detector_trips_on_global_flag_short_cluster_shell_separator_and_put_mer
         'getattr(client, "_" + "call")("repos/o/r/pulls/1/merge", "--method", "PUT")',
         # A close sent as a JSON body: the state is a dict value, not a string the scan reads.
         'import httpx\nhttpx.patch(f"https://api.github.com/repos/{o}/{r}/pulls/{n}", json={"state": "closed"})',
+        # A merge path joined to its base at runtime: the string alone does not start with one.
+        'import httpx\nhttpx.put(base + f"/pulls/{n}/merge")',
+        'from urllib.parse import urljoin\nimport httpx\nhttpx.put(urljoin(base, f"repos/{o}/{r}/pulls/{n}/merge"))',
     ],
 )
 def test_known_undetected_forms_are_pinned_not_exhaustive(snippet: str) -> None:
@@ -814,6 +837,16 @@ _MERGE_MUTATION = 'mutation{mergePullRequest(input:{pullRequestId:"x"}){clientMu
         'import httpx\nhttpx.put("https://api.github.com/repos/o/r/pulls/1/merge")',
         'import httpx\nhttpx.post(f"https://api.github.com/repos/{o}/{r}/merges", json={})',
         'import os\nos.system("curl -X PUT https://api.github.com/repos/o/r/pulls/1/merge")',
+        # A REST merge whose host comes from a variable or a module constant.
+        "import urllib.request\nurllib.request.Request(f'{base}/pulls/{n}/merge', method='PUT')",
+        "_API = 'https://api.github.com'\nimport httpx\nhttpx.post(f'{_API}/repos/{o}/{r}/merges', json={})",
+        # A close sent as a JSON body inside a curl string.
+        'import os\nos.system(\'curl -X PATCH https://api.github.com/repos/o/r/pulls/1 -d {"state":"closed"}\')',
+        # More GraphQL mutations: reopen, lock, label create, and a quoted value before state.
+        'Q = "mutation { reopenPullRequest(input: {pullRequestId: $id}) { clientMutationId } }"',
+        'Q = "mutation { lockLockable(input: {lockableId: $id}) { clientMutationId } }"',
+        'Q = "mutation { createLabel(input: {repositoryId: $r, name: \\"merge:auto\\", color: \\"fff\\"}) { label { id } } }"',
+        "Q = 'mutation { updatePullRequest(input: {pullRequestId: \"x\", state: CLOSED}) { clientMutationId } }'",
     ],
 )
 def test_detector_trips_on_graphql_call_wrapper_merges_and_non_gh_forms(snippet: str) -> None:
@@ -836,6 +869,8 @@ def test_detector_trips_on_graphql_call_wrapper_merges_and_non_gh_forms(snippet:
         'import subprocess\nsubprocess.run(["gh", "label", "create", "merge:auto"])',
         'import subprocess\nsubprocess.run(["gh", "issue", "delete", "1", "--yes"])',
         'import subprocess\nsubprocess.run(["gh", "repo", "edit", "--enable-auto-merge"])',
+        'import subprocess\nsubprocess.run(["gh", "pr", "lock", "1"])',
+        'import os\nos.system("gh issue lock 1")',
     ],
 )
 def test_detector_trips_on_prefixed_shell_forms_and_more_verbs(snippet: str) -> None:
