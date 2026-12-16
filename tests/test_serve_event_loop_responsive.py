@@ -1159,18 +1159,46 @@ def test_a_cancelled_lifespan_teardown_still_clears_the_lane_references(
     assert api.state_lane_instance is None and service.state_lane is None
 
 
+def _rows_the_store_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[DurableEvidenceStore, str, str]]:
+    """Each decision row the real evidence store starts, as (store, key, scope), so a test can
+    read back from the store itself how the row ended, not only which thread wrote it."""
+    rows: list[tuple[DurableEvidenceStore, str, str]] = []
+    real_put = DurableEvidenceStore.put
+
+    def put(store: DurableEvidenceStore, evidence: Any, *, scope: str) -> str:
+        key = real_put(store, evidence, scope=scope)
+        rows.append((store, key, scope))
+        return key
+
+    monkeypatch.setattr(DurableEvidenceStore, "put", put)
+    return rows
+
+
+def _stored_events(rows: list[tuple[DurableEvidenceStore, str, str]]) -> list[tuple[str, str]]:
+    """The events the store holds for the one row a test started, oldest first."""
+    assert len(rows) == 1, rows
+    store, key, scope = rows[0]
+    stored = store.find(evidence_id=key, scope=scope)
+    assert stored is not None, "the store has no such row"
+    return [(event.event_type or "", event.outcome) for event in stored.events]
+
+
 def test_a_request_still_in_upstream_io_when_the_lifespan_ends_records_on_the_lane(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """SB1b review (#1362): the app ends while a request awaits its upstream call.
 
-    The request's terminal write must still run on the lane's worker, never on the event loop.
+    The request's terminal write must still run on the lane's worker, never on the event loop,
+    and must land in the store the row was started in (the app's store is gone by then).
     """
     import httpx
 
     from tests.relay_proof_helpers import assignment_headers
 
     harness = _Harness(monkeypatch, _service(), tmp_path)
+    rows = _rows_the_store_started(monkeypatch)
     writer_threads: list[str] = []
     real_finish = api._finish_evidence
 
@@ -1217,6 +1245,8 @@ def test_a_request_still_in_upstream_io_when_the_lifespan_ends_records_on_the_la
     assert response.status_code == 200, response.text
     assert writer_threads, "the request never recorded how it ended"
     assert all(name.startswith(LANE_PREFIX) for name in writer_threads), writer_threads
+    events = _stored_events(rows)
+    assert events[-1] == ("chat_completion_buffered", "success"), events
 
 
 def test_a_write_after_the_lane_drained_completes_on_a_fresh_worker_without_hanging(
@@ -1226,14 +1256,17 @@ def test_a_write_after_the_lane_drained_completes_on_a_fresh_worker_without_hang
 
     The lifespan ends with nothing queued, so the lane drains and its worker retires.  The
     handler's late write must not hang or raise on the closed lane: it completes, within a bound,
-    on a fresh lane worker (never the event loop thread), and that worker retires again.
-    Fails on the parent code, where a drained lane was dropped and the write ran on MainThread.
+    on a fresh lane worker (never the event loop thread), and that worker retires again, and the
+    row's ending is in the store the row was started in.
+    Fails on the parent code, where a drained lane was dropped and the write ran on MainThread,
+    and at 6298904, where the write found no store after shutdown and was never stored.
     """
     import httpx
 
     from tests.relay_proof_helpers import assignment_headers
 
     harness = _Harness(monkeypatch, _service(), tmp_path)
+    rows = _rows_the_store_started(monkeypatch)
     completed: list[tuple[str, str]] = []
     real_finish = api._finish_evidence
 
@@ -1283,6 +1316,9 @@ def test_a_write_after_the_lane_drained_completes_on_a_fresh_worker_without_hang
     assert response.status_code == 200, response.text
     assert [outcome for outcome, _ in completed if outcome != "unknown"], completed
     assert all(name.startswith(LANE_PREFIX) for _, name in completed), completed
+    events = _stored_events(rows)
+    assert events[0] == ("execution_started", "unknown"), events
+    assert events[-1] == ("chat_completion_buffered", "success"), events
     assert lane.drained
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline and any(

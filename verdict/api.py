@@ -445,6 +445,10 @@ def _public_models_clock() -> datetime:
 availability_cache_instance: AvailabilityCache | None = None
 eligibility_gate_instance: EligibilityGate | None = None
 evidence_store_instance: EvidenceStore | DurableEvidenceStore | None = None
+#: The evidence store of an app that has shut down, kept with its closed lane
+#: (``draining_state_lane_instance``): a handler still finishing writes its row's ending there,
+#: so a row the app started still ends in the store it was started in (``_row_store``).
+draining_evidence_store_instance: EvidenceStore | DurableEvidenceStore | None = None
 guidance_plane_instance: GuidanceControlPlane | None = None
 model_passport_store_instance: ModelPassportStore | None = None
 #: Startup bootstrap classification recorded by ``lifespan``.
@@ -939,6 +943,7 @@ def _build_model_passport_store() -> ModelPassportStore:
 async def lifespan(app: FastAPI) -> Any:
     global intelligence_instance, gate_instance, proxy_instance, evidence_store_instance
     global guidance_plane_instance, state_lane_instance, draining_state_lane_instance
+    global draining_evidence_store_instance
     validate_server_security(host=os.getenv("LLMGATE_HOST", "127.0.0.1"))
     global server_bootstrap_report
     server_bootstrap_report = server_bootstrap_diagnostics()
@@ -1082,6 +1087,7 @@ async def lifespan(app: FastAPI) -> Any:
     lane = StateLane()
     state_lane_instance = lane
     draining_state_lane_instance = None  # an earlier app's lane is no longer this process's concern
+    draining_evidence_store_instance = None  # nor is its store
     service = intelligence_instance
     service.state_lane = lane
     try:
@@ -1110,6 +1116,8 @@ async def lifespan(app: FastAPI) -> Any:
     proxy_instance = None
     availability_cache_instance = None
     eligibility_gate_instance = None
+    # Kept with the closed lane: a handler still finishing writes its row's ending to it.
+    draining_evidence_store_instance = evidence_store_instance
     evidence_store_instance = None
     guidance_plane_instance = None
     model_passport_store_instance = None
@@ -3281,6 +3289,17 @@ def _start_evidence(
     return evidence, evidence_key
 
 
+def _row_store() -> EvidenceStore | DurableEvidenceStore | None:
+    """The store that takes an event for a decision row that already exists, or ``None``.
+
+    The app's own store, or, once the app has shut down, the store it was using: a handler that
+    outlives the app still ends the row in the store the row was started in, as its write still
+    queues on the closed lane (``_cleanup_lane``).  ``None`` when no app ever set one.
+    """
+    store = evidence_store_instance
+    return store if store is not None else draining_evidence_store_instance
+
+
 def _finish_evidence(
     evidence: ExplainEvidence, event: Any, evidence_key: str | None = None
 ) -> ExplainEvidence:
@@ -3288,8 +3307,9 @@ def _finish_evidence(
 
     events = evidence.events or (evidence.outcome_event,)
     updated = ExplainEvidence(evidence.routing_decision, event, events=(*events, event))
-    if evidence_store_instance is not None and evidence_key is not None:
-        stored = evidence_store_instance.update_outcome(evidence_key, event, scope=evidence.scope)
+    store = _row_store()
+    if store is not None and evidence_key is not None:
+        stored = store.update_outcome(evidence_key, event, scope=evidence.scope)
         if stored is not None:
             return stored
     return updated

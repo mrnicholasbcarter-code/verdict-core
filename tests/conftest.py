@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -132,6 +133,22 @@ def no_gateway_network(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         socket, "create_connection", lambda address, *a, **k: refuse(address), raising=False
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_closed_lane_or_store_from_an_earlier_app() -> None:
+    """Each test starts as a process whose app never shut down here.
+
+    ``verdict.api``'s lifespan keeps its closed lane and its evidence store reachable after it
+    ends (``draining_state_lane_instance``, ``draining_evidence_store_instance``), so a handler
+    that outlives the app still ends its row.  Left set, they reach later tests that set the
+    instances by hand: those tests' row writes would run on an earlier app's lane and land in an
+    earlier app's store.  Not imported yet means no app has run.
+    """
+    api = sys.modules.get("verdict.api")
+    if api is not None:
+        api.draining_state_lane_instance = None
+        api.draining_evidence_store_instance = None
 
 
 @pytest.fixture(autouse=True)
