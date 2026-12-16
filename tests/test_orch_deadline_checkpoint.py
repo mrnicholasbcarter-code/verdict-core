@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 
 from tests.test_orch_salvage import NOW, Events, Selector, SimpleClassifier
-from verdict.orchestration.contracts import WorkGraph, WorkNode
+from verdict.orchestration.contracts import WorkerTerminal, WorkGraph, WorkNode
 from verdict.orchestration.deliver import (
     DeliverReason,
     DeliverRefusal,
@@ -43,17 +43,18 @@ def repo(tmp_path: Path) -> Path:
     _git(root, "config", "user.name", "t")
     (root / "README.md").write_text("x\n")
     (root / ".gitignore").write_text("build/\n")
+    (root / "old.txt").write_text("old\n")
     _git(root, "add", "-A")
     _git(root, "commit", "-qm", "init")
     return root
 
 
-def _node(nid: str = "a", *owned: str) -> WorkNode:
+def _node(nid: str = "a", *owned: str, verify: str = "") -> WorkNode:
     return WorkNode(
         nid,
         f"write {nid}",
         owned_files=owned or (f"{nid}.txt",),
-        verification_command=("sh", "-c", f"test -f {nid}.txt"),
+        verification_command=("sh", "-c", verify or f"test -f {nid}.txt"),
     )
 
 
@@ -67,7 +68,8 @@ def _files(repo: Path, nid: str = "a") -> list[str]:
     return _git(repo, "show", "--name-only", "--format=", _node_branch(repo, nid)).splitlines()
 
 
-Write = Callable[[str, Path], None]
+# Writes a node's files. Returning a terminal ends the worker with it instead of hanging.
+Write = Callable[[str, Path], WorkerTerminal | None]
 
 
 def _write_own(nid: str, cwd: Path) -> None:
@@ -89,10 +91,12 @@ def _deadline_run(
 
     async def script(prompt: str, route: str, cwd: Path) -> Any:
         nid = cwd.name.rsplit("-a", 1)[0]  # the worktree is <node>-a<attempt>
-        write(nid, cwd)
+        terminal = write(nid, cwd)
         written.add(nid)
         if len(written) == len(graph_nodes):
             runtime.policy = replace(runtime.policy, run_deadline_seconds=0.0)
+        if terminal is not None:
+            return terminal  # the deadline then lands in the phase after the worker
         await asyncio.sleep(30)  # outlives the run deadline; the runtime cancels it
         raise AssertionError("the deadline should have cancelled this node")
 
@@ -186,3 +190,59 @@ def test_the_checkpointed_deadline_run_is_still_refused_by_delivery(repo: Path) 
     )
     assert isinstance(decision, DeliverRefusal)
     assert decision.code is DeliverReason.RUN_NOT_COMPLETE
+
+
+def _done(nid: str, cwd: Path) -> WorkerTerminal:
+    _write_own(nid, cwd)
+    return WorkerTerminal(ok=True, output="RESULT: DONE", model="r1/m1")
+
+
+def test_a_node_cancelled_after_its_worker_returned_keeps_its_work(repo: Path) -> None:
+    # The worker finished; the deadline cancels the node while its verification hangs.
+    # The checkout must survive the unwinding so the checkpoint can commit it.
+    node = _node("a", verify="sleep 30")
+    result, events, _ = _deadline_run(repo, nodes=(node,), write=_done)
+    assert result.reason == "run deadline exceeded"
+    [row] = events.of("checkpoint", "a")
+    assert row["error"] == "" and row["sha"] == _git(repo, "rev-parse", _node_branch(repo))
+    assert _git(repo, "show", f"{_node_branch(repo)}:a.txt") == "partial work"
+
+
+def test_a_worker_committed_deletion_does_not_lose_the_checkpoint(repo: Path) -> None:
+    # The owned old.txt is deleted in the worker's own commit, so it differs from the
+    # node base but is absent from the branch head and the disk.
+    def write(nid: str, cwd: Path) -> None:
+        _git(cwd, "rm", "-q", "old.txt")
+        _git(cwd, "commit", "-qm", "worker removes old.txt")
+        _write_own(nid, cwd)
+
+    _, events, _ = _deadline_run(repo, nodes=(_node("a", "a.txt", "old.txt"),), write=write)
+    [row] = events.of("checkpoint", "a")
+    assert row["error"] == "" and row["worker_committed"] is True
+    branch = _node_branch(repo)
+    assert row["sha"] == _git(repo, "rev-parse", branch)
+    assert _git(repo, "show", f"{branch}:a.txt") == "partial work"
+    assert "old.txt" not in _git(repo, "ls-tree", "--name-only", branch).split()
+
+
+def test_a_worker_commit_with_nothing_left_is_recorded_as_the_checkpoint(repo: Path) -> None:
+    def write(nid: str, cwd: Path) -> None:
+        _write_own(nid, cwd)
+        _git(cwd, "add", "a.txt")
+        _git(cwd, "commit", "-qm", "worker commits a.txt")
+
+    _, events, _ = _deadline_run(repo, write=write)
+    [row] = events.of("checkpoint", "a")
+    branch = _node_branch(repo)
+    assert row["sha"] == _git(repo, "rev-parse", branch) and row["worker_committed"] is True
+    assert _git(repo, "log", "-1", "--format=%s", branch) == "worker commits a.txt"
+
+
+def test_a_non_ascii_owned_path_is_checkpointed(repo: Path) -> None:
+    def write(nid: str, cwd: Path) -> None:
+        (cwd / "résumé.txt").write_text("partial work\n")
+
+    _, events, _ = _deadline_run(repo, nodes=(_node("a", "résumé.txt"),), write=write)
+    [row] = events.of("checkpoint", "a")
+    assert row["files"] == ["résumé.txt"] and row["error"] == ""
+    assert _git(repo, "show", f"{_node_branch(repo)}:résumé.txt") == "partial work"

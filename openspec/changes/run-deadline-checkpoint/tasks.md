@@ -15,4 +15,12 @@
       `::test_a_failed_checkpoint_is_recorded_and_the_run_stays_blocked`.
 - [x] 1.5 Prove delivery still refuses the real checkpointed deadline run.
       Test: `::test_the_checkpointed_deadline_run_is_still_refused_by_delivery`.
+- [x] 1.6 Keep the checkout of a node the deadline cancels after its worker returned.
+      Test: `::test_a_node_cancelled_after_its_worker_returned_keeps_its_work`.
+- [x] 1.7 Leave out of the re-add an owned path that is neither in the branch head nor
+      on disk. Test: `::test_a_worker_committed_deletion_does_not_lose_the_checkpoint`.
+- [x] 1.8 Record a worker's own commit with `worker_committed` and the branch head.
+      Test: `::test_a_worker_commit_with_nothing_left_is_recorded_as_the_checkpoint`.
+- [x] 1.9 Read changed paths with `core.quotepath=off`.
+      Test: `::test_a_non_ascii_owned_path_is_checkpointed`.
 - [ ] (post-merge) On the operator's installed main, a real `verdict orchestrate` run that hits its deadline with a node mid-attempt leaves a commit with that node's owned files on its node branch and a `checkpoint` event with the same SHA in `events.jsonl`, and `verdict deliver` refuses the run.

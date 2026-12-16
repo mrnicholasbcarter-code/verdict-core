@@ -7,7 +7,10 @@ When a run reaches its deadline, the system SHALL cancel each in-flight node, wa
 it to stop, and then commit that node's changed owned files on the node's own branch
 in the node's worktree. The system SHALL NOT commit a file the node does not own, and
 SHALL NOT push, merge or move any other branch. An owned file that the normal path
-would commit, including an owned file that is git-ignored, SHALL be committed.
+would commit, including an owned file that is git-ignored or has a non-ASCII name,
+SHALL be committed. A node cancelled after its worker returned, during verification,
+lint autofix, review or repo gates, SHALL be checkpointed the same way. An owned file
+the worker already deleted in its own commit SHALL NOT make the checkpoint fail.
 
 #### Scenario: Owned work at the deadline
 - **WHEN** node `a`, owning `a.txt`, has written `a.txt` and the run reaches its deadline
@@ -22,6 +25,14 @@ would commit, including an owned file that is git-ignored, SHALL be committed.
 - **WHEN** node `a` owns `a.txt` and `build/out.txt`, `build/` is git-ignored, and both are written
 - **THEN** the checkpoint commit contains both files
 
+#### Scenario: Cancelled during verification
+- **WHEN** node `a`'s worker has returned and its verification command is still running at the deadline
+- **THEN** branch `verdict/run-<run>/a-a1` has a commit containing `a.txt`
+
+#### Scenario: Owned file deleted in the worker's own commit
+- **WHEN** the worker deleted the owned `old.txt` in its own commit and left `a.txt` uncommitted
+- **THEN** the checkpoint commit contains `a.txt`, the branch head has no `old.txt`, and no error is recorded
+
 #### Scenario: Several nodes in flight
 - **WHEN** nodes `a` and `b` are both running at the deadline
 - **THEN** each node's branch gets its own checkpoint commit holding only its own files
@@ -29,13 +40,21 @@ would commit, including an owned file that is git-ignored, SHALL be committed.
 ### Requirement: Each checkpoint is recorded in the event log
 The system SHALL record one `checkpoint` event per checkpointed node, carrying the
 attempt, the commit SHA, the committed paths (at most 50, with `file_count` and
-`evidence_truncated`) and an `error` field. A checkpoint that fails SHALL be recorded
-with an empty SHA and the redacted error, and SHALL NOT change the run's BLOCKED
-outcome. A node with no changed owned files SHALL get no commit and no event.
+`evidence_truncated`), a `worker_committed` flag and an `error` field.
+`worker_committed` SHALL be true when the branch head differs from the node base
+before the checkpoint. When the worker's own commit already holds every owned change,
+the event SHALL record the branch head without a new commit. A checkpoint that fails
+SHALL be recorded with an empty SHA and the redacted error, and SHALL NOT change the
+run's BLOCKED outcome. A node with no changed owned files SHALL get no commit and no
+event.
 
 #### Scenario: Successful checkpoint
 - **WHEN** a checkpoint commit is made for node `a`
 - **THEN** the `checkpoint` event for `a` has `sha` equal to the branch head and an empty `error`
+
+#### Scenario: Worker committed its own work
+- **WHEN** the worker committed `a.txt` itself and nothing owned is left uncommitted
+- **THEN** the `checkpoint` event for `a` has `sha` equal to the branch head and `worker_committed` true
 
 #### Scenario: Failed checkpoint
 - **WHEN** git cannot write in node `a`'s worktree at the deadline

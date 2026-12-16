@@ -611,7 +611,11 @@ class Git:
         self.owned_ignored[str(cwd)] = OwnedIgnoredReport(
             forced=tuple(forced), refused=tuple(refused)
         )
-        out = await self.call("diff", "--cached", "--name-only", base, cwd=cwd)
+        # quotepath off: a non-ASCII path must come back as itself, not as a quoted
+        # escape that no ownership check can match.
+        out = await self.call(
+            "-c", "core.quotepath=off", "diff", "--cached", "--name-only", base, cwd=cwd
+        )
         return [line for line in out.splitlines() if line.strip()]
 
     async def commit_all(self, cwd: Path, message: str) -> str:
@@ -702,6 +706,9 @@ class DagRuntime:
         # Controls -------------------------------------------------------
         self._controls = ControlReader(run_dir)
         self._cancel_requested = False
+        # #1566: set when the run deadline cancels the in-flight nodes, so their
+        # checkouts stay for _checkpoint instead of being removed as they unwind.
+        self._deadline_reached = False
         # Orders late reroute cleanup writes against ``run_finished``: see _emit_cleanup.
         self._cleanup_gate = threading.Lock()
         self._events_closed = False
@@ -1104,6 +1111,7 @@ class DagRuntime:
             while True:
                 if time.monotonic() - started > self.policy.run_deadline_seconds:
                     inflight = list(pending)
+                    self._deadline_reached = True
                     for task in pending.values():
                         task.cancel()
                     await asyncio.gather(*pending.values(), return_exceptions=True)
@@ -2509,7 +2517,10 @@ class DagRuntime:
                 self._record_session_outcome(run, terminal, outcome="pass")
                 return True
             finally:
-                if worktree.exists():
+                # #1566: a node cancelled by the run deadline after its worker
+                # returned (verify, lint autofix, review, repo gates) keeps its
+                # checkout, so _checkpoint can still commit its owned files.
+                if worktree.exists() and not self._deadline_reached:
                     await self.git.remove_worktree(worktree)
 
     def _bind_proof(self, node: WorkNode, route_id: str) -> AdmissionProof | None:
@@ -3192,7 +3203,8 @@ class DagRuntime:
         Local only: a commit inside the run's own worktree on the node's branch,
         never pushed or merged. ``changed_files`` stages the deliverable as the
         normal path does, owned ignored files included after its checks; only
-        the owned paths it staged are kept, so unowned files stay out. Never
+        the owned paths it staged are kept, so unowned files stay out. A worker
+        that committed on its own is recorded with ``worker_committed``. Never
         raises: a failed checkpoint must not mask BLOCKED, so the failure is
         recorded on the ``checkpoint`` event instead.
         """
@@ -3200,8 +3212,13 @@ class DagRuntime:
         if not worktree.is_dir():
             return
         changed: list[str] = []
+        worker_committed = False
         try:
             base = await self._node_base(run.node)
+            head = await self.git.head(worktree)
+            worker_committed = head != await self.git.call(
+                "rev-parse", "--verify", f"{base}^{{commit}}", cwd=worktree
+            )
             staged = await self.git.changed_files(worktree, base, owned_files=run.node.owned_files)
             # changed_files stages all of add -A and does not filter by owned files,
             # so keep only the owned paths and restage exactly those. -f because
@@ -3212,26 +3229,47 @@ class DagRuntime:
             if not changed:
                 return
             await self.git.call("reset", "-q", cwd=worktree)
-            await self.git.call(
-                "add", "-A", "-f", "--", *(f":(literal){p}" for p in changed), cwd=worktree
-            )
-            code, _ = await self.git.run(("git", "diff", "--cached", "--quiet"), worktree, 60)
-            if code == 0:
-                return  # nothing new against the branch head
-            if code != 1:
-                raise OrchestrationError(f"git diff --cached --quiet failed ({code})")
-            await self.git.call(
+            # changed_files diffs against the node base, but the commit goes on the
+            # branch head. A path the worker already deleted in its own commit is
+            # neither in the index nor on disk, and naming it makes the add fail.
+            listed = await self.git.call(
                 "-c",
-                "user.name=verdict-worker",
-                "-c",
-                "user.email=verdict-worker@localhost",
-                "commit",
-                "-q",
-                "--no-verify",
-                "-m",
-                f"checkpoint {run.node.node_id} (run deadline, #1566)",
+                "core.quotepath=off",
+                "ls-files",
+                "--",
+                *(f":(literal){p}" for p in changed),
                 cwd=worktree,
             )
+            tracked = set(listed.splitlines())
+            present = [
+                p
+                for p in changed
+                if p in tracked or (worktree / p).exists() or (worktree / p).is_symlink()
+            ]
+            if present:
+                await self.git.call(
+                    "add", "-A", "-f", "--", *(f":(literal){p}" for p in present), cwd=worktree
+                )
+            code, _ = await self.git.run(("git", "diff", "--cached", "--quiet"), worktree, 60)
+            if code not in (0, 1):
+                raise OrchestrationError(f"git diff --cached --quiet failed ({code})")
+            if code == 0 and not worker_committed:
+                return  # nothing to save beyond the base
+            if code == 1:
+                await self.git.call(
+                    "-c",
+                    "user.name=verdict-worker",
+                    "-c",
+                    "user.email=verdict-worker@localhost",
+                    "commit",
+                    "-q",
+                    "--no-verify",
+                    "-m",
+                    f"checkpoint {run.node.node_id} (run deadline, #1566)",
+                    cwd=worktree,
+                )
+            # Without a new commit the worker's own commit is the checkpoint; the
+            # flag says so, because that commit was not filtered by ownership.
             sha, error = await self.git.head(worktree), ""
         except Exception as exc:
             sha, error = "", redact_text(f"{type(exc).__name__}: {exc}")[:300]
@@ -3243,6 +3281,7 @@ class DagRuntime:
             files=changed[:_MAX_EVIDENCE_PATHS],
             file_count=len(changed),
             evidence_truncated=len(changed) > _MAX_EVIDENCE_PATHS,
+            worker_committed=worker_committed,
             error=error,
         )
 

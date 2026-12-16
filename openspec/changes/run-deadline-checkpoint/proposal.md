@@ -9,8 +9,9 @@ lost or adopted by hand (seen on 2026-12-14 in installed `verdict orchestrate` r
 ## What Changes
 - At the run deadline, after the in-flight node tasks are cancelled and awaited, the
   runtime commits each such node's changed owned files on that node's own branch, in
-  the node's worktree. Files the node does not own are never committed. Nothing is
-  pushed or merged.
+  the node's worktree. This includes a node cancelled after its worker returned,
+  while it was being verified or reviewed. Files the node does not own are never
+  committed. Nothing is pushed or merged.
 - Each checkpoint is recorded as a `checkpoint` event with the commit SHA and the
   committed paths. A checkpoint that fails is recorded with an empty SHA and the
   error, and the run still ends BLOCKED.
@@ -42,11 +43,14 @@ None.
   partial files are in the run's salvage directory).
 
 ## Evidence boundary
-KNOWN: the seven tests in `tests/test_orch_deadline_checkpoint.py` run a real
+KNOWN: the eleven tests in `tests/test_orch_deadline_checkpoint.py` run a real
 `DagRuntime` against a temporary git repository and pass. Three of them (the owned
 ignored file, the recorded failure and the bounded event fields) fail against the
 first version of this change, which re-added owned paths without `-f`; there, an
 owned ignored file made git exit 1 and the whole checkpoint was skipped silently.
+Four more (a cancel during verification, a deletion in the worker's own commit, a
+worker's own commit, a non-ASCII path) fail against the second version; a Dec 16
+review reproduced the first two.
 
 INFERRED: real worker executors stop their process group when the node task is
 cancelled, so no worker is still writing when the checkpoint runs. The tests use a
