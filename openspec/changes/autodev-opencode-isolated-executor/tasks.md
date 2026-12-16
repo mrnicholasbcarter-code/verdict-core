@@ -599,7 +599,7 @@ Conventions for every task:
       Evidence: `scripts/check_doc_links.py` reports `doc links ok`; the subsection and the `VERDICT_SERVE_URL` row describe only what the code and tests above do (the 600 s attempt, the temporary directory, the refusals and their wording, the limits and the retry refusal were each read from the code).
 ## 7. Gates and review
 
-- [ ] 7.1 Run ruff check and format, mypy strict, the lint gates and the reachability ratchet,
+- [x] 7.1 Run ruff check and format, mypy strict, the lint gates and the reachability ratchet,
       with every new symbol reachable from `cmd_autodev`. Check the diff against
       `.claude/pipeline-lessons.md`. Get the cross-family review of the local commit and fix every
       valid finding. Run the complete test files, not a selection:
@@ -610,6 +610,8 @@ Conventions for every task:
       `uv run --frozen mypy verdict --strict`,
       `uv run --frozen python scripts/check_reachability.py --ratchet-base origin/main`,
       `uv run --frozen python scripts/check_lint_gates.py` and `git diff --check` all exit 0.
+
+      Evidence: [frozen gates on `9257f024`](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1301#issuecomment-7683420837) (the nine files 491 passed, 1 xfailed; ruff, mypy strict, reachability ratchet and `git diff --check` exit 0; lint gates failed only on this open task). Final-delta cross-family review: [`6af5e4cd..9257f024` by GPT (Astra), no blocking findings](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1301#issuecomment-7681786688); `9257f024` was written by Claude Sonnet 5.5 (`verdict-builder-small`), and the earlier rounds were Codex reviews of Claude-built heads (#1345). Every new symbol has a production caller from `cmd_autodev`. The builder read `.claude/pipeline-lessons.md` before the fix.
 - [x] 7.2 Validate this change with both validators and tick the tasks that have evidence.
       Files: `openspec/changes/autodev-opencode-isolated-executor/`. Verify:
       `uv run --frozen python verdict/openspec_vendor/validate_openspec_change.py openspec/changes/autodev-opencode-isolated-executor`
@@ -618,8 +620,10 @@ Conventions for every task:
       Evidence: `validate_openspec_change.py` prints `Valid verdict-change-v1 change` and `npx -y @fission-ai/openspec@1.13.2 validate autodev-opencode-isolated-executor --strict` prints `Change ... is valid`, both on the head that carries this tick.
 ## 8. After merge
 
-- [ ] (post-merge) 8.1 On installed main, run `VERDICT_OPENCODE_BIN=/nonexistent verdict autodev
+- [x] (post-merge) 8.1 On installed main, run `VERDICT_OPENCODE_BIN=/nonexistent verdict autodev
       --allow-live --worker-harness opencode --objective "x" --repo <scratch repository>`.
       Verify: it exits 1 with the single readiness message naming the binary, before any probe
       or planner call, and `git -C <scratch repository> status --porcelain` is empty. The live
       unit run on OpenCode through serve is OC2b's check (#1314), not this one.
+
+      Evidence: [smoke on installed main `1d805ef7`](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1301#issuecomment-7681754472): exit 1, only `opencode binary check failed: not found or not executable at /nonexistent` and install guidance, no probe or planner output, scratch `git status --porcelain` empty.
