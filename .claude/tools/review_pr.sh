@@ -10,7 +10,8 @@
 # - Reviews the PR head in a throwaway detached worktree (never an agent's worktree). A head that is on
 #   none of origin's branches (a PR from a fork) is fetched first as pull/<n>/head (#1407).
 # - Scope = files changed against origin/main.
-# - Exit codes: 0 the review is complete and passes; 2 the review produced no result; 3 the review was not
+# - Exit codes: 0 the review is complete and passes; 1 REVIEW_INCLUDE_FILE names a file outside the diff (or
+#   another unexpected error); 2 the review produced no result; 3 the review was not
 #   obtained or is not a pass (no or same-family author/reviewer, incomplete coverage, failed reviewer tool
 #   calls, a result from another model); 4 there is no commit to review: the worktree has uncommitted
 #   changes, or the PR head cannot be fetched (#1407); 5 a stored record from another reviewer is in the way.

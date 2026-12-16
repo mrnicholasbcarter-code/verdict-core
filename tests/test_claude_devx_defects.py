@@ -84,6 +84,24 @@ def test_stash_hook_denies_stash_with_leading_whitespace(command: str) -> None:
         "git --git-dir .git --work-tree . stash",
         "git --no-pager stash",
         "echo ok\ngit stash",
+        # Wrappers with their own options or arguments, shell keywords, eval, quoted values (Fable, Dec 16).
+        "env -i git stash",
+        "env -u FOO git stash",
+        "sudo -u bob git stash",
+        "command -p git stash",
+        "time -p git stash",
+        "exec -a x git stash",
+        "xargs -n1 git stash",
+        "nice -n 5 git stash",
+        "timeout 5 git stash",
+        "if git stash; then :; fi",
+        "until git stash; do :; done",
+        "if a; then b; elif git stash; then :; fi",
+        "case x in x) git stash;; esac",
+        'eval "git stash"',
+        'FOO="a b" git stash',
+        'git -C "my repo" stash',
+        "\\git stash",
     ],
 )
 def test_stash_hook_denies_stash_behind_assignments_wrappers_and_options(command: str) -> None:
@@ -104,6 +122,14 @@ def test_stash_hook_denies_stash_behind_assignments_wrappers_and_options(command
         'echo "git stash"',
         "git log --grep=stash",
         "cat stash.txt",
+        "git stash --help",
+        "git stash -h",
+        # Prose that names a wrapper, !, { or a keyword before "git stash" is not a command (Fable, Dec 16).
+        'git commit -m "save time git stash"',
+        'gh pr comment 1 --body "blocked: !git stash"',
+        'git commit -m "use {git stash} less"',
+        "echo then git stash",
+        'git commit -m "the env git stash case"',
     ],
 )
 def test_stash_hook_allows_read_only_stash_and_other_git(command: str) -> None:
@@ -117,7 +143,8 @@ def _tool_dir(tmp_path: Path, *tools: str, grep_without_p: bool = False) -> str:
     bin_dir.mkdir()
     for tool in tools:
         found = shutil.which(tool)
-        assert found, tool
+        if found is None:
+            pytest.skip(f"{tool} is not installed")
         (bin_dir / tool).symlink_to(found)
     if grep_without_p:
         real = shutil.which("grep")
@@ -150,6 +177,30 @@ def test_stash_hook_fails_closed_when_it_cannot_parse_the_command(tmp_path, tool
     assert "cannot parse" in denied["permissionDecisionReason"]
     assert _hook_decision("git status", path) == ""
     assert _hook_decision("ls -la", path) == ""
+
+
+def test_stash_hook_without_jq_reads_only_the_command(tmp_path):
+    """#1407 hook: without jq the coarse check reads the command field, not the whole hook input,
+    so a working directory with "git" in its name does not block `cat stash.txt`."""
+    path = _tool_dir(tmp_path, "cat", "grep", "perl")
+    bash = shutil.which("bash")
+    assert bash
+    for command, expected in [("cat stash.txt", ""), ('echo "a" && git stash', "deny")]:
+        hook_input = {"cwd": "/home/u/github/verdict-core", "tool_input": {"command": command}}
+        result = subprocess.run(
+            [bash, str(HOOK)],
+            input=json.dumps(hook_input),
+            env={"PATH": path},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        decision = (
+            json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"]
+            if result.stdout
+            else ""
+        )
+        assert decision == expected, command
 
 
 # --- verify_ready.sh --------------------------------------------------------------------------
@@ -775,7 +826,7 @@ def _fake_tool(tmp_path: Path, name: str, body: str) -> Path:
 
 
 @pytest.mark.parametrize(
-    "body", ["echo partial; exit 1", "sleep 5"], ids=["gh-fails", "gh-times-out"]
+    "body", ["echo partial; exit 1", "exec sleep 5"], ids=["gh-fails", "gh-times-out"]
 )
 def test_pack_says_when_the_open_pr_list_was_not_read(monkeypatch, tmp_path, body):
     """#1407 pack: a PR list that gh did not return is "not read" in the pack, never "(none)"."""
