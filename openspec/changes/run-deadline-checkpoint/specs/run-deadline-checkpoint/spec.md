@@ -13,7 +13,8 @@ between owned paths SHALL keep both halves. A node cancelled after its worker re
 (verification, lint autofix, review, repo gates) or while a failed attempt is being
 salvaged SHALL be checkpointed the same way. An owned file the worker already deleted
 in its own commit SHALL NOT make the checkpoint fail, and neither SHALL an
-`index.lock` left in the checkout by a git process the cancel killed.
+`index.lock` left in the checkout by a git process the cancel killed. A checkout
+quarantined under ADR-056 (a `<worktree>.containment` marker) SHALL NOT be touched.
 
 #### Scenario: Owned work at the deadline
 - **WHEN** node `a`, owning `a.txt`, has written `a.txt` and the run reaches its deadline
@@ -35,6 +36,10 @@ in its own commit SHALL NOT make the checkpoint fail, and neither SHALL an
 #### Scenario: Owned file deleted in the worker's own commit
 - **WHEN** the worker deleted the owned `old.txt` in its own commit and left `a.txt` uncommitted
 - **THEN** the checkpoint commit contains `a.txt`, the branch head has no `old.txt`, and no error is recorded
+
+#### Scenario: Quarantined checkout
+- **WHEN** node `a`'s checkout carries an ADR-056 `<worktree>.containment` marker at the deadline
+- **THEN** nothing in that checkout is staged, committed or unlocked, and no `checkpoint` event is recorded
 
 #### Scenario: Several nodes in flight
 - **WHEN** nodes `a` and `b` are both running at the deadline

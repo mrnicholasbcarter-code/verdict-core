@@ -32,4 +32,6 @@
       `NodeRun`. Test: `::test_a_node_with_two_dependencies_is_not_marked_worker_committed`.
 - [x] 1.13 Keep the checkout when the deadline lands in the failure path's salvage.
       Test: `::test_a_deadline_during_salvage_of_a_failed_attempt_keeps_its_work`.
+- [x] 1.14 Skip a checkout that carries an ADR-056 quarantine marker (needs #1452).
+      Test: `::test_a_quarantined_checkout_is_never_checkpointed`.
 - [ ] (post-merge) On the operator's installed main, a real `verdict orchestrate` run that hits its deadline with a node mid-attempt leaves a commit with that node's owned files on its node branch and a `checkpoint` event with the same SHA in `events.jsonl`, and `verdict deliver` refuses the run.

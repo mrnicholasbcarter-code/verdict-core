@@ -332,3 +332,18 @@ def test_a_deadline_during_salvage_of_a_failed_attempt_keeps_its_work(repo: Path
     assert held, "the failure path never listed files"
     [row] = events.of("checkpoint", "a")
     assert row["error"] == "" and _files(repo) == ["a.txt"]
+
+
+def test_a_quarantined_checkout_is_never_checkpointed(repo: Path) -> None:
+    # ADR-056 (#1452): a checkout marked <worktree>.containment may still have a live
+    # worker, so the checkpoint must not stage, commit or clear a lock in it.
+    def write(nid: str, cwd: Path) -> None:
+        _write_own(nid, cwd)
+        Path(f"{cwd}.containment").write_text("")
+
+    result, events, run_dir = _deadline_run(repo, write=write)
+    assert result.reason == "run deadline exceeded"
+    assert events.of("checkpoint", "a") == []
+    assert _git(repo, "rev-parse", _node_branch(repo)) == _git(repo, "rev-parse", "main")
+    wt = run_dir / "worktrees" / "a-a1"
+    assert _git(wt, "status", "--porcelain") == "?? a.txt"

@@ -26,6 +26,9 @@ run's salvage directory).
   cleanup and the failure path's cleanup then leave the checkout in place, so a node
   cancelled after its worker returned, or while a failed attempt is being salvaged,
   is checkpointed too. Other cancels (operator cancel, shutdown) still remove it.
+- A checkout with an ADR-056 quarantine marker is skipped before any git command:
+  its worker is not proven gone, and ADR-056 says nothing writes there. This builds on
+  PR 1594 (#1452), which merges first.
 - Every node task has been awaited before the checkpoint, so an `index.lock` in the
   checkout's git directory is from a git process the cancel killed. It is removed
   before staging and the event says so (`stale_index_lock_removed`).
@@ -71,7 +74,7 @@ own commit does not fail the checkpoint; a worker's own commit with nothing left
 recorded with `worker_committed`; a non-ASCII owned path and one git would quote are
 committed; a stale `index.lock` is removed; an uncommitted rename keeps both halves;
 a node with two dependencies is not marked `worker_committed`; a deadline during the
-salvage of a failed attempt keeps the work.
+salvage of a failed attempt keeps the work; a quarantined checkout is left untouched.
 
 ## Risks / Trade-offs
 - The checkpoint runs one node at a time after the cancel, so a slow git call adds to

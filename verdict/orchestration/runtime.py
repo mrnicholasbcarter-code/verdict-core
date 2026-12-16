@@ -3223,6 +3223,10 @@ class DagRuntime:
         worktree = self.run_dir / "worktrees" / f"{run.node.node_id}-a{run.attempt}"
         if not worktree.is_dir():
             return
+        if _quarantined(worktree):
+            # ADR-056: its worker is not proven gone, so nothing may write here: no
+            # add, no commit, no lock removal. The quarantine is already recorded.
+            return
         changed: list[str] = []
         worker_committed = lock_removed = False
         try:

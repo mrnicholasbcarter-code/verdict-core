@@ -39,6 +39,8 @@ None.
   `DagRuntime._checkpoint`.
 - `verdict/orchestration/contracts.py`: `checkpoint` joins `EVENT_TYPES`.
 - `tests/test_orch_deadline_checkpoint.py`: new.
+- Depends on #1452 (PR 1594, ADR-056 worktree quarantine): the checkpoint skips a
+  quarantined checkout, so PR 1594 merges first.
 - Not in this change: restoring a checkpoint in a follow-up run, and nodes that are
   between attempts at the deadline (their worktree is already removed and their
   partial files are in the run's salvage directory).
