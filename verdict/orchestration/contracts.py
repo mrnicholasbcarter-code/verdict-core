@@ -642,6 +642,7 @@ EVENT_TYPES = frozenset(
         "cooldown",
         "reassign",
         "salvage",
+        "checkpoint",  # #1566: owned-file commit on the node branch at the run deadline
         "restore",
         "verify",
         "repo_gate",  # BOD-289: individual repo quality-gate result
