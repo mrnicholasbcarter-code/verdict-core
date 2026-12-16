@@ -717,6 +717,9 @@ class DagRuntime:
         # #1566: set when the run deadline cancels the in-flight nodes, so their
         # checkouts stay for _checkpoint instead of being removed as they unwind.
         self._deadline_reached = False
+        # Wall-clock time the deadline was reached: a git lock older than this was left by
+        # a process the cancel killed; a newer one may belong to a live process.
+        self._deadline_at = 0.0
         # Orders late reroute cleanup writes against ``run_finished``: see _emit_cleanup.
         self._cleanup_gate = threading.Lock()
         self._events_closed = False
@@ -1120,6 +1123,7 @@ class DagRuntime:
                 if time.monotonic() - started > self.policy.run_deadline_seconds:
                     inflight = list(pending)
                     self._deadline_reached = True
+                    self._deadline_at = time.time()
                     for task in pending.values():
                         task.cancel()
                     await asyncio.gather(*pending.values(), return_exceptions=True)
@@ -3214,28 +3218,41 @@ class DagRuntime:
 
         Local only: a commit inside the run's own worktree on the node's branch,
         never pushed or merged. ``changed_files`` stages the deliverable as the
-        normal path does, owned ignored files included after its checks; only
-        the owned paths it staged are kept, so unowned files stay out. A worker
-        that committed on its own is recorded with ``worker_committed``. Never
-        raises: a failed checkpoint must not mask BLOCKED, so the failure is
-        recorded on the ``checkpoint`` event instead.
+        normal path does, owned ignored files included after its checks, and every
+        path the node does not own is then unstaged, so the commit holds owned
+        files only. A worker that committed on its own is recorded with
+        ``worker_committed``. Never raises: a failed checkpoint must not mask
+        BLOCKED, so the failure is recorded on the ``checkpoint`` event instead.
         """
         worktree = self.run_dir / "worktrees" / f"{run.node.node_id}-a{run.attempt}"
         if not worktree.is_dir():
             return
         if _quarantined(worktree):
-            # ADR-056: its worker is not proven gone, so nothing may write here: no
-            # add, no commit, no lock removal. The quarantine is already recorded.
+            # ADR-056: its worker is not proven gone, so nothing may write here: no add,
+            # no commit, no lock removal. The kept checkout is recorded instead.
+            self._emit_quarantined(run, worktree)
             return
+        owned_set = _safe_owned_set(run.node.owned_files)
+        owned = sorted(owned_set)
+        if not owned:
+            return
+
+        async def differs(*args: str) -> bool:
+            code, out = await self.git.run(("git", *args), worktree, 60)
+            if code not in (0, 1):
+                raise OrchestrationError(f"git {' '.join(args)} failed ({code}): {out[-300:]}")
+            return code == 1
+
         changed: list[str] = []
-        worker_committed = lock_removed = False
+        worker_committed = lock_removed = truncated = False
         try:
-            # Every node task has been awaited, so a lock left in this checkout's git
-            # directory is from a git process the cancel killed, and would fail the add.
+            # Every node task has been awaited, so a lock older than the deadline was
+            # left by a git process the cancel killed, and would fail every add.
             gitdir = Path(await self.git.call("rev-parse", "--absolute-git-dir", cwd=worktree))
-            if (gitdir / "index.lock").is_file():
-                (gitdir / "index.lock").unlink()
-                lock_removed = True
+            with contextlib.suppress(FileNotFoundError):
+                if (gitdir / "index.lock").stat().st_mtime <= self._deadline_at:
+                    (gitdir / "index.lock").unlink()
+                    lock_removed = True
             # The commit the checkout was created on. Recomputing _node_base here would
             # build a fresh merge for a node with several dependencies.
             base = run.worktree_base or await self._node_base(run.node)
@@ -3246,39 +3263,23 @@ class DagRuntime:
             staged = await self.git.changed_files(
                 worktree, base, owned_files=run.node.owned_files, renames=False
             )
-            # changed_files stages all of add -A and does not filter by owned files,
-            # so keep only the owned paths and restage exactly those. -f because
-            # changed_files force-added owned ignored files after its checks: a
-            # plain add refuses them and the whole checkpoint would be lost.
-            owned = _safe_owned_set(run.node.owned_files)
-            changed = [p for p in staged if _is_owned(p, owned)]
-            if not changed:
-                return
-            await self.git.call("reset", "-q", cwd=worktree)
-            # changed_files diffs against the node base, but the commit goes on the
-            # branch head. A path the worker already deleted in its own commit is
-            # neither in the index nor on disk, and naming it makes the add fail.
-            code, listed = await self.git.run(
-                ("git", "ls-files", "-z", "--", *(f":(literal){p}" for p in changed)), worktree, 60
+            # The list is for the event only. The runner keeps the last part of a long
+            # output, so the first entry may be cut; staging below never relies on it.
+            truncated = sum(len(p) + 1 for p in staged) >= VERIFY_OUTPUT_TAIL_CHARS
+            changed = [p for p in staged[int(truncated) :] if _is_owned(p, owned_set)]
+            # Unstage every path the node does not own, by pathspec rather than by the
+            # list: owned entries keep what changed_files staged (ignored files it
+            # accepted, both halves of a rename), and a path the worker deleted in its
+            # own commit is never named.
+            await self.git.call(
+                "reset", "-q", "--", ":/", *(f":(exclude,literal){p}" for p in owned), cwd=worktree
             )
-            if code != 0:
-                raise OrchestrationError(f"git ls-files failed ({code}): {listed[-600:]}")
-            tracked = {p for p in listed.split("\0") if p}
-            present = [
-                p
-                for p in changed
-                if p in tracked or (worktree / p).exists() or (worktree / p).is_symlink()
-            ]
-            if present:
-                await self.git.call(
-                    "add", "-A", "-f", "--", *(f":(literal){p}" for p in present), cwd=worktree
-                )
-            code, _ = await self.git.run(("git", "diff", "--cached", "--quiet"), worktree, 60)
-            if code not in (0, 1):
-                raise OrchestrationError(f"git diff --cached --quiet failed ({code})")
-            if code == 0 and not worker_committed:
-                return  # nothing to save beyond the base
-            if code == 1:
+            owned_work = await differs(
+                "diff", "--cached", "--quiet", base, "--", *(f":(literal){p}" for p in owned)
+            )
+            if not owned_work and not lock_removed:
+                return  # nothing owned changed since the base
+            if owned_work and await differs("diff", "--cached", "--quiet"):
                 await self.git.call(
                     "-c",
                     "user.name=verdict-worker",
@@ -3293,7 +3294,8 @@ class DagRuntime:
                 )
             # Without a new commit the worker's own commit is the checkpoint; the
             # flag says so, because that commit was not filtered by ownership.
-            sha, error = await self.git.head(worktree), ""
+            sha = await self.git.head(worktree) if owned_work else ""
+            error = ""
         except Exception as exc:
             sha, error = "", redact_text(f"{type(exc).__name__}: {exc}")[:300]
         self.events.emit(
@@ -3303,7 +3305,7 @@ class DagRuntime:
             sha=sha,
             files=changed[:_MAX_EVIDENCE_PATHS],
             file_count=len(changed),
-            evidence_truncated=len(changed) > _MAX_EVIDENCE_PATHS,
+            evidence_truncated=truncated or len(changed) > _MAX_EVIDENCE_PATHS,
             worker_committed=worker_committed,
             stale_index_lock_removed=lock_removed,
             error=error,

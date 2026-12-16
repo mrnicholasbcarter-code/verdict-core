@@ -7,6 +7,7 @@ worktree. It is never pushed or merged, and delivery still refuses a BLOCKED run
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 import time
 from collections.abc import Callable, Sequence
@@ -339,11 +340,56 @@ def test_a_quarantined_checkout_is_never_checkpointed(repo: Path) -> None:
     # worker, so the checkpoint must not stage, commit or clear a lock in it.
     def write(nid: str, cwd: Path) -> None:
         _write_own(nid, cwd)
+        (_gitdir(cwd) / "index.lock").write_text("")
         Path(f"{cwd}.containment").write_text("")
 
     result, events, run_dir = _deadline_run(repo, write=write)
     assert result.reason == "run deadline exceeded"
     assert events.of("checkpoint", "a") == []
+    assert len(events.of("acp_worker_quarantined", "a")) == 1  # the kept checkout is recorded
+    assert (_gitdir(run_dir / "worktrees" / "a-a1") / "index.lock").exists()
+    (_gitdir(run_dir / "worktrees" / "a-a1") / "index.lock").unlink()
     assert _git(repo, "rev-parse", _node_branch(repo)) == _git(repo, "rev-parse", "main")
     wt = run_dir / "worktrees" / "a-a1"
     assert _git(wt, "status", "--porcelain") == "?? a.txt"
+
+
+def test_a_lock_newer_than_the_deadline_is_left_and_the_failure_recorded(repo: Path) -> None:
+    # A lock dated after the deadline may belong to a process that is still running.
+    def write(nid: str, cwd: Path) -> None:
+        _write_own(nid, cwd)
+        lock = _gitdir(cwd) / "index.lock"
+        lock.write_text("")
+        later = time.time() + 3600
+        os.utime(lock, (later, later))
+
+    _, events, run_dir = _deadline_run(repo, write=write)
+    [row] = events.of("checkpoint", "a")
+    assert row["sha"] == "" and "index.lock" in row["error"]
+    assert row["stale_index_lock_removed"] is False
+    assert (_gitdir(run_dir / "worktrees" / "a-a1") / "index.lock").exists()
+
+
+def test_a_removed_stale_lock_is_recorded_even_with_nothing_to_save(repo: Path) -> None:
+    def write(nid: str, cwd: Path) -> None:
+        (_gitdir(cwd) / "index.lock").write_text("")
+
+    _, events, _ = _deadline_run(repo, write=write)
+    [row] = events.of("checkpoint", "a")
+    assert row["stale_index_lock_removed"] is True and row["sha"] == "" and row["error"] == ""
+
+
+def test_a_change_list_longer_than_the_git_output_limit_is_checkpointed_whole(repo: Path) -> None:
+    # The git runner keeps only the last 4000 characters, so a long list is cut.
+    names = [f"many/{'n' * 60}{i:03d}.txt" for i in range(100)]
+
+    def write(nid: str, cwd: Path) -> None:
+        (cwd / "many").mkdir()
+        for name in names:
+            (cwd / name).write_text("partial work\n")
+
+    _, events, _ = _deadline_run(repo, nodes=(_node("a", "many"),), write=write)
+    [row] = events.of("checkpoint", "a")
+    assert row["error"] == "" and row["evidence_truncated"] is True
+    tree = _git(repo, "ls-tree", "-r", "--name-only", _node_branch(repo), "many").splitlines()
+    assert sorted(tree) == names

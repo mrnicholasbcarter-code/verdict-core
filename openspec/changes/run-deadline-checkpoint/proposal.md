@@ -46,7 +46,7 @@ None.
   partial files are in the run's salvage directory).
 
 ## Evidence boundary
-KNOWN: the sixteen tests in `tests/test_orch_deadline_checkpoint.py` run a real
+KNOWN: the twenty tests in `tests/test_orch_deadline_checkpoint.py` run a real
 `DagRuntime` against a temporary git repository and pass. Three of them (the owned
 ignored file, the recorded failure and the bounded event fields) fail against the
 first version of this change, which re-added owned paths without `-f`; there, an
@@ -55,7 +55,10 @@ Four more (a cancel during verification, a deletion in the worker's own commit, 
 worker's own commit, a non-ASCII path) fail against the second version; a Dec 16
 review reproduced the first two. Five more (a stale index lock, an uncommitted rename,
 a name git quotes, a node with two dependencies, a deadline during salvage) fail
-against the third version; a second review on Dec 16 reproduced each.
+against the third version; a second review on Dec 16 reproduced each. Four more (a
+quarantined checkout left unrecorded, a lock newer than the deadline, a lock removed
+with nothing else saved, a change list past the git output limit) fail against the
+fourth version; a third review reproduced the last.
 
 INFERRED: real worker executors stop their process group when the node task is
 cancelled, so no worker is still writing when the checkpoint runs. The tests use a
