@@ -80,6 +80,7 @@ from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, Wor
 from verdict.orchestration.executors import idle_output_seconds_from_env
 from verdict.orchestration.opencode_denial import DenialWatch
 from verdict.orchestration.serve_evidence import EvidenceMark, SeenDatabases, take_mark
+from verdict.orchestration.worker_sandbox import SandboxUnavailableError, sandbox_mode, wrap_argv
 from verdict.worker_assignment import (
     MAX_LIFETIME_SECONDS,
     AssignmentError,
@@ -1753,6 +1754,21 @@ class OpenCodeExecutor:
                 f"verdict {session_id}",
             ]
 
+            try:
+                if sandbox_mode(os.environ) == "required":
+                    argv = wrap_argv(
+                        argv,
+                        worktree=cwd,
+                        writable=[
+                            Path(child_env[k])
+                            for k in ("OPENCODE_CONFIG_DIR", "XDG_DATA_HOME", "XDG_STATE_HOME")
+                            if child_env.get(k)
+                        ],
+                        home=Path.home(),
+                        readonly=[Path.home() / ".opencode"],
+                    )
+            except SandboxUnavailableError as exc:
+                return self._failure(route_id, started, f"spawn_failed: {exc}")
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *argv,
