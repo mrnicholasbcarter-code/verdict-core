@@ -249,9 +249,8 @@ def unresolved_third_party_imports(
         module = quoted.group(1)
         if _is_first_party(module, worktree):
             return None
-        package = module.split(".", 1)[0]
-        if package not in packages:
-            packages.append(package)
+        if module not in packages:
+            packages.append(module)
     if not packages:
         return None
     prefix = str(worktree) + os.sep
@@ -322,8 +321,9 @@ def describe_environment_fault(argv: Sequence[str], imports: UnresolvedImports) 
 
     It names the first three packages only: no other output text reaches it.
     """
-    named = ", ".join(imports.packages[:_REASON_PATHS_NAMED])
-    more = len(imports.packages) - _REASON_PATHS_NAMED
+    tops = list(dict.fromkeys(module.split(".", 1)[0] for module in imports.packages))
+    named = ", ".join(tops[:_REASON_PATHS_NAMED])
+    more = len(tops) - _REASON_PATHS_NAMED
     if more > 0:
         named += f" and {more} more"
     return (
