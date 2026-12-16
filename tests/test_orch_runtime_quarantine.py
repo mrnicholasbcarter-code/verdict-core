@@ -279,51 +279,62 @@ def test_quarantine_event_emitted_once_per_node_attempt(repo: Path, tmp_path: Pa
 
 
 class BlockingExecutor:
+    """Leaves uncommitted work in the checkout, drops the marker, then blocks."""
+
     def __init__(self, marked: bool) -> None:
         self.marked = marked
         self.entered = asyncio.Event()
 
     async def run(self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float):
+        (cwd / "a.txt").write_text("partial")
         if self.marked:
             mark(cwd)
         self.entered.set()
         await asyncio.Event().wait()
 
 
+def _git_state(repo: Path, wt: Path) -> tuple[str, ...]:
+    """Every ref (branches and refs/stash), and the checkout's HEAD, index and status."""
+
+    def git(cwd: Path, *args: str) -> str:
+        done = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
+        return done.stdout
+
+    return (
+        git(repo, "for-each-ref", "--format=%(refname) %(objectname)"),
+        git(wt, "rev-parse", "HEAD"),
+        git(wt, "ls-files", "--stage"),
+        git(wt, "status", "--porcelain=v1", "--untracked-files=all"),
+    )
+
+
 async def test_cancel_during_executor_touches_nothing_in_a_marked_worktree(
     repo: Path, tmp_path: Path
 ) -> None:
-    """A cancel while the executor runs must neither commit in nor remove a marked checkout.
+    """A cancel while the executor runs leaves a marked checkout exactly as the worker left it.
 
-    Main runs nothing on this path today, so the test guards what is added to it later (a
-    cancel-time checkpoint or cleanup, for example): any git commit or worktree removal in
-    the marked checkout fails it. The unmarked case has no quarantine rule to check here;
-    the test below covers both cases on the path that does remove a checkout.
+    Nothing runs on this path today, with or without a marker, so the test guards what is
+    added to it later: a cancel-time checkpoint or cleanup that ignores the marker (a commit,
+    an add, a stash, a ref update or a removal) fails it. The present-and-absent pair runs
+    on the path that does remove a checkout, in the test below.
     """
     ex = BlockingExecutor(marked=True)
     run_dir = tmp_path / "run"
     rt, _ = make(repo, run_dir, WorkGraph("g", (node("a"),)), ex)
     run = rt.nodes["a"]
     run.attempt, run.route_id = 1, "cc/s"
-    rt._base_sha = base = await rt.git.head()
+    rt._base_sha = await rt.git.head()
     wt = run_dir / "worktrees" / "a-a1"
-    calls: list[tuple[tuple[str, ...], Path]] = []
-    real_run = rt.git.run
-
-    async def recording(argv: Any, cwd: Path, timeout: float) -> tuple[int, str]:
-        calls.append((tuple(argv), Path(cwd)))
-        return await real_run(argv, cwd, timeout)
-
-    rt.git.run = recording
     task = asyncio.create_task(rt._attempt(run, run.failures))
     await asyncio.wait_for(ex.entered.wait(), 10)
+    before = _git_state(repo, wt)
+    assert "?? a.txt" in before[3]  # the worker left uncommitted work behind
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert not [argv for argv, cwd in calls if cwd == wt and "commit" in argv]
-    assert not [argv for argv, _ in calls if "remove" in argv and str(wt) in argv]
     assert wt.exists() and Path(f"{wt}.containment").exists()
-    assert await rt.git.head(wt) == base
+    assert (wt / "a.txt").read_text() == "partial"
+    assert _git_state(repo, wt) == before
 
 
 @pytest.mark.parametrize("marked", [True, False])
@@ -461,6 +472,29 @@ async def test_integrate_node_marked_worktree_blocks(repo: Path, tmp_path: Path)
     with pytest.raises(CheckoutQuarantined):
         await rt._integrate_node(rt.nodes["i"])
     assert (run_dir / "worktrees" / "i-a1").exists()
+
+
+async def test_integrate_node_marked_worktree_blocks_the_run(repo: Path, tmp_path: Path) -> None:
+    """The same stop through run(): the integrate node is blocked and recorded, the run ends."""
+    run_dir = tmp_path / "run"
+    integ = WorkNode(
+        "i",
+        "integrate",
+        kind=NodeKind.INTEGRATE,
+        depends_on=("a",),
+        verification_command=("sh", "-c", f"touch '{run_dir}/worktrees/i-a1.containment'"),
+    )
+    graph = WorkGraph("g", (node("a"), integ))
+    rt, events = make(repo, run_dir, graph, MarkingExecutor(marked=False))
+    result = await rt.run()
+    assert rt.nodes["a"].state is NodeState.VALIDATED
+    assert rt.nodes["i"].state is NodeState.BLOCKED
+    assert (run_dir / "worktrees" / "i-a1").exists()
+    assert result.outcome is RunOutcome.BLOCKED
+    assert [r["outcome"] for r in events.of("run_finished")] == ["BLOCKED"]
+    assert len(events.of("acp_worker_quarantined", "i")) == 1
+    assert [f.category for f in rt.nodes["i"].failures] == ["containment_unverified"]
+    assert rt.nodes["i"].history[-1]["outcome"] == "containment_unverified"
 
 
 async def test_merge_commits_marked_worktree_raises(

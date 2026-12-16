@@ -3035,17 +3035,27 @@ class DagRuntime:
 
         Covers the paths that raise instead of returning a failure (the attempt's own add,
         the removal after ``commit_all``, an integrate node's checkout): the receipt gets
-        the quarantine and a failure, and a commit made before the stop is dropped.
+        the quarantine and a failure, and a commit made before the stop is dropped. The
+        category says why (cleanup not proven); the action says what happens here: the
+        node is blocked (the decision on #1452), not retried as ADR-056 M5 does for an
+        executor's ``containment_unverified:`` terminal.
         """
         run.commit = ""
+        failure = FailureClassification(
+            "containment_unverified", "BLOCK", 0, "none", str(exc)[:300]
+        )
+        run.failures.append(failure)
+        run.history.append(
+            {"attempt": run.attempt, "route_id": run.route_id, "outcome": failure.category}
+        )
         self._emit_quarantined(run, exc.path)
         self.events.emit(
             "failure",
             run.node.node_id,
-            category="containment_unverified",
-            action="BLOCK",
+            category=failure.category,
+            action=failure.action,
             route_id=run.route_id,
-            evidence=str(exc)[:300],
+            evidence=failure.evidence,
             attempt=run.attempt,
         )
 
