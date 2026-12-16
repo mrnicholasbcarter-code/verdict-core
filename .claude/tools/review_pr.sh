@@ -7,8 +7,14 @@
 #   With a worktree path, reviews that worktree's committed HEAD before it is pushed
 #   (the tree must be clean). Records are keyed by commit SHA, so a head reviewed
 #   locally and then pushed unchanged is not reviewed again.
-# - Reviews the PR head in a throwaway detached worktree (never an agent's worktree).
+# - Reviews the PR head in a throwaway detached worktree (never an agent's worktree). A head that is on
+#   none of origin's branches (a PR from a fork) is fetched first as pull/<n>/head (#1407).
 # - Scope = files changed against origin/main.
+# - Exit codes: 0 the review is complete and passes; 1 REVIEW_INCLUDE_FILE names a file outside the diff (or
+#   another unexpected error); 2 the review produced no result; 3 the review was not
+#   obtained or is not a pass (no or same-family author/reviewer, incomplete coverage, failed reviewer tool
+#   calls, a result from another model); 4 there is no commit to review: the worktree has uncommitted
+#   changes, or the PR head cannot be fetched (#1407); 5 a stored record from another reviewer is in the way.
 # - Records the result under reviews/<sha><suffix>.json; a head that was already
 #   reviewed to completion under the same suffix, by the same reviewer route, is not reviewed again
 #   (prints the stored result). A stored record whose recorded model is not the requested reviewer
@@ -99,6 +105,12 @@ if [ -d "$PR" ]; then
   PR="local"
 else
   SHA=$(gh pr view "$PR" --json headRefOid --jq .headRefOid)
+  # A fork's head is on none of origin's branches; GitHub serves every PR head as pull/<n>/head (#1407).
+  git fetch -q origin "pull/$PR/head" 2>/dev/null || true
+  if ! git cat-file -e "$SHA^{commit}" 2>/dev/null; then
+    echo "PR #$PR head ${SHA:0:8}: cannot fetch this head (not on origin and not as pull/$PR/head); review not obtained. NOT a pass."
+    exit 4
+  fi
 fi
 REC=$(record_for "$MODEL")
 # The reviewer route the record at $REC must come from: the requested one, or the fallback that ran.
@@ -122,7 +134,15 @@ import json, sys
 rec, pr, sha, family = sys.argv[1:5]
 d = json.load(open(rec))
 cov = (d.get("manifest") or {}).get("coverage") or {}
-done, sel = len(cov.get("completed") or []), len(cov.get("selected") or [])
+# Coverage is compared by path, as verify_ready.sh does (#1407): entries are {"path": ...} objects (ocr) or
+# plain paths, and done counts the selected files that were completed, so equal counts of different files
+# never print as files=N/N (the story-pipeline workflow reads completeness from that field).
+path = lambda x: x.get("path") if isinstance(x, dict) else x
+entries = [*(cov.get("selected") or []), *(cov.get("completed") or [])]
+pathless = {json.dumps(x, sort_keys=True) for x in entries if not isinstance(path(x), str) or not path(x)}
+sel_paths = {path(x) for x in cov.get("selected") or []}
+done_paths = {path(x) for x in cov.get("completed") or []}
+done, sel = len(sel_paths & done_paths), len(sel_paths)
 comments = d.get("comments") or []
 tc = d.get("tool_calls") if isinstance(d.get("tool_calls"), dict) else {}
 calls, failed = int(tc.get("total") or 0), int(tc.get("failure") or 0)
@@ -133,8 +153,14 @@ if failed:
     for f in (tc.get("failure_details") or [])[:5]:
         print("  ! reviewer tool call failed:", f.get("tool_name"), str(f.get("error"))[:200])
     print(f"NOT a pass: {failed} reviewer tool call(s) failed, so the reviewer could not look at what it asked for.")
+undone = sorted(p for p in sel_paths - done_paths if isinstance(p, str))
+if undone:
+    print(f"NOT a pass: the review did not complete {len(undone)} selected file(s): " + ", ".join(undone[:8]))
+if pathless:
+    print(f"NOT a pass: the review record has {len(pathless)} coverage entr{'y' if len(pathless) == 1 else 'ies'} without a file path.")
 # Fail closed: an incomplete or empty-coverage review, or one with failed tool calls, is not a pass.
-sys.exit(0 if d.get("status") == "complete" and sel > 0 and done == sel and not failed else 3)
+ok = d.get("status") == "complete" and sel > 0 and done_paths == sel_paths and not pathless and not failed
+sys.exit(0 if ok else 3)
 EOF
 }
 
@@ -162,6 +188,8 @@ trap 'git -C "$REPO" worktree remove --force "$WT" >/dev/null 2>&1 || true' EXIT
 # to review a large change in parts when one run cannot finish. Use a distinct REVIEW_RECORD_SUFFIX
 # per part, and check by hand that the parts together cover every changed file (the operator-local
 # verify_parts.sh in the pipeline state directory does this; it is not versioned).
+# A part record never makes verify_ready.sh print READY: readiness needs ONE record that covers every
+# file the PR changes, by path (#1407). Parts are review evidence for the operator, not a readiness pass.
 git diff --name-only "origin/main...$SHA" | REVIEW_INCLUDE_FILE="${REVIEW_INCLUDE_FILE:-}" python3 -I -c "
 import sys,json,os
 changed=[l.strip() for l in sys.stdin if l.strip()]

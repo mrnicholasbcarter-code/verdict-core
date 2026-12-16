@@ -38,7 +38,12 @@ def review_tools(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
 args = sys.argv[1:]
 name = pathlib.Path(sys.argv[0]).name
 if name == "git":
-    if "rev-parse" in args:
+    if os.environ.get("STUB_GIT_CALLS"):
+        with open(os.environ["STUB_GIT_CALLS"], "a") as stream:
+            stream.write(" ".join(args) + "\\n")
+    if "cat-file" in args:
+        sys.exit(1 if os.environ.get("STUB_MISSING_HEAD") == "1" else 0)
+    elif "rev-parse" in args:
         print("a" * 40)
     elif "diff" in args:
         print("changed.py")
@@ -48,12 +53,41 @@ if name == "git":
         elif "remove" in args:
             shutil.rmtree(args[-1])
 elif name == "gh":
+    files = json.loads(os.environ.get("STUB_PR_FILES") or '["changed.py"]')
     if "headRefOid" in args:
-        print("a" * 40)
+        print(os.environ.get("STUB_HEAD_SHA") or "a" * 40)
+    elif "changedFiles" in args:
+        print(len(files))
     elif "state" in args:
         print("OPEN")
     else:
-        print(json.dumps({"check_runs": [{"name": "lint", "status": "completed", "conclusion": "success"}]}))
+        # The REST list endpoints, paged the way GitHub and gh 2.x page them (#1407; gh api --help):
+        # per_page from the URL (default 30, at most 100); the PR files list stops at 3000 files;
+        # without --paginate only page 1; --paginate alone joins array pages into one array but prints
+        # object pages one after another (not one JSON document); --slurp wraps the pages in a list and
+        # is refused without --paginate. STUB_PAGES_SERVED stops paging early, like a gh that loses pages.
+        from urllib.parse import parse_qs, urlsplit
+        url = next(a for a in args if a.startswith("repos/"))
+        size = min(100, int(parse_qs(urlsplit(url).query).get("per_page", ["30"])[0]))
+        if "/files" in url:
+            items = [f if isinstance(f, dict) else {"filename": f, "status": "modified"} for f in files][:3000]
+            wrap = lambda chunk: chunk
+        else:
+            green = {"name": "lint", "status": "completed", "conclusion": "success"}
+            items = json.loads(os.environ.get("STUB_CHECK_RUNS") or "null") or [green]
+            wrap = lambda chunk: {"total_count": len(items), "check_runs": chunk}
+        pages = [wrap(items[i:i + size]) for i in range(0, max(len(items), 1), size)]
+        pages = pages[:int(os.environ.get("STUB_PAGES_SERVED") or len(pages))]
+        if "--slurp" in args and "--paginate" not in args:
+            sys.exit("`--paginate` required when passing `--slurp`")
+        if "--paginate" not in args:
+            print(json.dumps(pages[0]))
+        elif "--slurp" in args:
+            print(json.dumps(pages))
+        elif isinstance(pages[0], list):
+            print(json.dumps([item for page in pages for item in page]))
+        else:
+            print("".join(json.dumps(page) for page in pages))
 else:
     if args[:2] == ["-I", "-"]:
         sys.exit(0 if os.environ.get("STUB_EXHAUSTED") == "1" else 1)
@@ -61,9 +95,11 @@ else:
     served = os.environ.get("STUB_SERVED") or model
     with open(os.environ["STUB_CALLS"], "a") as stream:
         stream.write(model + "\\n")
+    coverage = json.loads(os.environ.get("STUB_COVERAGE") or "null") or {
+        "selected": ["changed.py"], "completed": ["changed.py"]}
     pathlib.Path(out).write_text(json.dumps({
         "status": "complete", "llm": {"model": served}, "comments": [],
-        "manifest": {"coverage": {"selected": ["changed.py"], "completed": ["changed.py"]}},
+        "manifest": {"coverage": coverage},
         "tool_calls": {"total": 1, "failure": 0},
     }))
 """

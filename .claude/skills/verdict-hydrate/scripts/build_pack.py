@@ -29,14 +29,45 @@ HOME = Path.home()
 RULE_FILES: list[Path] = []
 OPERATOR = HOME / ".agents" / "operator"
 CAP = 40  # max lines per evidence section
+# Open PRs read for "Open PRs touching these files": gh pr list reads only 30 unless told otherwise.
+PR_LIMIT = 200
+HISTORY = 12  # commits shown under "Recent history of these files"
+TIMEOUT = 90  # seconds for each command the pack runs
+
+
+def clip(text: str, limit: int) -> str:
+    """``text`` cut to ``limit`` characters, with a visible note in the pack when anything was cut."""
+    if len(text) <= limit:
+        return text
+    return (
+        text[:limit] + f"\n\n[truncated: {len(text) - limit} of {len(text)} characters not shown]"
+    )
+
+
+def clip_lines(lines: list[str], width: int) -> list[str]:
+    """At most CAP lines of at most ``width`` characters; every cut is marked in the pack."""
+    out = [line if len(line) <= width else line[:width] + " [line truncated]" for line in lines]
+    if len(out) > CAP:
+        out = [*out[:CAP], f"[truncated: {len(out) - CAP} more line(s) not shown]"]
+    return out
 
 
 def sh(args: list[str], cwd: Path) -> str:
     try:
-        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=90)
+        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return f"(unavailable: {type(exc).__name__})"
     return r.stdout.strip()
+
+
+def sh_ok(args: list[str], cwd: Path) -> str | None:
+    """The command's output, or None when it could not run, timed out or exited non-zero (#1407):
+    for a section where an empty answer would otherwise read as "nothing there"."""
+    try:
+        r = subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def grep_hits(keys: list[str], paths: list[Path], cwd: Path) -> list[str]:
@@ -44,7 +75,49 @@ def grep_hits(keys: list[str], paths: list[Path], cwd: Path) -> list[str]:
     if not keys or not present:
         return []
     out = sh(["grep", "-rnIiE", "--include=*.md", "|".join(keys), *present], cwd)
-    return [line[:220] for line in out.splitlines() if line][:CAP]
+    return clip_lines([line for line in out.splitlines() if line], 220)
+
+
+def open_prs_touching(files: list[str], repo: Path) -> list[str]:
+    """One line per open PR that touches any of ``files``; says so when the PR list was cut or not read."""
+    jq = '.[] | "#\\(.number) \\(.headRefName) \\(.title) :: \\([.files[].path] | join(","))"'
+    listed = sh_ok(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--state",
+            "open",
+            "--limit",
+            str(PR_LIMIT),
+            "--json",
+            "number,title,headRefName,files",
+            "--jq",
+            jq,
+        ],
+        repo,
+    )
+    if listed is None:
+        return ["[unavailable: PR list not read]"]
+    prs = listed.splitlines()
+    touching = clip_lines([p for p in prs if any(f in p for f in files)], 240)
+    if len(prs) >= PR_LIMIT:
+        touching.append(f"[truncated: only the {PR_LIMIT} most recent open PRs were read]")
+    return touching
+
+
+def recent_history(files: list[str], repo: Path) -> str:
+    """The last HISTORY commits that touched ``files``, saying so when there were more or git failed."""
+    out = sh_ok(
+        ["git", "log", "-n", str(HISTORY + 1), "--date=short", "--format=%h %ad %s", "--", *files],
+        repo,
+    )
+    if out is None:
+        return "(unavailable: history not read)"
+    lines = out.splitlines()
+    if len(lines) > HISTORY:
+        lines = [*lines[:HISTORY], "[truncated: older commits not shown]"]
+    return "\n".join(lines) or "(none)"
 
 
 def native_context(unit: dict, repo: Path) -> str:
@@ -92,7 +165,7 @@ def issue_section(unit: dict, repo: Path) -> tuple[str, str]:
     labels = ", ".join(lab.get("name", "") for lab in d.get("labels") or [])
     body = (d.get("body") or "").strip()
     head = f"#{num} {d.get('title', '')} [{d.get('state', '')}] labels: {labels}"
-    return head + "\n\n" + body[:6000], issue_text_digest(d)
+    return head + "\n\n" + clip(body, 6000), issue_text_digest(d)
 
 
 def files_digest(unit: dict, repo: Path, ref: str = "origin/main") -> str:
@@ -134,10 +207,11 @@ def openspec_section(unit: dict, repo: Path) -> tuple[str, str]:
             text = f.read_text(encoding="utf-8", errors="replace")
             if rel == "tasks.md":
                 digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            parts.append(f"### {rel}\n" + text[:5000])
+            parts.append(f"### {rel}\n" + clip(text, 5000))
     for f in sorted(base.glob("specs/**/spec.md")):
         parts.append(
-            f"### {f.relative_to(base)}\n" + f.read_text(encoding="utf-8", errors="replace")[:5000]
+            f"### {f.relative_to(base)}\n"
+            + clip(f.read_text(encoding="utf-8", errors="replace"), 5000)
         )
     return "\n\n".join(parts) or "(change directory is empty)", digest
 
@@ -149,7 +223,7 @@ def research_section(unit: dict) -> str:
     f = Path(path)
     if not f.is_file():
         return f"(research file {path} not found)"
-    return f.read_text(encoding="utf-8", errors="replace")[:8000]
+    return clip(f.read_text(encoding="utf-8", errors="replace"), 8000)
 
 
 def bullets(items: list[str], empty: str = "(none)") -> str:
@@ -160,25 +234,8 @@ def build(unit: dict, repo: Path) -> str:
     files = [*unit.get("owned_files", []), *unit.get("context_files", [])]
     keys = unit.get("keywords", [])
     head = sh(["git", "rev-parse", "--short", "HEAD"], repo)
-    history = sh(
-        ["git", "log", "-n", "12", "--date=short", "--format=%h %ad %s", "--", *files], repo
-    )
-    jq = '.[] | "#\\(.number) \\(.headRefName) \\(.title) :: \\([.files[].path] | join(","))"'
-    prs = sh(
-        [
-            "gh",
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--json",
-            "number,title,headRefName,files",
-            "--jq",
-            jq,
-        ],
-        repo,
-    )
-    touching = [p[:240] for p in prs.splitlines() if any(f in p for f in files)][:CAP]
+    history = recent_history(files, repo)
+    touching = open_prs_touching(files, repo)
     rules = grep_hits(keys, [*RULE_FILES, repo / "AGENTS.md", repo / "ETHOS.md"], repo)
     base_sha = sh(["git", "rev-parse", "origin/main"], repo)
     issue_md, issue_sha = issue_section(unit, repo)
@@ -207,7 +264,7 @@ def build(unit: dict, repo: Path) -> str:
         + spec_md,
         "\n## Research findings\n" + research_section(unit),
         "\n## Symbols, callers, tests (controller fills from the code graph)\n_TODO_",
-        "\n## Recent history of these files\n```\n" + (history or "(none)") + "\n```",
+        "\n## Recent history of these files\n```\n" + history + "\n```",
         "\n## Open PRs touching these files\n" + bullets(touching),
         "\n## ADR hits\n" + bullets(grep_hits(keys, [repo / "docs" / "adr"], repo)),
         "\n## Project rule hits\n" + bullets(rules),

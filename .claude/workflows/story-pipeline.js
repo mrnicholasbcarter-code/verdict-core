@@ -157,7 +157,7 @@ const SPEC_CHECK = {
       },
     },
   },
-  required: ['checked', 'contract', 'validators_pass', 'gaps'],
+  required: ['checked', 'head_sha', 'contract', 'validators_pass', 'gaps'],
 }
 const CI_RESULT = {
   type: 'object',
@@ -215,9 +215,41 @@ const runSpecCheck = (s, pr) =>
       `4. Scope: every changed product file (\`git diff --name-only origin/main...$SHA\`) must belong to a task or a scenario; otherwise code_outside_spec.\n` +
       `5. Consistency: proposal.md, design.md, tasks.md, the spec delta and the code must agree. Text that promises a flag, endpoint or behaviour the code ` +
       `does not have is docs_describe_what_does_not_run; a scenario the code contradicts is spec_contradicts_code.\n` +
-      `Set checked=true only if you completed all five steps. Give each gap the file path and one precise sentence a developer can act on.`,
+      `Set checked=true only if you completed all five steps. Put the full 40-character $SHA you checked in head_sha. ` +
+      `Give each gap the file path and one precise sentence a developer can act on.`,
     { label: `spec-check ${tag(s)}`, phase: 'Spec check', schema: SPEC_CHECK, effort: 'medium' },
   )
+
+// A validator that did not pass is a gap even when the agent listed none (#1407): never count it as verified.
+const specGaps = (sc) =>
+  sc.validators_pass === true
+    ? sc.gaps
+    : [...sc.gaps, { kind: 'validator_failure', path: '(validators)', text: `validators_pass is ${sc.validators_pass}, not true` }]
+
+// The spec check and the review must name one commit (#1407): two full 40-character SHAs, equal ignoring case.
+// A missing, abbreviated or malformed SHA never matches, so the caller fails closed.
+const FULL_SHA = /^[0-9a-f]{40}$/
+
+const sameHead = (a, b) => {
+  const x = String(a ?? '').trim().toLowerCase()
+  return FULL_SHA.test(x) && x === String(b ?? '').trim().toLowerCase()
+}
+
+// The review's completeness and head come from review_pr.sh's own summary line ("PR #N head <full sha>
+// review=<status> ... files=<done>/<selected> ... tool_failures=<n>"), not from the agent's copy of them:
+// on 2026-11-25 an agent returned complete:false beside a line that said review=complete files=3/3, and an
+// agent's head_sha is a transcription that can be cut short or mistyped (#1407). No full SHA on the line, no head.
+const readReview = (rv) => {
+  if (!rv) return rv
+  const line = typeof rv.raw_first_line === 'string' ? rv.raw_first_line : ''
+  const m = line.match(/review=(\w+).*files=(\d+)\/(\d+).*tool_failures=(\d+)/)
+  const head = line.match(/\bhead ([0-9a-fA-F]{40})\b/)
+  return {
+    ...rv,
+    complete: !!m && m[1] === 'complete' && m[2] === m[3] && Number(m[3]) > 0 && m[4] === '0',
+    head_sha: head ? head[1].toLowerCase() : '',
+  }
+}
 
 const runCi = (s, pr) =>
   agent(
@@ -285,7 +317,8 @@ const spec = async (prev) => {
     `the current code, workflow or configuration is true (compare with the source on main).`
   const rounds = []
   for (let round = 0; round <= MAX_FIX_ROUNDS; round++) {
-    const rv = await runReview(s, pr, specContext)
+    // Completeness and the reviewed head come from the script's own summary line here too (readReview, #1407).
+    const rv = readReview(await runReview(s, pr, specContext))
     if (!rv || !rv.complete || rv.exit_code !== 0) {
       return { ...prev, build: b, reviews: rounds, stopped: `spec PR #${pr} open, but its independent review is incomplete or missing (fail closed)` }
     }
@@ -377,14 +410,9 @@ const reviewAndFix = async (prev) => {
   const rounds = []
   for (let round = 0; round <= MAX_FIX_ROUNDS; round++) {
     // The cross-family review and the spec check need each other's head, not each other's result: run both, then merge.
-    const [rv0, sc] = await parallel([() => runReview(s, pr, reviewContext(s)), () => runSpecCheck(s, pr)])
-    // Completeness is read from the script's own summary line, not from the agent's boolean: on
-    // 2026-11-25 an agent returned complete:false beside a line that said review=complete files=3/3,
-    // and the story stopped with a finding it should have gone on to fix.
-    if (rv0 && typeof rv0.raw_first_line === 'string') {
-      const m = rv0.raw_first_line.match(/review=(\w+).*files=(\d+)\/(\d+).*tool_failures=(\d+)/)
-      rv0.complete = !!m && m[1] === 'complete' && m[2] === m[3] && Number(m[3]) > 0 && m[4] === '0'
-    }
+    const [review, sc] = await parallel([() => runReview(s, pr, reviewContext(s)), () => runSpecCheck(s, pr)])
+    // Completeness and the reviewed head are read from the script's own summary line (readReview).
+    const rv0 = readReview(review)
     if (!rv0 || !rv0.complete || rv0.exit_code !== 0) {
       // Fail closed: an incomplete or missing review, or a non-zero exit from the review script, is never a pass.
       return { ...prev, reviews: rounds, stopped: 'review incomplete or missing (fail closed)' }
@@ -393,12 +421,17 @@ const reviewAndFix = async (prev) => {
       // Same rule for the spec check: not run means not verified.
       return { ...prev, reviews: rounds, stopped: 'spec check incomplete or missing (fail closed)' }
     }
-    const specFindings = sc.gaps.map((g) => ({ path: g.path, line: '', text: `[spec:${g.kind}] ${g.text}` }))
+    // The spec check and the review must have looked at the same commit (#1407).
+    if (!sameHead(sc.head_sha, rv0.head_sha)) {
+      return { ...prev, reviews: rounds, stopped: `spec check head ${sc.head_sha} is not the reviewed head ${rv0.head_sha} (fail closed)` }
+    }
+    const gaps = specGaps(sc)
+    const specFindings = gaps.map((g) => ({ path: g.path, line: '', text: `[spec:${g.kind}] ${g.text}` }))
     const rv = { ...rv0, findings: [...rv0.findings, ...specFindings] }
     rounds.push({
       head_sha: rv0.head_sha,
       findings: rv0.findings.length,
-      spec_gaps: sc.gaps.length,
+      spec_gaps: gaps.length,
       scenarios: `${sc.scenarios_covered ?? '?'}/${sc.scenarios_total ?? '?'}`,
       validators_pass: sc.validators_pass,
     })
@@ -443,8 +476,10 @@ const ci = async (prev) => {
     )
     if (repair && repair.status === 'pr_open') {
       // A new head needs a new review as well as new CI.
-      const [rv, sc] = await parallel([() => runReview(s, pr, reviewContext(s)), () => runSpecCheck(s, pr)])
-      if (!rv || !rv.complete || rv.exit_code !== 0 || rv.findings.length || !sc || !sc.checked || sc.gaps.length) {
+      const [review, sc] = await parallel([() => runReview(s, pr, reviewContext(s)), () => runSpecCheck(s, pr)])
+      const rv = readReview(review)
+      if (!rv || !rv.complete || rv.exit_code !== 0 || rv.findings.length || !sc || !sc.checked ||
+          specGaps(sc).length || !sameHead(sc.head_sha, rv.head_sha)) {
         return { ...prev, ci: result, stopped: 'CI repair pushed a head that is not cleanly reviewed and spec-checked' }
       }
       result = await runCi(s, pr)
