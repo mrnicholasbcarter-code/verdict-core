@@ -12,14 +12,21 @@ Flagged commands
 * ``gh pr edit`` / ``gh issue edit`` with ``--add-label`` or ``--remove-label``
 * ``gh pr create`` / ``gh issue create`` with ``--label`` or ``-l`` (also inside a short-flag
   cluster such as ``-dl``): a label applied at creation is still a label
+* ``gh issue delete``, ``gh label`` subcommands other than ``list``, and
+  ``gh repo edit --enable-auto-merge``
 * ``gh api`` calls that are not GET and either match ``_DANGEROUS_API`` (argv-wide
   substring, not path scoped) or send a body read from a file
+* any string (docstrings excluded) that is a GitHub GraphQL mutation named in
+  ``_DANGEROUS_MUTATION``, or that names ``api.github.com`` with a merge, merges, review or
+  label path (``urllib``, ``httpx`` and ``curl`` calls do not go through gh; their HTTP
+  method is invisible to a text scan, so such a URL is flagged whatever the method)
 
 Where it looks
 --------------
 * argv list/tuple literals: the first element whose basename is ``gh``; non-constant
   elements become the placeholder ``X``.
-* call arguments to the helper names in ``_GH_WRAPPERS``.
+* call arguments to the helper names in ``_GH_WRAPPERS``: ``_call`` always wraps ``gh api``
+  and ``_graphql`` is ``gh api graphql -f query=<first argument>`` (``pr_watcher_github``).
 * string constants (docstrings excluded) and f-string literal parts, parsed as shell.
 
 In every form gh global flags (``-R``, ``--repo``, ``--hostname``) are removed and the
@@ -53,6 +60,8 @@ _VERB_PAIRS: frozenset[tuple[str, str]] = frozenset(
         ("issue", "edit"),
         ("pr", "create"),  # only a mutation with a label flag; see _create_labels
         ("issue", "create"),
+        ("issue", "delete"),
+        ("repo", "edit"),  # only a mutation with --enable-auto-merge; see _is_write
     }
 )
 _GLOBAL_VALUE_FLAGS = ("-R", "--repo", "--hostname")
@@ -126,12 +135,38 @@ def _strip_globals(tokens: list[str]) -> list[str]:
 
 
 # Endpoints and GraphQL names that merge, approve, close or label.
+# `/merges` is POST /repos/{owner}/{repo}/merges: it merges a branch with no pull request.
 _DANGEROUS_API = re.compile(
-    r"/merge\b|/reviews\b|/labels\b|/close\b|state=clos|event=approve|labels\[\]|labels="
+    r"/merges?\b|/reviews\b|/labels\b|/close\b|state=clos|event=approve|labels\[\]|labels="
     r"|mergePullRequest|closePullRequest|closeIssue|addLabelsToLabelable|addPullRequestReview"
     r"|enablePullRequestAutoMerge|submitPullRequestReview|\bmutation\b",
     re.IGNORECASE,
 )
+
+# GitHub GraphQL mutations that merge, approve, close or label (docs.github.com GraphQL
+# reference: pulls, issues and branches). Searched in every non-docstring string, because a
+# query can be a module constant handed to a helper by name.
+_DANGEROUS_MUTATION = re.compile(
+    r"\b(?:mergePullRequest|mergeBranch|enqueuePullRequest|enablePullRequestAutoMerge"
+    r"|closePullRequest|archivePullRequest|closeIssue|deleteIssue|addPullRequestReview"
+    r"|submitPullRequestReview|addLabelsToLabelable|removeLabelsFromLabelable"
+    r"|clearLabelsFromLabelable)\b"
+    r"|\bupdate(?:PullRequest|Issue)\b[^\"]*\bstate\s*:\s*CLOSED\b",
+    re.DOTALL,
+)
+# A REST URL on api.github.com with a merge, merges, review or label path.
+_GITHUB_REST_WRITE = re.compile(
+    r"api\.github\.com/\S*?/(?:merges?|reviews|labels)\b", re.IGNORECASE
+)
+
+
+def _string_findings(text: str) -> str | None:
+    """Flag a GraphQL mutation or an api.github.com URL that merges, approves, closes or labels."""
+    if _DANGEROUS_MUTATION.search(text):
+        return "GitHub GraphQL merge/approve/close/label mutation"
+    if _GITHUB_REST_WRITE.search(text):
+        return "api.github.com merge/review/label URL (method not visible to a text scan)"
+    return None
 
 
 def _api_write(rest: list[str]) -> str | None:
@@ -205,28 +240,47 @@ def _is_write(tokens: list[str]) -> str | None:
             return None
         if verb in {("pr", "create"), ("issue", "create")}:
             return f"gh {verb[0]} create --label" if _create_labels(rest) else None
+        if verb == ("repo", "edit"):
+            if any(t.startswith("--enable-auto-merge") for t in rest):
+                return "gh repo edit --enable-auto-merge"
+            return None
         return f"gh {verb[0]} {verb[1]}"
+    if len(words) >= 2 and words[0] == "label" and words[1] != "list":
+        return f"gh label {words[1]}"
     if words and words[0] == "api":
         return _api_write(words[1:])
     return None
 
 
 _SHELLS = ("sh", "bash", "zsh", "dash", "ksh")
-_CMD_PREFIXES = ("env", "sudo", "time", "command", "exec")
+# Words that can stand before a command: wrappers, shell keywords and grouping.
+_CMD_PREFIXES = (
+    "env", "sudo", "time", "command", "exec", "timeout", "nohup", "nice", "xargs",
+    "if", "then", "else", "elif", "while", "until", "do", "!", "{", "{}",
+)  # fmt: skip
+
+
+def _is_gh(token: str) -> bool:
+    """``gh`` or ``gh.exe``, bare or as the last part of a / or \\ path."""
+    return re.split(r"[\\/]", token)[-1] in ("gh", "gh.exe")
 
 
 def _gh_index(toks: list[str]) -> int | None:
     """Index of ``gh`` in command position: any path ending in ``/gh``, or the first word after
-    leading ``env``/``sudo``/``time``/``command``/``exec``, ``VAR=value`` assignments and their flags."""
+    leading ``_CMD_PREFIXES``, ``VAR=value`` assignments, flags and numbers or durations
+    (``timeout 30``, ``nice -n 10``)."""
     for i, t in enumerate(toks):
-        if t.endswith("/gh"):
+        if re.search(r"[\\/]gh(?:\.exe)?$", t):
             return i
     i = 0
     while i < len(toks) and (
-        toks[i] in _CMD_PREFIXES or toks[i].startswith("-") or re.match(r"\w+=", toks[i])
+        toks[i] in _CMD_PREFIXES
+        or toks[i].startswith("-")
+        or re.match(r"\w+=", toks[i])
+        or re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", toks[i])
     ):
         i += 1
-    return i if i < len(toks) and toks[i] == "gh" else None
+    return i if i < len(toks) and _is_gh(toks[i]) else None
 
 
 def _shell_findings(text: str, depth: int = 0) -> str | None:
@@ -249,6 +303,10 @@ def _shell_findings(text: str, depth: int = 0) -> str | None:
         except ValueError:
             toks = segment.split()
         for idx, tok in enumerate(toks):
+            if tok == "eval" and idx + 1 < len(toks):
+                hit = _shell_findings(" ".join(toks[idx + 1 :]), depth + 1)
+                if hit:
+                    return hit
             if Path(tok).name in _SHELLS:
                 c_at = next(
                     (
@@ -299,8 +357,25 @@ def _str_args(node: ast.AST) -> list[str]:
     return [_arg_text(a) for a in elts]
 
 
-# Helpers that take gh's words as positional arguments: `self._run_gh("pr", "merge", n)`.
-_GH_WRAPPERS = frozenset({"_call", "_run_gh", "run_gh", "_gh", "gh"})
+# Helpers that take gh's words as positional arguments: `self._run_gh("pr", "merge", n)`, or
+# as one list: `run_gh(["pr", "merge", n])`.
+_GH_WRAPPERS = frozenset({"_call", "_graphql", "_run_gh", "run_gh", "_gh", "gh"})
+
+
+def _wrapper_words(callee: str, node: ast.Call) -> list[str]:
+    """The gh words a wrapper call stands for."""
+    args = node.args
+    if len(args) == 1 and isinstance(args[0], (ast.List, ast.Tuple)):
+        toks = _str_args(args[0])
+    else:
+        toks = _str_args(node)
+    if callee == "_graphql":  # pr_watcher_github: gh api graphql -f query=<first argument>
+        return ["api", "graphql", "-f", f"query={toks[0] if toks else 'X'}"]
+    if callee == "_call" and toks[:1] != ["api"]:  # _call always wraps `gh api`
+        return ["api", *toks]
+    if toks and toks[0].startswith("-"):
+        return ["api", *toks]  # `_gh("--method", "PUT", ...)` is gh api
+    return toks
 
 
 def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
@@ -322,7 +397,7 @@ def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
     for node in ast.walk(tree):
         if isinstance(node, (ast.List, ast.Tuple)):
             toks = _str_args(node)
-            gh_at = next((i for i, t in enumerate(toks) if Path(t).name == "gh"), None)
+            gh_at = next((i for i, t in enumerate(toks) if _is_gh(t)), None)
             if gh_at is not None:
                 hit = _is_write(toks[gh_at + 1 :])
                 if hit:
@@ -334,16 +409,13 @@ def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
                 else getattr(node.func, "id", "")
             )
             if callee in _GH_WRAPPERS:
-                toks = _str_args(node)
-                if toks and toks[0].startswith("-"):
-                    toks = ["api", *toks]  # `_call("--method", "PUT", ...)` is gh api
-                hit = _is_write(toks)
+                hit = _is_write(_wrapper_words(callee, node))
                 if hit:
                     findings.append((node.lineno, f"wrapper call: {hit}"))
         elif (
             isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in skip
         ):
-            hit = _shell_findings(node.value)
+            hit = _shell_findings(node.value) or _string_findings(node.value)
             if hit:
                 findings.append((node.lineno, hit))
         elif isinstance(node, ast.JoinedStr):
@@ -353,7 +425,7 @@ def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
                 else "X"
                 for part in node.values
             )
-            hit = _shell_findings(joined)
+            hit = _shell_findings(joined) or _string_findings(joined)
             if hit:
                 findings.append((node.lineno, f"f-string: {hit}"))
     return findings
@@ -625,6 +697,13 @@ def test_detector_trips_on_global_flag_short_cluster_shell_separator_and_put_mer
         'import shutil, subprocess\nsubprocess.run([shutil.which("gh"), "pr", "merge", "1"])',
         'import subprocess\nGH = "gh"\nsubprocess.run([GH, "pr", "merge", "1"])',
         'import os\nos.system("gh pr " + "merge 1")',
+        'import os\nos.system("gh pr {} 1".format("merge"))',
+        'import os\nos.system("gh pr %s 1" % "merge")',
+        'import subprocess\nsubprocess.run(["gh"] + ["pr", "merge", "1"])',
+        'import subprocess\nsubprocess.run(["gh", *("pr", "merge"), "1"])',
+        'getattr(client, "_" + "call")("repos/o/r/pulls/1/merge", "--method", "PUT")',
+        # A close sent as a JSON body: the state is a dict value, not a string the scan reads.
+        'import httpx\nhttpx.patch(f"https://api.github.com/repos/{o}/{r}/pulls/{n}", json={"state": "closed"})',
     ],
 )
 def test_known_undetected_forms_are_pinned_not_exhaustive(snippet: str) -> None:
@@ -707,3 +786,91 @@ def test_detector_trips_on_label_at_create(snippet: str) -> None:
 )
 def test_detector_leaves_create_without_label_alone(snippet: str) -> None:
     assert not find_forbidden_gh_calls(snippet), snippet
+
+
+# ---------------------------------------------------------------------------
+# Review of 983fab5: GitHub channels the repository really uses, and shell forms
+# ---------------------------------------------------------------------------
+
+_MERGE_MUTATION = 'mutation{mergePullRequest(input:{pullRequestId:"x"}){clientMutationId}}'
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # pr_watcher_github._graphql is the live GraphQL channel; _call always wraps `gh api`.
+        f"class C:\n    def go(self):\n        self._graphql({_MERGE_MUTATION!r}, {{}})",
+        f"_MERGE = {_MERGE_MUTATION!r}\nclass C:\n    def go(self):\n        self._graphql(_MERGE, {{}})",
+        'Q = "mutation { addLabelsToLabelable(input: {labelableId: $id}) { clientMutationId } }"',
+        'Q = "mutation($id: ID!) { enqueuePullRequest(input: {pullRequestId: $id}) { clientMutationId } }"',
+        'Q = "mutation { updatePullRequest(input: {pullRequestId: $id, state: CLOSED}) { clientMutationId } }"',
+        'class C:\n    def go(self, o, r, n):\n        self._call(f"repos/{o}/{r}/pulls/{n}/merge", "--method", "PUT")',
+        'class C:\n    def go(self, o, r, n):\n        self._call(f"repos/{o}/{r}/issues/{n}/labels", "-f", "labels[]=merge:auto")',
+        'run_gh(["pr", "merge", "1"])',
+        # POST /repos/{owner}/{repo}/merges merges a branch with no pull request.
+        'import subprocess\nsubprocess.run(["gh", "api", "-X", "POST", "repos/o/r/merges", "-f", "base=main", "-f", "head=x"])',
+        # Calls that do not go through gh at all.
+        'import urllib.request\nurllib.request.Request(f"https://api.github.com/repos/{o}/{r}/pulls/{n}/merge", method="PUT")',
+        'import httpx\nhttpx.put("https://api.github.com/repos/o/r/pulls/1/merge")',
+        'import httpx\nhttpx.post(f"https://api.github.com/repos/{o}/{r}/merges", json={})',
+        'import os\nos.system("curl -X PUT https://api.github.com/repos/o/r/pulls/1/merge")',
+    ],
+)
+def test_detector_trips_on_graphql_call_wrapper_merges_and_non_gh_forms(snippet: str) -> None:
+    assert find_forbidden_gh_calls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        'import os\nos.system("timeout 30 gh pr merge 1")',
+        'import os\nos.system("timeout --signal=KILL 5m gh pr merge 1")',
+        'import os\nos.system("echo 1 | xargs -n1 gh pr merge")',
+        'import os\nos.system("if gh pr merge 1; then echo ok; fi")',
+        'import os\nos.system("{ gh pr merge 1; }")',
+        'import os\nos.system("! gh pr merge 1")',
+        "import os\nos.system(\"eval 'gh pr merge 1'\")",
+        'import os\nos.system("nohup gh pr merge 1")',
+        'import subprocess\nsubprocess.run(["gh.exe", "pr", "merge", "1"])',
+        'import os\nos.system("gh.exe pr merge 1")',
+        'import subprocess\nsubprocess.run(["gh", "label", "create", "merge:auto"])',
+        'import subprocess\nsubprocess.run(["gh", "issue", "delete", "1", "--yes"])',
+        'import subprocess\nsubprocess.run(["gh", "repo", "edit", "--enable-auto-merge"])',
+    ],
+)
+def test_detector_trips_on_prefixed_shell_forms_and_more_verbs(snippet: str) -> None:
+    assert find_forbidden_gh_calls(snippet), snippet
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        # The read forms pr_watcher_github and worktree_registry use today.
+        'Q = "query($owner: String!) { repository(owner: $owner) { pullRequests(first: 50, labels: [$l]) { nodes { number } } } }"',
+        'class C:\n    def go(self, q):\n        self._graphql(q, {"owner": "o"})',
+        'class C:\n    def go(self, o, n, j):\n        self._call("--method", "POST", f"repos/{o}/{n}/actions/jobs/{j}/rerun")',
+        'class C:\n    def go(self):\n        self._call("repos/o/r/pulls", "--method", "GET")',
+        'import urllib.request\nurllib.request.urlopen("https://api.github.com/repos/o/r/commits?path=x&per_page=1")',
+        'import subprocess\nsubprocess.run(["gh", "label", "list"])',
+        'import subprocess\nsubprocess.run(["gh", "repo", "edit", "--description", "x"])',
+        'x = "mutation testing finds weak tests"',
+        'import os\nos.system("timeout 30 gh pr view 1")',
+    ],
+)
+def test_detector_leaves_read_graphql_rest_and_prose_alone(snippet: str) -> None:
+    assert not find_forbidden_gh_calls(snippet), snippet
+
+
+_SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
+
+
+def test_no_script_invokes_a_mutating_github_call() -> None:
+    """``scripts/`` runs with the operator's gh login too, so it gets the same scan."""
+    py_files = sorted(_SCRIPTS_DIR.rglob("*.py"))
+    assert len(py_files) >= 20, f"only {len(py_files)} scripts found; has scripts/ moved?"
+    violations = [
+        f"{path.relative_to(_SCRIPTS_DIR.parent)}:{line}: {description}"
+        for path in py_files
+        for line, description in find_forbidden_gh_calls(path.read_text(encoding="utf-8"))
+    ]
+    assert not violations, "\n".join(violations)
