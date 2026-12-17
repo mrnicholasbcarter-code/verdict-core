@@ -749,6 +749,12 @@ comes from models.dev + LiteLLM (`verdict/metadata/`). See [ADR-032](adr/ADR-032
 - `VERDICT_RECEIPTS_DB`: the durable receipts file. ADR-017 requires it in
   authenticated mode, so Verdict does not pick a path for you.
 
+`verdict serve` also requires a resolved OmniRoute gateway key (the same
+`OMNIROUTE_API_KEY` / `VERDICT_OMNIROUTE_API_KEY` / credential-store /
+`omniroute-api-key` resolution `verdict orchestrate` uses), and exits 2 before
+binding when none resolves: a gateway key that is missing or half rotated would
+otherwise serve requests that all fail with 401.
+
 If either is missing, `verdict serve` prints one line naming the setting and the
 fix, and exits 2. The simplest fix is `verdict setup --apply --allow host.serve`:
 it installs the `verdict-serve` user unit and writes both settings to

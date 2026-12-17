@@ -6,11 +6,14 @@
 # Any other verdict command:
 #   docker run --rm verdict-core --version
 #   docker run --rm -p 8000:8000 -e LLMGATE_AUTH_TOKEN=... -e VERDICT_RECEIPTS_DB=/data/receipts.db \
-#     -v verdict-data:/data verdict-core serve --host 0.0.0.0 --port 8000
+#     -e OMNIROUTE_API_KEY=... -v verdict-data:/data verdict-core serve --host 0.0.0.0 --port 8000
 #   docker run --rm -p 8501:8501 -e STREAMLIT_SERVER_ADDRESS=0.0.0.0 verdict-core ui
 # `verdict serve` on a non-loopback host requires LLMGATE_AUTH_TOKEN and refuses to start an
 # anonymous public server. With a token it also requires VERDICT_RECEIPTS_DB (a durable
-# receipts database); /data is created writable for the non-root user for that purpose.
+# receipts database) and a resolved OmniRoute gateway key (OMNIROUTE_API_KEY or
+# VERDICT_OMNIROUTE_API_KEY); without the gateway key it exits 2 before binding, because
+# otherwise every proxied request would fail with 401. /data is created writable for the
+# non-root user for the receipts database.
 FROM python:3.12-slim
 
 # git is required by `verdict demo` and `verdict orchestrate` (worktrees, integration).

@@ -3940,7 +3940,8 @@ def start_server(port: int = 8000, host: str | None = None, reload: bool = False
             raise ValueError(
                 "no OmniRoute gateway key resolved; complete the gateway key "
                 "rotation (set OMNIROUTE_API_KEY or write "
-                "~/.config/verdict/omniroute-api-key)"
+                "~/.config/verdict/omniroute-api-key) or export "
+                "VERDICT_OMNIROUTE_API_KEY"
             )
     kwargs: dict[str, Any] = {"port": port}
     if unix_socket:
