@@ -21,9 +21,9 @@ exist to serve this. New work must say how it advances it.
 
 ## NOW
 
-Epic #1432: take a GitHub issue to a ready PR ([ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md), D37), then verify on installed main (#1437). Readiness is not merge permission for PRs Verdict produces this way. `verdict orchestrate` plus `verdict deliver` produced ready PRs by themselves on 2026-11-26 and 2026-11-27 (#1373, #1379), but self-build runs still need a dictated node plan and `--scope cc/,cx/`. The ACP executor is on main (#1442, #1446) and opt-in. Installed Verdict cannot run a story until #1444 is fixed (#1498 carries the fix).
+The [release-readiness queue](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness) tracks the first milestone of #1432. Prove that Verdict can turn an eligible GitHub issue into an independently reviewed, CI-green PR without a dictated plan or model list (#1602). A human merges, then the installed result must pass verification (#1603). The guarded automatic merge design in [ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md) is separate from this milestone.
 
-- Before a live run, check #1444 and verify installed service health and gateway access. An open issue is not a health check.
+- Before a live run, compare installed and target revisions (#1597). Check service and gateway health (#1444), documentation preflight (#1529) and `verdict acceptance status` (#1530) separately. A healthy service does not imply green acceptance.
 - [Workers](docs/guides/harnesses.md): OpenCode by default. ACP stays opt-in; #1453 excluded process shutdown. Check ADR-056 before unattended use.
 - [Closeout](docs/guides/dod-closeout.md): use `verdict closeout status` to inspect progress. Verify all seven conditions before closing a story.
 

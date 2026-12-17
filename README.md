@@ -24,7 +24,7 @@ Model admission, bounded recovery, a separate review route and receipts you can 
 
 ---
 
-> **Project status.** Version 1.0.0 is published on PyPI and under active development. The release has not yet passed its certification rehearsal, and Verdict makes no cost or token-saving claims. [Limits](#limits) sets out what is proven today and what is not.
+> **Project status.** Version 1.0.0 is published on PyPI but is not certified. This README describes `main`. Our [next release goal](#roadmap) is for Verdict to take a GitHub issue to an independently reviewed, CI-green pull request on its own codebase. A human merges it. See [what is proven today](#limits) and [open release requirements](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness).
 
 ## What is Verdict?
 
@@ -302,7 +302,7 @@ Component map and data flow: [`docs/architecture.md`](docs/architecture.md). The
 - **1.0.0 is published but not certified.** The package is on PyPI. The certified release workflow requires a CERTIFIED evidence bundle (repository variable `VERDICT_REQUIRE_CERTIFIED_BUNDLE` is `true`), and none exists yet because the certification rehearsal has not passed. Until one does, that workflow will not publish.
 - **No cost saving is claimed yet.** No token saving is claimed either. The 2026-09-28 live cost check selected the same model in both arms and therefore measured no routing saving. A paired usage run on 2026-11-19 did not support a claim: the Verdict arm completed fewer tasks than the baseline, and the bench rejected the result. That run's evidence is not published. See [`docs/benchmarks/README.md`](docs/benchmarks/README.md). <!-- claim:C-018 -->
 - **Context packing: one dated live observation, not offline proof.** One recorded paired run, n=1, on a live gateway. See [`docs/benchmarks/context-lift.md`](docs/benchmarks/context-lift.md). A blocked or skipped live run makes no lift claim.
-- **Self-hosting is at an early stage.** Verdict has delivered one story on its own codebase, in six runs, five of which ended `BLOCKED`.
+- **Self-development is experimental.** `verdict orchestrate` and `verdict deliver` have produced ready PRs ([#1373](https://github.com/mrnicholasbcarter-code/verdict-core/pull/1373), [#1379](https://github.com/mrnicholasbcarter-code/verdict-core/pull/1379)). Those runs do not prove Verdict can repeatedly start from an issue without a hand-written plan or model list. The offline demo does not test that either.
 - **Live orchestration requires a gateway.** OmniRoute must be running at `http://localhost:20128`. The credential-free quickstart and benchmark paths need no gateway. <!-- claim:C-019 -->
 - **Worker model availability is external.** Verdict combines gateway inventory and account evidence with its own runtime health and admission evidence before selection. Quota, rate limits, and provider outages are not under Verdict's control. It recovers from them, but cannot prevent them. <!-- claim:C-020 -->
 - **Workers run on OpenCode by default.** A host without the `opencode` binary, a running `verdict serve` or the worker signing key ends the node in a `harness_configuration:` block that names the fix and `--executor direct-gateway`; there is no worker executor for Claude Code or Codex.
@@ -333,10 +333,14 @@ Component map and data flow: [`docs/architecture.md`](docs/architecture.md). The
 
 ## Roadmap
 
-The items below are planned and not yet implemented. They are listed so that nothing above is read as covering them.
+The [release-readiness queue](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness) tracks what remains. The release test is a real feature, followed by one that needs several workers:
 
-- **Certify the 1.0.0 release.** Waits on a passing certification rehearsal.
-- **OpenCode worker hardening.** OpenCode is the default worker executor on `main`; the remaining hardening of its path is tracked in issue #1313. It ships in the next release, which is not tagged yet.
+1. **Start from an eligible issue.** On a [verified installation](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1597), Verdict must plan the work, select eligible routes and implement the change without a hand-written task graph or model list.
+2. **Stop at a reviewed PR.** [Both examples](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1602) must pass independent review and required CI checks on the exact commit. A human decides whether to merge. Then [verify the installed result](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1603) against the issue and record the evidence.
+3. **Rehearse the release.** The [failed certification rehearsal](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1411) blocks release. [Test the same candidate](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1605) through clean installation, current demos, certification and rollback. Passing CI alone does not certify a release.
+
+[Unattended merge](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1436) is separate work. Other longer-term improvements include:
+
 - **Cross-provider fencing on the first worker failure.** Today a failure cools down only the failed route or its own provider.
 - **A single retry authority.** Node recovery, the relay and the reviewer each keep their own bounded retry loop today.
 - **Subscription headroom-aware selection.** Admission drops exhausted subscription routes. Selection does not yet rank eligible routes by the headroom left.
