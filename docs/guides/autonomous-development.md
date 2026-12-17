@@ -4,6 +4,8 @@ This guide describes an evidence-driven way to change Verdict. A change is not
 complete until its code, documentation, validation, review, and pull-request
 state agree.
 
+For the [release-readiness milestone](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness), track work in the existing GitHub project. Verdict must produce an independently reviewed PR with passing checks. A human decides whether to merge it. Then [verify the installed result](dod-closeout.md). A successful worker run alone does not prove delivery.
+
 > **Current orchestration:** For goal-to-receipt execution, use
 > [ADR-036](../adr/ADR-036-goal-to-receipt-orchestration.md) and the
 > [orchestration golden path](orchestration-golden-path.md).
@@ -44,9 +46,9 @@ writes run artifacts. `--no-review` deliberately leaves the run blocked.
 
 The orchestration executor launches one exact, selected route: through OpenCode by default (an
 edit-test-fix loop that calls `verdict serve`), through the built-in `direct-gateway` executor
-(`--executor direct-gateway`), or through the Prime headless CLI when the optional Prime harness
-is selected (`--executor prime-headless`). It
-does not let a worker choose a replacement model.
+(`--executor direct-gateway`), through the [opt-in ACP executor](harnesses.md)
+(`--executor acp`), or through Prime (`--executor prime-headless`).
+A worker cannot choose a replacement model.
 `verdict.subagent_selection` and `verdict.worker_runtime` provide the
 lower-level Prime/RLM dispatch boundary: they intersect OmniRoute inventory
 with Prime-visible selectors, use cached bounded health probes, launch an

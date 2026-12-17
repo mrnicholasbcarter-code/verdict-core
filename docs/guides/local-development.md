@@ -3,28 +3,22 @@
 ## Prerequisites
 
 - Python 3.10+
-- Node.js 18+ (for verdict-node, verdict-cockpit)
+- Node.js 22 for the TypeScript workspaces (the version used in CI)
 - OmniRoute (optional, for live routing/orchestration; installed separately)
 - Git
 
 ## Setup
 
-### 1. Clone the Ecosystem
+### 1. Clone the repository
 
 ```bash
-# Core (Python control plane)
 git clone https://github.com/mrnicholasbcarter-code/verdict-core.git
 cd verdict-core
-
-# Optional: other ecosystem repos (same owner)
-git clone https://github.com/mrnicholasbcarter-code/verdict-node.git
-git clone https://github.com/mrnicholasbcarter-code/verdict-cockpit.git
 ```
 
 ### 2. Python Environment
 
 ```bash
-cd verdict-core
 uv sync --frozen --extra dev --extra server --extra dashboard
 
 # Verify
@@ -141,25 +135,20 @@ uv run --extra dev --extra dashboard --extra server ruff format --check .
 
 ---
 
-## Frontend Development
+## TypeScript workspaces
 
-### verdict-node (TypeScript)
-
-```bash
-cd verdict-node
-npm install
-npm run typecheck
-npm test
-npm run build
-```
-
-### verdict-cockpit (Next.js)
+From the repository root, build the contracts before the client SDK, as in CI:
 
 ```bash
-cd verdict-cockpit
-npm install
-npm run dev  # http://localhost:3000
+npm ci --workspaces
+npm run build --workspace=contracts
+npm test --workspace=contracts
+npm run build --workspace=verdict/client-sdk
+npm test --workspace=verdict/client-sdk
 ```
+
+For the client package, `npm run verify:package --workspace=@bodanglin/verdict-client`
+also builds and checks the packed artifact.
 
 ---
 
