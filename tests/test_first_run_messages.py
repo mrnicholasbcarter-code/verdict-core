@@ -83,9 +83,7 @@ def test_serve_with_token_but_no_receipts_db_fails_before_uvicorn(
     assert str(Path.home() / ".verdict" / "receipts.db") in err
 
 
-def test_serve_with_both_settings_still_starts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_serve_with_both_settings_still_starts(monkeypatch: pytest.MonkeyPatch) -> None:
     """The new pre-check must not block a correctly configured server.
 
     A token plus receipts path is still not a full configuration: the gateway
@@ -100,9 +98,7 @@ def test_serve_with_both_settings_still_starts(
 
 
 def test_serve_with_token_and_receipts_but_no_gateway_key_fails_before_uvicorn(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     """The new pre-check fails closed for a half-configured authenticated server.
 
