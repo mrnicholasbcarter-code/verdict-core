@@ -1221,6 +1221,45 @@ class TestRatingCoverageSummary:
 class TestBandLadderIntegration:
     """EligibilityLadder.set_planner_band() injects band-based candidate ordering."""
 
+    def test_live_planner_models_probes_strongest_before_free_aliases_exhaust_budget(
+        self, tmp_path, billing_overlay_subscription, no_gateway_network, monkeypatch
+    ) -> None:
+        from tests.test_orch_eligibility import FakeProbe, conn, row
+        from verdict.autodev_run import _live_planner_models
+        from verdict.orchestration.eligibility import EligibilityLadder
+        from verdict.subagent_selection import HealthResult
+
+        monkeypatch.delenv("VERDICT_PLANNER_FRONTIER_TOP", raising=False)
+        monkeypatch.delenv("VERDICT_PLANNER_FALLBACK_TOP", raising=False)
+        billing_overlay_subscription([("oa", "oauth")])
+        planner = "oa/strongest"
+        aliases = [f"cc/alias-{i}" for i in range(8)]
+        metadata = _snapshot(
+            _record(planner, (planner,), aa_intelligence=_score(90)),
+            *(
+                _record(rid, (rid,), aa_intelligence=_score(80 - i))
+                for i, rid in enumerate(aliases)
+            ),
+        )
+        probe = FakeProbe({rid: HealthResult(False, "unservable") for rid in aliases})
+        refreshed: list[str] = []
+        ladder = EligibilityLadder(
+            [row(planner), *(row(rid) for rid in aliases)],
+            [conn("oa"), conn("cc", free_only=True)],
+            probe,
+            tmp_path / "state.json",
+            max_probes_per_select=8,
+            metadata=metadata,
+            refresh_hook=lambda ids, now: refreshed.extend(ids),
+        )
+
+        selected, _ = _live_planner_models(ladder, top_n=1, metadata=metadata)
+
+        assert selected == (planner,)
+        # Nine rated models: the fallback band includes ceil(9 * 0.30) routes.
+        assert refreshed == [planner, "cc/alias-0", "cc/alias-1"]
+        assert probe.calls == [planner]
+
     def test_set_planner_band_prefers_higher_rated_subscription_over_lower_rated_free(
         self, tmp_path, billing_overlay_subscription
     ) -> None:

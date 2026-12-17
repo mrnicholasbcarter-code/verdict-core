@@ -2423,19 +2423,36 @@ def _live_planner_models(
     from verdict.orchestration.contracts import CapacityClass, TaskRequirements
     from verdict.planner_band import (
         PlannerBandError,
+        _strip_suffix,
         compute_planner_bands,
         load_planner_band_config,
         select_planner_routes,
     )
 
+    now = datetime.datetime.now(datetime.timezone.utc)
+    inventory_route_ids = selector.inventory_route_ids()
+    # Compute planner bands from the full inventory.
+    snap: MetadataSnapshot | None = metadata if isinstance(metadata, MetadataSnapshot) else None
+    imap: IdentityMap | None = identity_map if isinstance(identity_map, IdentityMap) else None
+    try:
+        config = load_planner_band_config()
+    except Exception as exc:
+        raise AutodevError(f"autodev planner band config invalid: {exc}") from exc
+    band = compute_planner_bands(inventory_route_ids, snap, imap, config=config, now=now)
+    # Apply ADR-051 before refresh and bounded confirmation, as in plan_with_failover.
+    band_keys = band.frontier_model_keys | band.fallback_model_keys
+    selector.set_planner_band(band)
     requirements = TaskRequirements(
         required_capabilities=frozenset({"reasoning"}),
         coding=True,
         reasoning=True,
         frontier_worthy=True,
         role_ordering="strongest_first",
+        arena_role="planner",
+        exclude_routes=frozenset(
+            r for r in inventory_route_ids if _strip_suffix(r) not in band_keys
+        ),
     )
-    now = datetime.datetime.now(datetime.timezone.utc)
     try:
         _chosen, verdicts = selector.select(requirements, now=now)
     except Exception as exc:  # live gateway state; fail closed, named
@@ -2449,7 +2466,6 @@ def _live_planner_models(
     eligible_cap = frozenset(
         {CapacityClass.FREE, CapacityClass.SUBSCRIPTION, CapacityClass.UNKNOWN}
     )
-    inventory_route_ids: list[str] = []
     admitted_route_ids: list[str] = []
     capacity_classes: dict[str, CapacityClass] = {}
     _verdict_reasons: dict[str, str] = {}
@@ -2457,7 +2473,6 @@ def _live_planner_models(
         route_id = str(v.route_id)
         if "/" not in route_id:
             continue
-        inventory_route_ids.append(route_id)
         cap = getattr(v, "capacity_class", CapacityClass.UNKNOWN)
         capacity_classes[route_id] = cap
         if (
@@ -2475,15 +2490,6 @@ def _live_planner_models(
                 _verdict_reasons[route_id] = "premium_reserved"
             else:
                 _verdict_reasons[route_id] = str(getattr(v, "reason", None) or "not_admitted")
-
-    # Compute planner bands from the full inventory.
-    snap: MetadataSnapshot | None = metadata if isinstance(metadata, MetadataSnapshot) else None
-    imap: IdentityMap | None = identity_map if isinstance(identity_map, IdentityMap) else None
-    try:
-        config = load_planner_band_config()
-    except Exception as exc:
-        raise AutodevError(f"autodev planner band config invalid: {exc}") from exc
-    band = compute_planner_bands(inventory_route_ids, snap, imap, config=config, now=now)
 
     try:
         selected = select_planner_routes(
