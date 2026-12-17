@@ -64,7 +64,10 @@ def startup_fix() -> str:
 
     return (
         f"Fix: run 'verdict setup --apply --allow {SERVE_SETUP_ID}' (installs the unit and "
-        f"writes both settings), or export {TOKEN_ENV}=<token> and "
+        f"writes {TOKEN_ENV} and {RECEIPTS_ENV}), provision the gateway key "
+        "separately (export OMNIROUTE_API_KEY / VERDICT_OMNIROUTE_API_KEY, write "
+        "~/.config/verdict/omniroute-api-key mode 0600, or "
+        f"'verdict credentials set OMNIROUTE_API_KEY'), or export {TOKEN_ENV}=<token> and "
         f"{RECEIPTS_ENV}={verdict_home() / 'receipts.db'}; "
         "see docs/CONFIGURATION.md#serve-authentication-and-receipts"
     )

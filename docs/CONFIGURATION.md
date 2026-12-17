@@ -757,9 +757,12 @@ otherwise serve requests that all fail with 401.
 
 If either is missing, `verdict serve` prints one line naming the setting and the
 fix, and exits 2. The simplest fix is `verdict setup --apply --allow host.serve`:
-it installs the `verdict-serve` user unit and writes both settings to
-`~/.config/verdict/serve.env` (mode 0600), with the receipts file at
-`$VERDICT_HOME/receipts.db`. To run it by hand:
+it installs the `verdict-serve` user unit and writes `LLMGATE_AUTH_TOKEN` and
+`VERDICT_RECEIPTS_DB` to `~/.config/verdict/serve.env` (mode 0600), with the
+receipts file at `$VERDICT_HOME/receipts.db`. It does **not** write the gateway
+key: provision it separately (export `OMNIROUTE_API_KEY` / `VERDICT_OMNIROUTE_API_KEY`,
+write `~/.config/verdict/omniroute-api-key` mode 0600, or `verdict credentials set
+OMNIROUTE_API_KEY`) or `verdict serve` exits 2 before binding. To run it by hand:
 
 ```bash
 export LLMGATE_AUTH_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
