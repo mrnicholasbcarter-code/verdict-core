@@ -37,7 +37,8 @@ The registered subcommands below are grouped by their primary use. Run
 | `run-receipt` | Show and verify an orchestration run receipt |
 | `deliver` | Deliver a verified `COMPLETE` run as a draft pull request |
 | `eligibility` | Show the DISCOVERED → … → SELECTED ladder for a route |
-| `route` / `run` | Route a single prompt |
+| `route` / `run <task>` | Route a single prompt |
+| `run cancel <run-id>` / `run retry <run-id> <node-id>` | Request cancellation of a run or a retry of one node |
 | `simulate` | Forecast tokens, cost, risk, model — no paid call |
 | `compare` | Direct frontier call vs. Verdict route side-by-side |
 

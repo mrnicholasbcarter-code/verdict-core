@@ -21,7 +21,8 @@
 - [Memory outbox mirror](guides/memory-outbox-mirror.md)
 - [MemoryPlane offline verification](guides/memory-plane-offline-verification.md)
 - [Codex memory hooks](harness/codex-memory.md)
-- [Guides index](guides/)
+- [Contributing to Verdict's development](guides/autonomous-development.md)
+- [Browse all guide files](guides/)
 
 ## Reference
 
