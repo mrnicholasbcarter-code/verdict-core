@@ -150,7 +150,7 @@ OFFLINE SCENARIO: scripted workers (1.5 s each), injected faults
 
 Steps 1 and 2 need no gateway, no key and no model call. A live run does not work from a fresh clone alone. It needs, on your machine:
 
-- an OmniRoute gateway at `http://localhost:20128` with at least one provider account, and its key exported as `VERDICT_OMNIROUTE_API_KEY`;
+- an OmniRoute gateway at `http://localhost:20128` with at least one provider account, and its key provisioned separately as `OMNIROUTE_API_KEY` or `VERDICT_OMNIROUTE_API_KEY` (a gateway key is required before `verdict serve` starts; `verdict setup --apply --allow host.serve` writes the serve token and receipts path to `~/.config/verdict/serve.env` but not the gateway key — export it, write `~/.config/verdict/omniroute-api-key` mode 0600, or `verdict credentials set OMNIROUTE_API_KEY`);
 - `ocr` on your PATH, which reviews the result on a different route;
 - a git repository to change;
 - for the default worker executor (OpenCode): the pinned `opencode` binary, a running `verdict serve`, and the worker signing key. `verdict setup --apply --allow host.serve` creates the serve token, the signing key and the service unit.
