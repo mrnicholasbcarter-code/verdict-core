@@ -122,6 +122,31 @@ def test_serve_with_token_and_receipts_but_no_gateway_key_fails_before_uvicorn(
     assert "no OmniRoute gateway key resolved" in err
 
 
+def test_start_server_gateway_key_requirement(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """start_server() fails closed before uvicorn when the gateway key is missing."""
+    import uvicorn
+
+    from verdict import api as verdict_api
+
+    runs: list[dict[str, Any]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: runs.append(kw))
+    monkeypatch.setenv("LLMGATE_AUTH_TOKEN", "first-run-test-token")
+    monkeypatch.setenv("VERDICT_RECEIPTS_DB", ":memory:")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / ".verdict"))
+    monkeypatch.delenv("OMNIROUTE_API_KEY", raising=False)
+    monkeypatch.delenv("VERDICT_OMNIROUTE_API_KEY", raising=False)
+    with pytest.raises(ValueError, match="no OmniRoute gateway key resolved"):
+        verdict_api.start_server(port=8000)
+    assert runs == []
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "gateway-key")
+    verdict_api.start_server(port=8000)
+    assert runs == [{"port": 8000, "host": "127.0.0.1"}]
+
+
 # --- verdict doctor --------------------------------------------------------------
 
 

@@ -75,6 +75,17 @@ jobs:
           test -n "$ok"
           docker exec verdict-serve test -f /data/receipts.db
           docker rm -f verdict-serve >/dev/null
+          # Negative case: without a gateway key serve must refuse before binding.
+          docker volume create verdict-ci-data2 >/dev/null
+          set +e
+          out=$(timeout 30 docker run --rm -e LLMGATE_AUTH_TOKEN=ci-token \
+            -e VERDICT_RECEIPTS_DB=/data/receipts.db \
+            -v verdict-ci-data2:/data verdict-core:ci serve --host 0.0.0.0 --port 8000 2>&1)
+          code=$?
+          set -e
+          test "$code" -ne 0
+          echo "$out" | grep -Fq 'no OmniRoute gateway key resolved'
+          docker rm -f verdict-ci-data2 >/dev/null 2>&1 || true
       - uses: actions/upload-artifact@v7
         if: always()
         with:
