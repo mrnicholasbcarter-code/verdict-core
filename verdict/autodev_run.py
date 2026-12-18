@@ -2423,7 +2423,6 @@ def _live_planner_models(
     from verdict.orchestration.contracts import CapacityClass, TaskRequirements
     from verdict.planner_band import (
         PlannerBandError,
-        _strip_suffix,
         compute_planner_bands,
         load_planner_band_config,
         select_planner_routes,
@@ -2440,7 +2439,10 @@ def _live_planner_models(
         raise AutodevError(f"autodev planner band config invalid: {exc}") from exc
     band = compute_planner_bands(inventory_route_ids, snap, imap, config=config, now=now)
     # Apply ADR-051 before refresh and bounded confirmation, as in plan_with_failover.
-    band_keys = band.frontier_model_keys | band.fallback_model_keys
+    # The band is authoritative narrowing: set_planner_band() re-ranks candidates and
+    # _probe_order() probes band-first for planner roles. Do not also set exclude_routes:
+    # excluding every non-band route here would drop eligible routes before the band
+    # selector could choose a fallback, creating a circular/narrowing selection bug.
     selector.set_planner_band(band)
     requirements = TaskRequirements(
         required_capabilities=frozenset({"reasoning"}),
@@ -2449,9 +2451,6 @@ def _live_planner_models(
         frontier_worthy=True,
         role_ordering="strongest_first",
         arena_role="planner",
-        exclude_routes=frozenset(
-            r for r in inventory_route_ids if _strip_suffix(r) not in band_keys
-        ),
     )
     try:
         _chosen, verdicts = selector.select(requirements, now=now)

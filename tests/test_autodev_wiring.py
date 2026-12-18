@@ -1287,6 +1287,59 @@ def test_prepare_live_autodev_selected_fails_closed_without_free_route(
     assert "anthropic/" not in message
 
 
+def test_live_planner_models_does_not_exclude_non_band_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-051: the band narrows ordering/probing, not ladder admission.
+
+    ``exclude_routes`` must stay empty so an eligible route outside frontier/fallback
+    remains represented; the band itself is applied via set_planner_band(band).
+    """
+    import verdict.autodev_run as autodev
+    from verdict.planner_band import BandComputation
+
+    verdicts = [
+        _route_verdict("cc/claude-sonnet-5:free", rank=0, capacity=CapacityClass.FREE),
+        _route_verdict("cx/gpt-6:free", rank=1, capacity=CapacityClass.FREE),
+        _route_verdict("cc/gemini-3:free", rank=2, capacity=CapacityClass.FREE),
+    ]
+    requirements: list[Any] = []
+    selector = _ladder(verdicts, requirements=requirements)(GATEWAY)
+
+    def _narrow_band(
+        inventory_route_ids: Any,
+        metadata: Any,
+        identity_map: Any,
+        *,
+        config: Any,
+        now: Any,
+    ) -> BandComputation:
+        # Narrow band: claude and gemini are frontier/fallback, gpt-6 is outside.
+        return BandComputation(
+            frontier_model_keys=frozenset({"cc/claude-sonnet-5", "cc/gemini-3", "cx/gpt-6"}),
+            fallback_model_keys=frozenset(),
+            cutoff_frontier=0.0,
+            cutoff_fallback=0.0,
+            rated_models=1,
+            fetched_at="2026-11-23T09:00:00Z",
+            model_scores={"claude-sonnet-5": 90.0, "gpt-6": 80.0},
+            model_ranks={"claude-sonnet-5": 0, "gpt-6": 1},
+        )
+
+    monkeypatch.setattr("verdict.planner_band.compute_planner_bands", _narrow_band)
+
+    # The fake ladder ignores the band, so gpt-6 is returned even though it is outside
+    # the narrowed band; the guard is on the requirements object, not the fake result.
+    autodev._live_planner_models(selector, top_n=3)
+
+    assert requirements, "selector must receive one TaskRequirements"
+    assert requirements[0].exclude_routes == frozenset(), (
+        "exclude_routes must not drop non-band routes; band narrowing belongs in "
+        "set_planner_band/_probe_order"
+    )
+    assert "cx/gpt-6" not in requirements[0].exclude_routes
+
+
 def test_live_planner_models_single_family_proceeds_with_d39(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
