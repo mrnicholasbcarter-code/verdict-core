@@ -1307,12 +1307,7 @@ def test_live_planner_models_does_not_exclude_non_band_routes(
     selector = _ladder(verdicts, requirements=requirements)(GATEWAY)
 
     def _narrow_band(
-        inventory_route_ids: Any,
-        metadata: Any,
-        identity_map: Any,
-        *,
-        config: Any,
-        now: Any,
+        inventory_route_ids: Any, metadata: Any, identity_map: Any, *, config: Any, now: Any
     ) -> BandComputation:
         # Narrow band: claude and gemini are frontier/fallback, gpt-6 is outside.
         return BandComputation(
