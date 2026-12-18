@@ -1256,8 +1256,20 @@ class TestBandLadderIntegration:
         selected, _ = _live_planner_models(ladder, top_n=1, metadata=metadata)
 
         assert selected == (planner,)
-        # Nine rated models: the fallback band includes ceil(9 * 0.30) routes.
-        assert refreshed == [planner, "cc/alias-0", "cc/alias-1"]
+        # The band narrows ordering/probing, not ladder admission: every inventory
+        # route reaches the refresh hook, and only the top band route is probed.
+        # Nine rated models: fallback = ceil(9 * 0.30) routes.
+        assert refreshed == [
+            planner,
+            "cc/alias-0",
+            "cc/alias-1",
+            "cc/alias-2",
+            "cc/alias-3",
+            "cc/alias-4",
+            "cc/alias-5",
+            "cc/alias-6",
+            "cc/alias-7",
+        ]
         assert probe.calls == [planner]
 
     def test_set_planner_band_prefers_higher_rated_subscription_over_lower_rated_free(
