@@ -917,6 +917,12 @@ def _ladder(
     """Fake ``build_selector`` result whose ``select`` returns ``verdicts``."""
 
     class _Selector:
+        def inventory_route_ids(self) -> list[str]:
+            return [v.route_id for v in verdicts if "/" in v.route_id]
+
+        def set_planner_band(self, band: Any) -> None:
+            pass
+
         def select(self, req: Any, *, now: Any) -> Any:
             if requirements is not None:
                 requirements.append(req)
@@ -1054,6 +1060,12 @@ def test_autodev_pinned_metered_is_allowed_and_probed(
     # "agy/gemini-x" → family "gemini") so ``_live_planner_models`` succeeds.
     # ``capacity_fact`` returns METERED for the pinned model.
     class _MeterAllowSelector:
+        def inventory_route_ids(self) -> list[str]:
+            return [FREE_A, "agy/gemini-x", metered_model]
+
+        def set_planner_band(self, band: Any) -> None:
+            pass
+
         def select(self, req: Any, *, now: Any) -> Any:
             return None, (
                 _route_verdict(FREE_A, rank=0, capacity=CapacityClass.FREE),
@@ -1275,6 +1287,53 @@ def test_prepare_live_autodev_selected_fails_closed_without_free_route(
     assert "anthropic/" not in message
 
 
+def test_live_planner_models_does_not_exclude_non_band_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ADR-051: the band narrows ordering/probing, not ladder admission.
+
+    ``exclude_routes`` must stay empty so an eligible route outside frontier/fallback
+    remains represented; the band itself is applied via set_planner_band(band).
+    """
+    import verdict.autodev_run as autodev
+    from verdict.planner_band import BandComputation, _strip_suffix
+
+    # One in-band route (frontier) and one eligible route outside the band.
+    in_band = "cc/claude-sonnet-5:free"
+    outside = "cx/gpt-6:free"
+    verdicts = [
+        _route_verdict(in_band, rank=0, capacity=CapacityClass.FREE),
+        _route_verdict(outside, rank=1, capacity=CapacityClass.FREE),
+    ]
+    requirements: list[Any] = []
+    selector = _ladder(verdicts, requirements=requirements)(GATEWAY)
+
+    def _narrow_band(
+        inventory_route_ids: Any, metadata: Any, identity_map: Any, *, config: Any, now: Any
+    ) -> BandComputation:
+        return BandComputation(
+            frontier_model_keys=frozenset({_strip_suffix(in_band)}),
+            fallback_model_keys=frozenset(),
+            cutoff_frontier=0.0,
+            cutoff_fallback=0.0,
+            rated_models=1,
+            fetched_at="2026-11-23T09:00:00Z",
+            model_scores={_strip_suffix(in_band): 90.0},
+            model_ranks={_strip_suffix(in_band): 0},
+        )
+
+    monkeypatch.setattr("verdict.planner_band.compute_planner_bands", _narrow_band)
+
+    autodev._live_planner_models(selector, top_n=3)
+
+    assert requirements, "selector must receive one TaskRequirements"
+    assert requirements[0].exclude_routes == frozenset(), (
+        "exclude_routes must not drop non-band routes; band narrowing belongs in "
+        "set_planner_band/_probe_order"
+    )
+    assert _strip_suffix(outside) not in requirements[0].exclude_routes
+
+
 def test_live_planner_models_single_family_proceeds_with_d39(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1293,11 +1352,7 @@ def test_live_planner_models_single_family_proceeds_with_d39(
         ),
     ]
 
-    class _Selector:
-        def select(self, req, *, now):
-            return None, tuple(verdicts)
-
-    route_ids, band_records = autodev._live_planner_models(_Selector(), top_n=3)
+    route_ids, band_records = autodev._live_planner_models(_ladder(verdicts)(GATEWAY), top_n=3)
 
     assert route_ids == ("cc/claude-sonnet-5",)
     assert band_records["cc/claude-sonnet-5"]["single_family_planner"] is True
@@ -1320,11 +1375,7 @@ def test_live_planner_models_metered_route_gets_explicit_exclusion_reason(
         _route_verdict("cx/gpt-4o", rank=1, capacity=CapacityClass.METERED),
     ]
 
-    class _Selector:
-        def select(self, req, *, now):
-            return None, tuple(verdicts)
-
-    route_ids, band_records = autodev._live_planner_models(_Selector(), top_n=3)
+    route_ids, band_records = autodev._live_planner_models(_ladder(verdicts)(GATEWAY), top_n=3)
 
     assert route_ids == ("cc/claude-sonnet-5",)
     assert band_records["cc/claude-sonnet-5"]["single_family_planner"] is True
@@ -1347,11 +1398,7 @@ def test_live_planner_models_premium_reserved_route_gets_explicit_exclusion_reas
         _route_verdict("gc/grok-4.7", rank=1, capacity=CapacityClass.FREE),
     ]
 
-    class _Selector:
-        def select(self, req, *, now):
-            return None, tuple(verdicts)
-
-    route_ids, band_records = autodev._live_planner_models(_Selector(), top_n=3)
+    route_ids, band_records = autodev._live_planner_models(_ladder(verdicts)(GATEWAY), top_n=3)
 
     assert route_ids == ("cc/claude-sonnet-5",)
     assert band_records["cc/claude-sonnet-5"]["single_family_planner"] is True
@@ -2322,16 +2369,10 @@ def test_prepare_live_autodev_selected_plans_on_live_free_families_only(
     built: dict[str, Any] = {}
     requirements: list[Any] = []
 
-    class _Selector:
-        def select(self, req: Any, *, now: Any) -> Any:
-            requirements.append(req)
-            return None, tuple(verdicts)
-
-    def build_selector(gateway: str, **kwargs: Any) -> Any:
-        built.update(kwargs)
-        return _Selector()
-
-    monkeypatch.setattr("verdict.orchestration.eligibility_report.build_selector", build_selector)
+    monkeypatch.setattr(
+        "verdict.orchestration.eligibility_report.build_selector",
+        _ladder(verdicts, built, requirements),
+    )
     _scripted_probe(monkeypatch)
     configs: list[Any] = []
 
@@ -2795,14 +2836,10 @@ def test_live_planner_models_reserves_premium_grok_model_on_any_provider() -> No
         _route_verdict(FREE_A, rank=3),
     ]
 
-    class _Selector:
-        def select(self, requirements: Any, *, now: Any) -> Any:
-            return None, tuple(verdicts)
-
     # ADR-051 D5: highest band score first; cost class is a tiebreaker only.
     # gc/grok-4.5 appears before FREE_A in inventory (after premium routes filtered),
     # so it receives a higher score and sorts first regardless of cost class.
-    planners, _ = autodev._live_planner_models(_Selector(), top_n=3)
+    planners, _ = autodev._live_planner_models(_ladder(verdicts)(GATEWAY), top_n=3)
     assert planners == ("gc/grok-4.5", FREE_A)
 
 
@@ -3161,12 +3198,8 @@ def test_live_planner_models_excludes_reserved_pools_in_the_planner_request() ->
     verdicts = [_route_verdict(FREE_A, rank=0), _route_verdict(FREE_B, rank=1)]
     requirements_seen: list[Any] = []
 
-    class _Selector:
-        def select(self, req: Any, *, now: Any) -> Any:
-            requirements_seen.append(req)
-            return None, tuple(verdicts)
-
-    autodev._live_planner_models(_Selector(), top_n=3)
+    selector = _ladder(verdicts, requirements=requirements_seen)(GATEWAY)
+    autodev._live_planner_models(selector, top_n=3)
 
     assert len(requirements_seen) == 1
     req = requirements_seen[0]

@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 
-from tests.test_autodev_wiring import _route_verdict
+from tests.test_autodev_wiring import GATEWAY, _ladder, _route_verdict
 from verdict.decomposer import (
     Decomposer,
     DecompositionConfig,
@@ -219,12 +219,8 @@ def test_live_planner_selection_fails_closed_when_no_eligible_planners() -> None
     # Only one family eligible; metadata=None → empty bands → named PlannerBandError
     verdicts = [_route_verdict("cc/claude-sonnet-5", rank=0, capacity=CapacityClass.SUBSCRIPTION)]
 
-    class _Selector:
-        def select(self, req: Any, *, now: Any) -> Any:
-            return None, tuple(verdicts)
-
     with pytest.raises(autodev.AutodevError) as excinfo:
-        autodev._live_planner_models(_Selector(), top_n=3)
+        autodev._live_planner_models(_ladder(verdicts)(GATEWAY), top_n=3)
 
     message = str(excinfo.value)
     assert "no_frontier_or_fallback_planner" in message
@@ -296,13 +292,8 @@ def test_live_planner_selection_called_for_dry_run_without_decision(
         _route_verdict("cc/claude-sonnet-5", rank=1, capacity=CapacityClass.SUBSCRIPTION),
     )
 
-    class _Selector:
-        def select(self, req: Any, *, now: Any) -> Any:
-            return None, verdicts
-
     monkeypatch.setattr(
-        "verdict.orchestration.eligibility_report.build_selector",
-        lambda gateway, **kwargs: _Selector(),
+        "verdict.orchestration.eligibility_report.build_selector", _ladder(verdicts)
     )
     # Provide metadata so both routes tie for the frontier band (ADR-051).
     _snap = _two_family_snapshot()

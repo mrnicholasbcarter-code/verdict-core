@@ -1000,14 +1000,11 @@ class TestPlannerEligibilityFloors:
 
         seen: list[Any] = []
 
-        class Recorder:
-            def select(self, requirements: Any, *, now: datetime) -> tuple[None, tuple[()]]:
-                seen.append(requirements)
-                return None, ()
+        from tests.test_autodev_wiring import GATEWAY, _ladder
 
         with pytest.raises(AutodevError):
-            _live_planner_models(Recorder(), top_n=3)
-        assert dataclasses.replace(seen[0], exclude_pools=frozenset()) == PLANNER_REQUIREMENTS
+            _live_planner_models(_ladder([], requirements=seen)(GATEWAY), top_n=3)
+        assert seen[0] == dataclasses.replace(PLANNER_REQUIREMENTS, arena_role="planner")
 
 
 class TestOrderingThroughAdviseOrder:
