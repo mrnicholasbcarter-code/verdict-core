@@ -35,6 +35,7 @@ The registered subcommands below are grouped by their primary use. Run
 | `supervise` | Supervise an orchestration controller |
 | `watch` | Live TUI view of a running orchestration |
 | `run-receipt` | Show and verify an orchestration run receipt |
+| `build-issue N [--json]` | Check one named GitHub issue and record a read-only intake decision |
 | `deliver` | Deliver a verified `COMPLETE` run as a draft pull request |
 | `eligibility` | Show the DISCOVERED → … → SELECTED ladder for a route |
 | `route` / `run <task>` | Route a single prompt |
@@ -320,6 +321,16 @@ recorded outcome follows as `recorded (unverified): ...`; `--json` then reports
 Text output includes outcome, integrity, per-node attempts, and, when present,
 how many implement nodes changed no files (`no_change_nodes` on the receipt).
 That field is omitted when empty so committed receipts still verify.
+
+### `verdict build-issue` — Check one named GitHub issue
+
+```bash
+verdict build-issue 1214 --json
+```
+
+The command reads only the current checkout's GitHub issue through staged `gh` GraphQL queries and stores its decision under the per-repository Verdict home. It never chooses an issue, changes GitHub, starts a model or begins a build. Exit codes are `0` accepted, `3` refused, and `4` failed. An accepted result stops here: spec drafting is not installed.
+
+Downstream consumers call `verify_intake(repository, issue, home)` and then `recheck_eligibility(expected, authorize)` immediately before acting. Issue sections are untrusted data and must never be used as shell, path, or branch input. #1434 owns binding an acceptance to a run.
 
 ### `verdict deliver` — Deliver a verified run as a draft pull request
 

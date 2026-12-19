@@ -1,0 +1,19 @@
+{
+  "recorded": true,
+  "date": "2026-12-12",
+  "repository": "mrnicholasbcarter-code/verdict-core",
+  "query_constant": "_dependency_query(3)",
+  "query_sha256": "5bc40df0d6e712950dade61f48969ef5dfdb7e3ee9beae73c1deb72c0f3161d6",
+  "exit_status": 0,
+  "numbers": [
+    1481,
+    1525,
+    1214
+  ],
+  "issues": [
+    1481,
+    1525,
+    1214
+  ],
+  "note": "closed issue, merged PR, open issue"
+}

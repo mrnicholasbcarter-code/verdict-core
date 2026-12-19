@@ -533,3 +533,7 @@ weakened test. Reversible.
   Measure: operator interventions per merged story; READY stops by failed condition;
   auto-merged stories later reverted. Reversible: remove the label, switch merge authority
   off, or revert the amendment.
+
+## D41: checked, read-only build-issue intake (operator, 2026-12-18)
+
+The accepted #1502 design implements the first `build-issue` intake slice: the operator names an issue, fixed GitHub reads establish standing, provenance, scope, text, and direct dependency facts, and Verdict appends a digest-verified decision record. Refused and failed records do not retain issue text. An accepted record is still untrusted and is not authorization to act later; #1271 and #1434 must call `verify_intake` followed immediately by `recheck_eligibility`. #1434 owns run binding. Intake does not call a model or mutate GitHub.

@@ -3578,6 +3578,7 @@ def main() -> None:
     from verdict.commands import (
         parsers_admission,
         parsers_autodev,
+        parsers_build_issue,
         parsers_census,
         parsers_closeout,
         parsers_config,
@@ -3610,6 +3611,7 @@ def main() -> None:
     # Direct calls (not through the tuple-driven loop above) so the static
     # reachability scanner's attribute-chain tracer resolves these registrars.
     parsers_admission.register(subparsers)
+    parsers_build_issue.register(subparsers)
     parsers_autodev.register(subparsers)
     parsers_census.register(subparsers)
     parsers_closeout.register(subparsers)

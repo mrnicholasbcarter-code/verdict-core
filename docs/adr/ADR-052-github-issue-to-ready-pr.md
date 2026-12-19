@@ -24,6 +24,8 @@ The operator agreed every decision below on 2026-11-23, in three rounds of resea
    - it has `## Goal` and `## Acceptance check` sections.
 
    Otherwise it refuses with a named reason. Verdict never picks an issue on its own.
+
+   **Amended for checked intake (2026-12-18):** `verdict build-issue N` is a read-only, staged check and writes an append-only decision under the shared per-repository Verdict home. An accepted record is not permission to act later: every consumer calls `verify_intake` and then `recheck_eligibility` immediately before acting. Sections remain untrusted data; #1434 owns binding the accepted content digest to a run.
 2. **Spec draft first, then operator approval (agreed, round 1).** Verdict drafts an OpenSpec change from the issue (proposal, design, tasks, spec delta) and opens it as a design PR. Building starts only after the operator approves or merges that PR.
 3. **Draft PR, marked ready when green (agreed, round 1).** Verdict pushes through vgate to `verdict/issue-N-<slug>` and opens a draft PR that links the receipt. It marks the PR ready only when two things hold: a cross-family review has passed, and CI is green. The operator merges. Verdict never approves or merges. **Amended (Amendment 1, accepted 2026-12-14):** Verdict still never approves; it may squash-merge a story's build PR only in the narrow case Amendment 1 defines. In every other case this decision stands.
 4. **Red CI gets a bounded fix loop, 2 tries (agreed, round 1).** Verdict reruns known-flaky jobs. For a real failure, it feeds the failing log to a repair run and pushes the fix. It stops after 2 fix attempts and hands over with the evidence.

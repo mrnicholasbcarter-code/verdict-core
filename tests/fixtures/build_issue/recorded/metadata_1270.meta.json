@@ -1,0 +1,12 @@
+{
+  "recorded": true,
+  "date": "2026-12-12",
+  "repository": "mrnicholasbcarter-code/verdict-core",
+  "query_constant": "METADATA_QUERY",
+  "query_sha256": "06d6aca649a29e5fe6e908099116d643aa3de0bdafc854af1ddab93ffc502d8c",
+  "exit_status": 0,
+  "numbers": [
+    1270
+  ],
+  "issue": 1270
+}

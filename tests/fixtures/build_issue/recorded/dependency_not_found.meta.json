@@ -1,0 +1,17 @@
+{
+  "recorded": true,
+  "date": "2026-12-12",
+  "repository": "mrnicholasbcarter-code/verdict-core",
+  "query_constant": "_dependency_query(2)",
+  "query_sha256": "973910eed44f3327c4ba80284afdd1629cbb71460d82a68fb0dc87d6070f5cb2",
+  "exit_status": 1,
+  "numbers": [
+    1481,
+    999999
+  ],
+  "issues": [
+    1481,
+    999999
+  ],
+  "note": "one identity that does not exist"
+}

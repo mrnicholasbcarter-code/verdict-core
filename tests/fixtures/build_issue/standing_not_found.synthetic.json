@@ -1,0 +1,31 @@
+{
+  "exit": 1,
+  "stdout": {
+    "data": {
+      "viewer": {
+        "login": "octo",
+        "databaseId": 1001
+      },
+      "repository": {
+        "viewerPermission": "WRITE",
+        "issueOrPullRequest": null
+      }
+    },
+    "errors": [
+      {
+        "type": "NOT_FOUND",
+        "path": [
+          "repository",
+          "issueOrPullRequest"
+        ],
+        "locations": [
+          {
+            "line": 1,
+            "column": 120
+          }
+        ],
+        "message": "Could not resolve to an issue or pull request with the number of 999999."
+      }
+    ]
+  }
+}

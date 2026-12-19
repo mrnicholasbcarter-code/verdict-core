@@ -1,0 +1,23 @@
+{
+  "exit": 0,
+  "stdout": {
+    "data": {
+      "viewer": {
+        "login": "octo",
+        "databaseId": 1001
+      },
+      "repository": {
+        "viewerPermission": "WRITE",
+        "issueOrPullRequest": {
+          "__typename": "Issue",
+          "state": "OPEN",
+          "author": {
+            "__typename": "User",
+            "login": "octo",
+            "databaseId": 1001
+          }
+        }
+      }
+    }
+  }
+}
