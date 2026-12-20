@@ -40,7 +40,7 @@ Build starts only after the operator approves this design (slow lane). Tasks 1 t
 
 - [X] 7.1 Surface test in the style of `tests/test_deliver_github_surface.py`: no merge, approve, close, label, comment, assign, edit, create, push or mutation name or literal in the module, and no import of a model client, `deliver`'s publish step or `orchestrate`. Verify: the test fails when a banned verb is added (mutation check).
 - [X] 7.2 `docs/CLI_REFERENCE.md` entry (no `.gitignore` change: records live under the per-repository Verdict home), one-paragraph "Amended" note on ADR-052 decision 1 and a `docs/decisions/LOG.md` entry. Verify: the docs-drift and lint gates pass.
-- [ ] 7.3 Full gate run: `scripts/check_lint_gates.py`, the full suite under the shared lock (`flock /tmp/verdict-full-suite.lock`), `openspec validate build-issue-intake --strict` and the vendored validator. Verify: all exit 0, with the output attached to the build PR.
+- [X] 7.3 Full gate run: `scripts/check_lint_gates.py`, the full suite under the shared lock (`flock /tmp/verdict-full-suite.lock`), `openspec validate build-issue-intake --strict` and the vendored validator. Verify: all exit 0, with the output attached to the build PR.
 
 ## 8. Live checks
 
