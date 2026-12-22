@@ -117,3 +117,32 @@ def test_explicit_uninstalled_specify_port_blocks_with_stage_reason(tmp_path: Pa
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "stage_not_installed"
     assert block.fields["stage"] == "specify"
+
+
+def test_research_base_read_failure_is_blocked_and_persisted(tmp_path: Path) -> None:
+    def fail(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise OSError("git unavailable")
+
+    ports = Ports(
+        intake=FakeIntake(),
+        home=tmp_path / "home",
+        start_run=lambda _run_id: None,
+        runner=fail,
+        resolver=lambda root: RepositoryIdentity(root, "Acme", "Project"),
+    )
+
+    advance(tmp_path / "repo", 42, ports=ports)
+    advance(tmp_path / "repo", 42, ports=ports)
+    blocked = advance(tmp_path / "repo", 42, ports=ports)
+    assert blocked.state is StoryState.BLOCKED
+
+    ledger = StageLedger(
+        tmp_path
+        / "home"
+        / "repos"
+        / RepositoryIdentity(tmp_path / "repo", "Acme", "Project").key
+        / "lifecycle",
+        "story-42-" + "b" * 12,
+    )
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "research_basis_unreadable"

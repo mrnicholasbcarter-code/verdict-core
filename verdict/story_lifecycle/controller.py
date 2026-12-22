@@ -75,9 +75,21 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             )
             return StoryResult(state, story_id)
         if state is StoryState.RESEARCH:
-            base_revision = ResearchBasis(ledger, runner=ports.runner).record(
-                repository, fence=lease.fence
-            )
+            try:
+                base_revision = ResearchBasis(ledger, runner=ports.runner).record(
+                    repository, fence=lease.fence
+                )
+            except ValueError as exc:
+                if str(exc) != "research_basis_unreadable":
+                    raise
+                state = transition(
+                    state,
+                    StoryEvent.BLOCK,
+                    {"reason": "research_basis_unreadable"},
+                    ledger=ledger,
+                    fence=lease.fence,
+                )
+                return StoryResult(state, story_id)
             state = transition(
                 state,
                 StoryEvent.RESEARCH_RECORDED,
