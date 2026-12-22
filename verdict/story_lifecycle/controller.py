@@ -112,6 +112,7 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
                     {"reason": "research_basis_unreadable"},
                     ledger=ledger,
                     fence=lease.fence,
+                    lease=lease,
                 )
                 return StoryResult(state, story_id)
             state = transition(
