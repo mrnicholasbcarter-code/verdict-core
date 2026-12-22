@@ -237,3 +237,82 @@ def test_first_invocation_binds_before_run_intent_and_recovers(tmp_path):
         IntakeGate(Fake()), store, ledger, repository=REPO, issue=42, fence=2, start_run=start
     )
     assert len(events) == 1
+
+
+def test_resume_after_story_bound_without_run_intent_starts_once(tmp_path: Path) -> None:
+    from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
+
+    class Fake:
+        def verify_intake(self, repo, issue):
+            return {
+                "status": "accepted",
+                "seq": 7,
+                "decision_sha256": "a" * 64,
+                "content_digest": "b" * 64,
+            }
+
+        def recheck_eligibility(self, expected, authorize):
+            return {"status": "accepted", "authorized": authorize()}
+
+    story_id = "story-42-" + "b" * 12
+    ledger = StageLedger(tmp_path, story_id)
+    store = BindingStore(tmp_path, REPO, 42, "b" * 64)
+    body = binding(story_id=story_id, run_id=story_id, content_digest="b" * 64)
+    store.publish(body)
+    ledger.append("story_bound", {"self_digest": body["self_digest"]}, fence=1)
+    starts = []
+
+    result = bind_first_run(
+        IntakeGate(Fake()),
+        store,
+        ledger,
+        repository=REPO,
+        issue=42,
+        fence=2,
+        start_run=starts.append,
+    )
+
+    assert result["story_id"] == story_id
+    assert starts == [story_id]
+    assert [entry.kind for entry in ledger.fold()].count("intent") == 1
+
+
+def test_unresolved_run_start_intent_is_not_resent_without_cleanup_proof(tmp_path: Path) -> None:
+    from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
+
+    class Fake:
+        def verify_intake(self, repo, issue):
+            return {
+                "status": "accepted",
+                "seq": 7,
+                "decision_sha256": "a" * 64,
+                "content_digest": "b" * 64,
+            }
+
+        def recheck_eligibility(self, expected, authorize):
+            return {"status": "accepted", "authorized": authorize()}
+
+    story_id = "story-42-" + "b" * 12
+    ledger = StageLedger(tmp_path, story_id)
+    store = BindingStore(tmp_path, REPO, 42, "b" * 64)
+    body = binding(story_id=story_id, run_id=story_id, content_digest="b" * 64)
+    store.publish(body)
+    ledger.append("story_bound", {"self_digest": body["self_digest"]}, fence=1)
+    ledger.append(
+        "intent", {"effect_id": "effect", "effect_kind": "run_start", "target": story_id}, fence=1
+    )
+    starts = []
+
+    with pytest.raises(ValueError, match="effect_unconfirmed"):
+        bind_first_run(
+            IntakeGate(Fake()),
+            store,
+            ledger,
+            repository=REPO,
+            issue=42,
+            fence=2,
+            start_run=starts.append,
+        )
+
+    assert starts == []
+    assert [entry.kind for entry in ledger.fold()].count("intent") == 1

@@ -312,6 +312,7 @@ def bind_first_run(
     story_id = f"story-{issue}-{digest[:12]}"
     current = store.read()
     if current is not None:
+        _ensure_run_started(ledger, story_id, fence=fence, start_run=start_run)
         return current
     body = {
         "schema_version": "1.0",
@@ -331,17 +332,32 @@ def bind_first_run(
     entries = ledger.fold()
     if not any(entry.kind == "story_bound" for entry in entries):
         ledger.append("story_bound", {"self_digest": bound["self_digest"]}, fence=fence)
-        ledger.append(
-            "intent",
-            {
-                "effect_id": hashlib.sha256(f"{story_id}:run_start".encode()).hexdigest(),
-                "effect_kind": "run_start",
-                "target": story_id,
-            },
-            fence=fence,
-        )
-        start_run(story_id)
+    _ensure_run_started(ledger, story_id, fence=fence, start_run=start_run)
     return dict(bound)
+
+
+def _ensure_run_started(
+    ledger: StageLedger, story_id: str, *, fence: int, start_run: Callable[[str], Any]
+) -> None:
+    entries = ledger.fold()
+    intents = [
+        entry
+        for entry in entries
+        if entry.kind == "intent" and entry.fields.get("effect_kind") == "run_start"
+    ]
+    outcomes = {entry.fields.get("effect_id") for entry in entries if entry.kind == "outcome"}
+    if any(entry.fields.get("effect_id") not in outcomes for entry in intents):
+        raise ValueError("effect_unconfirmed")
+    if intents:
+        return
+    effect_id = hashlib.sha256(f"{story_id}:run_start".encode()).hexdigest()
+    ledger.append(
+        "intent",
+        {"effect_id": effect_id, "effect_kind": "run_start", "target": story_id},
+        fence=fence,
+    )
+    start_run(story_id)
+    ledger.append("outcome", {"effect_id": effect_id, "status": "succeeded"}, fence=fence)
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
