@@ -8,8 +8,7 @@ from verdict.orchestration import merge_guard
 from verdict.orchestration.merge_guard import evaluate
 
 # ---------------------------------------------------------------------------
-# Helper: minimal valid evidence dict (only the fields _validate_evidence
-# recognises: head_sha and base_sha)
+# Minimal SHA evidence for exercising the registry, without origin evidence.
 # ---------------------------------------------------------------------------
 
 _VALID_EVIDENCE: dict[str, str] = {
@@ -31,7 +30,7 @@ def test_refuses_with_switch_off_and_all_evidence_valid() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Test 2: an unbuilt guard refuses (all eight stubs refuse)
+# Test 2: an unbuilt guard refuses
 # ---------------------------------------------------------------------------
 
 
@@ -39,10 +38,9 @@ def test_unbuilt_guard_refuses() -> None:
     policy = {"merge_enable": True}
     decision = evaluate(_VALID_EVIDENCE, policy)
     assert decision.allowed is False
-    # Every guard stub returns a refusal containing "not built yet";
-    # assert on the specific text present in the tuple.
     assert len(decision.refusals) == 8
-    assert all("not built yet" in r for r in decision.refusals)
+    assert decision.refusals[0] == "merge_origin: missing repository evidence"
+    assert all("not built yet" in r for r in decision.refusals[1:])
 
 
 # ---------------------------------------------------------------------------
