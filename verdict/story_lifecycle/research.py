@@ -1,0 +1,72 @@
+"""Model-free research base capture and source revision projection."""
+
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from verdict.story_lifecycle.ledger import StageLedger
+
+Runner = Callable[..., Any]
+
+
+class ResearchBasis:
+    def __init__(self, ledger: StageLedger, *, runner: Runner = subprocess.run) -> None:
+        self.ledger = ledger
+        self.runner = runner
+
+    def record(self, repository: Path, *, fence: int) -> str:
+        try:
+            result = self.runner(
+                ["git", "-C", str(repository), "rev-parse", "HEAD"],
+                capture_output=True,
+                check=True,
+                text=True,
+                timeout=10,
+            )
+            revision = str(result.stdout).strip()
+            if not revision or any(ch not in "0123456789abcdefABCDEF" for ch in revision):
+                raise ValueError("invalid git revision")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise ValueError("research_basis_unreadable") from exc
+        existing = self.ledger.fold()
+        for entry in existing:
+            if entry.kind == "research_basis":
+                if entry.fields != {"base_revision": revision}:
+                    raise ValueError("research_basis_changed")
+                return revision
+        self.ledger.append("research_basis", {"base_revision": revision}, fence=fence)
+        return revision
+
+    def pin_execution_base(self, repository: Path, *, approved: bool, fence: int) -> str:
+        if not approved:
+            raise ValueError("design_not_approved")
+        revision = self.record(repository, fence=fence)
+        entries = self.ledger.fold()
+        if not any(entry.kind in {"design_approved", "approval_observed"} for entry in entries):
+            # An explicit typed approval event may be appended by the caller before pinning.
+            raise ValueError("design_not_approved")
+        if not any(entry.kind == "execution_base" for entry in entries):
+            self.ledger.append("execution_base", {"base_revision": revision}, fence=fence)
+        return revision
+
+
+def source_revisions(evidence: Mapping[str, Any]) -> dict[str, str]:
+    sources = evidence.get("sources", ())
+    if not isinstance(sources, Sequence) or isinstance(sources, (str, bytes)):
+        return {}
+    result: dict[str, str] = {}
+    for item in sources:
+        if not isinstance(item, Mapping):
+            continue
+        path, revision = item.get("path"), item.get("revision")
+        if (
+            isinstance(path, str)
+            and path.strip()
+            and isinstance(revision, str)
+            and revision.strip()
+        ):
+            result[path] = revision
+    return result

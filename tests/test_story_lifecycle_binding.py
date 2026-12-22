@@ -1,129 +1,239 @@
 """Story binding invariants."""
+
 from __future__ import annotations
+
 import hashlib
 import inspect
 from pathlib import Path
+
 import pytest
+
+from verdict.story_lifecycle.binding import (
+    BindingConflictError,
+    BindingExistsError,
+    BindingStore,
+    ReadRunBindingPort,
+)
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.binding import BindingStore, BindingExists, BindingConflict, ReadRunBindingPort
 
 REPO = "Acme/Project"
+
+
 def binding(**extra):
     from verdict.closeout.ledger import _digest
-    d = {"schema_version":"1.0", "story_id":"story-1", "run_id":"story-1", "repository":REPO,
-         "issue_number":42, "content_digest":"a"*64, "intake_seq":1, "intake_decision_sha256":"b"*64,
-         "created_at":"2026-12-22T00:00:00Z", "writer":{"owner":"test", "fence":1}}
-    d.update(extra); d["self_digest"] = _digest(d); return d
+
+    d = {
+        "schema_version": "1.0",
+        "story_id": "story-1",
+        "run_id": "story-1",
+        "repository": REPO,
+        "issue_number": 42,
+        "content_digest": "a" * 64,
+        "intake_seq": 1,
+        "intake_decision_sha256": "b" * 64,
+        "created_at": "2026-12-22T00:00:00Z",
+        "writer": {"owner": "test", "fence": 1},
+    }
+    d.update(extra)
+    d["self_digest"] = _digest(d)
+    return d
+
 
 def test_binding_publish_once_readback_and_private(tmp_path):
-    store = BindingStore(tmp_path, REPO, 42, "a"*64)
+    store = BindingStore(tmp_path, REPO, 42, "a" * 64)
     got = store.publish(binding())
     assert store.read() == got
     assert store.path.stat().st_mode & 0o777 == 0o600
     assert store.directory.stat().st_mode & 0o777 == 0o700
-    with pytest.raises(BindingExists): store.publish(binding(created_at="later"))
+    with pytest.raises(BindingExistsError):
+        store.publish(binding(created_at="later"))
     assert store.read() == got
+
 
 def test_binding_crash_at_temp_leaves_unbound_and_sweeps(tmp_path):
     def fail(stage, _path):
-        if stage == "after_temp": raise RuntimeError("crash")
-    store = BindingStore(tmp_path, REPO, 42, "a"*64, fault=fail)
-    with pytest.raises(RuntimeError): store.publish(binding())
+        if stage == "after_temp":
+            raise RuntimeError("crash")
+
+    store = BindingStore(tmp_path, REPO, 42, "a" * 64, fault=fail)
+    with pytest.raises(RuntimeError):
+        store.publish(binding())
     assert store.read() is None
-    store = BindingStore(tmp_path, REPO, 42, "a"*64)
+    store = BindingStore(tmp_path, REPO, 42, "a" * 64)
     store.sweep_temporary()
     assert not list(store.directory.glob(".tmp-*"))
     assert store.publish(binding())["run_id"] == "story-1"
 
+
 def test_binding_crash_after_link_is_adopted_not_rewritten(tmp_path):
     def fail(stage, _path):
-        if stage == "after_link": raise RuntimeError("crash")
-    store = BindingStore(tmp_path, REPO, 42, "a"*64, fault=fail)
-    with pytest.raises(RuntimeError): store.publish(binding())
-    recovered = BindingStore(tmp_path, REPO, 42, "a"*64)
+        if stage == "after_link":
+            raise RuntimeError("crash")
+
+    store = BindingStore(tmp_path, REPO, 42, "a" * 64, fault=fail)
+    with pytest.raises(RuntimeError):
+        store.publish(binding())
+    recovered = BindingStore(tmp_path, REPO, 42, "a" * 64)
     assert recovered.publish_or_read(binding()) == binding()
+
 
 def test_binding_readback_mismatch_refuses_rewrite(tmp_path):
     def corrupt(stage, path):
-        if stage == "after_link": path.write_text("{}")
-    store = BindingStore(tmp_path, REPO, 42, "a"*64, fault=corrupt)
-    with pytest.raises(BindingConflict): store.publish(binding())
-    with pytest.raises(BindingConflict): store.publish(binding())
+        if stage == "after_link":
+            path.write_text("{}")
+
+    store = BindingStore(tmp_path, REPO, 42, "a" * 64, fault=corrupt)
+    with pytest.raises(BindingConflictError):
+        store.publish(binding())
+    with pytest.raises(BindingConflictError):
+        store.publish(binding())
+
 
 def test_run_binding_requires_matching_seal_and_read_is_read_only(tmp_path):
-    store = BindingStore(tmp_path, REPO, 42, "a"*64); store.publish(binding())
+    store = BindingStore(tmp_path, REPO, 42, "a" * 64)
+    store.publish(binding())
     ledger = StageLedger(tmp_path, "story-1")
-    ledger.append("story_bound", {"self_digest":binding()["self_digest"]}, fence=1)
+    ledger.append("story_bound", {"self_digest": binding()["self_digest"]}, fence=1)
     port = ReadRunBindingPort(REPO, tmp_path)
     assert list(inspect.signature(port.read_run_binding).parameters) == ["run_id"]
     assert port.read_run_binding("story-1") is None
-    ledger.append("run_completed", {"status":"COMPLETE"}, fence=1)
-    ledger.append("run_sealed", {"integration_commit":"c"*40,"receipt_digest":"d"*64,"events_digest":"e"*64},fence=1)
+    ledger.append("run_completed", {"status": "COMPLETE"}, fence=1)
+    ledger.append(
+        "run_sealed",
+        {"integration_commit": "c" * 40, "receipt_digest": "d" * 64, "events_digest": "e" * 64},
+        fence=1,
+    )
     before = hashlib.sha256(store.path.read_bytes()).hexdigest()
     assert port.read_run_binding("story-1")["repository"] == REPO
     assert hashlib.sha256(store.path.read_bytes()).hexdigest() == before
 
+
 def test_run_binding_rejects_foreign_repo_home_and_corrupt_chain(tmp_path):
-    store = BindingStore(tmp_path, REPO, 42, "a"*64); store.publish(binding())
-    ledger=StageLedger(tmp_path,"story-1"); ledger.append("story_bound",{},fence=1)
-    ledger.append("run_completed",{"status":"COMPLETE"},fence=1)
-    ledger.append("run_sealed",{"integration_commit":"c","receipt_digest":"d","events_digest":"e"},fence=1)
-    assert ReadRunBindingPort("Other/Project",tmp_path).read_run_binding("story-1") is None
-    assert ReadRunBindingPort(REPO,tmp_path/"foreign").read_run_binding("story-1") is None
+    store = BindingStore(tmp_path, REPO, 42, "a" * 64)
+    store.publish(binding())
+    ledger = StageLedger(tmp_path, "story-1")
+    ledger.append("story_bound", {}, fence=1)
+    ledger.append("run_completed", {"status": "COMPLETE"}, fence=1)
+    ledger.append(
+        "run_sealed",
+        {"integration_commit": "c", "receipt_digest": "d", "events_digest": "e"},
+        fence=1,
+    )
+    assert ReadRunBindingPort("Other/Project", tmp_path).read_run_binding("story-1") is None
+    assert ReadRunBindingPort(REPO, tmp_path / "foreign").read_run_binding("story-1") is None
     ledger.path.write_text("{}\n")
-    assert ReadRunBindingPort(REPO,tmp_path).read_run_binding("story-1") is None
+    assert ReadRunBindingPort(REPO, tmp_path).read_run_binding("story-1") is None
+
 
 def test_seal_requires_completed_story(tmp_path):
     from verdict.story_lifecycle.binding import seal_run
-    ledger=StageLedger(tmp_path,"story-1"); ledger.append("story_bound",{},fence=1)
-    with pytest.raises(ValueError,match="run_not_complete"):
-        seal_run(ledger,"INCOMPLETE","c","d","e",fence=1)
-    ledger.append("run_completed",{"status":"COMPLETE"},fence=1)
-    assert seal_run(ledger,"COMPLETE","c","d","e",fence=1).kind == "run_sealed"
+
+    ledger = StageLedger(tmp_path, "story-1")
+    ledger.append("story_bound", {}, fence=1)
+    with pytest.raises(ValueError, match="run_not_complete"):
+        seal_run(ledger, "INCOMPLETE", "c", "d", "e", fence=1)
+    ledger.append("run_completed", {"status": "COMPLETE"}, fence=1)
+    assert seal_run(ledger, "COMPLETE", "c", "d", "e", fence=1).kind == "run_sealed"
+
 
 def test_merge_port_denies_unbound_or_manual(tmp_path):
-    from verdict.story_lifecycle.binding import MergeAuthority, MergeDenied
-    authority=MergeAuthority(ReadRunBindingPort(REPO,tmp_path))
-    with pytest.raises(MergeDenied,match="run_binding_missing"):
-        authority.authorize("story-1",{"binding":"manual_unbound"})
+    from verdict.story_lifecycle.binding import MergeAuthority, MergeDeniedError
+
+    authority = MergeAuthority(ReadRunBindingPort(REPO, tmp_path))
+    with pytest.raises(MergeDeniedError, match="run_binding_missing"):
+        authority.authorize("story-1", {"binding": "manual_unbound"})
+
 
 def test_intake_gate_is_a_fake_port_only():
     from verdict.story_lifecycle.binding import IntakeGate
-    calls=[]
+
+    calls = []
+
     class Fake:
-        def verify_intake(self, repo, issue): calls.append("verify"); return {"status":"intake_in_progress"}
-        def recheck_eligibility(self, expected, authorize): calls.append("recheck"); raise AssertionError
-    with pytest.raises(ValueError,match="intake_in_progress"):
-        IntakeGate(Fake()).accept(REPO,42)
+        def verify_intake(self, repo, issue):
+            calls.append("verify")
+            return {"status": "intake_in_progress"}
+
+        def recheck_eligibility(self, expected, authorize):
+            calls.append("recheck")
+            raise AssertionError
+
+    with pytest.raises(ValueError, match="intake_in_progress"):
+        IntakeGate(Fake()).accept(REPO, 42)
     assert calls == ["verify"]
 
+
 def test_lifecycle_never_opens_intake_file():
-    for path in (Path(__file__).parents[1]/"verdict/story_lifecycle").glob("*.py"):
-        source=path.read_text()
+    for path in (Path(__file__).parents[1] / "verdict/story_lifecycle").glob("*.py"):
+        source = path.read_text()
         assert "decision.json" not in source and "started.json" not in source
+
 
 def test_intake_recheck_never_authorizes_replaced_decision():
     from verdict.story_lifecycle.binding import IntakeGate
+
     class Fake:
-        def __init__(self,status): self.status=status; self.authorized=False
-        def verify_intake(self,repo,issue): return {"status":"accepted","seq":1,"decision_sha256":"a","content_digest":"b"}
-        def recheck_eligibility(self,expected,authorize): return {"status":self.status,"detail":"raw:"+self.status}
-    for status in ("newer_acceptance","intake_in_progress","intake_not_accepted","intake_malformed","permission_revoked","dependency_reopened","intake_lock_timeout"):
-        fake=Fake(status); gate=IntakeGate(fake); expected=gate.accept(REPO,42)
-        with pytest.raises(ValueError): gate.recheck(expected,lambda: setattr(fake,"authorized",True))
+        def __init__(self, status):
+            self.status = status
+            self.authorized = False
+
+        def verify_intake(self, repo, issue):
+            return {"status": "accepted", "seq": 1, "decision_sha256": "a", "content_digest": "b"}
+
+        def recheck_eligibility(self, expected, authorize):
+            return {"status": self.status, "detail": "raw:" + self.status}
+
+    for status in (
+        "newer_acceptance",
+        "intake_in_progress",
+        "intake_not_accepted",
+        "intake_malformed",
+        "permission_revoked",
+        "dependency_reopened",
+        "intake_lock_timeout",
+    ):
+        fake = Fake(status)
+        gate = IntakeGate(fake)
+        expected = gate.accept(REPO, 42)
+
+        def authorize(fake: Fake = fake) -> None:
+            fake.authorized = True
+
+        with pytest.raises(ValueError):
+            gate.recheck(expected, authorize)
         assert not fake.authorized
+
 
 def test_first_invocation_binds_before_run_intent_and_recovers(tmp_path):
     from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
+
     class Fake:
-        def verify_intake(self,repo,issue): return {"status":"accepted","seq":7,"decision_sha256":"a"*64,"content_digest":"b"*64}
-        def recheck_eligibility(self,expected,authorize): return {"status":"accepted","authorized":authorize()}
-    ledger=StageLedger(tmp_path,"i42-"+"b"*12); store=BindingStore(tmp_path,REPO,42,"b"*64)
-    events=[]; start=lambda run_id: events.append(("run_start",run_id))
-    bound=bind_first_run(IntakeGate(Fake()),store,ledger,repository=REPO,issue=42,fence=1,start_run=start)
-    assert bound["story_id"] == "i42-"+"b"*12
-    kinds=[e.kind for e in ledger.fold()]
+        def verify_intake(self, repo, issue):
+            return {
+                "status": "accepted",
+                "seq": 7,
+                "decision_sha256": "a" * 64,
+                "content_digest": "b" * 64,
+            }
+
+        def recheck_eligibility(self, expected, authorize):
+            return {"status": "accepted", "authorized": authorize()}
+
+    ledger = StageLedger(tmp_path, "i42-" + "b" * 12)
+    store = BindingStore(tmp_path, REPO, 42, "b" * 64)
+    events = []
+
+    def start(run_id: str) -> None:
+        events.append(("run_start", run_id))
+
+    bound = bind_first_run(
+        IntakeGate(Fake()), store, ledger, repository=REPO, issue=42, fence=1, start_run=start
+    )
+    assert bound["story_id"] == "i42-" + "b" * 12
+    kinds = [e.kind for e in ledger.fold()]
     assert kinds.index("story_bound") < kinds.index("intent")
-    assert events == [("run_start",bound["story_id"])]
-    bind_first_run(IntakeGate(Fake()),store,ledger,repository=REPO,issue=42,fence=2,start_run=start)
-    assert len(events)==1
+    assert events == [("run_start", bound["story_id"])]
+    bind_first_run(
+        IntakeGate(Fake()), store, ledger, repository=REPO, issue=42, fence=2, start_run=start
+    )
+    assert len(events) == 1

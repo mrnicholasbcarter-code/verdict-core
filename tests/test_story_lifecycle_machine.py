@@ -1,9 +1,19 @@
 """Typed story state machine and terminal-state tests."""
+
 from __future__ import annotations
+
 from pathlib import Path
+
 import pytest
+
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.machine import StoryState, StoryEvent, TRANSITIONS, InvalidTransition, transition
+from verdict.story_lifecycle.machine import (
+    TRANSITIONS,
+    InvalidTransitionError,
+    StoryEvent,
+    StoryState,
+    transition,
+)
 
 
 def test_transition_table_accepts_only_registered_pairs_and_refusals_write_nothing(tmp_path: Path):
@@ -12,47 +22,88 @@ def test_transition_table_accepts_only_registered_pairs_and_refusals_write_nothi
         for event in StoryEvent:
             before = ledger.path.read_bytes() if ledger.path.exists() else b""
             if (state, event) in TRANSITIONS:
-                evidence = {"reason": "test"} if event in {StoryEvent.BLOCK, StoryEvent.CLEAR_BLOCK} else {}
+                evidence = (
+                    {"reason": "test"}
+                    if event in {StoryEvent.BLOCK, StoryEvent.CLEAR_BLOCK}
+                    else {}
+                )
                 if event == StoryEvent.MERGE_OBSERVED:
-                    evidence = {"state": "MERGED", "repository": "acme/repo", "head": "h", "consumed_head": "h", "merge_commit_on_base": True}
+                    evidence = {
+                        "state": "MERGED",
+                        "repository": "acme/repo",
+                        "head": "h",
+                        "consumed_head": "h",
+                        "merge_commit_on_base": True,
+                    }
                 if event == StoryEvent.CLOSEOUT_PASSED:
                     evidence = {"status": "passed", "evidence": __file__, "dod_check": True}
                 transition(state, event, evidence, ledger=ledger, fence=1)
             else:
-                with pytest.raises(InvalidTransition, match="invalid_transition"):
+                with pytest.raises(InvalidTransitionError, match="invalid_transition"):
                     transition(state, event, {}, ledger=ledger, fence=1)
                 assert (ledger.path.read_bytes() if ledger.path.exists() else b"") == before
 
 
 def test_model_text_does_not_authorize_and_blocked_requires_typed_reason(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story")
-    with pytest.raises(InvalidTransition):
-        transition(StoryState.CLOSEOUT, StoryEvent.CLOSEOUT_PASSED, {"model_text":"done"}, ledger=ledger, fence=1)
+    with pytest.raises(InvalidTransitionError):
+        transition(
+            StoryState.CLOSEOUT,
+            StoryEvent.CLOSEOUT_PASSED,
+            {"model_text": "done"},
+            ledger=ledger,
+            fence=1,
+        )
     with pytest.raises(ValueError, match="blocked_reason_required"):
         transition(StoryState.INTAKE, StoryEvent.BLOCK, {}, ledger=ledger, fence=1)
-    transition(StoryState.INTAKE, StoryEvent.BLOCK, {"reason":"intake_superseded"}, ledger=ledger, fence=1)
-    with pytest.raises(InvalidTransition):
+    transition(
+        StoryState.INTAKE, StoryEvent.BLOCK, {"reason": "intake_superseded"}, ledger=ledger, fence=1
+    )
+    with pytest.raises(InvalidTransitionError):
         transition(StoryState.BLOCKED, StoryEvent.RESEARCH_RECORDED, {}, ledger=ledger, fence=1)
-    transition(StoryState.BLOCKED, StoryEvent.CLEAR_BLOCK, {"reason":"intake_superseded"}, ledger=ledger, fence=1)
+    transition(
+        StoryState.BLOCKED,
+        StoryEvent.CLEAR_BLOCK,
+        {"reason": "intake_superseded"},
+        ledger=ledger,
+        fence=1,
+    )
 
 
 def test_terminal_done_requires_dod_evidence(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story")
-    with pytest.raises(InvalidTransition):
-        transition(StoryState.CLOSEOUT, StoryEvent.CLOSEOUT_PASSED, {"status":"passed"}, ledger=ledger, fence=1)
+    with pytest.raises(InvalidTransitionError):
+        transition(
+            StoryState.CLOSEOUT,
+            StoryEvent.CLOSEOUT_PASSED,
+            {"status": "passed"},
+            ledger=ledger,
+            fence=1,
+        )
     ev = tmp_path / "dod.json"
     ev.write_text("{}")
-    with pytest.raises(InvalidTransition):
-        transition(StoryState.CLOSEOUT, StoryEvent.CLOSEOUT_PASSED,
-                   {"status":"passed", "evidence":str(ev), "dod_check":False}, ledger=ledger, fence=1)
-    transition(StoryState.CLOSEOUT, StoryEvent.CLOSEOUT_PASSED,
-               {"status":"passed", "evidence":str(ev), "dod_check":True}, ledger=ledger, fence=1)
+    with pytest.raises(InvalidTransitionError):
+        transition(
+            StoryState.CLOSEOUT,
+            StoryEvent.CLOSEOUT_PASSED,
+            {"status": "passed", "evidence": str(ev), "dod_check": False},
+            ledger=ledger,
+            fence=1,
+        )
+    transition(
+        StoryState.CLOSEOUT,
+        StoryEvent.CLOSEOUT_PASSED,
+        {"status": "passed", "evidence": str(ev), "dod_check": True},
+        ledger=ledger,
+        fence=1,
+    )
 
 
 def test_not_installed_only_blocks_declared_not_installed_state(tmp_path: Path):
     from verdict.story_lifecycle.machine import NotInstalled, block_not_installed
-    ledger=StageLedger(tmp_path,"story")
-    with pytest.raises(ValueError,match="stage_not_installed"):
+
+    ledger = StageLedger(tmp_path, "story")
+    with pytest.raises(ValueError, match="stage_not_installed"):
         block_not_installed(StoryState.RESEARCH, object(), ledger=ledger, fence=1)
     block_not_installed(StoryState.RESEARCH, NotInstalled("research"), ledger=ledger, fence=1)
 
@@ -60,5 +111,10 @@ def test_not_installed_only_blocks_declared_not_installed_state(tmp_path: Path):
 def test_closeout_status_mapping_covers_every_constant():
     from verdict.closeout import status as closeout_status
     from verdict.story_lifecycle.machine import CLOSEOUT_STATE
-    constants = {value for key, value in vars(closeout_status).items() if key.isupper() and isinstance(value, str)}
+
+    constants = {
+        value
+        for key, value in vars(closeout_status).items()
+        if key.isupper() and isinstance(value, str)
+    }
     assert constants <= set(CLOSEOUT_STATE)

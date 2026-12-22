@@ -26,7 +26,7 @@ class LedgerCorruptError(ValueError):
         super().__init__(f"stage ledger corrupt at seq {seq}: {detail}")
 
 
-class SchemaVersionUnsupported(ValueError):
+class SchemaVersionUnsupportedError(ValueError):
     """A ledger was written by an unsupported major schema version."""
 
 
@@ -109,7 +109,9 @@ class StageLedger:
 
     def _verify_line(self, seq: int, chunk: bytes, previous: str) -> StageEntry:
         try:
-            body = json.loads(chunk, object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+            body = json.loads(
+                chunk, object_pairs_hook=_unique_object, parse_constant=_reject_constant
+            )
             if not isinstance(body, dict):
                 raise ValueError("not an object")
             version = body.get("schema_version")
@@ -117,7 +119,9 @@ class StageLedger:
                 raise ValueError("invalid schema_version")
             major = int(version.partition(".")[0])
             if major > 1:
-                raise SchemaVersionUnsupported(f"unsupported stage ledger major version {major}")
+                raise SchemaVersionUnsupportedError(
+                    f"unsupported stage ledger major version {major}"
+                )
             if major != 1:
                 raise ValueError(f"unsupported stage ledger major version {major}")
             if body.get("seq") != seq or body.get("prev") != previous:
@@ -131,7 +135,11 @@ class StageLedger:
             output = body.get("output")
             output_digest = body.get("output_sha256")
             if output is not None:
-                if not isinstance(output, str) or Path(output).is_absolute() or ".." in Path(output).parts:
+                if (
+                    not isinstance(output, str)
+                    or Path(output).is_absolute()
+                    or ".." in Path(output).parts
+                ):
                     raise ValueError("unsafe output path")
                 actual = hashlib.sha256((self.directory / output).read_bytes()).hexdigest()
                 if actual != output_digest:
@@ -146,7 +154,7 @@ class StageLedger:
                 fields={key: value for key, value in body.items() if key not in _RESERVED},
                 sha256=digest,
             )
-        except SchemaVersionUnsupported:
+        except SchemaVersionUnsupportedError:
             raise
         except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise LedgerCorruptError(seq, str(exc)) from exc
@@ -169,7 +177,9 @@ class StageLedger:
 
     def _append_entry_bytes(self, data: bytes) -> None:
         self._private_mkdirs(self.directory)
-        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        fd = os.open(
+            self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600
+        )
         try:
             os.fchmod(fd, 0o600)
             view = memoryview(data)

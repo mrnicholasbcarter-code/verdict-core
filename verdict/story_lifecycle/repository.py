@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
-import stat
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 from verdict.paths import verdict_home
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 
 
-class RepositoryUnresolved(ValueError):
+class RepositoryUnresolvedError(ValueError):
     """No safe GitHub repository identity could be established."""
 
     code = "repository_unresolved"
@@ -32,8 +31,8 @@ def repository_state_dir(
     try:
         identity = resolver(root)
     except (OSError, ValueError) as exc:
-        raise RepositoryUnresolved(str(exc)) from exc
-    base = (home if home is not None else verdict_home())
+        raise RepositoryUnresolvedError(str(exc)) from exc
+    base = home if home is not None else verdict_home()
     state = checked_state_path(base, f"repos/{identity.key}/lifecycle")
     _make_private_dirs(base, state)
     return state
@@ -86,10 +85,8 @@ def _make_private_dirs(home: Path, target: Path) -> None:
     current = home
     for component in relative.parts:
         current = current / component
-        try:
+        with contextlib.suppress(FileExistsError):
             current.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
         if current.is_symlink() or not current.is_dir():
             raise ValueError("state_path_unsafe")
         current.chmod(0o700)

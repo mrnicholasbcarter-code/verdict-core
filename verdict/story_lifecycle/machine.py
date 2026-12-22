@@ -1,11 +1,14 @@
 """Typed, evidence-gated story state transitions."""
+
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any
 
+from verdict.closeout import status as closeout_status
 from verdict.story_lifecycle.ledger import StageLedger
 
 
@@ -63,7 +66,7 @@ class StoryEvent(str, Enum):
     FAIL = "fail"
 
 
-class InvalidTransition(ValueError):
+class InvalidTransitionError(ValueError):
     """The requested state/event pair is not in the transition table."""
 
 
@@ -77,12 +80,14 @@ class Transition:
 
 class NotInstalled:
     """Explicit marker for an unwired lifecycle stage port."""
+
     def __init__(self, stage: str) -> None:
         self.stage = stage
 
 
 class MergeAuthority:
     """Merge authority is disabled; external merge is only observed."""
+
     def authorize(self, *_args: Any, **_kwargs: Any) -> None:
         raise PermissionError("merge_authority_disabled")
 
@@ -114,19 +119,32 @@ _TRANSITIONS = [
     (StoryState.RECOVERING, StoryEvent.RECOVERY_COMPLETED, StoryState.INTAKE),
 ]
 for state in StoryState:
-    if state not in {StoryState.DONE, StoryState.CANCELLED, StoryState.FAILED, StoryState.BLOCKED, StoryState.MERGE}:
-        _TRANSITIONS.extend([
-            (state, StoryEvent.BLOCK, StoryState.BLOCKED),
-            (state, StoryEvent.CANCEL, StoryState.CANCELLED),
-            (state, StoryEvent.FAIL, StoryState.FAILED),
-        ])
+    if state not in {
+        StoryState.DONE,
+        StoryState.CANCELLED,
+        StoryState.FAILED,
+        StoryState.BLOCKED,
+        StoryState.MERGE,
+    }:
+        _TRANSITIONS.extend(
+            [
+                (state, StoryEvent.BLOCK, StoryState.BLOCKED),
+                (state, StoryEvent.CANCEL, StoryState.CANCELLED),
+                (state, StoryEvent.FAIL, StoryState.FAILED),
+            ]
+        )
 for state in StoryState:
-    if state not in {StoryState.DONE, StoryState.CANCELLED, StoryState.FAILED, StoryState.MERGE, StoryState.RECOVERING}:
+    if state not in {
+        StoryState.DONE,
+        StoryState.CANCELLED,
+        StoryState.FAILED,
+        StoryState.MERGE,
+        StoryState.RECOVERING,
+    }:
         _TRANSITIONS.append((state, StoryEvent.RECOVERY_STARTED, StoryState.RECOVERING))
 
 TRANSITIONS: dict[tuple[StoryState, StoryEvent], Transition] = {
-    (source, event): Transition(source, event, target)
-    for source, event, target in _TRANSITIONS
+    (source, event): Transition(source, event, target) for source, event, target in _TRANSITIONS
 }
 
 
@@ -141,27 +159,42 @@ def transition(
     """Validate a table entry and evidence before appending the transition."""
     item = TRANSITIONS.get((state, event))
     if item is None:
-        raise InvalidTransition("invalid_transition")
+        raise InvalidTransitionError("invalid_transition")
     if event == StoryEvent.BLOCK and not isinstance(evidence.get("reason"), str):
         raise ValueError("blocked_reason_required")
     if event == StoryEvent.CLEAR_BLOCK and not isinstance(evidence.get("reason"), str):
         raise ValueError("blocked_reason_required")
     if event == StoryEvent.CLOSEOUT_PASSED:
         path = evidence.get("evidence")
-        if evidence.get("status") != "passed" or not isinstance(path, str) or not Path(path).is_file() or evidence.get("dod_check") is not True:
-            raise InvalidTransition("closeout_evidence_not_accepted")
+        if (
+            evidence.get("status") != "passed"
+            or not isinstance(path, str)
+            or not Path(path).is_file()
+            or evidence.get("dod_check") is not True
+        ):
+            raise InvalidTransitionError("closeout_evidence_not_accepted")
     if event == StoryEvent.MERGE_OBSERVED:
-        if evidence.get("state") != "MERGED" or not evidence.get("repository") or not evidence.get("head") or evidence.get("consumed_head") != evidence.get("head") or not evidence.get("merge_commit_on_base"):
-            raise InvalidTransition("merged_head_mismatch")
+        if evidence.get("state") == "CLOSED":
+            raise InvalidTransitionError("pr_closed_unmerged")
+        if (
+            evidence.get("state") != "MERGED"
+            or not evidence.get("repository")
+            or not evidence.get("head")
+            or evidence.get("consumed_head") != evidence.get("head")
+            or not evidence.get("merge_commit_on_base")
+        ):
+            raise InvalidTransitionError("merged_head_mismatch")
     if not item.guard(evidence):
-        raise InvalidTransition("invalid_transition")
+        raise InvalidTransitionError("invalid_transition")
     fields: dict[str, Any] = {"from": state.value, "to": item.target.value, "event": event.value}
     if event == StoryEvent.BLOCK:
         fields["reason"] = evidence["reason"]
     elif event == StoryEvent.CLEAR_BLOCK:
         fields["cleared_reason"] = evidence["reason"]
     elif event == StoryEvent.MERGE_OBSERVED:
-        fields["merge"] = {k: evidence[k] for k in ("repository", "head", "merge_commit") if k in evidence}
+        fields["merge"] = {
+            k: evidence[k] for k in ("repository", "head", "merge_commit") if k in evidence
+        }
     else:
         fields["evidence"] = dict(evidence)
     ledger.append("transition", fields, fence=fence)
@@ -174,10 +207,15 @@ def block_not_installed(
     """Block only when the relevant stage is explicitly unwired."""
     if not isinstance(port, NotInstalled):
         raise ValueError("stage_not_installed requires NotInstalled port")
-    return transition(state, StoryEvent.BLOCK, {"reason": "stage_not_installed", "stage": port.stage}, ledger=ledger, fence=fence)
+    return transition(
+        state,
+        StoryEvent.BLOCK,
+        {"reason": "stage_not_installed", "stage": port.stage},
+        ledger=ledger,
+        fence=fence,
+    )
 
 
-from verdict.closeout import status as closeout_status
 CLOSEOUT_STATE = {
     closeout_status.NOT_STARTED: StoryState.INTAKE,
     closeout_status.WAITING_INSTALL: StoryState.WAIT_CONFIRMATION,

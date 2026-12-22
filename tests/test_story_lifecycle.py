@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import hashlib
-import importlib.abc
 import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from verdict.repository_identity import RepositoryIdentity
-from verdict.story_lifecycle.ledger import LedgerCorruptError, SchemaVersionUnsupported, StageLedger
 
+from verdict.repository_identity import RepositoryIdentity
+from verdict.story_lifecycle.ledger import (
+    LedgerCorruptError,
+    SchemaVersionUnsupportedError,
+    StageLedger,
+)
 
 
 def test_shared_resolver_imports_without_lifecycle_package() -> None:
-    script = '''
+    script = """
 import importlib.abc
 import sys
 class NoLifecycle(importlib.abc.MetaPathFinder):
@@ -26,8 +29,10 @@ class NoLifecycle(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, NoLifecycle())
 from verdict.repository_identity import resolve_repository
 assert callable(resolve_repository)
-'''
-    result = subprocess.run([sys.executable, "-c", script], check=False, capture_output=True, text=True)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], check=False, capture_output=True, text=True
+    )
     assert result.returncode == 0, result.stderr
 
 
@@ -44,6 +49,7 @@ def test_state_directory_is_under_verdict_home_not_foreign_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import stat
+
     from verdict.story_lifecycle.repository import repository_state_dir
 
     foreign_cwd = tmp_path / "foreign"
@@ -87,11 +93,10 @@ def test_state_path_refuses_symlink_escape(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("detail",),
-    [("origin_unresolved",), ("origin_ambiguous",), ("origin_credentials_in_url",)],
+    ("detail",), [("origin_unresolved",), ("origin_ambiguous",), ("origin_credentials_in_url",)]
 )
 def test_unresolved_repository_fails_before_creating_state(tmp_path: Path, detail: str) -> None:
-    from verdict.story_lifecycle.repository import RepositoryUnresolved, repository_state_dir
+    from verdict.story_lifecycle.repository import RepositoryUnresolvedError, repository_state_dir
 
     home = tmp_path / "home"
     checkout = tmp_path / "checkout"
@@ -100,7 +105,7 @@ def test_unresolved_repository_fails_before_creating_state(tmp_path: Path, detai
     def resolver(*_args: object, **_kwargs: object) -> RepositoryIdentity:
         raise ValueError(detail)
 
-    with pytest.raises(RepositoryUnresolved) as exc:
+    with pytest.raises(RepositoryUnresolvedError) as exc:
         repository_state_dir(checkout, home=home, resolver=resolver)
     assert exc.value.code == "repository_unresolved"
     assert exc.value.detail == detail
@@ -109,6 +114,7 @@ def test_unresolved_repository_fails_before_creating_state(tmp_path: Path, detai
 
 def test_state_files_are_private(tmp_path: Path) -> None:
     import stat
+
     from verdict.story_lifecycle.repository import write_state_file
 
     home = tmp_path / "home"
@@ -117,7 +123,6 @@ def test_state_files_are_private(tmp_path: Path) -> None:
     assert file.read_bytes() == b'{"ok": true}'
     assert stat.S_IMODE(file.stat().st_mode) == 0o600
     assert stat.S_IMODE(file.parent.stat().st_mode) == 0o700
-
 
 
 def test_stage_ledger_directories_and_file_are_private(tmp_path: Path) -> None:
@@ -189,7 +194,7 @@ def test_stage_ledger_rejects_higher_major_before_writing(tmp_path: Path) -> Non
     ledger.path.write_text(json.dumps(lines[0], sort_keys=True, separators=(",", ":")) + "\n")
     unsupported = ledger.path.read_bytes()
 
-    with pytest.raises(SchemaVersionUnsupported):
+    with pytest.raises(SchemaVersionUnsupportedError):
         ledger.append("transition", {"to": "SPECIFY"}, fence=1)
     assert ledger.path.read_bytes() == unsupported
     assert unsupported != original
@@ -223,9 +228,15 @@ def test_lifecycle_append_does_not_change_run_receipt_files(tmp_path: Path) -> N
     run_dir.mkdir(parents=True)
     (run_dir / "events.jsonl").write_bytes(b'{"type":"started"}\n')
     (run_dir / "receipt.json").write_bytes(b'{"events_digest":"abc"}\n')
-    before = {name: hashlib.sha256((run_dir / name).read_bytes()).hexdigest() for name in ("events.jsonl", "receipt.json")}
+    before = {
+        name: hashlib.sha256((run_dir / name).read_bytes()).hexdigest()
+        for name in ("events.jsonl", "receipt.json")
+    }
 
     StageLedger(tmp_path / "home", "story-a").append("transition", {"to": "RESEARCH"}, fence=1)
 
-    after = {name: hashlib.sha256((run_dir / name).read_bytes()).hexdigest() for name in ("events.jsonl", "receipt.json")}
+    after = {
+        name: hashlib.sha256((run_dir / name).read_bytes()).hexdigest()
+        for name in ("events.jsonl", "receipt.json")
+    }
     assert after == before
