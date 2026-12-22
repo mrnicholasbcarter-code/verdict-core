@@ -10,9 +10,9 @@ Build starts only after the operator approves this design (slow lane) and after 
 
 ## 2. Stage ledger
 
-- [ ] 2.1 Decide by measurement whether to parametrize `verdict/closeout/ledger.py` or extract its chain helper; closeout behaviour and tests stay unchanged. Verify: the existing closeout ledger tests pass unmodified, and a test that the new ledger uses the same chain rule.
-- [ ] 2.2 `StageLedger` append, fold and verify with `schema_version`, `seq`, `prev`, fence and digest; output files written and flushed before the citing entry. Verify: tests for fold determinism, copy fold, edited entry, removed entry naming the first bad `seq`, and a higher major version refused with nothing written.
-- [ ] 2.3 Lifecycle appends leave `events.jsonl` and the receipt digest unchanged. Verify: a test hashing both before and after appends.
+- [x] 2.1 Decided by measurement to reuse the closeout ledger's canonical JSON and digest helpers; closeout behaviour and tests stay unchanged. Verify: the existing closeout ledger tests pass unmodified, and a test that the new ledger uses the same chain rule.
+- [x] 2.2 `StageLedger` append, fold and verify with `schema_version`, `seq`, `prev`, fence and digest; output files written and flushed before the citing entry. Verify: tests for fold determinism, copy fold, edited entry, removed entry naming the first bad `seq`, and a higher major version refused with nothing written.
+- [x] 2.3 Lifecycle appends leave `events.jsonl` and the receipt digest unchanged. Verify: a test hashing both before and after appends.
 
 ## 3. Binding and writer authority
 
