@@ -18,6 +18,12 @@ class ResearchBasis:
         self.runner = runner
 
     def record(self, repository: Path, *, fence: int) -> str:
+        if any(
+            entry.fields.get("to") == "SPECIFY"
+            for entry in self.ledger.fold()
+            if entry.kind == "transition"
+        ):
+            raise ValueError("research_basis_too_late")
         try:
             result = self.runner(
                 ["git", "-C", str(repository), "rev-parse", "HEAD"],
@@ -46,6 +52,10 @@ class ResearchBasis:
         entries = self.ledger.fold()
         if not any(entry.kind in {"design_approved", "approval_observed"} for entry in entries):
             raise ValueError("design_not_approved")
+        if any(
+            entry.fields.get("to") == "EXECUTE" for entry in entries if entry.kind == "transition"
+        ):
+            raise ValueError("execution_base_too_late")
         for entry in entries:
             if entry.kind == "execution_base":
                 return str(entry.fields["base_revision"])

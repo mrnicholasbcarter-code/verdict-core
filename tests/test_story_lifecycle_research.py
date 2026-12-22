@@ -27,6 +27,13 @@ def test_research_basis_reads_git_without_model_and_records_only_base(tmp_path: 
     assert calls and "git" in calls[0]
 
 
+def test_research_basis_refuses_record_after_specify(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-late-research")
+    ledger.append("transition", {"from": "RESEARCH", "to": "SPECIFY"}, fence=1)
+    with pytest.raises(ValueError, match="research_basis_too_late"):
+        ResearchBasis(ledger).record(tmp_path, fence=1)
+
+
 def test_research_basis_read_failure_blocks(tmp_path: Path):
     def fail(argv, **kwargs):
         raise OSError("no git")
@@ -51,6 +58,15 @@ def test_execution_base_is_pinned_after_approval_at_fresh_head(tmp_path: Path) -
     assert entries[-1].fields == {"base_revision": "b" * 40}
     assert basis.pin_execution_base(tmp_path, approved=True, fence=2) == "b" * 40
     assert len([entry for entry in ledger.fold() if entry.kind == "execution_base"]) == 1
+
+
+def test_execution_base_refuses_pin_after_execute(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-late-execution-base")
+    ledger.append("design_approved", {"design_digest": "digest"}, fence=1)
+    ledger.append("transition", {"from": "PLAN", "to": "EXECUTE"}, fence=1)
+    basis = ResearchBasis(ledger)
+    with pytest.raises(ValueError, match="execution_base_too_late"):
+        basis.pin_execution_base(tmp_path, approved=True, fence=1)
 
 
 def test_source_revisions_come_from_actual_evidence_sources():
