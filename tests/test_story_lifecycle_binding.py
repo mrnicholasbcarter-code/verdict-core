@@ -239,6 +239,40 @@ def test_first_invocation_binds_before_run_intent_and_recovers(tmp_path):
     assert len(events) == 1
 
 
+def test_first_run_start_is_authorized_by_separate_intake_recheck(tmp_path: Path) -> None:
+    from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
+
+    recheck_calls = 0
+
+    class Fake:
+        def verify_intake(self, repository, issue):
+            return {
+                "status": "accepted",
+                "seq": 1,
+                "decision_sha256": "a" * 64,
+                "content_digest": "c" * 64,
+            }
+
+        def recheck_eligibility(self, expected, authorize):
+            nonlocal recheck_calls
+            recheck_calls += 1
+            return {"status": "accepted", "authorized": authorize()}
+
+    ledger = StageLedger(tmp_path, "story-42-" + "c" * 12)
+    store = BindingStore(tmp_path, REPO, 42, "c" * 64)
+    bind_first_run(
+        IntakeGate(Fake()),
+        store,
+        ledger,
+        repository=REPO,
+        issue=42,
+        fence=1,
+        start_run=lambda _run_id: None,
+    )
+
+    assert recheck_calls == 2
+
+
 def test_resume_after_story_bound_without_run_intent_starts_once(tmp_path: Path) -> None:
     from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
 

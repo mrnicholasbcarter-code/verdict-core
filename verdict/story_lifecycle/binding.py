@@ -335,7 +335,9 @@ def bind_first_run(
     entries = ledger.fold()
     if not any(entry.kind == "story_bound" for entry in entries):
         ledger.append("story_bound", {"self_digest": bound["self_digest"]}, fence=fence)
-    _ensure_run_started(ledger, story_id, fence=fence, start_run=start_run)
+    intake.recheck(
+        accepted, lambda: _ensure_run_started(ledger, story_id, fence=fence, start_run=start_run)
+    )
     return dict(bound)
 
 

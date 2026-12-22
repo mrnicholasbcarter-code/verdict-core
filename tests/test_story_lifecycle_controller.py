@@ -52,7 +52,7 @@ def test_advance_binds_before_start_and_records_research_stage(tmp_path: Path) -
 
     assert result == StoryResult(StoryState.RESEARCH, "story-42-" + "b" * 12)
     assert starts == [result.story_id]
-    assert intake.authorizations == 1
+    assert intake.authorizations == 2
     assert calls == []
     identity = RepositoryIdentity(tmp_path / "repo", "Acme", "Project")
     ledger = StageLedger(tmp_path / "home" / "repos" / identity.key / "lifecycle", result.story_id)
