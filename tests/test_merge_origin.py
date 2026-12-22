@@ -35,12 +35,19 @@ def test_home_never_taken_from_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     cwd_decoy = tmp_path / "cwd-decoy"
     cwd_decoy.mkdir()
-    external_home = tmp_path / "external-home"
+    subprocess.run(["git", "init", "-q", cwd_decoy], check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/Other/Decoy.git"],
+        cwd=cwd_decoy,
+        check=True,
+    )
+    home_in_decoy = cwd_decoy / "verdict-home"
     monkeypatch.chdir(cwd_decoy)
-    monkeypatch.setenv("VERDICT_HOME", str(external_home))
+    monkeypatch.setenv("VERDICT_HOME", str(home_in_decoy))
 
+    # The actual home is in the CWD repo but outside the explicit checkout.
+    # Using CWD to resolve identity would incorrectly refuse or mismatch it.
     assert not _origin_refusals(checkout, "Owner/Repo")
-    assert not external_home.resolve().is_relative_to(cwd_decoy.resolve())
 
 
 def test_refuses_unresolved_or_mismatched_origin(
