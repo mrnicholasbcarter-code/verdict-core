@@ -1,0 +1,285 @@
+"""Write-once lifecycle bindings and read-only binding ports."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any, Protocol
+
+from verdict.closeout.ledger import _canonical, _digest
+from verdict.story_lifecycle.ledger import LedgerCorruptError, StageLedger
+
+
+class BindingError(ValueError):
+    """Binding data is invalid or unsafe."""
+
+
+class BindingExists(BindingError):
+    """The immutable binding has already been published."""
+
+
+class BindingConflict(BindingError):
+    """The binding failed identity or digest verification."""
+
+
+class MergeDenied(ValueError):
+    """Merge authority is disabled for this lifecycle."""
+
+
+class IntakePort(Protocol):
+    def verify_intake(self, repository: str, issue: int) -> Mapping[str, Any]: ...
+    def recheck_eligibility(self, expected: object, authorize: Callable[[], Any]) -> Mapping[str, Any]: ...
+
+
+class IntakeGate:
+    """Lifecycle adapter around the shared intake API; never reads intake files."""
+    _superseded = {"newer_acceptance", "intake_in_progress", "intake_not_accepted", "intake_malformed"}
+
+    def __init__(self, intake: IntakePort) -> None:
+        self._intake = intake
+
+    def accept(self, repository: str, issue: int) -> dict[str, Any]:
+        result = dict(self._intake.verify_intake(repository, issue))
+        if result.get("status") != "accepted":
+            raise ValueError(str(result.get("status") or "intake_malformed"))
+        if not all(k in result for k in ("seq", "decision_sha256", "content_digest")):
+            raise ValueError("intake_malformed")
+        return result
+
+    def recheck(self, expected: Mapping[str, Any], authorize: Callable[[], Any]) -> Any:
+        ran = False
+        result_value: Any = None
+        def checked_authorize() -> Any:
+            nonlocal ran, result_value
+            ran = True
+            result_value = authorize()
+            return result_value
+        result = self._intake.recheck_eligibility(expected, checked_authorize)
+        status = str(result.get("status", "intake_malformed"))
+        detail = str(result.get("detail") or status)
+        if status in self._superseded:
+            raise ValueError(f"intake_superseded: {detail}")
+        if status != "accepted":
+            raise ValueError(detail)
+        if not ran:
+            raise ValueError("intake_not_authorized")
+        return result_value
+
+
+class BindingStore:
+    """Atomically publish and verify one immutable binding."""
+    def __init__(self, home: Path, repository: str, issue_number: int, content_digest: str,
+                 *, fault: Callable[[str, Path], None] | None = None) -> None:
+        if not _REPO.fullmatch(repository) or issue_number < 1 or not _SHA.fullmatch(content_digest):
+            raise BindingError("binding_identity_invalid")
+        self.home = Path(home)
+        self.repository = repository
+        self.issue_number = issue_number
+        self.content_digest = content_digest
+        self.directory = self.home / "bindings" / str(issue_number) / content_digest
+        self.path = self.directory / "binding.json"
+        self.fault = fault or (lambda _stage, _path: None)
+
+    def publish(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        if self.path.exists():
+            self.read()  # corrupt published data is a conflict, never replaced
+            raise BindingExists("binding already published")
+        body = dict(fields)
+        if any(body.get(k) != v for k, v in (
+            ("repository", self.repository), ("issue_number", self.issue_number),
+            ("content_digest", self.content_digest),
+        )):
+            raise BindingConflict("binding identity mismatch")
+        if not body.get("story_id") or body.get("story_id") != body.get("run_id"):
+            raise BindingConflict("binding run mismatch")
+        supplied = body.pop("self_digest", None)
+        digest = _digest(body)
+        if supplied is not None and supplied != digest:
+            raise BindingConflict("binding self_digest mismatch")
+        body["self_digest"] = digest
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._private_dirs()
+        self.fault("after_directory", self.directory)
+        temp = self.directory / f".tmp-{body.get('writer', {}).get('fence', 0)}-{secrets.token_hex(8)}"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            data = (_canonical(body) + "\n").encode()
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            self.fault("after_temp", temp)
+            try:
+                os.link(temp, self.path, follow_symlinks=False)
+            except FileExistsError as exc:
+                raise BindingExists("binding already published") from exc
+            _fsync_dir(self.directory)
+            self.fault("after_link", self.path)
+            if self.read() != body:
+                raise BindingConflict("binding read-back mismatch")
+            return body
+        finally:
+            try:
+                temp.unlink()
+                _fsync_dir(self.directory)
+            except FileNotFoundError:
+                pass
+
+    def read(self) -> dict[str, Any] | None:
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise BindingConflict("binding unreadable") from exc
+        try:
+            body = json.loads(raw, object_pairs_hook=_unique)
+            if not isinstance(body, dict):
+                raise ValueError("not an object")
+            digest = body.get("self_digest")
+            unsigned = {k: v for k, v in body.items() if k != "self_digest"}
+            if not isinstance(digest, str) or digest != _digest(unsigned):
+                raise ValueError("digest mismatch")
+            if body.get("repository") != self.repository or body.get("issue_number") != self.issue_number or body.get("content_digest") != self.content_digest:
+                raise ValueError("identity mismatch")
+            if body.get("run_id") != body.get("story_id"):
+                raise ValueError("run mismatch")
+            return body
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            raise BindingConflict(f"binding invalid: {exc}") from exc
+
+    def publish_or_read(self, fields: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            return self.publish(fields)
+        except BindingExists:
+            value = self.read()
+            if value is None:
+                raise BindingConflict("binding disappeared")
+            return value
+
+    def sweep_temporary(self) -> None:
+        if not self.directory.is_dir():
+            return
+        for path in self.directory.iterdir():
+            if path.name.startswith(".tmp-") and path.is_file() and not path.is_symlink():
+                path.unlink()
+        _fsync_dir(self.directory)
+
+    def _private_dirs(self) -> None:
+        path = self.directory
+        while path != self.home.parent:
+            if path.is_symlink() or not path.is_dir():
+                raise BindingError("binding_path_unsafe")
+            path.chmod(0o700)
+            path = path.parent
+
+
+class ReadRunBindingPort:
+    """Read a sealed run binding; a caller can supply only the run id."""
+    def __init__(self, repository: str, repository_home: Path) -> None:
+        self.repository = repository
+        self.home = Path(repository_home)
+
+    def read_run_binding(self, run_id: str) -> dict[str, Any] | None:
+        if not isinstance(run_id, str) or not _STORY.fullmatch(run_id):
+            return None
+        root = self.home / "bindings"
+        if not root.is_dir():
+            return None
+        for path in root.glob("*/*/binding.json"):
+            try:
+                raw = json.loads(path.read_bytes())
+                if not isinstance(raw, dict) or raw.get("run_id") != run_id:
+                    continue
+                if raw.get("repository") != self.repository:
+                    return None
+                store = BindingStore(self.home, str(raw["repository"]), int(raw["issue_number"]), str(raw["content_digest"]))
+                binding = store.read()
+                entries = StageLedger(self.home, run_id).fold()
+                if binding is None or not entries or entries[0].kind != "story_bound":
+                    return None
+                seal = next((e for e in reversed(entries) if e.kind == "run_sealed"), None)
+                if seal is None or not all(isinstance(seal.fields.get(k), str) and seal.fields[k] for k in ("integration_commit", "receipt_digest", "events_digest")):
+                    return None
+                return binding
+            except (OSError, ValueError, TypeError, KeyError, LedgerCorruptError):
+                return None
+        return None
+
+
+def seal_run(ledger: StageLedger, status: str, integration_commit: str, receipt_digest: str,
+             events_digest: str, *, fence: int) -> Any:
+    entries = ledger.fold()
+    if status != "COMPLETE" or not any(e.kind == "run_completed" and e.fields.get("status") == "COMPLETE" for e in entries):
+        raise ValueError("run_not_complete")
+    return ledger.append("run_sealed", {"integration_commit": integration_commit,
+        "receipt_digest": receipt_digest, "events_digest": events_digest}, fence=fence)
+
+
+class MergeAuthority:
+    """Merge port intentionally denies all authority; #1436 owns merge."""
+    def __init__(self, bindings: ReadRunBindingPort) -> None:
+        self.bindings = bindings
+    def authorize(self, run_id: str, delivery: Mapping[str, Any]) -> None:
+        if delivery.get("binding") == "manual_unbound" or self.bindings.read_run_binding(run_id) is None:
+            raise MergeDenied("run_binding_missing")
+        raise MergeDenied("merge_authority_disabled")
+
+
+def bind_first_run(intake: IntakeGate, store: BindingStore, ledger: StageLedger, *,
+                   repository: str, issue: int, fence: int,
+                   start_run: Callable[[str], Any]) -> dict[str, Any]:
+    """Recheck and bind an issue before recording or dispatching run start."""
+    accepted = intake.accept(repository, issue)
+    digest = str(accepted["content_digest"])
+    story_id = f"i{issue}-{digest[:12]}"
+    current = store.read()
+    if current is not None:
+        return current
+    body = {"schema_version":"1.0", "story_id":story_id, "run_id":story_id,
+        "repository":repository, "issue_number":issue, "content_digest":digest,
+        "intake_seq":accepted["seq"], "intake_decision_sha256":accepted["decision_sha256"],
+        "created_at":"1970-01-01T00:00:00Z", "writer":{"owner":f"pid:{os.getpid()}","fence":fence}}
+    bound = intake.recheck(accepted, lambda: store.publish_or_read(body))
+    if bound.get("run_id") != story_id:
+        raise BindingConflict("binding run mismatch")
+    if not ledger.fold():
+        ledger.append("story_bound", {"self_digest":bound["self_digest"]}, fence=fence)
+        ledger.append("intent", {"effect_id":hashlib.sha256(f"{story_id}:run_start".encode()).hexdigest(),
+            "effect_kind":"run_start", "target":story_id}, fence=fence)
+        start_run(story_id)
+    return bound
+
+
+class MergeDenied(ValueError):
+    """Merge action was denied."""
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate binding key")
+        result[key] = value
+    return result
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+_REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_STORY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHA = re.compile(r"^[0-9a-f]{64}$")
