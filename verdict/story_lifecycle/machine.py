@@ -205,6 +205,13 @@ def transition(
             or not evidence.get("merge_commit_on_base")
         ):
             raise InvalidTransitionError("merged_head_mismatch")
+    if event == StoryEvent.MERGE_WAIT_STARTED and (
+        not evidence.get("repository")
+        or not evidence.get("base_branch")
+        or not evidence.get("head")
+        or evidence.get("consumed_head", evidence.get("head")) != evidence.get("head")
+    ):
+        raise InvalidTransitionError("merged_head_mismatch")
     if not item.guard(evidence):
         raise InvalidTransitionError("invalid_transition")
     fields: dict[str, Any] = {"from": state.value, "to": item.target.value, "event": event.value}
@@ -214,7 +221,9 @@ def transition(
         fields["cleared_reason"] = evidence["reason"]
     elif event == StoryEvent.MERGE_OBSERVED:
         fields["merge"] = {
-            k: evidence[k] for k in ("repository", "head", "merge_commit") if k in evidence
+            k: evidence[k]
+            for k in ("repository", "base_branch", "head", "merge_commit")
+            if k in evidence
         }
     else:
         fields["evidence"] = dict(evidence)

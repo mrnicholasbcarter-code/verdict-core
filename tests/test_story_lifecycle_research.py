@@ -66,16 +66,18 @@ def test_source_revisions_come_from_actual_evidence_sources():
 def test_external_merge_requires_exact_recorded_head_and_records_event(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story")
     kwargs = {"ledger": ledger, "fence": 1}
+    with pytest.raises(Exception, match="merged_head_mismatch"):
+        transition(
+            StoryState.READY,
+            StoryEvent.MERGE_WAIT_STARTED,
+            {"repository": "Acme/Project", "base_branch": "main"},
+            **kwargs,
+        )
+    assert ledger.fold() == []
     transition(
         StoryState.READY,
         StoryEvent.MERGE_WAIT_STARTED,
-        {
-            "repository": "Acme/Project",
-            "base_branch": "main",
-            "head": "h1",
-            "consumed_head": "h1",
-            "merge_commit": "m",
-        },
+        {"repository": "Acme/Project", "base_branch": "main", "head": "h1"},
         **kwargs,
     )
     invalid = {
