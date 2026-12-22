@@ -105,6 +105,29 @@ def test_external_merge_requires_exact_recorded_head_and_records_event(tmp_path:
     assert ledger.fold()[-1].fields["event"] == "merge_observed"
 
 
+def test_old_merge_wait_cannot_override_later_story_state(tmp_path: Path):
+    ledger = StageLedger(tmp_path, "story-stale-merge")
+    kwargs = {"ledger": ledger, "fence": 1}
+    transition(
+        StoryState.READY,
+        StoryEvent.MERGE_WAIT_STARTED,
+        {"repository": "Acme/Project", "base_branch": "main", "head": "h1"},
+        **kwargs,
+    )
+    transition(StoryState.WAIT_MERGE, StoryEvent.BLOCK, {"reason": "operator_hold"}, **kwargs)
+    evidence = {
+        "state": "MERGED",
+        "repository": "Acme/Project",
+        "base_branch": "main",
+        "head": "h1",
+        "consumed_head": "h1",
+        "merge_commit": "m",
+        "merge_commit_on_base": True,
+    }
+    with pytest.raises(Exception, match="invalid_transition"):
+        transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, evidence, **kwargs)
+
+
 def test_closed_unmerged_pr_blocks(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story")
     evidence = {

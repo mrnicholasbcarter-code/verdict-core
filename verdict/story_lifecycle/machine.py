@@ -177,6 +177,9 @@ def transition(
         if evidence.get("state") == "CLOSED":
             raise InvalidTransitionError("pr_closed_unmerged")
         previous = ledger.fold()
+        current = previous[-1].fields.get("to") if previous else None
+        if current != StoryState.WAIT_MERGE.value:
+            raise InvalidTransitionError("invalid_transition")
         expected_raw = next(
             (
                 entry.fields.get("evidence")
