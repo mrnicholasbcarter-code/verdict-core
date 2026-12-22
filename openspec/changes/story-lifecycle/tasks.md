@@ -4,9 +4,9 @@ Build starts only after the operator approves this design (slow lane) and after 
 
 ## 1. Repository identity and trusted home
 
-- [ ] 1.1 Consume the shared origin resolver that delivery (#1503) owns and ships first; the lifecycle does not reimplement it and the resolver does not import the binding. Verify: a test that imports the resolver with the lifecycle package absent, and one that fails if the lifecycle defines its own `remote get-url` call.
-- [ ] 1.2 State path builder under `<verdict_home()>/repos/<key>/lifecycle/` with `0700` directories and `0600` files, refusing an absolute path, `..` and any resolved path outside the home. Verify: tests run from a foreign working directory asserting nothing is written under the cwd or a checkout, and path-escape tests.
-- [ ] 1.3 `repository_unresolved` before any write. Verify: tests for no origin, another host and a hostile name.
+- [x] 1.1 Consume the shared origin resolver that delivery (#1503) owns and ships first; the lifecycle does not reimplement it and the resolver does not import the binding. Verify: a test that imports the resolver with the lifecycle package absent, and one that fails if the lifecycle defines its own `remote get-url` call.
+- [x] 1.2 State path builder under `<verdict_home()>/repos/<key>/lifecycle/` with `0700` directories and `0600` files, refusing an absolute path, `..` and any resolved path outside the home. Verify: tests run from a foreign working directory asserting nothing is written under the cwd or a checkout, and path-escape tests.
+- [x] 1.3 `repository_unresolved` before any write. Verify: tests for no origin, another host and a hostile name.
 
 ## 2. Stage ledger
 
