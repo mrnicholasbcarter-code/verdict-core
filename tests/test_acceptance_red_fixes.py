@@ -272,6 +272,41 @@ def test_reprobe_respects_the_request_cap(tmp_path: Path, monkeypatch: pytest.Mo
     assert stats.reprobe == {"queued": ["pa/m"], "skipped": {"pb/m": "request_cap"}}
 
 
+def test_run_once_reserves_request_budget_for_forced_reprobe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    routes = [AdmittedRoute(f"p{i}/m", f"p{i}", "free", pool=f"p{i}") for i in range(10)]
+    target = "p0/m"
+    screens: list[tuple[str, list[str]]] = []
+
+    def screen(provider: str, model_ids: list[str], timeout: float) -> dict[str, dict[str, str]]:
+        screens.append((provider, list(model_ids)))
+        return {model_id: {"status": "ok"} for model_id in model_ids}
+
+    prober, sent = _reprobe_prober(
+        tmp_path,
+        monkeypatch,
+        routes,
+        unproven=frozenset({target}),
+        max_requests=15,
+        agentic_max_routes=10,
+        reprobe_routes=frozenset({target}),
+        screen_transport=screen,
+    )
+
+    def spend_chat_budget(routes, started, stats):
+        stats.requests = prober.max_requests - prober._reprobe_reserved
+        prober._confirm_gateway_auth(stats)
+
+    monkeypatch.setattr(prober, "_run_chat_phase", spend_chat_budget)
+    stats = prober.run_once()
+
+    assert stats.requests <= prober.max_requests
+    assert screens == [("p0", [target])]
+    assert stats.reprobe == {"queued": [target], "skipped": {}}
+    assert sent == [target]
+
+
 def test_prove_at_rest_once_passes_repeatable_reprobe_to_the_prober(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
