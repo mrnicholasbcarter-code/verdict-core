@@ -9,7 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from verdict.story_lifecycle.lease import StoryBusyError, StoryLease
+from verdict.story_lifecycle.lease import (
+    LockLostError,
+    StoryBusyError,
+    StoryFencedOutError,
+    StoryLease,
+)
 from verdict.story_lifecycle.ledger import StageLedger
 
 
@@ -26,6 +31,46 @@ def test_second_invocation_returns_story_busy_without_ledger_writes(tmp_path: Pa
         assert ledger.path.read_bytes() == before
     finally:
         holder.release()
+
+
+def test_restored_ledger_fences_current_writer_without_writes(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-restored")
+    ledger.append("transition", {"state": "INTAKE"}, fence=1)
+    older = ledger.path.read_bytes()
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    try:
+        assert lease.fence == 2
+        ledger.path.write_bytes(older)
+        with pytest.raises(StoryFencedOutError) as caught:
+            lease.append("transition", {"state": "RESEARCH"})
+        assert caught.value.code == "fenced_out"
+        assert ledger.path.read_bytes() == older
+    finally:
+        with pytest.raises(StoryFencedOutError):
+            lease.release()
+
+
+def test_replaced_lock_refuses_append_and_effect(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-lock-lost")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    before = ledger.path.read_bytes()
+    lock_path = ledger.directory / "lock"
+    displaced = ledger.directory / "lock.displaced"
+    lock_path.rename(displaced)
+    lock_path.touch()
+    effect_called = False
+
+    def effect() -> None:
+        nonlocal effect_called
+        effect_called = True
+
+    with pytest.raises(LockLostError) as caught:
+        lease.perform_effect(effect)
+    assert caught.value.code == "lock_lost"
+    assert not effect_called
+    assert ledger.path.read_bytes() == before
+    with pytest.raises(LockLostError):
+        lease.release()
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="requires POSIX process signals")
