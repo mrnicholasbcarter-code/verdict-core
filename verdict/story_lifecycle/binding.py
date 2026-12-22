@@ -312,7 +312,10 @@ def bind_first_run(
     story_id = f"story-{issue}-{digest[:12]}"
     current = store.read()
     if current is not None:
-        _ensure_run_started(ledger, story_id, fence=fence, start_run=start_run)
+        intake.recheck(
+            accepted,
+            lambda: _ensure_run_started(ledger, story_id, fence=fence, start_run=start_run),
+        )
         return current
     body = {
         "schema_version": "1.0",
