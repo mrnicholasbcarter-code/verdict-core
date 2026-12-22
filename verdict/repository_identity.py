@@ -67,9 +67,9 @@ def _git_root(root: Path) -> Path:
             # Git prints one record-terminating newline. Preserve every other
             # character: worktree paths may legitimately end in whitespace.
             return Path(result.stdout.decode().removesuffix("\n"))
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return root
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("origin_unresolved") from exc
+    raise ValueError("origin_unresolved")
 
 
 def resolve_repository(

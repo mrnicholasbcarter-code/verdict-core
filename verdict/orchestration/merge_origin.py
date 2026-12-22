@@ -1,5 +1,6 @@
 """Bind the merge repository and its state directory to delivery's origin identity."""
 
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +14,25 @@ def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
     if not home.is_absolute() or not identity.root.is_absolute():
         raise ValueError("absolute paths required")
     directory = (home / "repos" / identity.key).resolve()
-    if directory.is_relative_to(identity.root.resolve()):
-        raise ValueError("home inside checkout")
+    try:
+        result = subprocess.run(
+            ["git", "worktree", "list", "--porcelain", "-z"],
+            cwd=identity.root,
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("worktrees_unresolved") from exc
+    if result.returncode:
+        raise ValueError("worktrees_unresolved")
+    paths = [
+        Path(field.removeprefix(b"worktree ").decode()).resolve()
+        for field in result.stdout.split(b"\x00")
+        if field.startswith(b"worktree ")
+    ]
+    if not paths or any(directory.is_relative_to(path) for path in paths):
+        raise ValueError("home inside checkout or worktree listing unresolved")
     return directory
 
 

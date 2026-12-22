@@ -21,6 +21,28 @@ def _origin_refusals(root: Path, bound: str) -> tuple[str, ...]:
     return tuple(reason for reason in decision.refusals if reason.startswith("merge_origin:"))
 
 
+def test_home_never_taken_from_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The explicit repo root, not the process cwd, determines repository home."""
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    checkout = tmp_path / "explicit-checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", checkout], check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/Owner/Repo.git"],
+        cwd=checkout,
+        check=True,
+    )
+    cwd_decoy = tmp_path / "cwd-decoy"
+    cwd_decoy.mkdir()
+    external_home = tmp_path / "external-home"
+    monkeypatch.chdir(cwd_decoy)
+    monkeypatch.setenv("VERDICT_HOME", str(external_home))
+
+    assert not _origin_refusals(checkout, "Owner/Repo")
+    assert not external_home.resolve().is_relative_to(cwd_decoy.resolve())
+
+
 def test_refuses_unresolved_or_mismatched_origin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -38,23 +60,81 @@ def test_refuses_unresolved_or_mismatched_origin(
     assert _origin_refusals(root, "other/repo") == ("merge_origin: repository mismatch",)
 
 
-def test_home_never_taken_from_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Passing . (cwd) as repo_root should resolve to actual git root."""
+def test_refuses_home_inside_sibling_registered_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
-    root = tmp_path / "repo"
-    checkout = root / "checkout"
-    checkout.mkdir(parents=True)
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", checkout], check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=checkout, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"], cwd=checkout, check=True
+    )
+    (checkout / "README").write_text("worktree fixture\n")
+    subprocess.run(["git", "add", "README"], cwd=checkout, check=True)
+    subprocess.run(["git", "commit", "-qm", "fixture"], cwd=checkout, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/Owner/Repo.git"],
+        cwd=checkout,
+        check=True,
+    )
+    sibling = tmp_path / "sibling"
+    subprocess.run(["git", "worktree", "add", "--detach", str(sibling)], cwd=checkout, check=True)
+    monkeypatch.setenv("VERDICT_HOME", str(sibling / "verdict-home"))
+
+    result = _origin_refusals(checkout, "Owner/Repo")
+    assert len(result) == 1
+    assert result[0].startswith("merge_origin:")
+
+
+def test_resolver_is_the_single_origin_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "external-home"))
+    root = tmp_path / "explicit-checkout"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q", root], check=True)
+    from verdict import repository_identity
+
+    identity = repository_identity.RepositoryIdentity(root, "Owner", "Repo")
+    seen: list[Path] = []
+
+    def resolver(explicit_root: Path) -> repository_identity.RepositoryIdentity:
+        seen.append(explicit_root)
+        return identity
+
+    monkeypatch.setattr(repository_identity, "resolve_repository", resolver)
+    decision = merge_guard.evaluate(
+        {
+            "head_sha": "a" * 40,
+            "base_sha": "b" * 40,
+            "repo_root": root,
+            "bound_repository": "Owner/Repo",
+        },
+        {"merge_enable": True},
+    )
+    assert not decision.allowed
+    assert all(not reason.startswith("merge_origin:") for reason in decision.refusals)
+    assert seen == [root]
+
+
+def test_allows_home_outside_every_registered_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
     subprocess.run(["git", "init", "-q", checkout], check=True)
     subprocess.run(
         ["git", "remote", "add", "origin", "https://github.com/Owner/Repo.git"],
         cwd=checkout,
         check=True,
     )
-    outside_home = tmp_path / "external-home"
-    monkeypatch.setenv("VERDICT_HOME", str(outside_home))
-    result = _origin_refusals(checkout, "Owner/Repo")
-    assert not result, result
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "external-home"))
+    assert not _origin_refusals(checkout, "Owner/Repo")
 
 
 def test_refuses_home_inside_actual_checkout_when_root_is_subdir(

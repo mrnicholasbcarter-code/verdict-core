@@ -32,6 +32,25 @@ def test_resolves_before_any_run_exists(root: Path) -> None:
     assert "https://" not in json.dumps(asdict(identity), default=str)
 
 
+def test_root_resolution_failure_is_not_replaced_with_supplied_subdirectory(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nested = root / "nested"
+    nested.mkdir()
+    real_run = subprocess.run
+
+    def fail_only_rev_parse(
+        args: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        if args[:3] == ["git", "rev-parse", "--show-toplevel"]:
+            return subprocess.CompletedProcess(args, 128, b"", b"failed")
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr("verdict.repository_identity.subprocess.run", fail_only_rev_parse)
+    with pytest.raises(ValueError, match=r"^origin_unresolved$"):
+        resolve_repository(nested)
+
+
 def test_ssh_and_https_origins_give_one_key(root: Path) -> None:
     initial = resolve_repository(root)
     git(root, "remote", "set-url", "--push", "origin", "git@github.com:owner/repo")
