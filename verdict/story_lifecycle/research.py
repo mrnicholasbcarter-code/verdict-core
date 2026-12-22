@@ -43,13 +43,26 @@ class ResearchBasis:
     def pin_execution_base(self, repository: Path, *, approved: bool, fence: int) -> str:
         if not approved:
             raise ValueError("design_not_approved")
-        revision = self.record(repository, fence=fence)
         entries = self.ledger.fold()
         if not any(entry.kind in {"design_approved", "approval_observed"} for entry in entries):
-            # An explicit typed approval event may be appended by the caller before pinning.
             raise ValueError("design_not_approved")
-        if not any(entry.kind == "execution_base" for entry in entries):
-            self.ledger.append("execution_base", {"base_revision": revision}, fence=fence)
+        for entry in entries:
+            if entry.kind == "execution_base":
+                return str(entry.fields["base_revision"])
+        try:
+            result = self.runner(
+                ["git", "-C", str(repository), "rev-parse", "HEAD"],
+                capture_output=True,
+                check=True,
+                text=True,
+                timeout=10,
+            )
+            revision = str(result.stdout).strip()
+            if not revision or any(ch not in "0123456789abcdefABCDEF" for ch in revision):
+                raise ValueError("invalid git revision")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise ValueError("research_basis_unreadable") from exc
+        self.ledger.append("execution_base", {"base_revision": revision}, fence=fence)
         return revision
 
 

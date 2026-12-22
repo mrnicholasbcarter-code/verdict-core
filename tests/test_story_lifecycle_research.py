@@ -35,6 +35,24 @@ def test_research_basis_read_failure_blocks(tmp_path: Path):
         ResearchBasis(StageLedger(tmp_path, "story"), runner=fail).record(tmp_path, fence=1)
 
 
+def test_execution_base_is_pinned_after_approval_at_fresh_head(tmp_path: Path) -> None:
+    revisions = iter(["a" * 40, "b" * 40])
+
+    def runner(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout=next(revisions) + "\n", stderr="")
+
+    ledger = StageLedger(tmp_path, "story-execution-base")
+    basis = ResearchBasis(ledger, runner=runner)
+    assert basis.record(tmp_path, fence=1) == "a" * 40
+    ledger.append("design_approved", {"design_digest": "digest"}, fence=1)
+    assert basis.pin_execution_base(tmp_path, approved=True, fence=1) == "b" * 40
+    entries = ledger.fold()
+    assert entries[-1].kind == "execution_base"
+    assert entries[-1].fields == {"base_revision": "b" * 40}
+    assert basis.pin_execution_base(tmp_path, approved=True, fence=2) == "b" * 40
+    assert len([entry for entry in ledger.fold() if entry.kind == "execution_base"]) == 1
+
+
 def test_source_revisions_come_from_actual_evidence_sources():
     evidence = {
         "sources": [
