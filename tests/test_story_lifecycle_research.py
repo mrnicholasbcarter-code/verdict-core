@@ -66,6 +66,18 @@ def test_source_revisions_come_from_actual_evidence_sources():
 def test_external_merge_requires_exact_recorded_head_and_records_event(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story")
     kwargs = {"ledger": ledger, "fence": 1}
+    transition(
+        StoryState.READY,
+        StoryEvent.MERGE_WAIT_STARTED,
+        {
+            "repository": "Acme/Project",
+            "base_branch": "main",
+            "head": "h1",
+            "consumed_head": "h1",
+            "merge_commit": "m",
+        },
+        **kwargs,
+    )
     invalid = {
         "state": "MERGED",
         "repository": "Acme/Project",
@@ -74,16 +86,15 @@ def test_external_merge_requires_exact_recorded_head_and_records_event(tmp_path:
         "consumed_head": "h1",
         "merge_commit": "m",
         "merge_commit_on_base": True,
-        "expected_head": "h1",
-        "expected_base_branch": "main",
-        "expected_repository": "Acme/Project",
     }
     with pytest.raises(Exception, match="merged_head_mismatch"):
         transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, invalid, **kwargs)
-    wrong_base = {**invalid, "head": "h1", "consumed_head": "h1", "base_branch": "release"}
+    forged_binding = {**invalid, "head": "h1", "consumed_head": "h1", "base_branch": "release"}
     with pytest.raises(Exception, match="merged_head_mismatch"):
-        transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, wrong_base, **kwargs)
-    assert ledger.fold() == []
+        transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, forged_binding, **kwargs)
+    assert [entry.fields["event"] for entry in ledger.fold()] == [
+        StoryEvent.MERGE_WAIT_STARTED.value
+    ]
     valid = {**invalid, "head": "h1", "consumed_head": "h1"}
     assert (
         transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, valid, **kwargs)

@@ -176,14 +176,31 @@ def transition(
     if event == StoryEvent.MERGE_OBSERVED:
         if evidence.get("state") == "CLOSED":
             raise InvalidTransitionError("pr_closed_unmerged")
+        previous = ledger.fold()
+        expected_raw = next(
+            (
+                entry.fields.get("evidence")
+                for entry in reversed(previous)
+                if entry.kind == "transition"
+                and entry.fields.get("event") == StoryEvent.MERGE_WAIT_STARTED.value
+            ),
+            None,
+        )
+        if not isinstance(expected_raw, Mapping):
+            raise InvalidTransitionError("merged_head_mismatch")
+        expected: Mapping[str, Any] = expected_raw
+        if (
+            not expected.get("repository")
+            or not expected.get("base_branch")
+            or not expected.get("head")
+        ):
+            raise InvalidTransitionError("merged_head_mismatch")
         if (
             evidence.get("state") != "MERGED"
-            or not evidence.get("repository")
-            or evidence.get("repository") != evidence.get("expected_repository")
-            or evidence.get("base_branch") != evidence.get("expected_base_branch")
-            or evidence.get("head") != evidence.get("expected_head")
-            or not evidence.get("head")
-            or evidence.get("consumed_head") != evidence.get("expected_head")
+            or evidence.get("repository") != expected.get("repository")
+            or evidence.get("base_branch") != expected.get("base_branch")
+            or evidence.get("head") != expected.get("head")
+            or evidence.get("consumed_head") != expected.get("head")
             or not evidence.get("merge_commit")
             or not evidence.get("merge_commit_on_base")
         ):
