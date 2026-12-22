@@ -68,6 +68,37 @@ def test_advance_binds_before_start_and_records_research_stage(tmp_path: Path) -
     }
 
 
+def test_controller_does_not_advance_after_run_start_failure(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    intake = FakeIntake()
+    ports = Ports(
+        intake=intake,
+        home=tmp_path / "home",
+        start_run=lambda _run_id: SimpleNamespace(outcome="BLOCKED", reason="run_refused"),
+        resolver=lambda root: RepositoryIdentity(root, "Acme", "Project"),
+    )
+
+    result = advance(tmp_path / "repo", 42, ports=ports)
+
+    assert result.state is StoryState.BLOCKED
+    identity = RepositoryIdentity(tmp_path / "repo", "Acme", "Project")
+    ledger = StageLedger(tmp_path / "home" / "repos" / identity.key / "lifecycle", result.story_id)
+    assert not any(
+        entry.kind == "transition" and entry.fields.get("to") == StoryState.RESEARCH.value
+        for entry in ledger.fold()
+    )
+    repeated = advance(tmp_path / "repo", 42, ports=ports)
+    assert repeated == result
+    assert (
+        sum(
+            entry.kind == "transition" and entry.fields.get("to") == StoryState.BLOCKED.value
+            for entry in ledger.fold()
+        )
+        == 1
+    )
+
+
 def test_advance_resumes_without_restarting_bound_run(tmp_path: Path) -> None:
     intake = FakeIntake()
     starts: list[str] = []

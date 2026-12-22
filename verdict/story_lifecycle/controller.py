@@ -62,8 +62,29 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
         )
         if bound.get("story_id") != story_id:
             raise ValueError("binding_conflict")
-        state = _state(ledger.fold())
+        entries = ledger.fold()
+        state = _state(entries)
         if state in {StoryState.BLOCKED, StoryState.CANCELLED, StoryState.FAILED, StoryState.DONE}:
+            return StoryResult(state, story_id)
+        failed_start = any(
+            entry.kind == "outcome"
+            and entry.fields.get("status") == "failed"
+            and any(
+                intent.kind == "intent"
+                and intent.fields.get("effect_kind") == "run_start"
+                and intent.fields.get("effect_id") == entry.fields.get("effect_id")
+                for intent in entries
+            )
+            for entry in entries
+        )
+        if failed_start:
+            state = transition(
+                state,
+                StoryEvent.BLOCK,
+                {"reason": "run_start_failed"},
+                ledger=ledger,
+                fence=lease.fence,
+            )
             return StoryResult(state, story_id)
         if state is StoryState.INTAKE:
             state = transition(

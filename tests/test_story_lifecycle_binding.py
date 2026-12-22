@@ -239,6 +239,41 @@ def test_first_invocation_binds_before_run_intent_and_recovers(tmp_path):
     assert len(events) == 1
 
 
+def test_failed_start_result_is_recorded_as_failed_outcome(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
+
+    class Fake:
+        def verify_intake(self, repository, issue):
+            return {
+                "status": "accepted",
+                "seq": 1,
+                "decision_sha256": "a" * 64,
+                "content_digest": "d" * 64,
+            }
+
+        def recheck_eligibility(self, expected, authorize):
+            return {"status": "accepted", "authorized": authorize()}
+
+    ledger = StageLedger(tmp_path, "story-42-" + "d" * 12)
+    store = BindingStore(tmp_path, REPO, 42, "d" * 64)
+    bind_first_run(
+        IntakeGate(Fake()),
+        store,
+        ledger,
+        repository=REPO,
+        issue=42,
+        fence=1,
+        start_run=lambda _run_id: SimpleNamespace(outcome="BLOCKED", reason="run_refused"),
+    )
+
+    outcome = next(entry for entry in ledger.fold() if entry.kind == "outcome")
+    assert outcome.fields["status"] == "failed"
+    assert outcome.fields["result"] == "BLOCKED"
+    assert outcome.fields["reason"] == "run_refused"
+
+
 def test_first_run_start_is_authorized_by_separate_intake_recheck(tmp_path: Path) -> None:
     from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
 

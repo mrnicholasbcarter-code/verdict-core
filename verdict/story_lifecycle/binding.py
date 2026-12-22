@@ -361,8 +361,20 @@ def _ensure_run_started(
         {"effect_id": effect_id, "effect_kind": "run_start", "target": story_id},
         fence=fence,
     )
-    start_run(story_id)
-    ledger.append("outcome", {"effect_id": effect_id, "status": "succeeded"}, fence=fence)
+    result = start_run(story_id)
+    outcome = getattr(result, "outcome", None)
+    fields: dict[str, Any] = {"effect_id": effect_id}
+    if outcome is None or outcome == "COMPLETE":
+        fields["status"] = "succeeded"
+    else:
+        fields.update(
+            {
+                "status": "failed",
+                "result": str(outcome),
+                "reason": str(getattr(result, "reason", "run_failed")),
+            }
+        )
+    ledger.append("outcome", fields, fence=fence)
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
