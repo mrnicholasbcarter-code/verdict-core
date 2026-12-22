@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from verdict.closeout import status as closeout_status
+from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 
 
@@ -155,6 +156,7 @@ def transition(
     *,
     ledger: StageLedger,
     fence: int,
+    lease: StoryLease | None = None,
 ) -> StoryState:
     """Validate a table entry and evidence before appending the transition."""
     item = TRANSITIONS.get((state, event))
@@ -232,12 +234,20 @@ def transition(
         }
     else:
         fields["evidence"] = dict(evidence)
-    ledger.append("transition", fields, fence=fence)
+    if lease is None:
+        ledger.append("transition", fields, fence=fence)
+    else:
+        lease.append("transition", fields)
     return item.target
 
 
 def block_not_installed(
-    state: StoryState, port: object, *, ledger: StageLedger, fence: int
+    state: StoryState,
+    port: object,
+    *,
+    ledger: StageLedger,
+    fence: int,
+    lease: StoryLease | None = None,
 ) -> StoryState:
     """Block only when the relevant stage is explicitly unwired."""
     if not isinstance(port, NotInstalled):
@@ -248,6 +258,7 @@ def block_not_installed(
         {"reason": "stage_not_installed", "stage": port.stage},
         ledger=ledger,
         fence=fence,
+        lease=lease,
     )
 
 

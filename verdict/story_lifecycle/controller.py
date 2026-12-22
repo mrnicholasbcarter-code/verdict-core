@@ -59,6 +59,7 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             issue=issue,
             fence=lease.fence,
             start_run=ports.start_run,
+            lease=lease,
         )
         if bound.get("story_id") != story_id:
             raise ValueError("binding_conflict")
@@ -84,6 +85,7 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
                 {"reason": "run_start_failed"},
                 ledger=ledger,
                 fence=lease.fence,
+                lease=lease,
             )
             return StoryResult(state, story_id)
         if state is StoryState.INTAKE:
@@ -93,11 +95,12 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
                 {"intake_seq": accepted["seq"], "content_digest": digest},
                 ledger=ledger,
                 fence=lease.fence,
+                lease=lease,
             )
             return StoryResult(state, story_id)
         if state is StoryState.RESEARCH:
             try:
-                base_revision = ResearchBasis(ledger, runner=ports.runner).record(
+                base_revision = ResearchBasis(ledger, runner=ports.runner, lease=lease).record(
                     repository, fence=lease.fence
                 )
             except ValueError as exc:
@@ -117,9 +120,12 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
                 {"base_revision": base_revision},
                 ledger=ledger,
                 fence=lease.fence,
+                lease=lease,
             )
             return StoryResult(state, story_id)
-        state = block_not_installed(state, ports.specify, ledger=ledger, fence=lease.fence)
+        state = block_not_installed(
+            state, ports.specify, ledger=ledger, fence=lease.fence, lease=lease
+        )
         return StoryResult(state, story_id)
 
 

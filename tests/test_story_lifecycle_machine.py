@@ -16,6 +16,31 @@ from verdict.story_lifecycle.machine import (
 )
 
 
+def test_transition_with_lease_refuses_replaced_lock_without_append(tmp_path: Path) -> None:
+    from verdict.story_lifecycle.lease import LockLostError, StoryLease
+
+    ledger = StageLedger(tmp_path, "story-transition-lock-lost")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    before = ledger.path.read_bytes()
+    lock_path = ledger.directory / "lock"
+    lock_path.rename(ledger.directory / "lock.displaced")
+    lock_path.touch()
+
+    with pytest.raises(LockLostError):
+        transition(
+            StoryState.INTAKE,
+            StoryEvent.INTAKE_ACCEPTED,
+            {"intake_seq": 1, "content_digest": "a" * 64},
+            ledger=ledger,
+            fence=lease.fence,
+            lease=lease,
+        )
+
+    assert ledger.path.read_bytes() == before
+    with pytest.raises(LockLostError):
+        lease.release()
+
+
 def test_transition_table_accepts_only_registered_pairs_and_refusals_write_nothing(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story")
     for state in StoryState:

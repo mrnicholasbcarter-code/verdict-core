@@ -7,15 +7,23 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 
 Runner = Callable[..., Any]
 
 
 class ResearchBasis:
-    def __init__(self, ledger: StageLedger, *, runner: Runner = subprocess.run) -> None:
+    def __init__(
+        self,
+        ledger: StageLedger,
+        *,
+        runner: Runner = subprocess.run,
+        lease: StoryLease | None = None,
+    ) -> None:
         self.ledger = ledger
         self.runner = runner
+        self.lease = lease
 
     def record(self, repository: Path, *, fence: int) -> str:
         if any(
@@ -43,7 +51,7 @@ class ResearchBasis:
                 if entry.fields != {"base_revision": revision}:
                     raise ValueError("research_basis_changed")
                 return revision
-        self.ledger.append("research_basis", {"base_revision": revision}, fence=fence)
+        self._append("research_basis", {"base_revision": revision}, fence=fence)
         return revision
 
     def pin_execution_base(self, repository: Path, *, approved: bool, fence: int) -> str:
@@ -72,8 +80,14 @@ class ResearchBasis:
                 raise ValueError("invalid git revision")
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             raise ValueError("research_basis_unreadable") from exc
-        self.ledger.append("execution_base", {"base_revision": revision}, fence=fence)
+        self._append("execution_base", {"base_revision": revision}, fence=fence)
         return revision
+
+    def _append(self, kind: str, fields: dict[str, Any], *, fence: int) -> None:
+        if self.lease is None:
+            self.ledger.append(kind, fields, fence=fence)
+        else:
+            self.lease.append(kind, fields)
 
 
 def source_revisions(evidence: Mapping[str, Any]) -> dict[str, str]:

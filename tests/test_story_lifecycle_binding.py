@@ -274,6 +274,48 @@ def test_failed_start_result_is_recorded_as_failed_outcome(tmp_path: Path) -> No
     assert outcome.fields["reason"] == "run_refused"
 
 
+def test_bind_first_run_refuses_replaced_lock_before_start(tmp_path: Path) -> None:
+    from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
+    from verdict.story_lifecycle.lease import LockLostError, StoryLease
+
+    class Fake:
+        def verify_intake(self, repository, issue):
+            return {
+                "status": "accepted",
+                "seq": 1,
+                "decision_sha256": "a" * 64,
+                "content_digest": "e" * 64,
+            }
+
+        def recheck_eligibility(self, expected, authorize):
+            return {"status": "accepted", "authorized": authorize()}
+
+    ledger = StageLedger(tmp_path, "story-42-" + "e" * 12)
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    store = BindingStore(tmp_path, REPO, 42, "e" * 64)
+    lock = ledger.directory / "lock"
+    lock.rename(ledger.directory / "old-lock")
+    lock.touch()
+    before = ledger.path.read_bytes()
+
+    with pytest.raises(LockLostError):
+        bind_first_run(
+            IntakeGate(Fake()),
+            store,
+            ledger,
+            repository=REPO,
+            issue=42,
+            fence=lease.fence,
+            start_run=lambda _run_id: None,
+            lease=lease,
+        )
+
+    assert ledger.path.read_bytes() == before
+    assert not store.path.exists()
+    with pytest.raises(LockLostError):
+        lease.release()
+
+
 def test_first_run_start_is_authorized_by_separate_intake_recheck(tmp_path: Path) -> None:
     from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
 

@@ -10,6 +10,33 @@ from verdict.story_lifecycle.machine import StoryEvent, StoryState, transition
 from verdict.story_lifecycle.research import ResearchBasis, source_revisions
 
 
+def test_research_basis_with_lost_lease_writes_nothing(tmp_path: Path) -> None:
+    import subprocess
+
+    from verdict.story_lifecycle.lease import LockLostError, StoryLease
+
+    ledger = StageLedger(tmp_path, "story-research-lock-lost")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    lock = ledger.directory / "lock"
+    lock.rename(ledger.directory / "old-lock")
+    lock.touch()
+    before = ledger.path.read_bytes()
+    basis = ResearchBasis(
+        ledger,
+        runner=lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, stdout="a" * 40 + "\n", stderr=""
+        ),
+        lease=lease,
+    )
+
+    with pytest.raises(LockLostError):
+        basis.record(tmp_path, fence=lease.fence)
+
+    assert ledger.path.read_bytes() == before
+    with pytest.raises(LockLostError):
+        lease.release()
+
+
 def test_research_basis_reads_git_without_model_and_records_only_base(tmp_path: Path):
     calls = []
 

@@ -9,9 +9,10 @@ import re
 import secrets
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from verdict.closeout.ledger import _canonical, _digest
+from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import LedgerCorruptError, StageLedger
 
 
@@ -305,6 +306,7 @@ def bind_first_run(
     issue: int,
     fence: int,
     start_run: Callable[[str], Any],
+    lease: StoryLease | None = None,
 ) -> dict[str, Any]:
     """Recheck and bind an issue before recording or dispatching run start."""
     accepted = intake.accept(repository, issue)
@@ -314,7 +316,9 @@ def bind_first_run(
     if current is not None:
         intake.recheck(
             accepted,
-            lambda: _ensure_run_started(ledger, story_id, fence=fence, start_run=start_run),
+            lambda: _ensure_run_started(
+                ledger, story_id, fence=fence, start_run=start_run, lease=lease
+            ),
         )
         return current
     body = {
@@ -329,20 +333,38 @@ def bind_first_run(
         "created_at": "1970-01-01T00:00:00Z",
         "writer": {"owner": f"pid:{os.getpid()}", "fence": fence},
     }
-    bound = intake.recheck(accepted, lambda: store.publish_or_read(body))
+
+    def publish() -> dict[str, Any]:
+        if lease is None:
+            return store.publish_or_read(body)
+        return cast(dict[str, Any], lease.perform_effect(lambda: store.publish_or_read(body)))
+
+    bound = intake.recheck(accepted, publish)
+    if not isinstance(bound, dict):
+        raise BindingConflictError("binding result invalid")
     if bound.get("run_id") != story_id:
         raise BindingConflictError("binding run mismatch")
     entries = ledger.fold()
     if not any(entry.kind == "story_bound" for entry in entries):
-        ledger.append("story_bound", {"self_digest": bound["self_digest"]}, fence=fence)
+        _append(
+            ledger, "story_bound", {"self_digest": bound["self_digest"]}, fence=fence, lease=lease
+        )
     intake.recheck(
-        accepted, lambda: _ensure_run_started(ledger, story_id, fence=fence, start_run=start_run)
+        accepted,
+        lambda: _ensure_run_started(
+            ledger, story_id, fence=fence, start_run=start_run, lease=lease
+        ),
     )
     return dict(bound)
 
 
 def _ensure_run_started(
-    ledger: StageLedger, story_id: str, *, fence: int, start_run: Callable[[str], Any]
+    ledger: StageLedger,
+    story_id: str,
+    *,
+    fence: int,
+    start_run: Callable[[str], Any],
+    lease: StoryLease | None,
 ) -> None:
     entries = ledger.fold()
     intents = [
@@ -356,10 +378,12 @@ def _ensure_run_started(
     if intents:
         return
     effect_id = hashlib.sha256(f"{story_id}:run_start".encode()).hexdigest()
-    ledger.append(
+    _append(
+        ledger,
         "intent",
         {"effect_id": effect_id, "effect_kind": "run_start", "target": story_id},
         fence=fence,
+        lease=lease,
     )
     result = start_run(story_id)
     outcome = getattr(result, "outcome", None)
@@ -374,7 +398,16 @@ def _ensure_run_started(
                 "reason": str(getattr(result, "reason", "run_failed")),
             }
         )
-    ledger.append("outcome", fields, fence=fence)
+    _append(ledger, "outcome", fields, fence=fence, lease=lease)
+
+
+def _append(
+    ledger: StageLedger, kind: str, fields: dict[str, Any], *, fence: int, lease: StoryLease | None
+) -> None:
+    if lease is None:
+        ledger.append(kind, fields, fence=fence)
+    else:
+        lease.append(kind, fields)
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
