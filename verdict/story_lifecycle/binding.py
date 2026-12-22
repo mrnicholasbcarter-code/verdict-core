@@ -309,7 +309,7 @@ def bind_first_run(
     """Recheck and bind an issue before recording or dispatching run start."""
     accepted = intake.accept(repository, issue)
     digest = str(accepted["content_digest"])
-    story_id = f"i{issue}-{digest[:12]}"
+    story_id = f"story-{issue}-{digest[:12]}"
     current = store.read()
     if current is not None:
         return current

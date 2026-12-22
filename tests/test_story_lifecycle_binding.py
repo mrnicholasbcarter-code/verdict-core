@@ -219,7 +219,7 @@ def test_first_invocation_binds_before_run_intent_and_recovers(tmp_path):
         def recheck_eligibility(self, expected, authorize):
             return {"status": "accepted", "authorized": authorize()}
 
-    ledger = StageLedger(tmp_path, "i42-" + "b" * 12)
+    ledger = StageLedger(tmp_path, "story-42-" + "b" * 12)
     store = BindingStore(tmp_path, REPO, 42, "b" * 64)
     events = []
 
@@ -229,7 +229,7 @@ def test_first_invocation_binds_before_run_intent_and_recovers(tmp_path):
     bound = bind_first_run(
         IntakeGate(Fake()), store, ledger, repository=REPO, issue=42, fence=1, start_run=start
     )
-    assert bound["story_id"] == "i42-" + "b" * 12
+    assert bound["story_id"] == "story-42-" + "b" * 12
     kinds = [e.kind for e in ledger.fold()]
     assert kinds.index("story_bound") < kinds.index("intent")
     assert events == [("run_start", bound["story_id"])]
