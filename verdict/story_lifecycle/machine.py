@@ -220,6 +220,8 @@ def transition(
     fields: dict[str, Any] = {"from": state.value, "to": item.target.value, "event": event.value}
     if event == StoryEvent.BLOCK:
         fields["reason"] = evidence["reason"]
+        if "stage" in evidence:
+            fields["stage"] = evidence["stage"]
     elif event == StoryEvent.CLEAR_BLOCK:
         fields["cleared_reason"] = evidence["reason"]
     elif event == StoryEvent.MERGE_OBSERVED:

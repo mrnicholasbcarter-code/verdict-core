@@ -328,7 +328,8 @@ def bind_first_run(
     bound = intake.recheck(accepted, lambda: store.publish_or_read(body))
     if bound.get("run_id") != story_id:
         raise BindingConflictError("binding run mismatch")
-    if not ledger.fold():
+    entries = ledger.fold()
+    if not any(entry.kind == "story_bound" for entry in entries):
         ledger.append("story_bound", {"self_digest": bound["self_digest"]}, fence=fence)
         ledger.append(
             "intent",
