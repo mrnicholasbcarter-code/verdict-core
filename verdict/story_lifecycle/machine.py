@@ -179,8 +179,12 @@ def transition(
         if (
             evidence.get("state") != "MERGED"
             or not evidence.get("repository")
+            or evidence.get("repository") != evidence.get("expected_repository")
+            or evidence.get("base_branch") != evidence.get("expected_base_branch")
+            or evidence.get("head") != evidence.get("expected_head")
             or not evidence.get("head")
-            or evidence.get("consumed_head") != evidence.get("head")
+            or evidence.get("consumed_head") != evidence.get("expected_head")
+            or not evidence.get("merge_commit")
             or not evidence.get("merge_commit_on_base")
         ):
             raise InvalidTransitionError("merged_head_mismatch")

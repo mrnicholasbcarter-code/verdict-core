@@ -74,9 +74,16 @@ def test_external_merge_requires_exact_recorded_head_and_records_event(tmp_path:
         "consumed_head": "h1",
         "merge_commit": "m",
         "merge_commit_on_base": True,
+        "expected_head": "h1",
+        "expected_base_branch": "main",
+        "expected_repository": "Acme/Project",
     }
     with pytest.raises(Exception, match="merged_head_mismatch"):
         transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, invalid, **kwargs)
+    wrong_base = {**invalid, "head": "h1", "consumed_head": "h1", "base_branch": "release"}
+    with pytest.raises(Exception, match="merged_head_mismatch"):
+        transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, wrong_base, **kwargs)
+    assert ledger.fold() == []
     valid = {**invalid, "head": "h1", "consumed_head": "h1"}
     assert (
         transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, valid, **kwargs)

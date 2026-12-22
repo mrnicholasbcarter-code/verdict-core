@@ -31,8 +31,13 @@ def test_transition_table_accepts_only_registered_pairs_and_refusals_write_nothi
                     evidence = {
                         "state": "MERGED",
                         "repository": "acme/repo",
+                        "expected_repository": "acme/repo",
+                        "base_branch": "main",
+                        "expected_base_branch": "main",
                         "head": "h",
+                        "expected_head": "h",
                         "consumed_head": "h",
+                        "merge_commit": "m",
                         "merge_commit_on_base": True,
                     }
                 if event == StoryEvent.CLOSEOUT_PASSED:
