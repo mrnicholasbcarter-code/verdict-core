@@ -370,6 +370,11 @@ _OCR_PROTECTED_PATH_PARTS: frozenset[str] = frozenset(
     {"fixtures", "testdata", "generated", "__fixtures__"}
 )
 
+# Characters OCR's path matcher treats as glob/pattern syntax. A name
+# containing any of these cannot be emitted as a literal, individually
+# representable rule and must block the review before spawn.
+_OCR_GLOB_METACHARS: frozenset[str] = frozenset("*?[]")
+
 # Basename / path heuristics mirroring OCR's ordinary test default_path set,
 # without duplicating OCR's full policy list as recursive globs.
 _OCR_ORDINARY_TEST_BASENAME_SUFFIXES: tuple[str, ...] = (
@@ -405,8 +410,12 @@ def _posix_path_parts(path: str) -> tuple[str, ...]:
 
 
 def _is_ocr_protected_path(path: str) -> bool:
-    """True when a changed path sits under OCR-protected fixture/testdata/generated dirs."""
-    parts = {part.lower() for part in _posix_path_parts(path)}
+    """True when a changed path sits under OCR-protected fixture/testdata/generated dirs.
+
+    Components are split on literal ``/`` only; backslash is never normalized,
+    so a literal backslash name cannot masquerade as a protected segment.
+    """
+    parts = {part.lower() for part in path.split("/") if part and part != "."}
     return bool(parts & {p.lower() for p in _OCR_PROTECTED_PATH_PARTS})
 
 
@@ -441,24 +450,87 @@ def _looks_like_ordinary_ocr_test_path(path: str) -> bool:
     )
 
 
-def _changed_ordinary_test_paths(
+def _looks_like_ocr_document_path(path: str) -> bool:
+    """Ordinary file with a nonempty stem and final suffix ``.md`` or ``.txt``.
+
+    Case-sensitive on the suffix: ``.mdx``, ``.rst``, ``.txt.bak`` and an
+    extensionless ``README`` do not qualify. The original repo-relative
+    spelling is preserved; only the suffix check is case-sensitive lowercase.
+    """
+    # Literal ``/`` basename only: never rewrite backslashes into separators,
+    # so an intended document name is classified exactly as given and any
+    # separator syntax is left to the representability guard (not silently
+    # reclassified into a different document).
+    norm = path.strip().rstrip("/")
+    name = norm.rsplit("/", 1)[-1]
+    if not name or "." not in name:
+        return False
+    stem, _, suffix = name.rpartition(".")
+    if not stem:
+        return False
+    return suffix in ("md", "txt")
+
+
+def _is_ocr_representable_name(path: str) -> bool:
+    """True when ``path`` is a literal, individually representable OCR rule name.
+
+    Unrepresentable names block the review before spawn: glob/pattern
+    metacharacters, absolute or traversing paths, directory patterns, raw
+    control characters, matcher-normalized leading/trailing whitespace, and
+    non-UTF-8/surrogate-escaped bytes. Interior spaces and valid UTF-8 names
+    are representable.
+    """
+    if not path:
+        return False
+    # Matcher normalizes leading/trailing whitespace away; not exact.
+    if path.strip() != path:
+        return False
+    if path.startswith("/"):
+        return False
+    if "\\" in path:
+        # A raw backslash is path-separator syntax, not a literal name; reject
+        # rather than rewriting it into a different path.
+        return False
+    for part in path.split("/"):
+        if part in ("", ".", ".."):
+            return False
+        if any(ch in part for ch in _OCR_GLOB_METACHARS):
+            return False
+        # Raw control characters (interior spaces are allowed).
+        if any(ord(ch) < 0x20 for ch in part):
+            return False
+        # Surrogate-escaped undecodable filename bytes.
+        if any(0xD800 <= ord(ch) <= 0xDFFF for ch in part):
+            return False
+    return True
+
+
+def _changed_ocr_include_paths(
     *, repo: Path, base_ref: str, head_ref: str, differ: DiffLister
 ) -> list[str]:
-    """Exact changed paths that should be OCR ``include`` entries."""
+    """Exact changed paths that should be OCR ``include`` entries.
+
+    Only names from the reviewed ``base_ref..head_ref`` diff, in first-seen
+    order, deduplicated by exact path. No tree scan or task-derived paths.
+    ``_is_ocr_protected_path`` is checked before either allowance. Otherwise an
+    ordinary test path or an ordinary document (nonempty stem, final suffix
+    ``.md`` or ``.txt``) is admitted, preserving its original spelling.
+    """
     selected: list[str] = []
     seen: set[str] = set()
     try:
         changed = differ(repo=repo, base_ref=base_ref, head_ref=head_ref)
     except (OSError, subprocess.SubprocessError, ValueError):
-        # Keep review running; empty include preserves OCR default_path behavior.
+        # Lookup failure: keep review running with an empty include; invent no names.
         return []
-    for raw in changed:
-        path = raw.replace("\\", "/").strip()
+    for path in changed:
         if not path or path in seen:
             continue
-        if _looks_like_ordinary_ocr_test_path(path):
+        seen.add(path)
+        if _is_ocr_protected_path(path):
+            continue
+        if _looks_like_ordinary_ocr_test_path(path) or _looks_like_ocr_document_path(path):
             selected.append(path)
-            seen.add(path)
     return selected
 
 
@@ -765,10 +837,17 @@ class OpenCodeReviewer:
             self._write_isolated_config(home_dir, api_key)
             # Ephemeral --rule under review out_dir (same lifecycle as ocr-raw;
             # isolated HOME still holds OCR config and is deleted after).
-            # Include exact changed ordinary tests only; no exclude key.
-            include_paths = _changed_ordinary_test_paths(
+            # Include exact changed ordinary tests and documents only; no exclude key.
+            include_paths = _changed_ocr_include_paths(
                 repo=repo, base_ref=base_ref, head_ref=head_ref, differ=self._differ
             )
+            # Guard: an intended inclusion that cannot be represented exactly
+            # blocks the review before spawn, even when a sibling is selectable.
+            for path in include_paths:
+                if not _is_ocr_representable_name(path):
+                    # Constant detail: provider recovery matches on error text,
+                    # and the offending name is never logged.
+                    return self._error(route_id, str(raw_path), "unrepresentable diff name")
             rule_path = _write_ocr_changed_test_include_rule(self._out_dir, include_paths)
             argv = [
                 self._ocr_bin,
@@ -1174,10 +1253,17 @@ class DiffLister(Protocol):
 
 
 def _git_diff_names(*, repo: Path, base_ref: str, head_ref: str) -> Sequence[str]:
+    """Return literal, NUL-separated diff names exactly as Git represents them.
+
+    ``--name-only -z`` avoids Git quoting and line splitting, so whitespace,
+    separators and backslashes stay in the intended filename and are never
+    rewritten into a different path. Bytes are decoded with ``os.fsdecode``
+    (surrogateescape) so undecodable filename bytes are preserved exactly and
+    no universal-newline translation alters a literal ``\\r`` in a name.
+    """
     completed = subprocess.run(
-        ["git", "-C", str(repo), "diff", "--name-only", f"{base_ref}..{head_ref}"],
+        ["git", "-C", str(repo), "diff", "--name-only", "-z", f"{base_ref}..{head_ref}"],
         capture_output=True,
-        text=True,
         check=True,
     )
-    return [line for line in completed.stdout.splitlines() if line.strip()]
+    return [os.fsdecode(name) for name in completed.stdout.split(b"\x00") if name]

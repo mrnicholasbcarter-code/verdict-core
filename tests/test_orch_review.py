@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import subprocess
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -20,10 +22,16 @@ from verdict.orchestration.contracts import (
     CapacityClass,
     EligibilityStage,
     FailureClassification,
+    ReviewResult,
     RouteVerdict,
     TaskRequirements,
 )
-from verdict.orchestration.review import OcrRun, OpenCodeReviewer, _changed_ordinary_test_paths
+from verdict.orchestration.review import (
+    OcrRun,
+    OpenCodeReviewer,
+    _changed_ocr_include_paths,
+    _git_diff_names,
+)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "ocr"
 
@@ -355,29 +363,48 @@ def test_review_argv_shape(tmp_path: Path, monkeypatch) -> None:
     assert ".ocr-home-" in review_call["env"]["HOME"]  # type: ignore[operator,index]
 
 
-def test_review_argv_includes_exact_changed_tests_not_protected_paths(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize(
+    ("changed", "expected"),
+    [
+        (["README.md"], ["README.md"]),
+        (["docs/notes.txt"], ["docs/notes.txt"]),
+        (
+            [
+                "calc.py",
+                "sample.py",
+                "README",
+                "doc.mdx",
+                "notes.txt.bak",
+                "test_calc.py",
+                "main_test.go",
+                "util.ts",
+                "src/util.test.ts",
+                "docs/README.md",
+                "docs/notes.txt",
+                "fixtures/test_fixture.py",
+                "testdata/test_fixture.py",
+                "generated/test_generated.py",
+                "__tests__/fixtures/secret.test.ts",
+                "__tests__/normal.test.ts",
+                ".env",
+                "docs/README.md",
+            ],
+            [
+                "test_calc.py",
+                "main_test.go",
+                "src/util.test.ts",
+                "docs/README.md",
+                "docs/notes.txt",
+                "__tests__/normal.test.ts",
+            ],
+        ),
+    ],
+    ids=["readme", "text", "mixed"],
+)
+def test_review_argv_includes_exact_changed_tests_and_docs(
+    tmp_path: Path, monkeypatch, changed: list[str], expected: list[str]
 ) -> None:
-    """OCR --rule include must list exact ordinary changed tests only.
-
-    Broad recursive test globs re-admit fixtures/testdata/generated that OCR
-    keeps out via default_path. Include stays additive with no exclude key so
-    custom/security excludes still merge.
-    """
     monkeypatch.setenv("TEST_OCR_KEY", "sk-secret-value")
-    changed = [
-        "calc.py",
-        "test_calc.py",
-        "main.go",
-        "main_test.go",
-        "util.ts",
-        "src/util.test.ts",
-        "fixtures/test_fixture.py",
-        "testdata/test_fixture.py",
-        "generated/test_generated.py",
-        "__tests__/fixtures/secret.test.ts",
-        ".env",
-    ]
 
     def differ(*, repo: Path, base_ref: str, head_ref: str) -> Sequence[str]:
         return changed
@@ -395,40 +422,153 @@ def test_review_argv_includes_exact_changed_tests_not_protected_paths(
     )
     assert rule_path.is_file()
     rule = json.loads(rule_path.read_text(encoding="utf-8"))
-    assert "exclude" not in rule
-    include = rule.get("include")
-    assert isinstance(include, list)
-    assert include == ["test_calc.py", "main_test.go", "src/util.test.ts"]
-    assert "calc.py" not in include
-    assert "main.go" not in include
-    assert "util.ts" not in include
-    assert "fixtures/test_fixture.py" not in include
-    assert "testdata/test_fixture.py" not in include
-    assert "generated/test_generated.py" not in include
-    assert "__tests__/fixtures/secret.test.ts" not in include
-    assert ".env" not in include
-    assert not any("*" in path for path in include)
-    assert "sk-secret-value" not in rule_path.read_text(encoding="utf-8")
+    assert rule == {"include": expected}
 
 
-def test_changed_ordinary_test_paths_helper_filters_protected_dirs() -> None:
+@pytest.mark.parametrize(
+    "invalid_name",
+    [
+        "docs/a[1].md",
+        "glob*name.md",
+        "x?y.txt",
+        r"docs/guide\.md",  # Normalizing the backslash would leave a stemless .md.
+        " led.md",
+        "trail.md ",
+        "./x.md",
+        "/abs.md",
+        "dir/../x.md",
+    ],
+)
+def test_review_argv_blocks_each_invalid_name_before_spawn(
+    tmp_path: Path, monkeypatch, invalid_name: str
+) -> None:
+    """Every invalid intended path blocks the review before OCR spawn."""
+    monkeypatch.setenv("TEST_OCR_KEY", "sk-secret-value")
+    changed = ["tests/test_calc.py", invalid_name]
+
+    def differ(*, repo: Path, base_ref: str, head_ref: str) -> Sequence[str]:
+        return changed
+
+    selector = PoolSelector(["cc/a", "cx/b"])
+    runner = FakeRunner(OcrRun(exit_code=0))
+    reviewer = _reviewer(tmp_path, selector, runner, differ=differ)
+    result = _run(reviewer)
+    assert result.status == "ERROR"
+    assert result.detail == "unrepresentable diff name"
+    assert not reviewer._provider_failure(result)
+    assert len(result.attempts) == 1
+    assert selector.failed == []
+    assert not (tmp_path / "out" / "verdict-ocr-changed-test-include.json").exists()
+    assert runner.calls == []
+
+
+def _dispatch_reviewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: dict[str, object]
+) -> ReviewResult:
+    monkeypatch.setenv("TEST_OCR_KEY", "sk-secret-value")
+
+    def differ(*, repo: Path, base_ref: str, head_ref: str) -> Sequence[str]:
+        return ["README.md"]
+
+    runner = FakeRunner(OcrRun(exit_code=0), review_payload=json.dumps(payload))
+    reviewer = _reviewer(tmp_path, FakeSelector(_verdict("cx/gpt-5.5-low")), runner, differ=differ)
+    result = _run(reviewer)
+    argv = runner.calls[0]["argv"]
+    rule_path = Path(argv[argv.index("--rule") + 1])
+    assert json.loads(rule_path.read_text(encoding="utf-8")) == {"include": ["README.md"]}
+    return result
+
+
+def test_review_dispatch_skipped_requires_error(tmp_path: Path, monkeypatch) -> None:
+    result = _dispatch_reviewer(
+        tmp_path, monkeypatch, {"status": "skipped", "manifest": {"terminal_state": "skipped"}}
+    )
+    assert result.status == "ERROR"
+    assert "skipped" in result.detail
+
+
+def test_review_dispatch_zero_files_reviewed_requires_error(tmp_path: Path, monkeypatch) -> None:
+    result = _dispatch_reviewer(
+        tmp_path,
+        monkeypatch,
+        {
+            "status": "complete",
+            "manifest": {
+                "coverage": {"selected": ["README.md"], "completed": []},
+                "execution": {"model": "x"},
+            },
+            "summary": {"files_reviewed": 0},
+        },
+    )
+    assert result.status == "ERROR"
+    assert "zero files reviewed" in result.detail
+
+
+def test_review_dispatch_empty_selected_requires_error(tmp_path: Path, monkeypatch) -> None:
+    result = _dispatch_reviewer(
+        tmp_path,
+        monkeypatch,
+        {
+            "status": "complete",
+            "manifest": {
+                "coverage": {"selected": [], "completed": []},
+                "execution": {"model": "x"},
+            },
+        },
+    )
+    assert result.status == "ERROR"
+    assert "selected" in result.detail
+
+
+def test_review_dispatch_missing_evidence_requires_error(tmp_path: Path, monkeypatch) -> None:
+    result = _dispatch_reviewer(
+        tmp_path, monkeypatch, {"status": "complete", "manifest": {"execution": {"model": "x"}}}
+    )
+    assert result.status == "ERROR"
+    assert "coverage missing" in result.detail
+
+
+def test_review_dispatch_clean_positive_may_pass(tmp_path: Path, monkeypatch) -> None:
+    result = _dispatch_reviewer(
+        tmp_path,
+        monkeypatch,
+        json.loads(_load_fixture("sample-clean.json").replace("greet.py", "README.md")),
+    )
+    assert result.status == "PASS"
+    assert result.passed
+
+
+def test_changed_ocr_include_paths_helper_filters_protected_dirs() -> None:
     changed = [
         "tests/test_normal.py",
         "pkg/foo_test.go",
         "web/app.spec.tsx",
-        "fixtures/test_fixture.py",
-        "testdata/test_fixture.py",
-        "generated/test_generated.py",
+        "docs/FiXtUrEs/README.md",
+        "docs/TestData/notes.txt",
+        "docs/GenErated/README.md",
+        "docs/__Fixtures__/notes.txt",
+        "Fixtures/test_fixture.py",
+        "TESTDATA/test_fixture.py",
+        "GENERATED/test_generated.py",
+        "__FIXTURES__/x.py",
         "__tests__/fixtures/secret.test.ts",
         "__tests__/normal.test.ts",
         "src/test/java/FooTest.java",
+        "docs/README.md",
+        "docs/notes.txt",
+        "docs/a[1].md",
+        "README",
+        "doc.mdx",
+        "notes.txt.bak",
+        "sample.py",
         "calc.py",
+        "tests/test_normal.py",  # duplicate: deduped by exact path, first-seen kept
     ]
 
     def differ(*, repo: Path, base_ref: str, head_ref: str) -> Sequence[str]:
         return changed
 
-    selected = _changed_ordinary_test_paths(
+    selected = _changed_ocr_include_paths(
         repo=Path("/r"), base_ref="a", head_ref="b", differ=differ
     )
     assert selected == [
@@ -437,6 +577,44 @@ def test_changed_ordinary_test_paths_helper_filters_protected_dirs() -> None:
         "web/app.spec.tsx",
         "__tests__/normal.test.ts",
         "src/test/java/FooTest.java",
+        "docs/README.md",
+        "docs/notes.txt",
+        "docs/a[1].md",
+    ]
+
+
+def test_changed_ocr_include_paths_empty_diff_and_lookup_failure() -> None:
+    def empty_diff(*, repo: Path, base_ref: str, head_ref: str) -> Sequence[str]:
+        return []
+
+    assert (
+        _changed_ocr_include_paths(repo=Path("/r"), base_ref="a", head_ref="b", differ=empty_diff)
+        == []
+    )
+
+    def boom(*, repo: Path, base_ref: str, head_ref: str) -> Sequence[str]:
+        raise OSError("git not available")
+
+    # Lookup failure keeps the empty include fallback; invents no names.
+    assert (
+        _changed_ocr_include_paths(repo=Path("/r"), base_ref="a", head_ref="b", differ=boom) == []
+    )
+
+
+def test_git_diff_names_preserves_literal_names(monkeypatch) -> None:
+    def fake_run(cmd, *, capture_output, check):
+        assert cmd == ["git", "-C", "/r", "diff", "--name-only", "-z", "base..head"]
+        assert capture_output is True
+        assert check is True
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=b"sub dir/a b.md\x00name\rwith cr.md\x00undecodable\xff\xfe.md\x00"
+        )
+
+    monkeypatch.setattr("verdict.orchestration.review.subprocess.run", fake_run)
+    assert _git_diff_names(repo=Path("/r"), base_ref="base", head_ref="head") == [
+        "sub dir/a b.md",
+        "name\rwith cr.md",
+        os.fsdecode(b"undecodable\xff\xfe.md"),
     ]
 
 
