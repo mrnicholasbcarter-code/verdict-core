@@ -3,6 +3,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+from verdict.orchestration.merge_binding import guard as _merge_binding_guard
+from verdict.orchestration.merge_checks import guard as _merge_checks_guard
+from verdict.orchestration.merge_isolation import guard as _merge_isolation_guard
+from verdict.orchestration.merge_origin import guard as _merge_origin_guard
+from verdict.orchestration.merge_review import guard as _merge_review_guard
+from verdict.orchestration.merge_scope import guard as _merge_scope_guard
+from verdict.orchestration.merge_submit import guard as _merge_submit_guard
+from verdict.orchestration.merge_trust import guard as _merge_trust_guard
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -17,52 +26,7 @@ class Decision:
     refusals: tuple[str, ...]
 
 
-# ---------------------------------------------------------------------------
-# Guard registry: GUARDS below holds the eight guard callables (A5 families in design.md).
-# Each is a stub that refuses until its own story lands.
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Stub guard functions - each returns a refusal string because the real
-# guard modules are built in later stories.  An unbuilt guard must refuse.
-# ---------------------------------------------------------------------------
-
-
-def _merge_origin_guard(evidence: dict[str, Any]) -> str:
-    return "merge_origin: not built yet"
-
-
-def _merge_trust_guard(evidence: dict[str, Any]) -> str:
-    return "merge_trust: not built yet"
-
-
-def _merge_binding_guard(evidence: dict[str, Any]) -> str:
-    return "merge_binding: not built yet"
-
-
-def _merge_checks_guard(evidence: dict[str, Any]) -> str:
-    return "merge_checks: not built yet"
-
-
-def _merge_review_guard(evidence: dict[str, Any]) -> str:
-    return "merge_review: not built yet"
-
-
-def _merge_scope_guard(evidence: dict[str, Any]) -> str:
-    return "merge_scope: not built yet"
-
-
-def _merge_submit_guard(evidence: dict[str, Any]) -> str:
-    return "merge_submit: not built yet"
-
-
-def _merge_isolation_guard(evidence: dict[str, Any]) -> str:
-    return "merge_isolation: not built yet"
-
-
-#: Registry tuple of the eight guard functions.  Order matters - evaluate()
-# walks this tuple and collects every refusal.
+# The guard modules are deliberately refusing stubs until their own tasks land.
 GUARDS: tuple[Any, ...] = (
     _merge_origin_guard,
     _merge_trust_guard,

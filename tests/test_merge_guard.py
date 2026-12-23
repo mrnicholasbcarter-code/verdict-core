@@ -12,6 +12,35 @@ from pathlib import Path
 
 import pytest
 
+
+def test_refuses_with_switch_off_and_all_evidence_valid() -> None:
+    from verdict.orchestration.merge_guard import evaluate
+
+    decision = evaluate({"head_sha": "abc", "base_sha": "def"}, {"merge_enable": False})
+    assert not decision.allowed
+    assert decision.refusals == ("merge_guard: switch off",)
+
+
+def test_unbuilt_guard_refuses() -> None:
+    from verdict.orchestration.merge_guard import evaluate
+
+    decision = evaluate({"head_sha": "abc", "base_sha": "def"}, {"merge_enable": True})
+    assert not decision.allowed
+    assert decision.refusals
+
+
+def test_unknown_or_unreadable_field_refuses() -> None:
+    from verdict.orchestration.merge_guard import evaluate
+
+    for evidence in (
+        {"head_sha": "abc", "base_sha": "def", "extra": "unexpected"},
+        {"head_sha": "abc", "base_sha": None},
+    ):
+        decision = evaluate(evidence, {"merge_enable": True})
+        assert not decision.allowed
+        assert decision.refusals
+
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_SCRIPT = REPO_ROOT / "scripts" / "prime_workflow.py"
 PYTHON = sys.executable
