@@ -3595,6 +3595,7 @@ def main() -> None:
         parsers_routing,
         parsers_runtime,
         parsers_setup,
+        parsers_story,
     )
 
     for registrar in (
@@ -3612,6 +3613,7 @@ def main() -> None:
     # reachability scanner's attribute-chain tracer resolves these registrars.
     parsers_admission.register(subparsers)
     parsers_build_issue.register(subparsers)
+    parsers_story.register(subparsers)
     parsers_autodev.register(subparsers)
     parsers_census.register(subparsers)
     parsers_closeout.register(subparsers)
