@@ -1,11 +1,13 @@
 """Doctor row ``github_delivery``: gh login can push to and open PRs on the repository.
 
-``gh`` and ``git`` are reached only through a stub runner; no process or network is used.
+The doctor ``gh``/``git`` calls are stubbed; the fixture initializes a local git
+repository only so the origin guard resolves a real worktree root.
 """
 
 from __future__ import annotations
 
 import json
+import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -252,6 +254,12 @@ def test_full_doctor_collection_includes_github_delivery(
     monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:1")
     work = tmp_path / "work"
     work.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=work, check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/acme/widgets.git"],
+        cwd=work,
+        check=True,
+    )
     monkeypatch.chdir(work)
 
     import verdict.documentation_preflight as documentation_preflight
