@@ -385,7 +385,10 @@ def _ensure_run_started(
         fence=fence,
         lease=lease,
     )
-    result = start_run(story_id)
+    if lease is None:
+        result = start_run(story_id)
+    else:
+        result = lease.perform_effect(lambda: start_run(story_id))
     outcome = getattr(result, "outcome", None)
     fields: dict[str, Any] = {"effect_id": effect_id}
     if outcome is None or outcome == "COMPLETE":

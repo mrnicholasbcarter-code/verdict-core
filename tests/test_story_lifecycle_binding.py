@@ -427,3 +427,30 @@ def test_unresolved_run_start_intent_is_not_resent_without_cleanup_proof(tmp_pat
 
     assert starts == []
     assert [entry.kind for entry in ledger.fold()].count("intent") == 1
+
+
+def test_lock_replaced_after_intent_prevents_run_dispatch(tmp_path: Path, monkeypatch):
+    from verdict.story_lifecycle.binding import _ensure_run_started
+    from verdict.story_lifecycle.lease import LockLostError, StoryLease
+
+    ledger = StageLedger(tmp_path, "story-dispatch")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    append = lease.append
+    starts = []
+
+    def replace_after_intent(kind, fields):
+        append(kind, fields)
+        if kind == "intent":
+            lock = ledger.directory / "lock"
+            lock.rename(ledger.directory / "old-lock")
+            lock.touch()
+
+    monkeypatch.setattr(lease, "append", replace_after_intent)
+    with pytest.raises(LockLostError):
+        _ensure_run_started(
+            ledger, "story-dispatch", fence=lease.fence, start_run=starts.append, lease=lease
+        )
+    assert starts == []
+    assert ledger.fold()[-1].kind == "intent"
+    with pytest.raises(LockLostError):
+        lease.release()
