@@ -269,3 +269,32 @@ def test_resolver_preserves_trailing_whitespace_in_checkout_root(
     result = _origin_refusals(checkout, "Owner/Repo")
     assert len(result) == 1
     assert result[0].startswith("merge_origin:")
+
+
+def test_refuses_symlink_loops_in_worktree_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", checkout], check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/Owner/Repo.git"],
+        cwd=checkout,
+        check=True,
+    )
+    loop = tmp_path / "loop"
+    loop.mkdir()
+    (loop / "a").symlink_to("b", target_is_directory=False)
+    (loop / "b").symlink_to("a", target_is_directory=False)
+    original_run = subprocess.run
+
+    def run(args, **kwargs):
+        result = original_run(args, **kwargs)
+        if args[:4] == ["git", "worktree", "list", "--porcelain"]:
+            result.stdout = b"worktree " + os.fsencode(loop) + b"\0"
+        return result
+
+    monkeypatch.setattr("verdict.orchestration.merge_origin.subprocess.run", run)
+    assert _origin_refusals(checkout, "Owner/Repo")

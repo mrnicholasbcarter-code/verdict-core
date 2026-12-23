@@ -33,7 +33,10 @@ def _worktree_path(record: list[bytes]) -> Path:
         raise ValueError("malformed worktree path") from exc
     if not path.is_absolute():
         raise ValueError("malformed worktree path")
-    return path.resolve()
+    try:
+        return path.resolve()
+    except RuntimeError as exc:
+        raise ValueError("symlinked worktree path loop") from exc
 
 
 def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
@@ -41,7 +44,10 @@ def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
     home = verdict_home()
     if not home.is_absolute() or not identity.root.is_absolute():
         raise ValueError("absolute paths required")
-    directory = (home / "repos" / identity.key).resolve()
+    try:
+        directory = (home / "repos" / identity.key).resolve()
+    except RuntimeError as exc:
+        raise ValueError("repository home symlink loop") from exc
     try:
         result = subprocess.run(
             ["git", "worktree", "list", "--porcelain", "-z"],
@@ -83,7 +89,7 @@ def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
             or any(directory.is_relative_to(path) for path in paths)
         ):
             raise ValueError("home inside checkout or worktree listing unresolved")
-    except (UnicodeError, OSError) as exc:
+    except (UnicodeError, OSError, RuntimeError) as exc:
         raise ValueError("worktrees_unresolved") from exc
     return directory
 
