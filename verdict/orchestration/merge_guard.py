@@ -3,14 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from verdict.orchestration.merge_binding import guard as _merge_binding_guard
-from verdict.orchestration.merge_checks import guard as _merge_checks_guard
-from verdict.orchestration.merge_isolation import guard as _merge_isolation_guard
-from verdict.orchestration.merge_origin import guard as _merge_origin_guard
-from verdict.orchestration.merge_review import guard as _merge_review_guard
-from verdict.orchestration.merge_scope import guard as _merge_scope_guard
-from verdict.orchestration.merge_submit import guard as _merge_submit_guard
-from verdict.orchestration.merge_trust import guard as _merge_trust_guard
+from verdict.orchestration import merge_origin
 
 
 @dataclass(frozen=True)
@@ -26,9 +19,50 @@ class Decision:
     refusals: tuple[str, ...]
 
 
-# The guard modules are deliberately refusing stubs until their own tasks land.
+# ---------------------------------------------------------------------------
+# Guard registry: GUARDS below holds the eight guard callables (A5 families in design.md).
+# Unbuilt guards refuse until their own stories land.
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Stub guard functions - each returns a refusal string because the real
+# guard modules are built in later stories.  An unbuilt guard must refuse.
+# ---------------------------------------------------------------------------
+
+
+def _merge_trust_guard(evidence: dict[str, Any]) -> str:
+    return "merge_trust: not built yet"
+
+
+def _merge_binding_guard(evidence: dict[str, Any]) -> str:
+    return "merge_binding: not built yet"
+
+
+def _merge_checks_guard(evidence: dict[str, Any]) -> str:
+    return "merge_checks: not built yet"
+
+
+def _merge_review_guard(evidence: dict[str, Any]) -> str:
+    return "merge_review: not built yet"
+
+
+def _merge_scope_guard(evidence: dict[str, Any]) -> str:
+    return "merge_scope: not built yet"
+
+
+def _merge_submit_guard(evidence: dict[str, Any]) -> str:
+    return "merge_submit: not built yet"
+
+
+def _merge_isolation_guard(evidence: dict[str, Any]) -> str:
+    return "merge_isolation: not built yet"
+
+
+#: Registry tuple of the eight guard functions.  Order matters - evaluate()
+# walks this tuple and collects every refusal.
 GUARDS: tuple[Any, ...] = (
-    _merge_origin_guard,
+    merge_origin.guard,
     _merge_trust_guard,
     _merge_binding_guard,
     _merge_checks_guard,
@@ -40,11 +74,11 @@ GUARDS: tuple[Any, ...] = (
 
 
 # ---------------------------------------------------------------------------
-# Required evidence fields that the guard system recognises.  Extra/unknown
-# fields, missing fields, None / empty values are all rejected (fail-closed).
+# The composer requires both SHAs. Each guard validates its own evidence.
 # ---------------------------------------------------------------------------
 
 _REQUIRED_FIELDS: frozenset[str] = frozenset({"head_sha", "base_sha"})
+_KNOWN_FIELDS = _REQUIRED_FIELDS | {"repo_root", "bound_repository"}
 
 
 # ---------------------------------------------------------------------------
@@ -77,8 +111,7 @@ def _validate_evidence(evidence: dict[str, Any]) -> str | None:
     Fail-closed: any field that is unknown, missing, malformed, or
     unreadable causes a refusal.
     """
-    # --- unknown fields (any key not in _REQUIRED_FIELDS) ---
-    unknown = set(evidence.keys()) - _REQUIRED_FIELDS
+    unknown = set(evidence) - _KNOWN_FIELDS
     if unknown:
         extra = sorted(unknown)[0]
         return f"merge_guard: unknown evidence field: {extra}"
@@ -113,9 +146,7 @@ def evaluate(evidence: dict[str, Any], policy: dict[str, Any] | None = None) -> 
     Any unknown, missing, malformed or unreadable evidence field causes the
     evaluation to fail closed (refuse).
 
-    The eight guard functions are taken from the *GUARDS* registry; each
-    returns a refusal string because the real guard modules are built in
-    later stories.  An unbuilt guard therefore always refuses.
+    Each guard in *GUARDS* returns a refusal string or None. Unbuilt guards refuse.
 
     :param evidence: recorded evidence about a merge-candidate run.
     :param policy: operator policy dict (may contain ``merge_enable``).

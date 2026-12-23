@@ -53,6 +53,25 @@ def parse_github_remote(url: str) -> tuple[str | None, bool]:
     return path, credential
 
 
+def _git_root(root: Path) -> Path:
+    """Resolve the actual git repository root from any path within the worktree."""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            check=False,
+            cwd=root,
+            capture_output=True,
+            timeout=10,
+        )
+        if result.returncode == 0 and result.stdout:
+            # Git prints one record-terminating newline. Preserve every other
+            # character: worktree paths may legitimately end in whitespace.
+            return Path(result.stdout.decode().removesuffix("\n"))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError("origin_unresolved") from exc
+    raise ValueError("origin_unresolved")
+
+
 def resolve_repository(
     root: Path, *, runner: Callable[[Sequence[str], Path], Any] | None = None
 ) -> RepositoryIdentity:
@@ -89,4 +108,5 @@ def resolve_repository(
     if len(slugs) != 2 or not slugs[0] or not slugs[1] or slugs[0].lower() != slugs[1].lower():
         raise ValueError("origin_ambiguous")
     owner, name = slugs[0].split("/")
-    return RepositoryIdentity(root, owner, name)
+    actual_root = _git_root(root)
+    return RepositoryIdentity(actual_root, owner, name)
