@@ -1724,6 +1724,7 @@ class Prober:
             return screen(provider, model_ids, left / 2)
 
         futures: dict[tuple[str, str], Future[Mapping[str, Mapping[str, Any]] | None]] = {}
+        reserved_requests = 0
         with ThreadPoolExecutor(max_workers=self.agentic_concurrency) as pool:
             for key, group in groups.items():
                 if self._stop.is_set():
@@ -1732,11 +1733,23 @@ class Prober:
                 if self.monotonic() >= deadline:
                     stats.agentic_stopped_reason = "wall_cap"
                     break
+                available = max(0, self._request_cap - stats.requests - reserved_requests)
+                if self.gateway_auth_check is not None and self._gateway_auth_result is None:
+                    available = max(0, available - 1)
+                if available <= 0:
+                    stats.agentic_stopped_reason = "request_cap"
+                    break
+                if len(group) > available:
+                    # Reserve only what can be dispatched; never let the transport
+                    # receive a group larger than the remaining hard budget.
+                    group = group[:available]
+                    groups[key] = group
                 amount = len(group)
                 now = self.clock()
                 if not self.cache.consume(key[0], now, pool=key[1], amount=amount):
                     # Empty bucket: skip this pool's screen; do not launch.
                     continue
+                reserved_requests += amount
                 futures[key] = pool.submit(_dispatch_screen, key[0], [r.route_id for r in group])
             outcomes: dict[tuple[str, str], Mapping[str, Mapping[str, Any]] | None] = {}
             for key, future in futures.items():
@@ -1758,16 +1771,18 @@ class Prober:
                 if key[1] not in cooled_before:
                     unscreened.update(route.route_id for route in group)
                 continue
-            allowed = max(0, self._request_cap - stats.requests)
-            if self.gateway_auth_check is not None and self._gateway_auth_result is None:
-                allowed = max(0, allowed - 1)
-            if len(results) > allowed:
-                stats.agentic_stopped_reason = "request_cap"
-                return []
-            stats.screened += len(group)
-            stats.requests += len(results)
+            # Only IDs in the reserved group are counted. A transport that
+            # returns extras cannot inflate the hard request budget.
+            submitted_ids = {route.route_id for route in group}
+            counted = {
+                model_id: result
+                for model_id, result in results.items()
+                if model_id in submitted_ids
+            }
+            stats.screened += len(counted)
+            stats.requests += len(counted)
             for route in group:
-                result = results.get(route.route_id)
+                result = counted.get(route.route_id)
                 if result is None:
                     continue
                 if self._record_screen(route, result, now):

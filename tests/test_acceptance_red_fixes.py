@@ -1194,3 +1194,36 @@ def test_both_read_failures_are_named_when_neither_read_works(
     assert quality["caught_by_acceptance"] is None
     assert quality["held_by_acceptance"] is None
     assert quality["recovery_read_error"] == "OSError"
+
+
+def test_screen_dispatches_only_remaining_hard_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    routes = [AdmittedRoute(f"p0/m{i}", "p0", "free", pool="p0") for i in range(10)]
+    screens: list[list[str]] = []
+
+    def screen(provider: str, model_ids: list[str], timeout: float) -> dict[str, dict[str, str]]:
+        screens.append(list(model_ids))
+        return {model_id: {"status": "ok"} for model_id in model_ids} | {
+            "p0/evil": {"status": "ok"}
+        }
+
+    prober, _ = _reprobe_prober(
+        tmp_path,
+        monkeypatch,
+        routes,
+        unproven=frozenset(routes),
+        max_requests=10,
+        agentic_max_routes=10,
+        screen_transport=screen,
+    )
+    monkeypatch.setattr(prober.cache, "consume", lambda *args, **kwargs: True)
+    prober._request_cap = 10
+    stats = CycleStats()
+    stats.requests = 6
+    survivors = prober._screen(routes, stats, deadline=prober.monotonic() + 30)
+
+    assert len(screens) == 1
+    assert len(screens[0]) == 4
+    assert stats.requests == 10
+    assert len(survivors) == 4
