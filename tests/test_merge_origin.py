@@ -1,7 +1,9 @@
 """Offline origin and repository home checks for the merge guard."""
 
+import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -175,6 +177,76 @@ def test_refuses_home_inside_actual_checkout_when_root_is_subdir(
     result = _origin_refusals(subdir, "Owner/Repo")
     assert len(result) == 1
     assert result[0].startswith("merge_origin:")
+
+
+def test_refuses_home_under_symlink_alias_of_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", checkout], check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/Owner/Repo.git"],
+        cwd=checkout,
+        check=True,
+    )
+    alias = tmp_path / "checkout-alias"
+    alias.symlink_to(checkout, target_is_directory=True)
+    home = alias / "home"
+    home.mkdir()
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+    original_run = subprocess.run
+
+    def run(args, **kwargs):
+        result = original_run(args, **kwargs)
+        if args[:4] == ["git", "worktree", "list", "--porcelain"]:
+            result.stdout = result.stdout.replace(os.fsencode(checkout), os.fsencode(alias))
+        return result
+
+    monkeypatch.setattr("verdict.orchestration.merge_origin.subprocess.run", run)
+    assert _origin_refusals(checkout, "Owner/Repo")
+
+
+def test_refuses_malformed_or_incomplete_worktree_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q", checkout], check=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/Owner/Repo.git"],
+        cwd=checkout,
+        check=True,
+    )
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "external-home"))
+    original_run = subprocess.run
+
+    def run(args, **kwargs):
+        result = original_run(args, **kwargs)
+        if args[:4] == ["git", "worktree", "list", "--porcelain"]:
+            result.stdout = b"worktree " + os.fsencode(tmp_path / "elsewhere") + b"\0broken\0"
+        return result
+
+    monkeypatch.setattr("verdict.orchestration.merge_origin.subprocess.run", run)
+    assert _origin_refusals(checkout, "Owner/Repo")
+    for malformed in (
+        b"worktree " + os.fsencode(checkout) + b"\x00HEAD " + b"a" * 40 + b"\x00",
+        b"worktree " + os.fsencode(checkout) + b"\x00HEAD " + b"a" * 40 + b"\x00\x00\x00",
+        b"worktree " + os.fsencode(tmp_path / "elsewhere") + b"\x00HEAD " + b"a" * 40 + b"\x00\x00",
+    ):
+        monkeypatch.setattr(
+            "verdict.orchestration.merge_origin.subprocess.run",
+            lambda args, malformed=malformed, **kwargs: (
+                SimpleNamespace(returncode=0, stdout=malformed)
+                if args[:4] == ["git", "worktree", "list", "--porcelain"]
+                else original_run(args, **kwargs)
+            ),
+        )
+        assert _origin_refusals(checkout, "Owner/Repo")
 
 
 def test_resolver_preserves_trailing_whitespace_in_checkout_root(

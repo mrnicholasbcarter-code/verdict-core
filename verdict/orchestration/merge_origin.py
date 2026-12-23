@@ -8,6 +8,34 @@ from verdict import repository_identity
 from verdict.paths import verdict_home
 
 
+def _worktree_path(record: list[bytes]) -> Path:
+    if len(record) < 2 or not record[0].startswith(b"worktree "):
+        raise ValueError("malformed worktree record")
+    path_bytes = record[0][len(b"worktree ") :]
+    if not path_bytes or any(field.startswith(b"worktree ") for field in record[1:]):
+        raise ValueError("malformed worktree record")
+    fields: set[bytes] = set()
+    for field in record[1:]:
+        key = field.split(b" ", 1)[0]
+        if key in fields or key not in {
+            b"HEAD",
+            b"branch",
+            b"detached",
+            b"bare",
+            b"locked",
+            b"prunable",
+        }:
+            raise ValueError("malformed worktree record")
+        fields.add(key)
+    try:
+        path = Path(path_bytes.decode())
+    except UnicodeError as exc:
+        raise ValueError("malformed worktree path") from exc
+    if not path.is_absolute():
+        raise ValueError("malformed worktree path")
+    return path.resolve()
+
+
 def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
     """Return the repository's external state directory without creating it."""
     home = verdict_home()
@@ -26,13 +54,37 @@ def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
         raise ValueError("worktrees_unresolved") from exc
     if result.returncode:
         raise ValueError("worktrees_unresolved")
-    paths = [
-        Path(field.removeprefix(b"worktree ").decode()).resolve()
-        for field in result.stdout.split(b"\x00")
-        if field.startswith(b"worktree ")
-    ]
-    if not paths or any(directory.is_relative_to(path) for path in paths):
-        raise ValueError("home inside checkout or worktree listing unresolved")
+    try:
+        fields = result.stdout.split(b"\x00")
+        if len(fields) < 4 or fields[-1] != b"" or fields[-2] != b"":
+            raise ValueError("incomplete worktree listing")
+        paths: list[Path] = []
+        record: list[bytes] = []
+        for field in fields[:-1]:
+            if not field:
+                if not record:
+                    raise ValueError("empty worktree record")
+                paths.append(_worktree_path(record))
+                record = []
+            elif field.startswith(b"worktree "):
+                if record:
+                    raise ValueError("missing worktree record separator")
+                record = [field]
+            elif not record:
+                raise ValueError("worktree field missing")
+            else:
+                record.append(field)
+        if record:
+            raise ValueError("unterminated worktree record")
+        root = identity.root.resolve()
+        if (
+            not paths
+            or not any(root.is_relative_to(path) for path in paths)
+            or any(directory.is_relative_to(path) for path in paths)
+        ):
+            raise ValueError("home inside checkout or worktree listing unresolved")
+    except (UnicodeError, OSError) as exc:
+        raise ValueError("worktrees_unresolved") from exc
     return directory
 
 
