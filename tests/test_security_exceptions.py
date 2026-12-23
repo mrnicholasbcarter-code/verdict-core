@@ -43,8 +43,8 @@ ACTIVE_ENTRY = {
 }
 
 
-def test_fixed_pillow_has_no_security_exceptions() -> None:
-    """Every locked Pillow is fixed and no longer needs an advisory exception."""
+def test_fixed_pillow_only_allows_scoped_expiring_exception() -> None:
+    """Every locked Pillow is fixed; any residual exception is scoped and unexpired."""
     try:
         import tomllib
     except ModuleNotFoundError:
@@ -56,7 +56,11 @@ def test_fixed_pillow_has_no_security_exceptions() -> None:
     pillow_versions = [p["version"] for p in packages if p["name"] == "pillow"]
     assert pillow_versions
     assert all(int(version.split(".")[0]) >= 13 for version in pillow_versions)
-    assert not any(exc.package == "pillow" for exc in sx.load_exceptions())
+    pillow_exceptions = [exc for exc in sx.load_exceptions() if exc.package == "pillow"]
+    # GHSA-rr9w-vmjp-9cg9 has no patched Pillow release; a scoped, expiring
+    # exception is allowed, but only against the exact locked version.
+    assert all(exc.version in pillow_versions for exc in pillow_exceptions)
+    assert all(date.fromisoformat(exc.expires) >= date.today() for exc in pillow_exceptions)
 
 
 def test_all_locked_dnspython_versions_are_fixed() -> None:

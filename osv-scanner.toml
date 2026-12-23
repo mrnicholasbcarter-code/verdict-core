@@ -6,4 +6,9 @@ vulnerability.ignore = true
 reason = "Development-only dependency; excluded from the runtime security gate."
 
 # BEGIN generated IgnoredVulns -- run: python scripts/generate_osv_exceptions.py
+[[IgnoredVulns]]
+id = "GHSA-rr9w-vmjp-9cg9"
+ignoreUntil = 2027-06-30
+reason = "CVE-2026-137940 (ImageMath integer division/modulo) has no patched Pillow release; medium severity and no exploitation path in this service image. Tracked for an upstream fix or compensating control. (package=pillow version=13.0.0; removal: Upgrade to a Pillow release containing the fix or document an approved compensating control.)"
+
 # END generated IgnoredVulns
