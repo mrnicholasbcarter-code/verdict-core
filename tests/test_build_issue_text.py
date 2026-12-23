@@ -485,3 +485,10 @@ def test_new_dependency_heading_cannot_replace_hidden_original() -> None:
         STORY + "\n~<!-- -->~~\n## Depends on\n#9\n~<!-- -->~~\n## Dep<!-- -->ends on\n#10"
     )
     assert result.reasons == ("markup_ambiguous",)
+
+
+def test_html_comment_end_tag_accepts_bang_form() -> None:
+    result = parse(STORY.replace("Ship", "A<!--hidden--!>B"))
+    assert not result.reasons
+    assert result.sections is not None
+    assert result.sections.goal == "AB"

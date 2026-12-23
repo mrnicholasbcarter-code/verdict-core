@@ -162,13 +162,13 @@ def _classify(lines: list[str]) -> tuple[bytearray, set[int]]:
     # Ignore backticks inside closed comments while pairing inline spans.
     comments: dict[int, int] = {}
     candidate = None
-    for token in re.finditer(r"<!--|-->|`+", source):
+    for token in re.finditer(r"<!--|--!>|-->|`+", source):
         start = token.start()
         if code[start]:
             continue
         if token[0] == "<!--":
             candidate = start
-        elif token[0] == "-->":
+        elif token[0] in ("-->", "--!>"):
             candidate = None
         elif candidate is not None:
             comments[start] = candidate
@@ -198,6 +198,9 @@ def _classify(lines: list[str]) -> tuple[bytearray, set[int]]:
     if fence:
         raise _AmbiguousError
     return code, fences
+
+
+_COMMENT_END = re.compile(r"--!?>")
 
 
 def _clean(raw: str) -> tuple[str, bytearray, StripCounts]:
@@ -238,21 +241,25 @@ def _clean(raw: str) -> tuple[str, bytearray, StripCounts]:
             for match in re.finditer("<!--", line):
                 pos = start + match.start()
                 if code[pos] and start not in fences:
-                    close = body.find("-->", pos + 4)
-                    if close >= 0 and any(
-                        _heading_name(m[1]) == "depends on"
-                        for m in dependency_pattern.finditer(body, pos, close)
-                    ):
-                        raise _AmbiguousError
+                    close_match = _COMMENT_END.search(body, pos + 4)
+                    if close_match is not None:
+                        close = close_match.start()
+                        if any(
+                            _heading_name(m[1]) == "depends on"
+                            for m in dependency_pattern.finditer(body, pos, close)
+                        ):
+                            raise _AmbiguousError
                 if pos < kept or code[pos]:
                     continue
-                end = body.find("-->", pos + 4)
-                if end < 0 or re.match(r"^(?: {4}| {0,3}\t)", line):
+                close_match = _COMMENT_END.search(body, pos + 4)
+                if close_match is None or re.match(r"^(?: {4}| {0,3}\t)", line):
                     raise _AmbiguousError
-                if any(code[pos : end + 3]):
+                end = close_match.start()
+                end_len = len(close_match.group())
+                if any(code[pos : end + end_len]):
                     raise _AmbiguousError
                 pieces.append(slice(kept, pos))
-                kept = end + 3
+                kept = end + end_len
                 comments += 1
         if not pieces:
             return body, code, StripCounts(invisible, comments, definitions)
