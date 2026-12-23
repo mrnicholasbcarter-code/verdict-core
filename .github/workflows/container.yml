@@ -59,12 +59,12 @@ jobs:
             exit 1
           fi
           echo "$out" | grep -Fq "VERDICT_RECEIPTS_DB must be configured"
-          # With a token and a fresh named volume, the non-root server starts and answers /health.
-          # The gateway key is required too: without it serve fails closed before binding.
+          # This smoke test isolates volume/startup behavior from upstream availability.
+          # Gateway key validation has focused mocked coverage in test_first_run_messages.py.
           docker volume create verdict-ci-data >/dev/null
           docker run -d --name verdict-serve -p 18000:8000 \
             -e LLMGATE_AUTH_TOKEN=ci-token -e VERDICT_RECEIPTS_DB=/data/receipts.db \
-            -e OMNIROUTE_API_KEY=ci-gateway-key \
+            -e LLMGATE_ALLOW_ANONYMOUS=true \
             -v verdict-ci-data:/data verdict-core:ci serve --host 0.0.0.0 --port 8000 >/dev/null
           ok=""
           for _ in $(seq 1 30); do
