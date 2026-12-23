@@ -542,7 +542,7 @@ wheels = [
 
 [[package]]
 name = "code-review-graph"
-version = "2.4.0"
+version = "2.4.0.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -554,9 +554,9 @@ dependencies = [
     { name = "tree-sitter-language-pack" },
     { name = "watchdog" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cb/43/509bf0abf209062ff7bfecfb71f884c66137a5ceda7d7891c9ba898be4df/code_review_graph-2.4.0.tar.gz", hash = "sha256:0664dc854567872fd0f72bb3b41eeca09f35dc55f6c8f5fe1034a41fb5b44978", size = 1110105, upload-time = "2026-11-11T13:59:30.467Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/88/91/3cc1c1ff3fdcd85fc2bb07f884a2be6cb18a55ab1586678aa2fdffb8e10e/code_review_graph-2.4.0.1.tar.gz", hash = "sha256:8d81f514b3ed365bb721765056cba9647adcef5f227a0926e26440f6d0afa2b0", size = 1202710, upload-time = "2026-12-15T21:10:25.239Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c2/35/9cba6855bd4d0e81b9d48fcf2854a83acd117b0e5d1b7245863179633bc8/code_review_graph-2.4.0-py3-none-any.whl", hash = "sha256:9239d7312d7b50229b4fa85cbddd48d1f4a259ecf8e301ec1c8992b8e83fdacf", size = 1076152, upload-time = "2026-11-11T13:59:28.985Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/be/acd538cd1f3c874efe50965d4aeaf18f15d4d2d0623ab57c9c0099a39638/code_review_graph-2.4.0.1-py3-none-any.whl", hash = "sha256:d338494142b79274eca538b2d7ddfc253b9b57b9e39f3e054cfb17de3329f5cd", size = 1160815, upload-time = "2026-12-15T21:10:24.011Z" },
 ]
 
 [[package]]
