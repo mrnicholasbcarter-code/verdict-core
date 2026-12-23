@@ -1,0 +1,1 @@
+{"data":{"repository":{"d0":{"__typename":"Issue","number":1481,"repository":{"nameWithOwner":"mrnicholasbcarter-code/verdict-core"},"state":"CLOSED","stateReason":"COMPLETED"},"d1":null}},"errors":[{"type":"NOT_FOUND","path":["repository","d1"],"locations":[{"line":1,"column":308}],"message":"Could not resolve to an issue or pull request with the number of 999999."}]}

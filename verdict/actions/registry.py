@@ -1719,6 +1719,25 @@ def _action_demo_run(**kwargs: Any) -> ActionResult:
 # ---------------------------------------------------------------------------
 
 
+def _action_build_issue(**kwargs: Any) -> ActionResult:
+    from pathlib import Path
+
+    from verdict.intake import run_intake
+    from verdict.paths import verdict_home
+
+    number = kwargs.get("number")
+    if isinstance(number, bool) or not isinstance(number, int):
+        return ActionResult(
+            data={"status": "refused", "reason": "invalid_request", "reasons": ["invalid_request"]},
+            ok=False,
+            exit_code=3,
+        )
+    data, _record = run_intake(number, home=verdict_home(), root=Path.cwd().resolve())
+    status = data.get("status")
+    exit_code = {"accepted": 0, "refused": 3, "failed": 4}.get(str(status), 4)
+    return ActionResult(data=data, ok=status == "accepted", exit_code=exit_code)
+
+
 def _register_builtins() -> None:
     """Register the built-in action set at import time."""
     from verdict.actions.run_controls import cancel_node, cancel_run, retry_node
@@ -2963,6 +2982,16 @@ def _register_builtins() -> None:
     ]
     for spec, fn in _specs:
         register(spec, fn)
+    register(
+        ActionSpec(
+            "build-issue",
+            "github",
+            "read",
+            "Read-only GitHub issue intake and local decision record",
+            "Health",
+        ),
+        _action_build_issue,
+    )
 
 
 _register_builtins()

@@ -1,0 +1,13 @@
+{
+  "recorded": true,
+  "date": "2026-12-12",
+  "repository": "mrnicholasbcarter-code/verdict-core",
+  "query_constant": "STANDING_QUERY",
+  "query_sha256": "7687efe6c05f59c7009d4cc5e044f72d8306c0c577f92bca7241a40cdf851461",
+  "exit_status": 0,
+  "numbers": [
+    1270
+  ],
+  "issue": 1270,
+  "note": "open story with prose-only Depends-on"
+}

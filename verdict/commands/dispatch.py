@@ -1468,6 +1468,65 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         _cmd_pr_watch(parser, args)
     elif args.command == "deliver":
         _cmd_deliver(args)
+    elif args.command == "build-issue":
+        from verdict.actions.registry import run_action
+
+        result = run_action("build-issue", {"number": args.number})
+        if getattr(args, "json", False):
+            print(json.dumps(result.data, indent=2, sort_keys=True))
+        else:
+            status = result.data.get("status", "failed")
+            reasons = result.data.get("reasons", [])
+            failure = result.data.get("failure") or {}
+            if failure.get("code"):
+                reasons = [failure["code"]]
+            print(f"status: {status}")
+            explanations = {
+                "invalid_request": "issue number must be a positive 32-bit integer",
+                "issue_not_found": "GitHub has no issue with this number",
+                "not_an_issue": "this number is a pull request, not an issue",
+                "operator_not_authorised": "the authenticated GitHub user lacks write permission",
+                "not_operator_authored": "the issue was not authored by the authenticated user",
+                "body_edited_by_other": "the issue body has a non-operator or unattributed edit",
+                "issue_closed": "the issue is closed",
+                "missing_story_label": "the issue lacks the type/story label",
+                "label_applied_by_other": "the type/story label was applied by someone else",
+                "operator_only": "the issue is reserved for operator-only work",
+                "epic_issue": "epics must be split into smaller stories",
+                "needs_splitting": "the issue is too large and must be split",
+                "unsafe_markup": "a kept section contains unsafe HTML markup",
+                "markup_ambiguous": "the issue markup could not be classified safely",
+                "section_ambiguous": "Goal or Acceptance check appears more than once",
+                "goal_missing": "the issue has no usable Goal section",
+                "acceptance_missing": "the issue has no usable Acceptance check section",
+                "section_too_large": "a kept section exceeds the 16,384-character limit",
+                "dependency_open": "a dependency is still open",
+                "dependency_not_completed": "a dependency closed without completion",
+                "dependency_unverifiable": "one or more dependencies could not be verified",
+                "repository_unknown": "the current checkout has no resolvable GitHub origin",
+                "gh_missing": "GitHub CLI (gh) is not installed",
+                "gh_unauthenticated": "GitHub CLI is not authenticated",
+                "github_unreachable": "GitHub could not be reached",
+                "github_response_invalid": "GitHub returned an invalid response",
+                "github_response_incomplete": "GitHub returned an incomplete page",
+                "issue_changed_during_read": "issue facts changed between staged reads",
+                "superseded_by_newer_run": "a newer intake run superseded this one",
+                "unexpected_exception": "intake stopped after an unexpected internal error",
+                "record_write_failed": "the local decision record could not be committed",
+                "lock_unavailable": "the issue intake record is locked; retry",
+            }
+            for reason in reasons:
+                print(f"- {reason}: {explanations.get(reason, 'intake rule not satisfied')}")
+            record = result.data.get("record_path")
+            print(f"record: {record}" if record else "record: not written")
+            if status == "accepted":
+                print("stopped here: next stage (spec drafting) is not installed")
+            elif status == "refused":
+                print("stopped here: intake refusal; no downstream stage was started")
+            else:
+                print("stopped here: intake could not establish a complete decision")
+        if not result.ok:
+            raise SystemExit(result.exit_code)
     elif args.command == "admission":
         _cmd_admission(parser, args)
     elif args.command == "discovery":

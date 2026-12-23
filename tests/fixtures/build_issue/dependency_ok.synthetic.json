@@ -1,0 +1,27 @@
+{
+  "exit": 0,
+  "stdout": {
+    "data": {
+      "repository": {
+        "d0": {
+          "__typename": "Issue",
+          "number": 7,
+          "repository": {
+            "nameWithOwner": "acme/widgets"
+          },
+          "state": "CLOSED",
+          "stateReason": "COMPLETED"
+        },
+        "d1": {
+          "__typename": "Issue",
+          "number": 8,
+          "repository": {
+            "nameWithOwner": "acme/widgets"
+          },
+          "state": "OPEN",
+          "stateReason": null
+        }
+      }
+    }
+  }
+}

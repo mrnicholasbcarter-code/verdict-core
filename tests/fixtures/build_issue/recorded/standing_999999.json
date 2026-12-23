@@ -1,0 +1,1 @@
+{"data":{"viewer":{"login":"mrnicholasbcarter-code","databaseId":243571768},"repository":{"viewerPermission":"ADMIN","issueOrPullRequest":null}},"errors":[{"type":"NOT_FOUND","path":["repository","issueOrPullRequest"],"locations":[{"line":1,"column":138}],"message":"Could not resolve to an issue or pull request with the number of 999999."}]}
