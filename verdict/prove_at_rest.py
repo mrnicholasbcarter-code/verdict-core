@@ -1022,7 +1022,12 @@ class Prober:
                 and not r.non_chat
                 and r.capacity == "free"
             ]
-            self._reprobe_reserved = min(len(can_reprobe) * AGENTIC_TURNS, self.max_requests)
+            reserved_per_route = AGENTIC_TURNS
+            # A targeted route must pass its configured screen before the
+            # tool conversation; that screen request is part of the reservation.
+            reserved_per_route += int(self.screen_transport is not None)
+            reserved = len(can_reprobe) * reserved_per_route
+            self._reprobe_reserved = min(reserved, self.max_requests)
         else:
             self._reprobe_reserved = 0
         try:
@@ -1198,6 +1203,9 @@ class Prober:
             auth_gate=auth_gate,
         )
         chat_max = max(0, self.max_requests - self._reprobe_reserved)
+        # The later agentic phase shares this cycle budget with chat. Keep the
+        # remaining reserved budget for named reprobes and screen requests.
+        self._request_cap = chat_max
         if chat_max <= 0:
             stats.stopped_reason = stats.stopped_reason or "request_cap"
             return
@@ -1464,21 +1472,34 @@ class Prober:
         if self.monotonic() >= deadline:
             stats.agentic_stopped_reason = "wall_cap"
             return
+        # Direct callers of run_agentic_probes get the normal phase-wide cap;
+        # run_once may temporarily lower it to protect an upcoming reprobe.
+        self._request_cap = self.max_requests
+        # Separate explicit reprobes before screening. Their screen + tool turns
+        # are reserved from the same cycle budget; screening the entire stale
+        # population first could consume that reservation on unrelated routes.
+        forced, pending = self._split_reprobe(pending, snapshot, stats)
         if self.screen_transport is not None:
-            pending = self._screen(pending, stats, deadline)
-            if stats.agentic_stopped_reason:
-                return
+            if forced:
+                forced = self._screen(forced, stats, deadline)
+                if stats.agentic_stopped_reason:
+                    return
+            elif pending:
+                # An explicit operator reprobe owns its reserved screen and
+                # tool-turn budget. Do not let unrelated candidates consume it.
+                pending = self._screen(pending, stats, deadline)
+                if stats.agentic_stopped_reason:
+                    return
         # Routes the operator named are extra: they do not use up the
         # ``agentic_max_routes`` slots of the routes the cycle picked itself.
-        forced, pending = self._split_reprobe(pending, snapshot, stats)
         pending = [*forced, *pending[: self.agentic_max_routes]]
         # BOD-297: the agentic phase shares the cycle's single request budget
         # with the chat phase (and the gateway screen). Conversations that
         # would exceed the remaining requests are deferred, never run over it.
         remaining_requests = self.max_requests - stats.requests
-        pending = pending[: max(0, remaining_requests // AGENTIC_TURNS)]
+        pending = pending[: max(0, remaining_requests) // AGENTIC_TURNS]
         self._cycle_started = phase_start
-        self._request_cap = stats.requests + AGENTIC_TURNS * len(pending) + 1
+        self._request_cap = self.max_requests
         if stats.reprobe is not None:
             kept = {route.route_id for route in pending}
             for route_id in stats.reprobe["queued"]:
@@ -1673,6 +1694,13 @@ class Prober:
                     group.append(route)
         if not groups:
             return []
+        available = max(0, self._request_cap - stats.requests)
+        screen_limit = max(0, available // (AGENTIC_TURNS + 1))
+        if not screen_limit:
+            stats.agentic_stopped_reason = "request_cap"
+            return []
+        if len(groups) > screen_limit:
+            groups = dict(list(groups.items())[:screen_limit])
         remaining = deadline - self.monotonic()
         if self._stop.is_set():
             stats.agentic_stopped_reason = "stopped"
@@ -1696,6 +1724,7 @@ class Prober:
             return screen(provider, model_ids, left / 2)
 
         futures: dict[tuple[str, str], Future[Mapping[str, Mapping[str, Any]] | None]] = {}
+        reserved_requests = 0
         with ThreadPoolExecutor(max_workers=self.agentic_concurrency) as pool:
             for key, group in groups.items():
                 if self._stop.is_set():
@@ -1704,11 +1733,23 @@ class Prober:
                 if self.monotonic() >= deadline:
                     stats.agentic_stopped_reason = "wall_cap"
                     break
+                available = max(0, self._request_cap - stats.requests - reserved_requests)
+                if self.gateway_auth_check is not None and self._gateway_auth_result is None:
+                    available = max(0, available - 1)
+                if available <= 0:
+                    stats.agentic_stopped_reason = "request_cap"
+                    break
+                if len(group) > available:
+                    # Reserve only what can be dispatched; never let the transport
+                    # receive a group larger than the remaining hard budget.
+                    group = group[:available]
+                    groups[key] = group
                 amount = len(group)
                 now = self.clock()
                 if not self.cache.consume(key[0], now, pool=key[1], amount=amount):
                     # Empty bucket: skip this pool's screen; do not launch.
                     continue
+                reserved_requests += amount
                 futures[key] = pool.submit(_dispatch_screen, key[0], [r.route_id for r in group])
             outcomes: dict[tuple[str, str], Mapping[str, Mapping[str, Any]] | None] = {}
             for key, future in futures.items():
@@ -1730,10 +1771,18 @@ class Prober:
                 if key[1] not in cooled_before:
                     unscreened.update(route.route_id for route in group)
                 continue
-            stats.screened += len(group)
-            stats.requests += len(results)
+            # Only IDs in the reserved group are counted. A transport that
+            # returns extras cannot inflate the hard request budget.
+            submitted_ids = {route.route_id for route in group}
+            counted = {
+                model_id: result
+                for model_id, result in results.items()
+                if model_id in submitted_ids
+            }
+            stats.screened += len(counted)
+            stats.requests += len(counted)
             for route in group:
-                result = results.get(route.route_id)
+                result = counted.get(route.route_id)
                 if result is None:
                     continue
                 if self._record_screen(route, result, now):

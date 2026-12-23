@@ -272,6 +272,41 @@ def test_reprobe_respects_the_request_cap(tmp_path: Path, monkeypatch: pytest.Mo
     assert stats.reprobe == {"queued": ["pa/m"], "skipped": {"pb/m": "request_cap"}}
 
 
+def test_run_once_reserves_request_budget_for_forced_reprobe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    routes = [AdmittedRoute(f"p{i}/m", f"p{i}", "free", pool=f"p{i}") for i in range(10)]
+    target = "p0/m"
+    screens: list[tuple[str, list[str]]] = []
+
+    def screen(provider: str, model_ids: list[str], timeout: float) -> dict[str, dict[str, str]]:
+        screens.append((provider, list(model_ids)))
+        return {model_id: {"status": "ok"} for model_id in model_ids}
+
+    prober, sent = _reprobe_prober(
+        tmp_path,
+        monkeypatch,
+        routes,
+        unproven=frozenset({target}),
+        max_requests=15,
+        agentic_max_routes=10,
+        reprobe_routes=frozenset({target}),
+        screen_transport=screen,
+    )
+
+    def spend_chat_budget(routes, started, stats):
+        stats.requests = prober.max_requests - prober._reprobe_reserved
+        prober._confirm_gateway_auth(stats)
+
+    monkeypatch.setattr(prober, "_run_chat_phase", spend_chat_budget)
+    stats = prober.run_once()
+
+    assert stats.requests <= prober.max_requests
+    assert screens == [("p0", [target])]
+    assert stats.reprobe == {"queued": [target], "skipped": {}}
+    assert sent == [target]
+
+
 def test_prove_at_rest_once_passes_repeatable_reprobe_to_the_prober(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1159,3 +1194,36 @@ def test_both_read_failures_are_named_when_neither_read_works(
     assert quality["caught_by_acceptance"] is None
     assert quality["held_by_acceptance"] is None
     assert quality["recovery_read_error"] == "OSError"
+
+
+def test_screen_dispatches_only_remaining_hard_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    routes = [AdmittedRoute(f"p0/m{i}", "p0", "free", pool="p0") for i in range(10)]
+    screens: list[list[str]] = []
+
+    def screen(provider: str, model_ids: list[str], timeout: float) -> dict[str, dict[str, str]]:
+        screens.append(list(model_ids))
+        return {model_id: {"status": "ok"} for model_id in model_ids} | {
+            "p0/evil": {"status": "ok"}
+        }
+
+    prober, _ = _reprobe_prober(
+        tmp_path,
+        monkeypatch,
+        routes,
+        unproven=frozenset(routes),
+        max_requests=10,
+        agentic_max_routes=10,
+        screen_transport=screen,
+    )
+    monkeypatch.setattr(prober.cache, "consume", lambda *args, **kwargs: True)
+    prober._request_cap = 10
+    stats = CycleStats()
+    stats.requests = 6
+    survivors = prober._screen(routes, stats, deadline=prober.monotonic() + 30)
+
+    assert len(screens) == 1
+    assert len(screens[0]) == 4
+    assert stats.requests == 10
+    assert len(survivors) == 4
