@@ -3974,14 +3974,32 @@ def start_server(port: int = 8000, host: str | None = None, reload: bool = False
     # request fails with 401 (gateway key half rotated). Surface it at startup
     # instead of serving silently with a stale or missing key.
     if not allow_anonymous:
-        from verdict.credentials_store import resolve_gateway_key
+        import httpx
 
-        if resolve_gateway_key() is None:
+        from verdict.credentials_store import resolve_gateway_binding
+
+        gateway_url, api_key = resolve_gateway_binding()
+        if api_key is None:
             raise ValueError(
                 "no OmniRoute gateway key resolved; complete the gateway key "
                 "rotation (set OMNIROUTE_API_KEY or write "
                 "~/.config/verdict/omniroute-api-key) or export "
                 "VERDICT_OMNIROUTE_API_KEY"
+            )
+        try:
+            response = httpx.get(
+                f"{gateway_url.rstrip('/')}/models",
+                headers={"Authorization": f"Bearer {api_key}"},
+                timeout=10.0,
+            )
+        except httpx.HTTPError as exc:
+            raise ValueError(
+                "OmniRoute gateway key validation failed; verify gateway URL/key"
+            ) from exc
+        if response.status_code != 200:
+            raise ValueError(
+                f"OmniRoute gateway key validation failed (HTTP {response.status_code}); "
+                "verify gateway URL/key"
             )
     kwargs: dict[str, Any] = {"port": port}
     if unix_socket:

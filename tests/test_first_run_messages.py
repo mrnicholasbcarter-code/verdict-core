@@ -93,6 +93,9 @@ def test_serve_with_both_settings_still_starts(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("LLMGATE_AUTH_TOKEN", "first-run-test-token")
     monkeypatch.setenv("VERDICT_RECEIPTS_DB", ":memory:")
     monkeypatch.setenv("OMNIROUTE_API_KEY", "gateway-key")
+    import httpx
+
+    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: httpx.Response(200))
     cli.main()
     assert runs == [{"port": 8000, "host": "127.0.0.1"}]
 
@@ -143,6 +146,85 @@ def test_start_server_gateway_key_requirement(
         verdict_api.start_server(port=8000)
     assert runs == []
     monkeypatch.setenv("OMNIROUTE_API_KEY", "gateway-key")
+    import httpx
+
+    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: httpx.Response(401))
+    with pytest.raises(ValueError, match="gateway key validation failed"):
+        verdict_api.start_server(port=8000)
+    assert runs == []
+
+
+def test_start_server_validates_gateway_key_before_serving(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import httpx
+    import uvicorn
+
+    from verdict import api as verdict_api
+
+    runs: list[dict[str, Any]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: runs.append(kw))
+    monkeypatch.setenv("LLMGATE_AUTH_TOKEN", "first-run-test-token")
+    monkeypatch.setenv("VERDICT_RECEIPTS_DB", ":memory:")
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "gateway-key")
+    monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://gateway.test/v1")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / ".verdict"))
+    requests: list[tuple[str, str, dict[str, str]]] = []
+
+    def request(url: str, **kwargs: Any) -> httpx.Response:
+        requests.append(("GET", url, kwargs["headers"], kwargs["timeout"]))
+        return httpx.Response(200)
+
+    monkeypatch.setattr(httpx, "get", request)
+    verdict_api.start_server(port=8000)
+    assert requests == [
+        ("GET", "http://gateway.test/v1/models", {"Authorization": "Bearer gateway-key"}, 10.0)
+    ]
+    assert runs == [{"port": 8000, "host": "127.0.0.1"}]
+
+
+def test_start_server_gateway_probe_rejects_forbidden_or_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import httpx
+    import uvicorn
+
+    from verdict import api as verdict_api
+
+    runs: list[dict[str, Any]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: runs.append(kw))
+    monkeypatch.setenv("LLMGATE_AUTH_TOKEN", "first-run-test-token")
+    monkeypatch.setenv("VERDICT_RECEIPTS_DB", ":memory:")
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "gateway-key")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / ".verdict"))
+
+    for status in (401, 403, 404, 500):
+        monkeypatch.setattr(
+            httpx, "get", lambda *args, _status=status, **kw: httpx.Response(_status)
+        )
+        with pytest.raises(ValueError, match="gateway key validation failed"):
+            verdict_api.start_server(port=8000)
+    monkeypatch.setattr(
+        httpx, "get", lambda *args, **kwargs: (_ for _ in ()).throw(httpx.ConnectError("offline"))
+    )
+    with pytest.raises(ValueError, match="gateway key validation failed"):
+        verdict_api.start_server(port=8000)
+    assert runs == []
+
+
+def test_start_server_anonymous_mode_skips_gateway_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uvicorn
+
+    from verdict import api as verdict_api
+
+    runs: list[dict[str, Any]] = []
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: runs.append(kw))
+    monkeypatch.setenv("LLMGATE_ALLOW_ANONYMOUS", "true")
+    monkeypatch.delenv("OMNIROUTE_API_KEY", raising=False)
     verdict_api.start_server(port=8000)
     assert runs == [{"port": 8000, "host": "127.0.0.1"}]
 
