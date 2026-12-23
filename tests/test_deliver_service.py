@@ -513,3 +513,19 @@ def test_open_pr_that_is_already_ready_fails_with_pr_not_draft_and_is_not_record
     assert not (run_dir / DELIVERY_DIGEST_FILE).exists()
     assert not any(c[:3] == ["gh", "pr", "ready"] or c[:2] == ["gh", "api"] for c in runner.calls)
     assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)
+
+
+def test_ready_pr_without_record_is_adopted(tmp_path: Path) -> None:
+    """An interrupted delivery whose PR was already ready is adopted, not refused."""
+    run_dir = _make_run(tmp_path)
+    row = json.dumps([{"number": 77, "url": PR_URL, "isDraft": False, "headRefOid": INTEGRATION}])
+    runner = FakeRunner(handlers={("gh", "pr", "list"): CommandResult(0, row)})
+    outcome = deliver_run(_request(run_dir, repository="acme/repo"), runner=runner, clock=_clock)
+    assert outcome.status is DeliverStatus.DELIVERED
+    assert outcome.ready is True
+    assert outcome.ready_reason == "adopted_ready_pr"
+    record = read_delivery_record(run_dir)
+    assert record.ready is True
+    assert record.ready_reason == "adopted_ready_pr"
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)

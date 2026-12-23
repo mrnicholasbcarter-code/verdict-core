@@ -16,6 +16,7 @@ from verdict.orchestration.deliver_publish import (
     PublishError,
     PublishReason,
     PublishResult,
+    find_open_pr,
     publish_branch_and_pr,
 )
 
@@ -255,3 +256,25 @@ def test_default_runner_never_uses_shell() -> None:
 def test_default_runner_maps_missing_executable() -> None:
     result = deliver_publish.run_command(["verdict-no-such-binary-xyz"])
     assert result.returncode == 127
+
+
+def test_find_open_passes_repo_when_set() -> None:
+    runner = FakeRunner(handlers={("gh", "pr", "list"): CommandResult(0, "[]")})
+    assert find_open_pr(_plan(), runner, repository="acme/repo") == (None, None)
+    listing = next(c for c in runner.calls if c[:3] == ["gh", "pr", "list"])
+    assert listing[listing.index("--repo") + 1] == "acme/repo"
+
+
+def test_publish_derives_repo_from_origin_when_plan_has_none() -> None:
+    runner = FakeRunner(
+        handlers={
+            ("git", "remote", "get-url", "origin"): CommandResult(
+                0, "git@github.com:acme/repo.git\n"
+            ),
+            ("gh", "pr", "list"): _open_pr(),
+        }
+    )
+    result = publish_branch_and_pr(_plan(), "Title", "Refs #7", runner=runner)
+    assert isinstance(result, PublishResult)
+    listing = next(c for c in runner.calls if c[:3] == ["gh", "pr", "list"])
+    assert listing[listing.index("--repo") + 1] == "acme/repo"

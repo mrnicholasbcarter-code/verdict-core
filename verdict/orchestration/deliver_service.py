@@ -43,9 +43,11 @@ from verdict.orchestration.deliver_publish import (
     DEFAULT_PUSH_TIMEOUT_S,
     CommandRunner,
     PublishError,
+    PublishResult,
     run_command,
 )
 from verdict.orchestration.deliver_publish import check_worktree_at_commit as _check_worktree
+from verdict.orchestration.deliver_publish import find_ready_pr as _find_ready_pr
 from verdict.orchestration.deliver_publish import publish_branch_and_pr as _publish
 from verdict.orchestration.deliver_render import render_pull_request
 from verdict.orchestration.ready_gate import (
@@ -455,15 +457,27 @@ def deliver_run(
             title=rendered.title,
             body=rendered.body,
         )
-    result = _publish(
-        plan,
-        rendered.title,
-        rendered.body,
-        runner=runner or run_command,
-        push_runner=push_runner,
-        cwd=Path(repo_dir) if repo_dir is not None else None,
-        intent=run_dir / "pr-create.intent",
+    active_runner = runner or run_command
+    cwd = Path(repo_dir) if repo_dir is not None else None
+    adopted = (
+        _find_ready_pr(plan, active_runner, cwd, plan.repository)
+        if plan.repository is not None
+        else None
     )
+    if adopted is not None:
+        result: PublishResult | PublishError = adopted
+        adopted_ready = True
+    else:
+        result = _publish(
+            plan,
+            rendered.title,
+            rendered.body,
+            runner=active_runner,
+            push_runner=push_runner,
+            cwd=cwd,
+            intent=run_dir / "pr-create.intent",
+        )
+        adopted_ready = False
     if isinstance(result, PublishError):
         return _outcome(
             plan,
@@ -474,11 +488,9 @@ def deliver_run(
             body=rendered.body,
         )
 
-    active_runner = runner or run_command
-    cwd = Path(repo_dir) if repo_dir is not None else None
     ready_fields: dict[str, Any] = {
-        "ready": False,
-        "ready_reason": READY_SKIPPED,
+        "ready": adopted_ready,
+        "ready_reason": "adopted_ready_pr" if adopted_ready else READY_SKIPPED,
         "review_level": plan.review.level,
         "reviewer_route": plan.review.route_id,
         "extra_review_ran": False,
@@ -489,7 +501,7 @@ def deliver_run(
         "extra_review_detail": "",
         "ci_polls": 0,
     }
-    if bool(getattr(request, "run_ready_gate", True)):
+    if bool(getattr(request, "run_ready_gate", True)) and not adopted_ready:
         gate = run_pr_ready_gate(
             plan,
             pr_ref=result.pr_url,
@@ -497,6 +509,7 @@ def deliver_run(
             reviewer=reviewer,
             runner=active_runner,
             cwd=cwd,
+            repository=plan.repository,
             deadline_s=deadline_s,
         )
         ready_fields.update(

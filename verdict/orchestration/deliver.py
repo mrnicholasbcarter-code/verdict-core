@@ -59,6 +59,7 @@ class DeliverRequest:
     issue_number: int
     issue_title: str = ""
     base_branch: str = DEFAULT_BASE_BRANCH
+    repository: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,6 +105,7 @@ class DeliverPlan:
     openspec_change: str | None
     nodes: tuple[NodeSummary, ...]
     review: ReviewEvidence
+    repository: str | None = None
 
 
 @dataclass(frozen=True)
@@ -366,4 +368,5 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
             implementer_families=implementer_families,
             reviewer_family=route_family(reviewer_route),
         ),
+        repository=request.repository,
     )
