@@ -459,9 +459,22 @@ class ClaimsLedger:
             valid_until=self._freshness(claim).expires_at,
             trust="verified" if claim.status == "verified" else "observed",
             authority="verified" if claim.status == "verified" else "unverified",
-            status="active"
-            if claim.status in {"active", "verified"}
-            else cast(Literal["observed", "superseded", "disputed"], claim.status),
+            status=(
+                "active"
+                if claim.status in {"active", "verified"}
+                else cast(
+                    Literal[
+                        "active",
+                        "observed",
+                        "stale",
+                        "superseded",
+                        "disputed",
+                        "missing",
+                        "unavailable",
+                    ],
+                    claim.status,
+                )
+            ),
             confidence=float(claim.confidence),
         )
 
