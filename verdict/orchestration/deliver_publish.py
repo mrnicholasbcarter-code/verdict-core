@@ -199,6 +199,28 @@ def _remote_branch_sha(
     return None, None
 
 
+def resolve_origin_repo(runner: CommandRunner, cwd: Path | None) -> str | None:
+    """Return ``owner/name`` from ``origin``, or None when it cannot be determined."""
+    result = runner(["git", "remote", "get-url", "origin"], cwd)
+    if result.returncode != 0:
+        return None
+    url = result.stdout.strip()
+    if not url:
+        return None
+    path = url
+    if url.startswith("git@") and ":" in url:
+        path = url.split(":", 1)[1]
+    elif "://" in url:
+        path = url.split("://", 1)[1].split("/", 1)[-1]
+    path = path.rstrip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    parts = path.split("/")
+    if len(parts) < 2:
+        return None
+    return f"{parts[-2]}/{parts[-1]}"
+
+
 def _classify_push_failure(result: CommandResult, branch: str) -> PublishError:
     """Map a failed ``git push`` to ``branch_exists``, ``vgate_rejected`` or ``push_failed``."""
     timed_out = _TIMED_OUT_RE.search(result.stderr) if result.returncode == _TIMEOUT_RC else None
@@ -334,7 +356,7 @@ def check_worktree_at_commit(
 
 
 def find_open_pr(
-    plan: DeliverPlan, runner: CommandRunner, cwd: Path | None = None
+    plan: DeliverPlan, runner: CommandRunner, cwd: Path | None = None, repository: str | None = None
 ) -> tuple[str | None, PublishError | None]:
     """Return the URL of an open draft PR for the head branch, if one exists.
 
@@ -343,11 +365,13 @@ def find_open_pr(
     An open PR that is ready is ``pr_not_draft``; one whose draft state cannot be read
     is ``pr_lookup_failed``.
     """
+    repo_args = ["--repo", repository] if repository else []
     result = runner(
         [
             "gh",
             "pr",
             "list",
+            *repo_args,
             "--state",
             "open",
             "--head",
@@ -389,19 +413,81 @@ def find_open_pr(
     return None, None
 
 
+def find_ready_pr(
+    plan: DeliverPlan, runner: CommandRunner, cwd: Path | None = None, repository: str | None = None
+) -> PublishResult | None:
+    """Return an open ready PR whose head and branch match the plan, if one exists.
+
+    Used only when there is no delivery record yet, to adopt an interrupted delivery
+    whose pull request was already marked ready. A lookup failure is treated as no
+    match so the normal publish path still produces its own error.
+    """
+    repo_args = ["--repo", repository] if repository else []
+    result = runner(
+        [
+            "gh",
+            "pr",
+            "list",
+            *repo_args,
+            "--state",
+            "open",
+            "--head",
+            plan.head_branch.strip(),
+            "--base",
+            plan.base_branch.strip(),
+            "--json",
+            "number,url,isDraft,headRefOid",
+            "--limit",
+            "1",
+        ],
+        cwd,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        rows = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(rows, list) or len(rows) != 1:
+        return None
+    row = rows[0]
+    if not isinstance(row, dict):
+        return None
+    url = row.get("url")
+    head = str(row.get("headRefOid") or "")
+    head_match = head == plan.integration_commit or (
+        len(plan.integration_commit) < 40 and head.startswith(plan.integration_commit)
+    )
+    if (
+        row.get("isDraft") is False
+        and isinstance(url, str)
+        and _PR_URL_RE.fullmatch(url)
+        and head_match
+    ):
+        return PublishResult(pr_url=url, branch=plan.head_branch.strip(), created=False)
+    return None
+
+
 def create_draft_pr(
-    plan: DeliverPlan, title: str, body: str, runner: CommandRunner, cwd: Path | None = None
+    plan: DeliverPlan,
+    title: str,
+    body: str,
+    runner: CommandRunner,
+    cwd: Path | None = None,
+    repository: str | None = None,
 ) -> tuple[str | None, PublishError | None]:
     """Create a draft PR. The body goes through a temp file, never argv."""
     fd, name = tempfile.mkstemp(prefix="verdict-deliver-", suffix=".md")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(body)
+        repo_args = ["--repo", repository] if repository else []
         result = runner(
             [
                 "gh",
                 "pr",
                 "create",
+                *repo_args,
                 "--draft",
                 "--base",
                 plan.base_branch.strip(),
@@ -426,7 +512,11 @@ def create_draft_pr(
 
 
 def _recover_create(
-    intent: Path, plan: DeliverPlan, runner: CommandRunner, cwd: Path | None
+    intent: Path,
+    plan: DeliverPlan,
+    runner: CommandRunner,
+    cwd: Path | None,
+    repository: str | None = None,
 ) -> PublishResult | PublishError:
     """Read only. A branch-name match alone cannot prove who created a PR."""
     unresolved = PublishError(
@@ -440,11 +530,13 @@ def _recover_create(
     if not re.fullmatch(r"[0-9a-f]{32}", token):
         return unresolved
     lookup_limit = 100
+    repo_args = ["--repo", repository] if repository else []
     result = runner(
         [
             "gh",
             "pr",
             "list",
+            *repo_args,
             "--state",
             "all",
             "--head",
@@ -514,13 +606,14 @@ def publish_branch_and_pr(
         return unavailable
     if push_runner is None and runner is run_command:
         push_runner = functools.partial(run_command, timeout=DEFAULT_PUSH_TIMEOUT_S)
+    repository = plan.repository or resolve_origin_repo(runner, cwd)
     if intent is not None and os.path.lexists(intent):
-        return _recover_create(intent, plan, runner, cwd)
+        return _recover_create(intent, plan, runner, cwd, repository)
     pushed = push_branch(plan, runner, cwd, push_runner=push_runner)
     if pushed is not None:
         return pushed
     branch = plan.head_branch.strip()
-    existing, lookup_error = find_open_pr(plan, runner, cwd)
+    existing, lookup_error = find_open_pr(plan, runner, cwd, repository)
     if lookup_error is not None:
         return lookup_error
     if existing is not None:
@@ -545,7 +638,7 @@ def publish_branch_and_pr(
                 "Cannot persist PR creation intent; stopping before create.",
             )
         body = f"{body}\n\n<!-- verdict-create:{token} -->\n"
-    url, create_error = create_draft_pr(plan, title, body, runner, cwd)
+    url, create_error = create_draft_pr(plan, title, body, runner, cwd, repository)
     if create_error is not None:
         if intent is not None:
             return PublishError(PublishReason.CREATION_UNCONFIRMED, create_error.message)

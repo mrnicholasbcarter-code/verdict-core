@@ -202,10 +202,12 @@ def _cmd_pr_watch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
 def _cmd_deliver(args: argparse.Namespace) -> None:
     """Handle ``verdict deliver`` CLI command."""
     from verdict.commands.parsers_deliver import EXIT_FAILED, EXIT_REFUSED
+    from verdict.orchestration.deliver_publish import resolve_origin_repo, run_command
     from verdict.orchestration.deliver_review import DEFAULT_GATEWAY, make_cross_family_reviewer
     from verdict.orchestration.deliver_service import DeliverRunRequest, DeliverStatus, deliver_run
 
     run_dir = _resolve_run_dir(args.run, args.runs_dir)
+    repo_dir = Path.cwd()
     request = DeliverRunRequest(
         run_dir=run_dir,
         issue_number=args.issue,
@@ -215,6 +217,8 @@ def _cmd_deliver(args: argparse.Namespace) -> None:
         ci_deadline_s=args.ci_deadline * 60.0,
         run_ready_gate=not args.no_ready,
         push_timeout_s=args.push_timeout * 60.0,
+        repo_dir=repo_dir,
+        repository=resolve_origin_repo(run_command, repo_dir),
     )
     reviewer = make_cross_family_reviewer(
         repo=Path.cwd(),

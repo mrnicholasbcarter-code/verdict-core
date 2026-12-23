@@ -346,8 +346,12 @@ def _statuses_state(payload: Any) -> str:
     return "red" if state in _STATUS_RED else "pending"
 
 
+def _repo_scope(repository: str | None) -> str:
+    return f"repos/{repository}" if repository else "{owner}/{repo}"
+
+
 def _read_check_runs(
-    runner: CommandRunner, head_sha: str, cwd: Path | None
+    runner: CommandRunner, head_sha: str, cwd: Path | None, repository: str | None = None
 ) -> tuple[list[Any], bool, CommandResult | None]:
     """Every check run of the commit, following pages until ``total_count`` is reached.
 
@@ -363,7 +367,7 @@ def _read_check_runs(
             [
                 "gh",
                 "api",
-                f"repos/{{owner}}/{{repo}}/commits/{head_sha}/check-runs"
+                f"{_repo_scope(repository)}/commits/{head_sha}/check-runs"
                 f"?per_page={_CHECK_RUNS_PER_PAGE}&page={page}",
             ],
             cwd,
@@ -382,18 +386,18 @@ def _read_check_runs(
 
 
 def _poll_checks(
-    runner: CommandRunner, head_sha: str, cwd: Path | None
+    runner: CommandRunner, head_sha: str, cwd: Path | None, repository: str | None = None
 ) -> tuple[str, CommandResult | None]:
     """One poll: ``red`` if anything failed, ``green`` only on complete green evidence.
 
     The two CI mechanisms (check runs and legacy commit statuses) are neutral when one of
     them has no evidence at all; with no evidence in both, the answer is ``pending``.
     """
-    runs, complete, failure = _read_check_runs(runner, head_sha, cwd)
+    runs, complete, failure = _read_check_runs(runner, head_sha, cwd, repository)
     if failure is not None:
         return "pending", failure
     statuses, failure = _gh_json(
-        runner, ["gh", "api", f"repos/{{owner}}/{{repo}}/commits/{head_sha}/status"], cwd
+        runner, ["gh", "api", f"{_repo_scope(repository)}/commits/{head_sha}/status"], cwd
     )
     if failure is not None:
         return "pending", failure
@@ -408,10 +412,20 @@ def _poll_checks(
 
 
 def _verify_head(
-    runner: CommandRunner, ref: str, sha: str, cwd: Path | None, *, review_ran: bool, polls: int = 0
+    runner: CommandRunner,
+    ref: str,
+    sha: str,
+    cwd: Path | None,
+    *,
+    review_ran: bool,
+    polls: int = 0,
+    repository: str | None = None,
 ) -> PrReadyOutcome | None:
     """Return a stop outcome unless the pull request head is still ``sha``."""
-    view, failure = _gh_json(runner, ["gh", "pr", "view", ref, "--json", "headRefOid"], cwd)
+    repo_args = ["--repo", repository] if repository else []
+    view, failure = _gh_json(
+        runner, ["gh", "pr", "view", *repo_args, ref, "--json", "headRefOid"], cwd
+    )
     if failure is not None:
         return _stop(
             PrReadyReason.GH_FAILED,
@@ -438,6 +452,7 @@ def run_pr_ready_gate(
     reviewer: CrossFamilyReviewer | None = None,
     runner: CommandRunner = run_command,
     cwd: Path | None = None,
+    repository: str | None = None,
     deadline_s: float = DEFAULT_CI_DEADLINE_S,
     poll_interval_s: float = DEFAULT_CI_POLL_INTERVAL_S,
     clock: Callable[[], float] = time.monotonic,
@@ -471,7 +486,7 @@ def run_pr_ready_gate(
         if stopped is not None:
             return replace(stopped, extra_review=summary)
 
-    moved = _verify_head(runner, ref, sha, cwd, review_ran=review_ran)
+    moved = _verify_head(runner, ref, sha, cwd, review_ran=review_ran, repository=repository)
     if moved is not None:
         return replace(moved, extra_review=summary)
 
@@ -479,7 +494,7 @@ def run_pr_ready_gate(
     polls = 0
     while True:
         polls += 1
-        state, failure = _poll_checks(runner, sha, cwd)
+        state, failure = _poll_checks(runner, sha, cwd, repository)
         if failure is not None:
             return _stop(
                 PrReadyReason.GH_FAILED,
@@ -510,7 +525,9 @@ def run_pr_ready_gate(
         sleep(min(poll_interval_s, remaining))
 
     # The wait may have lasted up to the deadline: promote only the commit that was checked.
-    moved = _verify_head(runner, ref, sha, cwd, review_ran=review_ran, polls=polls)
+    moved = _verify_head(
+        runner, ref, sha, cwd, review_ran=review_ran, polls=polls, repository=repository
+    )
     if moved is not None:
         return replace(moved, extra_review=summary)
     try:
@@ -529,7 +546,8 @@ def run_pr_ready_gate(
             polls=polls,
             extra_review=summary,
         )
-    ready = runner(["gh", "pr", "ready", ref], cwd)
+    repo_args = ["--repo", repository] if repository else []
+    ready = runner(["gh", "pr", "ready", *repo_args, ref], cwd)
     if ready.returncode != 0:
         return _stop(
             PrReadyReason.GH_FAILED,

@@ -638,3 +638,14 @@ def test_summary_survives_a_red_check_a_moved_head_and_a_pending_check() -> None
 def test_positional_outcome_construction_still_works() -> None:
     outcome = ready_gate.PrReadyOutcome(True, None, "ok", True, 2)
     assert outcome.extra_review is None
+
+
+def test_ready_gate_passes_repo_when_supplied() -> None:
+    gh = FakeGh()
+    outcome = run_pr_ready_gate(
+        _plan_at("family"), pr_ref="PR", head_sha=HEAD, runner=gh, repository="acme/repo"
+    )
+    assert outcome.ready
+    for call in gh.calls:
+        if call[:2] == ["gh", "pr"] and len(call) > 2 and call[2] in {"view", "ready"}:
+            assert call[call.index("--repo") + 1] == "acme/repo"
