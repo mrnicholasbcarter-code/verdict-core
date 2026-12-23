@@ -93,11 +93,11 @@
   },
   {
     "qualified_name": "verdict.claims_ledger.evaluate_claim_freshness",
-    "reason": "UNTRIAGED: evaluate_claim_freshness has no resolved reference; Append-only claims ledger with deterministic selection and hydration (verdict/claims_ledger.py)."
+    "reason": "ALLOWLIST: evaluate_claim_freshness is an exported helper for the pending claims query API; no production caller yet (verdict/claims_ledger.py)."
   },
   {
     "qualified_name": "verdict.claims_ledger.hydrate_claims",
-    "reason": "UNTRIAGED: hydrate_claims has no resolved reference; Append-only claims ledger with deterministic selection and hydration (verdict/claims_ledger.py)."
+    "reason": "ALLOWLIST: hydrate_claims is an exported helper for the pending claims hydration API; no production caller yet (verdict/claims_ledger.py)."
   },
   {
     "qualified_name": "verdict.compaction.compact_session_state",

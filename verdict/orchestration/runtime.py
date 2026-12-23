@@ -3670,7 +3670,7 @@ class DagRuntime:
                 except (TypeError, ValueError):
                     pass
                 if supports_timeout:
-                    review_call = cast(Any, review)(
+                    review_call = cast(Callable[..., Awaitable[ReviewResult]], review)(
                         repo=repo,
                         base_ref=base_ref,
                         head_ref=head_ref,
