@@ -86,13 +86,6 @@ class NotInstalled:
         self.stage = stage
 
 
-class MergeAuthority:
-    """Merge authority is disabled; external merge is only observed."""
-
-    def authorize(self, *_args: Any, **_kwargs: Any) -> None:
-        raise PermissionError("merge_authority_disabled")
-
-
 def _guarded(**required: Any) -> Callable[[Mapping[str, Any]], bool]:
     return lambda evidence: all(evidence.get(key) == value for key, value in required.items())
 
