@@ -72,3 +72,13 @@ The command is additive. Removing it returns delivery to the controller. Existin
 ## ADR impact
 
 This implements ADR-052 decisions 3, 6, 7 and 10. No ADR changes.
+
+## 7. Detached delivery worktree
+
+`verdict deliver <run>` SHALL deliver the run's integration commit without requiring the caller's checkout to be at that commit or clean. It SHALL create a detached git worktree of the integration commit under `<verdict_home>/repos/<key>/delivery/<run_id>`, run the ready gate and push from that worktree, and remove it on every exit path. The caller's checkout is used only to resolve the shared origin identity and is never checked out, reset, or staged.
+
+- Worktree path: `<verdict_home>/repos/<key>/delivery/<run_id>`, created `0700`; refuse any path that resolves outside that root. The worktree is a linked worktree and never a copy of the caller's repository.
+- Pre-push gate: the ready gate runs in the detached worktree with the installed `verdict` and the repository toolchain. The worktree has no virtual environment or repository cache; the gate uses the installed environment and the Verdict home cache. Record measured wall time and whether the gate passed. If the gate cannot run, fail closed with `delivery_worktree_gate_unavailable` rather than skipping the gate.
+- Interruption: remove the worktree in a `finally` after the push attempt and after the ready gate. If the process is killed, a startup GC reaps delivery worktrees that have no live delivery lease and whose run deadline has passed; it never reaps a worktree while a delivery is active. A leftover worktree is never silently reused.
+- Explicit directory: the existing refusal stays for a caller that passes an explicit directory. Only `verdict deliver <run>` (no directory argument) uses the detached worktree. The explicit-directory behaviour remains `worktree_not_at_integration_commit` when the directory is not at the integration commit with a clean tree.
+- Acceptance: `verdict deliver <run>` from any checkout and dirty tree delivers the integration commit through the pre-push gate and leaves that checkout untouched; an interrupted delivery leaves no worktree; the post-merge launcher runs `verdict orchestrate` then `verdict deliver` with no git command in between and produces a draft PR.
