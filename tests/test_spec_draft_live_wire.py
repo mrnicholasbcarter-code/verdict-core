@@ -309,3 +309,36 @@ def test_action_story_run_uses_live_wiring_and_handles_wait_and_dep_error(
     assert not refused.ok and refused.exit_code == 2
     assert refused.data["state"] == "blocked"
     assert "route_unavailable" in str(refused.data["reason"])
+
+
+@pytest.mark.parametrize("capacity", [CapacityClass.METERED, CapacityClass.UNKNOWN, None])
+def test_builder_requires_eligible_non_metered_worker(
+    tmp_path: Path, capacity: CapacityClass | None
+) -> None:
+    frontier, _ = _routes()
+    workers = [] if capacity is None else [_verdict("pw/gpt-worker", capacity)]
+    with pytest.raises(RuntimeError, match="route_unavailable:no_non_metered_builder"):
+        sd._build_live_specify_draft_deps(
+            root=tmp_path,
+            home=tmp_path / "home",
+            issue=1,
+            selector_factory=lambda *a, **k: _FakeSelector(frontier, workers),
+            executor=_FakeExecutor([]),
+        )
+
+
+def test_cross_family_review_excludes_unapproved_capacity(tmp_path: Path) -> None:
+    frontier = [_verdict("pa/claude-alpha", CapacityClass.FREE)]
+    workers = [
+        _verdict("pb/gpt-beta", CapacityClass.SUBSCRIPTION),
+        _verdict("pc/gemini-paid", CapacityClass.METERED),
+        _verdict("pd/qwen-unknown", CapacityClass.UNKNOWN),
+    ]
+    with pytest.raises(RuntimeError, match="no_cross_family_reviewer"):
+        sd._build_live_specify_draft_deps(
+            root=tmp_path,
+            home=tmp_path / "home",
+            issue=1,
+            selector_factory=lambda *a, **k: _FakeSelector(frontier, workers),
+            executor=_FakeExecutor([]),
+        )
