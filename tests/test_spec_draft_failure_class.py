@@ -14,13 +14,13 @@ from verdict.orchestration.contracts import WorkerTerminal
 class TerminalFake:
     answer_only_supported = True
 
-    def __init__(self, terminal: WorkerTerminal) -> None:
+    def __init__(self, terminal: Any) -> None:
         self.terminal = terminal
         self.calls: list[dict[str, Any]] = []
 
     async def run(
         self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float, tools: bool = True
-    ) -> WorkerTerminal:
+    ) -> Any:
         self.calls.append({"prompt": prompt, "route_id": route_id, "tools": tools})
         return self.terminal
 
@@ -87,6 +87,8 @@ def _fail(
         ("bad", 400, sd._DraftStatus.ROUTE_UNAVAILABLE, "drafter_bad_request status=400"),
         ("missing", 404, sd._DraftStatus.ROUTE_UNAVAILABLE, "drafter_model_unavailable status=404"),
         ("boom", 503, sd._DraftStatus.ROUTE_UNAVAILABLE, "drafter_upstream_temporary status=503"),
+        ("continue", 100, sd._DraftStatus.ROUTE_UNAVAILABLE, "drafter_unknown status=100"),
+        ("done", 599, sd._DraftStatus.ROUTE_UNAVAILABLE, "drafter_upstream_temporary status=599"),
         ("provider hiccup", None, sd._DraftStatus.ROUTE_UNAVAILABLE, "drafter_unknown"),
         ("", None, sd._DraftStatus.ROUTE_UNAVAILABLE, "drafter_empty_output"),
     ],
@@ -114,6 +116,28 @@ def test_failed_terminal_omits_prompt_output_and_credentials(tmp_path: Path) -> 
     assert "sk-abcdefghijklmnopqrstuvwxyz123456" not in blob
     assert "Bearer" not in blob
     assert "Authorization" not in blob
+
+
+class RawStatusTerminal:
+    ok = False
+    output = "partial"
+    error = "provider hiccup"
+    stop_reason = ""
+
+    def __init__(self, status_code: object) -> None:
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize("status_code", [True, False, 0, 99, 600, -1, 999999, "503", 503.0])
+def test_invalid_or_out_of_range_status_is_omitted(tmp_path: Path, status_code: object) -> None:
+    fake = TerminalFake(RawStatusTerminal(status_code))
+    bundle, problem = sd._run_drafter_call(
+        executor=fake, selection="route-a", prompt="secret-prompt-text", cwd=tmp_path
+    )
+    assert bundle is None and problem is not None
+    assert problem.status is sd._DraftStatus.ROUTE_UNAVAILABLE
+    assert problem.detail == "drafter_unknown"
+    assert "status=" not in problem.detail
 
 
 def test_ok_malformed_json_stays_unparseable_not_provider_failure(tmp_path: Path) -> None:

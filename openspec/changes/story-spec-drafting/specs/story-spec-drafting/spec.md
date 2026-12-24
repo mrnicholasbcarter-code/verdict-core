@@ -126,7 +126,7 @@ Before each model dispatch, push, PR creation and build authorization the caller
 #### Scenario: A failed drafter call names a bounded failure class
 
 - **WHEN** the answer-only executor returns an unsuccessful terminal
-- **THEN** the outcome is `route_unavailable` or `budget_exhausted`, the detail names the failure class and any HTTP status, and the detail contains no prompt, response body or credential
+- **THEN** the outcome is `route_unavailable` or `budget_exhausted`, the detail names the failure class and an HTTP status only when it is an integer from 100 to 599, and the detail contains no prompt, response body or credential
 
 ### Requirement: The drafter is a frontier-band route and the reviewer is of another family
 

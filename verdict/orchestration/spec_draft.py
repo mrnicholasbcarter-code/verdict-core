@@ -939,18 +939,28 @@ def _check_draft_size_and_shape(
 _OPENSPEC_PIN = "1.13.2"
 _DRAFTER_CATEGORY_RE = re.compile(r"[a-z][a-z0-9_]{0,40}")
 _DRAFTER_FAILURES = FailureIntelligence()
+_HTTP_STATUS_MIN = 100
+_HTTP_STATUS_MAX = 599
+
+
+def _http_status_code(value: Any) -> int | None:
+    """Keep only a real HTTP status. ``bool`` is an ``int`` subclass and is rejected."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if _HTTP_STATUS_MIN <= value <= _HTTP_STATUS_MAX:
+        return value
+    return None
 
 
 def _failed_drafter_terminal(terminal: Any) -> WorkerTerminal:
     """Copy only classifier inputs; never retain prompt or credential-bearing text for output."""
-    status_code = getattr(terminal, "status_code", None)
     retry_after = getattr(terminal, "retry_after_seconds", None)
     output = getattr(terminal, "output", "")
     return WorkerTerminal(
         ok=bool(getattr(terminal, "ok", False)),
         output=output if isinstance(output, str) else "",
         error=str(getattr(terminal, "error", "") or ""),
-        status_code=status_code if isinstance(status_code, int) else None,
+        status_code=_http_status_code(getattr(terminal, "status_code", None)),
         stop_reason=str(getattr(terminal, "stop_reason", "") or ""),
         retry_after_seconds=float(retry_after) if isinstance(retry_after, (int, float)) else None,
     )
