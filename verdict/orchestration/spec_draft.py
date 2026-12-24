@@ -633,6 +633,13 @@ _INSTRUCTIONS = (
     "Each capability name must match [a-z][a-z0-9-]{1,40} and be unique (at most 3 specs). "
     "Size limits: proposal <=12288 bytes, design <=30720 bytes, tasks <=16384 bytes, each spec <=20480 bytes, total <=81920 bytes. "
     "Never include HTML comments (<!-- or -->), closing keyword phrases like Closes #N, external URLs/links, hidden/control characters, or secrets."
+    'VALIDATOR EXACT TEMPLATES: in proposal.md put "### New Capabilities" under ## Capabilities with bullets like - `foo-bar`: description '
+    '(capability names in specs array must match those bullets), put "## Impact" text including labels KNOWN:, INFERRED: and NOT AVAILABLE:, '
+    'and include a "## Acceptance Criteria" heading with acceptance bullet lines. In each spec object content use this exact skeleton: '
+    "# Spec Delta: <title>\n\n## ADDED Requirements\n\n### Requirement: <short name>\n<one or two sentence requirement>\n\n"
+    "#### Scenario: <name>\n- **WHEN** <condition>\n- **THEN** <expected result> (you may add more ### Requirement: blocks each with #### Scenario:). "
+    "Every design section must have a non-empty substantive body."
+    "In EVERY tasks.md task group include a task stating its verification method with words like verify, test or proof (for example - [ ] 1.2 Test and verify with pytest ...)."
 )
 
 
@@ -1967,10 +1974,20 @@ def _draft_spec(
                 )
             return _evaluate_review_result(reviewer_call(rev_route, bundle))
 
+        base_draft_call = effective_draft
+
+        def _stamped_draft(
+            prompt: str, budget: _RevisionBudget
+        ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
+            bundle_out, draft_problem = base_draft_call(prompt, budget)
+            if bundle_out is None:
+                return None, draft_problem
+            return _with_verbatim_acceptance(bundle_out, data.acceptance_check), draft_problem
+
         try:
             final_bundle, loop_problem = _run_revision_loop(
                 _build_fenced_prompt(data),
-                draft=effective_draft,
+                draft=_stamped_draft,
                 gates=[_shape_gate, _validate_gate, _builder_gate, _review_gate],
                 clock=clock,
                 max_revisions=max_revisions,
@@ -2490,3 +2507,16 @@ def _make_approval_poll_port(
         return None
 
     return _port
+
+
+def _with_verbatim_acceptance(bundle: _DraftBundle, acceptance_check: str) -> _DraftBundle:
+    """Stamp verified intake acceptance_check verbatim into proposal so models never paraphrase it.
+
+    Shape and byte-size gates run after this on the stamped bundle, so oversize output is still refused.
+    """
+    if not acceptance_check or acceptance_check in bundle.proposal:
+        return bundle
+    proposal = (
+        bundle.proposal.rstrip("\n") + "\n\n## Acceptance check\n\n" + acceptance_check + "\n"
+    )
+    return replace(bundle, proposal=proposal)
