@@ -95,7 +95,7 @@ def _verify_draft_pr_shape(
     if snap.get("base") != "main":
         return "pr_base_unexpected"
     head_sha = str(snap.get("head_sha") or "").lower()
-    if head_sha != commit_sha or (snap.get("head") != branch and head_sha != commit_sha):
+    if snap.get("head") != branch or head_sha != commit_sha:
         return "pr_head_unexpected"
     files = snap.get("files")
     if not isinstance(files, (list, tuple)) or any(not isinstance(f, str) for f in files):

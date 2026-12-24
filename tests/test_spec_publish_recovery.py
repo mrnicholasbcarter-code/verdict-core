@@ -222,3 +222,22 @@ def test_default_deliver_pr_snapshot_helper_normalizes_gh_json() -> None:
         fake_runner, Path("/tmp/wt"), URL, "acme/widgets"
     )
     assert snap == _good_snap()
+
+
+def test_verify_shape_rejects_wrong_branch_even_with_matching_sha() -> None:
+    snap = {
+        "is_draft": True,
+        "base": "main",
+        "head": "other-branch",
+        "head_sha": "d" * 40,
+        "files": ["openspec/changes/issue-42-widget/tasks.md"],
+    }
+    assert (
+        sp._verify_draft_pr_shape(snap, "verdict/spec-issue-42-widget", "d" * 40, "issue-42-widget")
+        is not None
+    )
+    snap["head"] = "verdict/spec-issue-42-widget"
+    assert (
+        sp._verify_draft_pr_shape(snap, "verdict/spec-issue-42-widget", "d" * 40, "issue-42-widget")
+        is None
+    )
