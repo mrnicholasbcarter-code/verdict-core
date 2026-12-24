@@ -2108,13 +2108,24 @@ def _live_design_status(
         return problem
     effective_runner: _CmdRunner = runner if runner is not None else deliver_publish.run_command
 
+    captured_rows: list[Any] = []
+
     def _fetch(_prefix: str) -> Any:
         if fetch_spec_prs is not None:
-            return fetch_spec_prs(_prefix)
-        rows = intake_reads._read_spec_pr_rows(effective_runner, Path(repo_root), repository, issue)
-        if rows is None:
-            raise RuntimeError("pr_rows_unreadable")
-        return rows
+            rows = fetch_spec_prs(_prefix)
+        else:
+            rows = intake_reads._read_spec_pr_rows(
+                effective_runner, Path(repo_root), repository, issue
+            )
+        if not isinstance(rows, list):
+            return rows
+        filtered = [
+            r
+            for r in rows
+            if isinstance(r, Mapping) and str(r.get("headRefName", "")).startswith(_prefix)
+        ]
+        captured_rows[:] = filtered
+        return filtered
 
     out = _design_status(
         repo_root=Path(repo_root),
@@ -2128,6 +2139,20 @@ def _live_design_status(
         is_ancestor=is_ancestor if is_ancestor is not None else _is_ancestor_commit,
     )
     if out.status is _DraftStatus.APPROVED and out.approval is not None:
+        chosen = next(
+            (
+                r
+                for r in captured_rows
+                if isinstance(r, Mapping) and _pr_number_of(r) == out.approval.pr_number
+            ),
+            None,
+        )
+        body_text = str(chosen.get("body") or "") if chosen is not None else ""
+        m_digest = re.search(r"(?m)^Content digest:[ \t]*`?([0-9a-fA-F]{64})`?[ \t]*$", body_text)
+        if m_digest is None or m_digest.group(1).lower() != cd:
+            return _DraftOutcome(
+                _DraftStatus.UNKNOWN, "pr_content_digest_mismatch", pr_url=out.pr_url
+            )
         return replace(out, approval=replace(out.approval, content_digest=cd))
     return out
 

@@ -43,7 +43,7 @@ def _row(**over: Any) -> dict[str, Any]:
         "mergedAt": "2026-12-24T12:00:00Z",
         "mergedBy": {"login": "octocat"},
         "mergeCommit": {"oid": SHA},
-        "body": f"spec: Widget\nRefs #42\nChange: issue-42-widget\nCreate token: {TOKEN}\n",
+        "body": f"spec: Widget\nRefs #42\nChange: issue-42-widget\nContent digest: `{CD}`\nCreate token: {TOKEN}\n",
         "author": {"login": "octocat"},
     }
     base.update(over)
@@ -91,6 +91,34 @@ def test_render_spec_pr_body_has_visible_token_and_no_html() -> None:
     )
     assert f"Create token: {TOKEN}" in body and "<!--" not in body
     assert "issue-42-widget" in body and "Refs #42" in body
+
+
+def test_require_approved_design_refuses_pr_body_with_old_digest(verified: VerifiedIntake) -> None:
+    # PR merged an older design (recorded old digest), while intake now has new digest CD.
+    stale_row = _row(
+        body=f"Refs #42\nChange: issue-42-widget\nContent digest: `{'9' * 64}`\nCreate token: {TOKEN}\n"
+    )
+    # _live_design_status must not approve: visible token in stale_row also must match? Give matching token separately to isolate digest check.
+    ap, prob = sd._require_approved_design(**_call(fetch_spec_prs=lambda p: [stale_row]))
+    assert ap is None and prob is not None and prob.status is not sd._DraftStatus.APPROVED
+
+
+def test_default_fetch_filters_prefix_and_uses_intake_reads(
+    monkeypatch: pytest.MonkeyPatch, verified: VerifiedIntake
+) -> None:
+    from verdict import intake_reads
+
+    seen: list[tuple[str, int]] = []
+    matching = _row()
+    other = _row(headRefName="verdict/spec-issue-999-other", number=88)
+
+    def fake_rows(runner: Any, cwd: Any, repository: str, issue: int) -> Any:
+        seen.append((repository, issue))
+        return [matching, other]
+
+    monkeypatch.setattr(intake_reads, "_read_spec_pr_rows", fake_rows)
+    out = sd._live_design_status(**_call(fetch_spec_prs=None))
+    assert out.status is sd._DraftStatus.APPROVED and seen == [("acme/widgets", 42)]
 
 
 def test_live_design_status_binds_intake_content_digest(verified: VerifiedIntake) -> None:
