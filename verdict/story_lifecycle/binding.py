@@ -417,7 +417,10 @@ def _ensure_run_started(
         result = lease.perform_effect(lambda: start_run(story_id))
     outcome = getattr(result, "outcome", None)
     fields: dict[str, Any] = {"effect_id": effect_id}
-    if outcome is None or outcome == "COMPLETE":
+    if outcome == "RESERVED":
+        fields["status"] = "reserved"
+        fields["reason"] = str(getattr(result, "reason", None) or "run_directory_reserved")
+    elif outcome is None or outcome == "COMPLETE":
         fields["status"] = "succeeded"
     else:
         fields.update(

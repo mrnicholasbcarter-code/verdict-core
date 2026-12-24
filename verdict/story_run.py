@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from verdict.intake import IntakeExpectation, recheck_eligibility, verify_intake
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.story_lifecycle.controller import Ports
-from verdict.story_lifecycle.repository import RepositoryUnresolvedError, reserve_run
+from verdict.story_lifecycle.repository import (
+    RepositoryUnresolvedError,
+    reserve_run,
+    write_state_file,
+)
 
 
 @dataclass(frozen=True)
@@ -78,11 +84,24 @@ def build_ports(issue: int, *, home: Path, root: Path) -> Ports:
     def start_run(story_id: str) -> StartedRun:
         pinned_repository(root)
         try:
-            reserve_run(home, identity.key, story_id)
+            run_dir = reserve_run(home, identity.key, story_id)
         except FileExistsError:
             return StartedRun("BLOCKED", "run_already_exists")
-        # This outcome confirms only the reservation, never execution or a sealed receipt.
-        return StartedRun("COMPLETE")
+        # Truthful reservation record: no workers exist (populated=0) and no run started yet.
+        record = {
+            "run_id": story_id,
+            "repository": identity.repository,
+            "issue_number": issue,
+            "state": "reserved",
+            "populated": 0,
+            "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        write_state_file(
+            home,
+            run_dir.relative_to(home) / "run.json",
+            json.dumps(record, sort_keys=True).encode(),
+        )
+        return StartedRun("RESERVED", "run_directory_reserved")
 
     return Ports(
         intake=_IntakePort(repository=identity.repository, issue=issue, home=home, root=root),

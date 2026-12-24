@@ -149,6 +149,28 @@ def test_story_run_rejects_changed_origin_between_port_setup_and_advance(
     assert not state.exists()
 
 
+def test_story_run_reservation_is_not_recorded_as_started_execution(
+    accepted_issue: tuple[Path, str],
+) -> None:
+    state, story = accepted_issue
+    result = run_action("story-run", {"number": 42})
+    assert result.exit_code == 2 and result.data["state"] == "blocked"
+    entries = StageLedger(state / "lifecycle", story).fold()
+    run_intents = {
+        e.fields["effect_id"]
+        for e in entries
+        if e.kind == "intent" and e.fields.get("effect_kind") == "run_start"
+    }
+    outcomes = [e for e in entries if e.kind == "outcome" and e.fields["effect_id"] in run_intents]
+    assert len(outcomes) == 1
+    assert outcomes[0].fields["status"] == "reserved"
+    assert not any(e.kind == "outcome" and e.fields.get("status") == "succeeded" for e in entries)
+    run_record = json.loads((state / "runs" / story / "run.json").read_text())
+    assert run_record["state"] == "reserved"
+    assert run_record["populated"] == 0
+    assert run_record["run_id"] == story
+
+
 def test_story_run_does_not_adopt_an_existing_directory(accepted_issue: tuple[Path, str]) -> None:
     state, story = accepted_issue
     run = state / "runs" / story
