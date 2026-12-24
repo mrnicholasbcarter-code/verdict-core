@@ -241,7 +241,7 @@ Every failure is written to `spec-draft.json` with its reason and a one-line det
 - The issue is untrusted: Decision 1. The operator opened it (intake checks this), so the realistic threat is text pasted from elsewhere into a story, or a later edit by a collaborator, not a stranger. The edit case is covered by `content_digest`.
 - The model has no tool, shell, git or disk access. Verdict computes every path, writes every file, and runs every command from a fixed table.
 - Writes are limited to a scratch worktree, `spec-draft.json` and one remote branch (`verdict/spec-issue-*`), pushed create-only through vgate. No force-push, no push to `main`.
-- GitHub verbs used: `pr create` (draft, label `wip`), `pr list`, `pr view`, `issue view`. No `pr merge`, `pr review`, `pr ready`, `pr edit`, `issue edit`, or label verb other than the creation flag. A test asserts the module's argv literals against a deny-list, like `tests/test_deliver_github_surface.py`.
+- GitHub verbs used: `pr create` (draft, **no label flag**), `pr list`, `pr view`, `issue view`. No `pr merge`, `pr review`, `pr ready`, `pr edit`, `issue edit`, or any label verb or label flag. A test asserts the module has no forbidden verbs and no `--label` literal, like `tests/test_deliver_github_surface.py`.
 - Secrets: `redact_text` on everything stored or printed; a draft that it would alter is rejected (`secret_in_draft`) rather than redacted and published.
 - The credential is the existing `gh` login. No token is read, stored or printed.
 
