@@ -2163,12 +2163,14 @@ class DagRuntime:
                 )
                 if isinstance(hydrated, WorkerPrompt):
                     try:
-                        evidence["observed_revisions"] = observe_research_sources(
+                        observed = observe_research_sources(
                             worktree, (src["path"] for src in evidence["sources"])
                         )
                     except ValueError:
                         # Retain the notes, but never reuse an unverified snapshot.
-                        evidence["observed_revisions"] = {}
+                        observed = {}
+                    for source in evidence["sources"]:
+                        source["revision"] = observed.get(source["path"], "unknown")
                 input_limit = plan.input_token_budget
                 if plan.candidate_context_window is not None:
                     input_limit = max(
@@ -2686,7 +2688,6 @@ class DagRuntime:
             and isinstance(src.get("revision"), str)
             and src["revision"].strip()
         }
-        source_revisions = evidence.get("observed_revisions", source_revisions)
         try:
             pack_dir.mkdir(parents=True, exist_ok=True)
             previous = (

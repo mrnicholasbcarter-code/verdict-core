@@ -368,6 +368,33 @@ async def test_stale_pack_refused_and_rebuilt(
     assert pack["deltas"] == []
 
 
+def test_persisted_pack_uses_actual_evidence_source_revisions(tmp_path: Path) -> None:
+    repo = _make_repo(tmp_path)
+    node = WorkNode(
+        "widget",
+        "Update compute_widget",
+        owned_files=("pkg/widget.py",),
+        verification_command=("true",),
+    )
+    runtime = object.__new__(DagRuntime)
+    runtime.run_dir = tmp_path / "run"
+    context = build_worker_context(node, repo=repo)
+    prompt = WorkerPrompt(context.text, context, 0, 0)
+
+    runtime._persist_research_pack(
+        node,
+        prompt,
+        "base",
+        {
+            "sources": [{"path": "pkg/widget.py", "revision": "evidence-source-rev"}],
+            "observed_revisions": {"pkg/widget.py": "different-observation-rev"},
+        },
+    )
+
+    pack = ResearchPack.from_dict(_persisted_pack(runtime.run_dir, "widget"))
+    assert pack.source_revisions == {"pkg/widget.py": "evidence-source-rev"}
+
+
 @pytest.mark.parametrize("revision", ["unknown", "changed"])
 def test_third_attempt_reads_fresh_content_and_prior_failure(tmp_path: Path, revision: str) -> None:
 
