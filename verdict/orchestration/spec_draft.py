@@ -1321,3 +1321,58 @@ def _require_approved_decision(
     except ValueError:
         mapped = _DraftStatus.UNKNOWN
     return None, _DraftOutcome(mapped, f"{status}: design approval absent, stale or unverified")
+
+
+def _merge_snapshot_fields(
+    repo_root: Path, merge_sha: str, change_id: str, *, content_digest: str
+) -> tuple[dict[str, Any] | None, _DraftOutcome | None]:
+    """Read design files from an exact commit without touching any working checkout."""
+    if (
+        not isinstance(merge_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", merge_sha.lower())
+        or not isinstance(change_id, str)
+        or "/" in change_id
+        or "\\" in change_id
+        or change_id in {".", ".."}
+        or not _HEX64_RE.fullmatch(content_digest)
+    ):
+        return None, _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "invalid snapshot identity")
+    sha = merge_sha.lower()
+    base_rel = f"openspec/changes/{change_id}"
+    try:
+        commit = _git_out(Path(repo_root), "rev-parse", "--verify", f"{sha}^{{commit}}")
+        if commit.lower() != sha:
+            return None, _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "merge commit mismatch")
+        proposal = _git_out(Path(repo_root), "show", f"{sha}:{base_rel}/proposal.md")
+        design = _git_out(Path(repo_root), "show", f"{sha}:{base_rel}/design.md")
+        tasks = _git_out(Path(repo_root), "show", f"{sha}:{base_rel}/tasks.md")
+    except (RuntimeError, OSError):
+        return None, _DraftOutcome(_DraftStatus.DESIGN_MISSING, "change missing at merge commit")
+    try:
+        listing = _git_out(
+            Path(repo_root), "ls-tree", "-r", "--name-only", sha, "--", f"{base_rel}/specs"
+        )
+    except (RuntimeError, OSError):
+        listing = ""
+    specs: dict[str, str] = {}
+    try:
+        for line in listing.splitlines():
+            if not line.endswith("/spec.md"):
+                continue
+            parts = line.split("/")
+            if len(parts) < 2 or not _CAPABILITY_RE.fullmatch(parts[-2]):
+                return None, _DraftOutcome(
+                    _DraftStatus.APPROVAL_INVALID, "invalid spec capability path"
+                )
+            specs[parts[-2]] = _git_out(Path(repo_root), "show", f"{sha}:{line}")
+    except (RuntimeError, OSError):
+        return None, _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "spec blob unreadable")
+    return (
+        {
+            "design_digest": _design_digest(proposal, design, specs),
+            "tasks_fingerprint": _tasks_fingerprint(tasks),
+            "risk_tier": _risk_tier_of(proposal),
+            "content_digest": content_digest,
+        },
+        None,
+    )
