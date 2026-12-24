@@ -462,8 +462,12 @@ def _guard_intake_action(
 
     def _local_authorize(confirmed: VerifiedIntake) -> None:
         problem: _DraftOutcome | None = None
-        if not isinstance(confirmed, VerifiedIntake):
-            problem = _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "intake_identity_mismatch")
+        if (
+            not isinstance(confirmed, VerifiedIntake)
+            or not isinstance(confirmed.decision, dict)
+            or not isinstance(entry.decision, dict)
+        ):
+            problem = _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "intake_malformed")
         elif confirmed.repository.lower() != repository.lower():
             problem = _DraftOutcome(_DraftStatus.REPOSITORY_MISMATCH, "repository_mismatch")
         elif confirmed.issue_number != issue:

@@ -595,3 +595,25 @@ def test_opt_in_specify_port_wired_and_default_unchanged(
     result = ports.specify(bad_ctx)
     assert result is not None and result.evidence["draft_status"] == "intake_unverified"
     assert result.evidence["reason"] != "stage_not_installed"
+
+
+def test_guard_rejects_non_dict_decision_without_attribute_error(tmp_path: Path) -> None:
+    sd = _import_module()
+    dec = {"content_digest": "c" * 64}
+    entry = intake_record.VerifiedIntake(1, REPO, ISSUE, "accepted", "a" * 64, dec)
+    bad = intake_record.VerifiedIntake(1, REPO, ISSUE, "accepted", "a" * 64, None)  # type: ignore[arg-type]
+
+    def recheck(*args: Any, authorize: Any, **kwargs: Any) -> intake.EligibilityResult:
+        authorize(bad)
+        return intake.EligibilityResult("eligible", entry=bad)
+
+    out_res, problem = sd._guard_intake_action(
+        repository=REPO,
+        issue=ISSUE,
+        home=tmp_path,
+        root=tmp_path,
+        entry=entry,
+        authorize=lambda: pytest.fail("must not authorize malformed decision"),
+        recheck=recheck,
+    )
+    assert out_res is None and problem is not None and problem.status.value == "live_check_failed"
