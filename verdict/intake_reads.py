@@ -53,6 +53,8 @@ from __future__ import annotations
 import functools
 import json
 import re
+import subprocess
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime
@@ -61,6 +63,7 @@ from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 from verdict.intake_dependencies import DependencyFact, DependencyState, classify_dependency_state
+from verdict.openspec_vendor.validate_openspec_change import validate_change as _validate_change
 from verdict.orchestration.deliver_publish import CommandResult, CommandRunner, run_command
 from verdict.security import redact_text
 
@@ -1373,3 +1376,177 @@ def run_staged_reads(
         dependencies.value,
         tuple(parsed.dependencies),
     )
+
+
+_HEX40_FULL_RE = re.compile(r"[0-9a-f]{40}")
+_CHANGE_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
+_MAX_SPEC_PR_CANDIDATES = 15
+
+
+def _read_spec_pr_rows(
+    runner: CommandRunner, cwd: Path | None, repository: str, issue: int
+) -> list[dict[str, Any]] | None:
+    """Read candidate spec PRs and their detail rows for ``_design_status`` (GET only)."""
+    if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
+        return None
+    if not isinstance(repository, str) or not re.fullmatch(
+        r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+", repository
+    ):
+        return None
+    prefix = f"verdict/spec-issue-{issue}-"
+    try:
+        listing_res = runner(
+            [
+                "gh",
+                "api",
+                f"repos/{repository}/pulls?state=all&per_page=100&sort=created&direction=desc",
+            ],
+            cwd,
+        )
+        if listing_res.returncode != 0:
+            return None
+        listing = json.loads(listing_res.stdout)
+    except Exception:
+        return None
+    if not isinstance(listing, list):
+        return None
+
+    candidates: list[int] = []
+    for item in listing:
+        if not isinstance(item, dict):
+            continue
+        number = item.get("number")
+        head = item.get("head")
+        ref = head.get("ref") if isinstance(head, dict) else None
+        if (
+            isinstance(number, int)
+            and not isinstance(number, bool)
+            and number >= 1
+            and isinstance(ref, str)
+            and ref.startswith(prefix)
+        ):
+            candidates.append(number)
+            if len(candidates) >= _MAX_SPEC_PR_CANDIDATES:
+                break
+
+    rows: list[dict[str, Any]] = []
+    for number in candidates:
+        try:
+            detail_res = runner(["gh", "api", f"repos/{repository}/pulls/{number}"], cwd)
+            if detail_res.returncode != 0:
+                return None
+            detail = json.loads(detail_res.stdout)
+        except Exception:
+            return None
+        if not isinstance(detail, dict):
+            return None
+
+        head = detail.get("head")
+        base = detail.get("base")
+        user = detail.get("user")
+        head_ref = head.get("ref") if isinstance(head, dict) else None
+        base_ref = base.get("ref") if isinstance(base, dict) else None
+        merged_at = detail.get("merged_at")
+        merged = detail.get("merged") is True or bool(merged_at)
+        if merged:
+            state = "MERGED"
+        elif detail.get("state") == "closed":
+            state = "CLOSED"
+        else:
+            state = "OPEN"
+        merged_by = detail.get("merged_by")
+        merger_login = merged_by.get("login") if isinstance(merged_by, dict) else None
+        merge_sha = detail.get("merge_commit_sha")
+        author_login = user.get("login") if isinstance(user, dict) else None
+        body = detail.get("body")
+        title = detail.get("title")
+        html_url = detail.get("html_url")
+        rows.append(
+            {
+                "number": number,
+                "headRefName": head_ref if isinstance(head_ref, str) else "",
+                "baseRefName": base_ref if isinstance(base_ref, str) else None,
+                "state": state,
+                "mergedAt": merged_at if isinstance(merged_at, str) and merged_at else None,
+                "mergedBy": {"login": merger_login} if isinstance(merger_login, str) else None,
+                "mergeCommit": {"oid": merge_sha}
+                if isinstance(merge_sha, str) and merge_sha
+                else None,
+                "body": body if isinstance(body, str) else "",
+                "url": html_url if isinstance(html_url, str) else "",
+                "title": title if isinstance(title, str) else "",
+                "author": {"login": author_login} if isinstance(author_login, str) else None,
+            }
+        )
+    return rows
+
+
+def _git_read(repo_root: Path, args: list[str]) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), *args], capture_output=True, text=True, timeout=60
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _valid_change_ref(change_id: str, merge_sha: str) -> bool:
+    return (
+        isinstance(change_id, str)
+        and bool(_CHANGE_ID_RE.fullmatch(change_id))
+        and change_id not in (".", "..")
+        and isinstance(merge_sha, str)
+        and bool(_HEX40_FULL_RE.fullmatch(merge_sha))
+    )
+
+
+def _read_spec_files_at_commit(
+    repo_root: Path, change_id: str, merge_sha: str
+) -> dict[str, str] | None:
+    """Read change blobs at ``merge_sha`` keyed relative to the change directory."""
+    if not _valid_change_ref(change_id, merge_sha):
+        return None
+    prefix = f"openspec/changes/{change_id}/"
+    listing = _git_read(repo_root, ["ls-tree", "-r", "--name-only", merge_sha, "--", prefix])
+    if listing is None:
+        return None
+    files: dict[str, str] = {}
+    for path in listing.splitlines():
+        if not path.startswith(prefix):
+            continue
+        rel = path[len(prefix) :]
+        if not rel or ".." in rel.split("/"):
+            continue
+        content = _git_read(repo_root, ["show", f"{merge_sha}:{path}"])
+        if content is None:
+            return None
+        files[rel] = content
+    return files or None
+
+
+def _validate_spec_at_commit(repo_root: Path, change_id: str, merge_sha: str) -> tuple[bool, str]:
+    """Materialize the merged change tree into a temp dir and run the vendored validator."""
+    if not _valid_change_ref(change_id, merge_sha):
+        return False, "invalid change_id or merge_sha"
+    files = _read_spec_files_at_commit(repo_root, change_id, merge_sha)
+    if not files:
+        return False, "change missing or unreadable at merge commit"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel, text in files.items():
+                target = root / "openspec" / "changes" / change_id / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(text, encoding="utf-8")
+            change_dir = root / "openspec" / "changes" / change_id
+            errors = _validate_change(change_dir)
+            if errors:
+                reason = "; ".join(
+                    f"{getattr(err, 'artifact', '')}: {getattr(err, 'reason', err)}".strip(": ")
+                    for err in errors
+                )
+                return False, reason or "validation failed"
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    return True, ""
