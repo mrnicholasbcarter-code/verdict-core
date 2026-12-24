@@ -1383,3 +1383,409 @@ def _merge_snapshot_fields(
         },
         None,
     )
+
+
+# ---------------------------------------------------------------------------
+# Tasks 5.1-5.3: design approval verification, record and post-approval state.
+# Pure orchestration over injected read-only fetchers; network adapters live elsewhere.
+# ---------------------------------------------------------------------------
+
+_HEX40_RE = re.compile(r"[0-9a-f]{40}")
+_FINGERPRINT_TASK_RE = re.compile(r"^\s*-\s*\[([ xX])\]\s+(\d+(?:\.\d+)*)\s+(.*?)\s*$")
+_CREATE_MARKER_RE = re.compile(r"<!--\s*verdict-create:[^\s>]+?\s*-->")
+
+
+def _is_ancestor_commit(repo_root: Path, merge_sha: str) -> bool:
+    """Return True iff ``merge_sha`` is an ancestor of ``origin/main`` (False on error)."""
+    if not isinstance(merge_sha, str) or not _HEX40_RE.fullmatch(merge_sha):
+        return False
+    try:
+        _git_out(Path(repo_root), "merge-base", "--is-ancestor", merge_sha, "origin/main")
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def _parse_risk_tier(proposal_text: str) -> str:
+    """Extract ``Risk tier: low|medium|high`` from proposal text; default ``high``."""
+    if not isinstance(proposal_text, str):
+        return "high"
+    match = re.search(
+        r"^\s*Risk tier:\s*([^\r\n]+?)\s*$", proposal_text, re.MULTILINE | re.IGNORECASE
+    )
+    if match is None:
+        return "high"
+    value = match.group(1).strip().lower()
+    return value if value in ("low", "medium", "high") else "high"
+
+
+def _hash_posix_files(files: Mapping[str, str | bytes]) -> str:
+    """SHA256 over sorted POSIX relative paths and file bytes (NUL separated)."""
+    hasher = hashlib.sha256()
+    items: list[tuple[str, bytes]] = []
+    for key, value in files.items():
+        norm = key[2:] if key.startswith("./") else key
+        data = value.encode("utf-8") if isinstance(value, str) else bytes(value)
+        items.append((norm, data))
+    for posix_path, data in sorted(items, key=lambda item: item[0]):
+        hasher.update(posix_path.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(data)
+        hasher.update(b"\x00")
+    return hasher.hexdigest()
+
+
+def _design_files_digest(files: Mapping[str, str | bytes]) -> str:
+    """SHA256 over ``proposal.md``, ``design.md`` and ``specs/**`` only (ignores tasks.md)."""
+    selected = {
+        key: value
+        for key, value in files.items()
+        if key in ("proposal.md", "design.md") or key.startswith("specs/")
+    }
+    return _hash_posix_files(selected)
+
+
+def _task_item_fingerprints(tasks_text: str) -> tuple[tuple[str, bool, str], ...]:
+    """Ordered ``(task number, (post-merge) flag, sha256 of substantive text)`` tuples.
+
+    Checkbox state, trailing ``Evidence:`` clauses and ``Evidence:`` continuation lines
+    are excluded from substantive text; wording and continuation prose are included.
+    """
+    blocks: list[tuple[str, bool, list[str]]] = []
+    for raw_line in (tasks_text or "").splitlines():
+        match = _FINGERPRINT_TASK_RE.match(raw_line)
+        if match is not None:
+            title = re.split(r"\s+Evidence:", match.group(3), maxsplit=1, flags=re.IGNORECASE)[0]
+            title = title.strip()
+            flag = "(post-merge)" in title
+            blocks.append((match.group(2), flag, [title]))
+            continue
+        if not blocks:
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.lower().startswith("evidence:"):
+            continue
+        blocks[-1][2].append(stripped)
+    result: list[tuple[str, bool, str]] = []
+    for number, flag, lines in blocks:
+        digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+        result.append((number, flag, digest))
+    return tuple(result)
+
+
+def _mapping_text(mapping: Mapping[str, Any] | None, key: str) -> str | None:
+    if not mapping or key not in mapping:
+        return None
+    value = mapping[key]
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value if isinstance(value, str) else None
+
+
+def _pr_number_of(pr: Mapping[str, Any]) -> int:
+    value = pr.get("number")
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _pr_sort_key(pr: Mapping[str, Any]) -> tuple[int, str, int]:
+    merged = 1 if (pr.get("state") == "MERGED" or pr.get("mergedAt")) else 0
+    merged_at = pr.get("mergedAt")
+    return (merged, merged_at if isinstance(merged_at, str) else "", _pr_number_of(pr))
+
+
+def _extra_files_from_pr(pr: Mapping[str, Any], change_id: str) -> tuple[str, ...]:
+    raw = pr.get("files")
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    prefix = f"openspec/changes/{change_id}/"
+    found: list[str] = []
+    for entry in raw:
+        path: Any = (
+            entry
+            if isinstance(entry, str)
+            else (entry.get("path") if isinstance(entry, Mapping) else None)
+        )
+        if isinstance(path, str) and path and not path.startswith(prefix) and path not in found:
+            found.append(path)
+    return tuple(found)
+
+
+def _design_status(
+    *,
+    repo_root: Path,
+    issue: int,
+    change_id: str,
+    fetch_spec_prs: Callable[[str], Any],
+    validate_at_merge: Callable[[Path, str, str], tuple[bool, str]],
+    operator_login: str | None = None,
+    decision: Mapping[str, Any] | None = None,
+    expected_branch: str | None = None,
+    create_token: str | None = None,
+    is_ancestor: Callable[[Path, str], bool] = _is_ancestor_commit,
+    read_change_at_merge: Callable[[Path, str, str], Mapping[str, Any] | None] | None = None,
+    change_files: Mapping[str, Any] | None = None,
+    spec_revision_digest: str | None = None,
+    design_digest: str | None = None,
+    tasks_fingerprint: Sequence[Sequence[Any]] | None = None,
+    risk_tier: str | None = None,
+    extra_files: Sequence[str] | None = None,
+) -> _DraftOutcome:
+    """Verify design approval (task 5.1) and build a :class:`_DraftApproval`.
+
+    Approval requires ALL of: a PR whose head branch starts with
+    ``verdict/spec-issue-<issue>-`` (or equals ``expected_branch``) with state ``MERGED``;
+    ``mergedBy.login`` matching the verified intake operator login case-insensitively
+    (never ``author.login`` and never an ``app/`` or ``*[bot]`` identity); a 40-hex
+    ``mergeCommit.oid`` and ``mergedAt``; ancestry of ``origin/main``; a body carrying
+    ``change_id`` and the ``<!-- verdict-create:<token> -->`` create-intent marker; and
+    passing ``validate_at_merge`` at the merge commit. Comments, reviews, reactions,
+    labels, ready transitions and pushes are never read as approval. Unreadable or
+    malformed GitHub data fails closed to ``unknown`` without raising.
+
+    Record fields (stored on the returned approval, all Decision 7 fields):
+    ``change_id``, ``issue``, ``pr_number``, ``pr_url`` identify the merge; ``merge_sha``,
+    ``merged_by``, ``merged_at`` come from the merged PR; ``spec_revision_digest`` is the
+    caller-supplied digest or a path/byte hash over the merged change files;
+    ``design_digest`` hashes proposal/design/specs; ``tasks_fingerprint`` hashes task
+    numbers, post-merge flags and substantive text; ``risk_tier`` defaults to ``high``;
+    ``content_digest`` binds the intake digest; ``extra_files`` lists PR files outside
+    the change directory (informational only, never blocks approval).
+    """
+    login = operator_login
+    if login is None and isinstance(decision, Mapping):
+        op = decision.get("operator")
+        if isinstance(op, Mapping) and isinstance(op.get("login"), str):
+            login = op.get("login")
+    if not isinstance(login, str) or not login:
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "operator_login_missing")
+    if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "invalid_issue")
+
+    prefix = f"verdict/spec-issue-{issue}-"
+    try:
+        fetched = fetch_spec_prs(prefix)
+    except Exception as exc:
+        return _DraftOutcome(_DraftStatus.UNKNOWN, f"LIVE_CHECK_FAILED: {type(exc).__name__}")
+    if not isinstance(fetched, (list, tuple)) or any(
+        not isinstance(item, Mapping) for item in fetched
+    ):
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "LIVE_CHECK_FAILED: invalid_pr_list")
+
+    base_pool = [
+        item
+        for item in fetched
+        if isinstance(item.get("headRefName"), str) and (item.get("baseRefName") in (None, "main"))
+    ]
+    exact = (
+        [item for item in base_pool if item["headRefName"] == expected_branch]
+        if expected_branch
+        else []
+    )
+    candidates = exact or [item for item in base_pool if item["headRefName"].startswith(prefix)]
+    if not candidates:
+        return _DraftOutcome(_DraftStatus.AWAITING_APPROVAL, "no_design_pr")
+
+    candidates.sort(key=_pr_sort_key, reverse=True)
+    pr = candidates[0]
+    pr_url = pr.get("url") if isinstance(pr.get("url"), str) else ""
+    raw_state = pr.get("state")
+    state = raw_state.upper() if isinstance(raw_state, str) else ""
+
+    if state != "MERGED":
+        if state == "CLOSED" and not pr.get("mergedAt"):
+            return _DraftOutcome(_DraftStatus.REJECTED, "pr_closed_unmerged", pr_url=pr_url)
+        return _DraftOutcome(_DraftStatus.AWAITING_APPROVAL, "pr_not_merged", pr_url=pr_url)
+
+    mb = pr.get("mergedBy")
+    merger = mb.get("login") if isinstance(mb, Mapping) else None
+    if (
+        not isinstance(merger, str)
+        or not merger
+        or merger.startswith("app/")
+        or merger.endswith("[bot]")
+        or merger.lower() != login.lower()
+    ):
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "merger_not_operator", pr_url=pr_url)
+
+    merged_at = pr.get("mergedAt")
+    mc = pr.get("mergeCommit")
+    merge_sha = mc.get("oid") if isinstance(mc, Mapping) else None
+    if not isinstance(merged_at, str) or not merged_at:
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "merged_at_missing", pr_url=pr_url)
+    if not isinstance(merge_sha, str) or not _HEX40_RE.fullmatch(merge_sha):
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "merge_commit_invalid", pr_url=pr_url)
+
+    body = pr.get("body")
+    if not isinstance(body, str) or change_id not in body:
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "pr_origin_unverified", pr_url=pr_url)
+    token_ok = (
+        f"<!-- verdict-create:{create_token} -->" in body
+        if create_token
+        else _CREATE_MARKER_RE.search(body) is not None
+    )
+    if not token_ok:
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "create_token_missing", pr_url=pr_url)
+
+    try:
+        ancestor_ok = bool(is_ancestor(Path(repo_root), merge_sha))
+    except Exception:
+        ancestor_ok = False
+    if not ancestor_ok:
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "merge_not_on_main", pr_url=pr_url)
+
+    try:
+        valid, reason = validate_at_merge(Path(repo_root), change_id, merge_sha)
+    except Exception as exc:
+        return _DraftOutcome(
+            _DraftStatus.UNKNOWN, f"LIVE_CHECK_FAILED: {type(exc).__name__}", pr_url=pr_url
+        )
+    if not valid:
+        return _DraftOutcome(
+            _DraftStatus.APPROVAL_INVALID, reason or "validate_failed", pr_url=pr_url
+        )
+
+    files = change_files
+    if files is None and read_change_at_merge is not None:
+        try:
+            files = read_change_at_merge(Path(repo_root), change_id, merge_sha)
+        except Exception as exc:
+            return _DraftOutcome(
+                _DraftStatus.UNKNOWN, f"LIVE_CHECK_FAILED: {type(exc).__name__}", pr_url=pr_url
+            )
+    if files is not None and not isinstance(files, Mapping):
+        return _DraftOutcome(_DraftStatus.UNKNOWN, "change_files_unreadable", pr_url=pr_url)
+
+    d_digest = design_digest or (_design_files_digest(files) if files is not None else "")
+    if tasks_fingerprint is not None:
+        t_fp: tuple[tuple[str, bool, str], ...] = tuple(
+            (str(row[0]), bool(row[1]), str(row[2])) for row in tasks_fingerprint
+        )
+    elif files is not None and _mapping_text(files, "tasks.md") is not None:
+        t_fp = _task_item_fingerprints(_mapping_text(files, "tasks.md") or "")
+    else:
+        t_fp = ()
+    s_digest = spec_revision_digest or (_hash_posix_files(files) if files is not None else d_digest)
+    proposal_text = _mapping_text(files, "proposal.md")
+    tier = risk_tier if risk_tier is not None else _parse_risk_tier(proposal_text or "")
+    extras = tuple(extra_files) if extra_files is not None else _extra_files_from_pr(pr, change_id)
+
+    try:
+        approval = _DraftApproval(
+            change_id=change_id,
+            issue=issue,
+            pr_number=_pr_number_of(pr) or 1,
+            pr_url=pr_url or "unknown",
+            merge_sha=merge_sha,
+            merged_by=merger,
+            merged_at=merged_at,
+            spec_revision_digest=s_digest,
+            design_digest=d_digest,
+            tasks_fingerprint=t_fp,
+            risk_tier=tier,
+            content_digest="",
+            extra_files=extras,
+        )
+    except (ValueError, TypeError, IndexError) as exc:
+        return _DraftOutcome(_DraftStatus.UNKNOWN, f"approval_record_invalid: {type(exc).__name__}")
+    return _DraftOutcome(
+        _DraftStatus.APPROVED, "approved", pr_url=approval.pr_url, approval=approval
+    )
+
+
+def _normalize_tasks_fp(
+    raw: Sequence[Sequence[Any]] | None,
+) -> tuple[tuple[str, bool, str], ...] | None:
+    if raw is None:
+        return None
+    normalized: list[tuple[str, bool, str]] = []
+    for row in raw:
+        if len(row) != 3:
+            return None
+        normalized.append((str(row[0]), bool(row[1]), str(row[2])))
+    return tuple(normalized)
+
+
+def _classify_post_approval(
+    approval: _DraftApproval,
+    *,
+    current_design_digest: str | None,
+    current_tasks_fingerprint: Sequence[Sequence[Any]] | None,
+    change_present: bool = True,
+    change_archived: bool = False,
+    latest_content_digest: str | None = None,
+    intake_accepted: bool = True,
+    operator_merged: bool = False,
+    merged_result_valid: bool = True,
+) -> _DraftStatus:
+    """Classify post-approval state (task 5.3) into exact Decision 8 status strings.
+
+    Returns one of ``approved``, ``issue_changed``, ``design_changed``,
+    ``approval_invalid`` or ``design_missing``. Tick-only and ``Evidence:``-only task
+    edits keep ``tasks_fingerprint`` and therefore stay ``approved``; task add/remove/
+    renumber/reword changes the fingerprint and is treated like a design-file edit.
+    A deleted/archived change (or ``current_design_digest=None``) is ``design_missing``.
+    """
+    if not change_present or change_archived or current_design_digest is None:
+        return _DraftStatus.DESIGN_MISSING
+    if not intake_accepted:
+        return _DraftStatus.ISSUE_CHANGED
+    if latest_content_digest is not None and latest_content_digest != approval.content_digest:
+        return _DraftStatus.ISSUE_CHANGED
+
+    fp_now = _normalize_tasks_fp(current_tasks_fingerprint)
+    fp_approved = _normalize_tasks_fp(approval.tasks_fingerprint)
+    files_differ = current_design_digest != approval.design_digest or fp_now != fp_approved
+    if files_differ:
+        if operator_merged:
+            return _DraftStatus.APPROVED if merged_result_valid else _DraftStatus.APPROVAL_INVALID
+        return _DraftStatus.DESIGN_CHANGED
+    return _DraftStatus.APPROVED
+
+
+def _record_draft_design_status(
+    state: Mapping[str, Any], approval: _DraftApproval, now_iso: str, *, status: str = "approved"
+) -> dict[str, Any]:
+    """Immutably record ``approval`` into a ``spec-draft.json`` mapping (task 5.2).
+
+    Returns a deep-copied dict (input is never mutated, nothing touches the intake log).
+    ``approval`` holds the current ``DesignApproval`` fields; ``history`` is the list of
+    recorded approval snapshots (each row adds ``recorded_at`` and ``supersedes``).
+    One record per ``merge_sha``: re-recording the same merge SHA returns an unchanged
+    copy, preserving the first ``recorded_at`` and ``first_approved_at`` timestamps and
+    never duplicating history rows. A new merge SHA supersedes the old approval, which
+    remains in ``history``. The intake log is never written by this helper.
+    """
+    import copy
+
+    result: dict[str, Any] = copy.deepcopy(dict(state))
+    raw_history = result.get("history")
+    history: list[dict[str, Any]] = (
+        [row for row in raw_history if isinstance(row, dict)]
+        if isinstance(raw_history, list)
+        else []
+    )
+    history = copy.deepcopy(history)
+    existing = result.get("approval")
+    result["design_status"] = status
+    result.setdefault("first_approved_at", now_iso)
+
+    if isinstance(existing, Mapping) and existing.get("merge_sha") == approval.merge_sha:
+        result["history"] = history
+        return result
+
+    known_shas = {row.get("merge_sha") for row in history if isinstance(row.get("merge_sha"), str)}
+    if approval.merge_sha not in known_shas:
+        prev_sha = (
+            existing.get("merge_sha")
+            if isinstance(existing, Mapping) and isinstance(existing.get("merge_sha"), str)
+            else None
+        )
+        row: dict[str, Any] = dict(approval.to_dict())
+        row["recorded_at"] = now_iso
+        row["supersedes"] = prev_sha
+        history.append(row)
+    result["approval"] = approval.to_dict()
+    result["history"] = history
+    return result
