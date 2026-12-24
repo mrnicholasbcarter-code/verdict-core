@@ -7,18 +7,24 @@ never reads intake files itself: it calls ``verify_intake`` and ``recheck_eligib
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fcntl
 import hashlib
 import hmac
 import json
 import os
+import posixpath as _posixpath
+import posixpath as _pp
 import re
 import secrets
+import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -27,6 +33,14 @@ from typing import Any, TypeVar
 
 from verdict.intake import EligibilityResult, IntakeExpectation, recheck_eligibility, verify_intake
 from verdict.intake_record import IntakeVerificationError, VerifiedIntake
+from verdict.openspec_vendor.validate_openspec_change import (
+    DESIGN_REQUIRED_SECTIONS as _DESIGN_REQUIRED_SECTIONS,
+)
+from verdict.openspec_vendor.validate_openspec_change import (
+    REQUIRED_ARTIFACTS as _VENDOR_REQUIRED_ARTIFACTS,
+)
+from verdict.orchestration.contracts import AnswerOnlyExecutor, OrchestrationError
+from verdict.orchestration.deliver import slugify_title as _slugify_title
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.security import redact_text
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
@@ -661,3 +675,390 @@ def make_specify_boundary_port(
         return None
 
     return _port
+
+
+_PROPOSAL_LIMIT_BYTES = 12 * 1024
+_DESIGN_LIMIT_BYTES = 30 * 1024
+_TASKS_LIMIT_BYTES = 16 * 1024
+_SPEC_LIMIT_BYTES = 20 * 1024
+_TOTAL_LIMIT_BYTES = 80 * 1024
+_TASKS_LIMIT_COUNT = 30
+_SPECS_LIMIT_COUNT = 3
+_DECISIONS_LIMIT_COUNT = 12
+
+_CAPABILITY_RE = re.compile(r"[a-z][a-z0-9-]{1,40}")
+_CLOSING_KEYWORD_RE = re.compile(r"\b(?:closes|fixes|resolves)\s+#\d+\b", re.IGNORECASE)
+_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+_TASK_LINE_RE = re.compile(r"(?m)^\s*-\s*\[[ xX]\]")
+_POST_MERGE_TASK_RE = re.compile(r"(?m)^\s*-\s*\[[ xX]\][^\n]*\(post-merge\)[^\n]*")
+
+
+@dataclass(frozen=True)
+class _DraftBundle:
+    proposal: str
+    design: str
+    tasks: str
+    specs: dict[str, str]
+
+    def files(self) -> dict[str, bytes]:
+        out = {
+            "proposal.md": self.proposal.encode("utf-8"),
+            "design.md": self.design.encode("utf-8"),
+            "tasks.md": self.tasks.encode("utf-8"),
+        }
+        for capability in sorted(self.specs):
+            out[f"specs/{capability}/spec.md"] = self.specs[capability].encode("utf-8")
+        return out
+
+
+def _has_hidden_or_control(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if unicodedata.category(ch) == "Cf" or 0x202A <= code <= 0x202E or 0x2066 <= code <= 0x2069:
+            return True
+        if code < 32 and ch not in "\n\t":
+            return True
+    return False
+
+
+def _links_escape_change(text: str) -> bool:
+    base = "openspec/changes/_change"
+    for match in _MARKDOWN_LINK_RE.finditer(text):
+        raw_target = match.group(1).strip()
+        if not raw_target:
+            continue
+        target = raw_target.split()[0].strip("<>")
+        if target.startswith(("https://", "http://", "mailto:", "#")):
+            continue
+        target = target.split("#", 1)[0].split("?", 1)[0]
+        if not target:
+            continue
+        if target.startswith("/"):
+            return True
+        normalized = _posixpath.normpath(_posixpath.join(base, target))
+        if normalized != base and not normalized.startswith(base + "/"):
+            return True
+    return False
+
+
+def _text_field_rejection(text: str) -> _DraftOutcome | None:
+    if redact_text(text) != text:
+        return _DraftOutcome(_DraftStatus.SECRET_IN_DRAFT, "secret_in_draft")
+    if (
+        _has_hidden_or_control(text)
+        or "<!--" in text
+        or "-->" in text
+        or _CLOSING_KEYWORD_RE.search(text)
+        or _links_escape_change(text)
+    ):
+        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "shape_invalid")
+    return None
+
+
+def _parse_draft_output(raw: str | bytes) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
+    """Strict JSON schema and content-safety gate; never writes files or paths."""
+    try:
+        parsed = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, _DraftOutcome(_DraftStatus.DRAFT_UNPARSEABLE, "invalid_json")
+    if not isinstance(parsed, dict) or set(parsed) != {"proposal", "design", "tasks", "specs"}:
+        return None, _DraftOutcome(_DraftStatus.SHAPE_INVALID, "invalid keys")
+    specs_raw = parsed["specs"]
+    if (
+        not isinstance(specs_raw, list)
+        or not specs_raw
+        or any(
+            not isinstance(item, dict) or set(item) != {"capability", "content"}
+            for item in specs_raw
+        )
+    ):
+        return None, _DraftOutcome(_DraftStatus.SHAPE_INVALID, "invalid specs schema")
+    proposal, design, tasks = parsed["proposal"], parsed["design"], parsed["tasks"]
+    if not all(isinstance(v, str) for v in (proposal, design, tasks)):
+        return None, _DraftOutcome(_DraftStatus.SHAPE_INVALID, "artifacts must be strings")
+    specs: dict[str, str] = {}
+    for item in specs_raw:
+        cap, content = item["capability"], item["content"]
+        if (
+            not isinstance(cap, str)
+            or not _CAPABILITY_RE.fullmatch(cap)
+            or not isinstance(content, str)
+        ):
+            return None, _DraftOutcome(_DraftStatus.SHAPE_INVALID, "invalid capability")
+        if cap in specs:
+            return None, _DraftOutcome(_DraftStatus.SHAPE_INVALID, "duplicate capability")
+        specs[cap] = content
+    for text in (proposal, design, tasks, *specs.values()):
+        rejection = _text_field_rejection(text)
+        if rejection is not None:
+            return None, rejection
+    return _DraftBundle(proposal=proposal, design=design, tasks=tasks, specs=specs), None
+
+
+def _decision_section_body(design: str) -> str:
+    match = re.search(r"(?ms)^##[ \t]+Decisions[ \t]*\n(.*?)(?=^##[ \t]+|\Z)", design)
+    return match.group(1) if match else ""
+
+
+def _count_design_decisions(design: str) -> int:
+    return len(re.findall(r"(?m)^(?:###\s+|\d+\.\s+)", _decision_section_body(design)))
+
+
+def _check_draft_sizes(files: Mapping[str, bytes]) -> str | None:
+    for name, limit in (
+        ("proposal.md", _PROPOSAL_LIMIT_BYTES),
+        ("design.md", _DESIGN_LIMIT_BYTES),
+        ("tasks.md", _TASKS_LIMIT_BYTES),
+    ):
+        if len(files.get(name, b"")) > limit:
+            return f"{name} exceeds {limit} bytes"
+    spec_keys = sorted(k for k in files if k.startswith("specs/") and k.endswith("/spec.md"))
+    if len(spec_keys) > _SPECS_LIMIT_COUNT:
+        return f"more than {_SPECS_LIMIT_COUNT} capabilities"
+    for key in spec_keys:
+        if len(files[key]) > _SPEC_LIMIT_BYTES:
+            return f"{key} exceeds {_SPEC_LIMIT_BYTES} bytes"
+    if sum(len(v) for v in files.values()) > _TOTAL_LIMIT_BYTES:
+        return f"change exceeds {_TOTAL_LIMIT_BYTES} bytes"
+    tasks_text = files.get("tasks.md", b"").decode("utf-8", errors="replace")
+    if len(_TASK_LINE_RE.findall(tasks_text)) > _TASKS_LIMIT_COUNT:
+        return f"more than {_TASKS_LIMIT_COUNT} tasks"
+    design_text = files.get("design.md", b"").decode("utf-8", errors="replace")
+    if _count_design_decisions(design_text) > _DECISIONS_LIMIT_COUNT:
+        return f"more than {_DECISIONS_LIMIT_COUNT} decisions"
+    return None
+
+
+def _has_heading(text: str, heading: str) -> bool:
+    pattern = r"(?m)^" + re.escape(heading) + r"(?:\s|$)"
+    return bool(re.search(pattern, text))
+
+
+def _required_design_section_body(design: str, variants: Sequence[str]) -> str | None:
+    lines = design.splitlines()
+    for idx, line in enumerate(lines):
+        if not line.startswith("#"):
+            continue
+        title = line.lstrip("#").strip().lower()
+        if any(variant in title for variant in variants):
+            body: list[str] = []
+            for following in lines[idx + 1 :]:
+                if following.startswith("## "):
+                    break
+                body.append(following)
+            return "\n".join(body).strip()
+    return None
+
+
+def _check_draft_size_and_shape(
+    bundle: _DraftBundle, acceptance_check: str
+) -> _DraftOutcome | None:
+    size_error = _check_draft_sizes(bundle.files())
+    if size_error is not None:
+        return _DraftOutcome(_DraftStatus.OVERSIZE, size_error)
+    texts = {"proposal.md": bundle.proposal, "design.md": bundle.design, "tasks.md": bundle.tasks}
+    for artifact, headings in _VENDOR_REQUIRED_ARTIFACTS.items():
+        for heading in headings:
+            if not _has_heading(texts[artifact], heading):
+                return _DraftOutcome(_DraftStatus.SHAPE_INVALID, f"missing heading {heading}")
+    for _label, variants in _DESIGN_REQUIRED_SECTIONS:
+        if not _required_design_section_body(bundle.design, variants):
+            return _DraftOutcome(_DraftStatus.SHAPE_INVALID, f"missing {_label}")
+    if not acceptance_check or acceptance_check not in bundle.proposal:
+        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "acceptance check not quoted verbatim")
+    if not re.search(r"(?m)^Risk tier:\s*(?:low|medium|high)\s*$", bundle.proposal):
+        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "missing Risk tier line")
+    if not _POST_MERGE_TASK_RE.search(bundle.tasks):
+        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "missing (post-merge) task")
+    for cap, content in bundle.specs.items():
+        if "# Spec Delta" not in content or "### Requirement:" not in content:
+            return _DraftOutcome(_DraftStatus.SHAPE_INVALID, f"invalid spec shape for {cap}")
+    return None
+
+
+_OPENSPEC_PIN = "1.13.2"
+
+
+def _run_drafter_call(
+    *, executor: Any, selection: str | None, prompt: str, cwd: Path, timeout_seconds: float = 600.0
+) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
+    """Run one tool-free drafter call on a selected route and parse strict output JSON."""
+    if not isinstance(selection, str) or not selection.strip():
+        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "no frontier drafter route")
+    try:
+        wrapped = AnswerOnlyExecutor(executor)
+    except OrchestrationError:
+        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "answer-only executor required")
+    try:
+        terminal = asyncio.run(
+            wrapped.run(prompt, route_id=selection, cwd=Path(cwd), timeout_seconds=timeout_seconds)
+        )
+    except TimeoutError:
+        return None, _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "drafter timeout")
+    except OrchestrationError:
+        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter refused")
+    if not getattr(terminal, "ok", False):
+        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter call failed")
+    return _parse_draft_output(getattr(terminal, "output", ""))
+
+
+def _default_validator_runner(argv: list[str], cwd: Path) -> Any:
+    return subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, timeout=300)
+
+
+def _run_validator_gate(
+    *,
+    worktree: Path,
+    change_dir: Path,
+    base_ref: str = "origin/main",
+    runner: Callable[[list[str], Path], Any] | None = None,
+) -> _DraftOutcome | None:
+    """Run the three lint-gate OpenSpec checks in order, stopping on first failure."""
+    execute = runner or _default_validator_runner
+    commands = [
+        (
+            "openspec_strict",
+            [
+                "npx",
+                "--yes",
+                f"@fission-ai/openspec@{_OPENSPEC_PIN}",
+                "validate",
+                "--all",
+                "--strict",
+                "--no-interactive",
+            ],
+        ),
+        (
+            "vendored",
+            [
+                sys.executable,
+                "verdict/openspec_vendor/validate_openspec_change.py",
+                str(Path(change_dir)),
+            ],
+        ),
+        (
+            "open_tasks",
+            [sys.executable, "scripts/check_openspec_tasks.py", "--base", base_ref, "--wip"],
+        ),
+    ]
+    for label, argv in commands:
+        res = execute(list(argv), Path(worktree))
+        if res.returncode != 0:
+            stream = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+            first_line = stream.splitlines()[0] if stream.splitlines() else ""
+            detail = f"{label} failed ({res.returncode})" + (
+                f": {first_line}" if first_line else ""
+            )
+            return _DraftOutcome(_DraftStatus.VALIDATE_FAILED, detail)
+    return None
+
+
+def _change_id_for(issue: int, title: str) -> str:
+    if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
+        raise ValueError("invalid issue number")
+    slug = _slugify_title(title or "") or "story"
+    return f"issue-{issue}-{slug}"
+
+
+def _bundle_items(bundle: _DraftBundle) -> list[tuple[str, str]]:
+    return [
+        ("proposal.md", bundle.proposal),
+        ("design.md", bundle.design),
+        ("tasks.md", bundle.tasks),
+        *[(f"specs/{cap}/spec.md", bundle.specs[cap]) for cap in sorted(bundle.specs)],
+    ]
+
+
+def _write_bundle_files(change_dir: Path, bundle: _DraftBundle) -> tuple[Path, ...]:
+    """Validate every fixed-table path first, then write files only inside ``change_dir``."""
+    items = _bundle_items(bundle)
+    rels: list[Path] = []
+    root = change_dir.resolve()
+    for rel, _content in items:
+        rel_path = Path(rel)
+        if (
+            rel_path.is_absolute()
+            or ".." in rel_path.parts
+            or ("specs" in rel_path.parts[0:1] and not _CAPABILITY_RE.fullmatch(rel_path.parts[1]))
+        ):
+            raise ValueError("unsafe draft path")
+        target = (change_dir / rel_path).resolve()
+        if target != root and not target.is_relative_to(root):
+            raise ValueError("draft path escapes change directory")
+        rels.append(rel_path)
+    for rel_path, (_rel, content) in zip(rels, items, strict=True):
+        target = change_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content.encode("utf-8"))
+    return tuple(rels)
+
+
+def _git_out(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("git command failed")
+    return proc.stdout.strip()
+
+
+def _has_existing_change(repo: Path, base_sha: str, change_id: str) -> bool:
+    children = _git_out(
+        repo, "ls-tree", "-d", "--name-only", base_sha, "--", "openspec/changes/"
+    ).splitlines()
+    for line in children:
+        if _pp.basename(line) == change_id:
+            return True
+    archived = _git_out(
+        repo, "ls-tree", "-d", "--name-only", base_sha, "--", "openspec/changes/archive/"
+    ).splitlines()
+    for line in archived:
+        name = _pp.basename(line)
+        if name == change_id or name.endswith("-" + change_id):
+            return True
+    return False
+
+
+def _stage_draft_in_scratch(
+    repo_root: Path,
+    *,
+    issue: int,
+    title: str,
+    base_ref: str,
+    home: Path,
+    bundle: _DraftBundle,
+    check: Callable[[Path, tuple[Path, ...]], _DraftOutcome],
+) -> _DraftOutcome:
+    """Materialize one draft in a detached scratch worktree and always remove it."""
+    change_id = _change_id_for(issue, title)
+    base_sha = _git_out(Path(repo_root), "rev-parse", "--verify", f"{base_ref}^{{commit}}")
+    if _has_existing_change(Path(repo_root), base_sha, change_id):
+        return _DraftOutcome(_DraftStatus.CHANGE_EXISTS, change_id)
+    scratch_root = Path(home) / "scratch"
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    worktree = scratch_root / f"{change_id}-{secrets.token_hex(8)}"
+    add = subprocess.run(
+        ["git", "-C", str(Path(repo_root)), "worktree", "add", "--detach", str(worktree), base_sha],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if add.returncode != 0:
+        with contextlib.suppress(OSError):
+            worktree.rmdir()
+        raise RuntimeError("worktree_add_failed")
+    try:
+        change_dir = worktree / "openspec" / "changes" / change_id
+        change_dir.mkdir(parents=True, exist_ok=True)
+        rels = _write_bundle_files(change_dir, bundle)
+        return check(change_dir, rels)
+    finally:
+        subprocess.run(
+            ["git", "-C", str(Path(repo_root)), "worktree", "remove", "--force", str(worktree)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if worktree.exists():
+            with contextlib.suppress(OSError):
+                shutil.rmtree(worktree)
