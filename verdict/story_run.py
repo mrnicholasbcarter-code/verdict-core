@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from verdict.intake import IntakeExpectation, recheck_eligibility, verify_intake
-from verdict.orchestration.spec_draft import make_specify_boundary_port
+from verdict.orchestration.spec_draft import _make_specify_draft_port, make_specify_boundary_port
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.story_lifecycle.controller import Ports, StagePort
 from verdict.story_lifecycle.machine import NotInstalled
@@ -71,7 +71,12 @@ class _IntakePort:
 
 
 def build_ports(
-    issue: int, *, home: Path, root: Path, intake_checked_specify: bool = False
+    issue: int,
+    *,
+    home: Path,
+    root: Path,
+    intake_checked_specify: bool = False,
+    specify_draft: Mapping[str, Any] | None = None,
 ) -> Ports:
     """Build the controller ports for one issue without starting a run."""
     try:
@@ -129,7 +134,10 @@ def build_ports(
 
     specify: StagePort | NotInstalled = NotInstalled("specify")
     if intake_checked_specify:
-        specify = make_specify_boundary_port(home=home)
+        if specify_draft is None:
+            specify = make_specify_boundary_port(home=home)
+        else:
+            specify = _make_specify_draft_port(home=home, deps=specify_draft)
     return Ports(
         intake=_IntakePort(repository=identity.repository, issue=issue, home=home, root=root),
         home=home,

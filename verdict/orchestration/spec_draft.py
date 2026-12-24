@@ -1383,3 +1383,264 @@ def _merge_snapshot_fields(
         },
         None,
     )
+
+
+def _draft_spec(
+    *,
+    root: Path,
+    home: Path,
+    issue: int,
+    draft_call: Callable[[str, _RevisionBudget], tuple[_DraftBundle | None, _DraftOutcome | None]]
+    | None = None,
+    executor: Any = None,
+    selection: str | None = None,
+    builder_call: Callable[[_DraftBundle], str] | None = None,
+    reviewer_call: Callable[[str, _DraftBundle], Any] | None = None,
+    reviewer_candidates: Sequence[str] = (),
+    builder_route: str = "",
+    validator_runner: Callable[[list[str], Path], Any] | None = None,
+    publisher: Callable[..., _DraftOutcome] | None = None,
+    publish: bool = False,
+    base_plan: Any = None,
+    publish_runner: Callable[[list[str], Path], Any] | None = None,
+    base_ref: str = "origin/main",
+    revision: int = 1,
+    max_revisions: int = 2,
+    max_calls: int = 8,
+    wall_seconds: float = 2400.0,
+    clock: Callable[[], float] = time.time,
+    resolver: Callable[[Path], RepositoryIdentity] | None = None,
+    verifier: Callable[..., VerifiedIntake] | None = None,
+    recheck: Callable[..., EligibilityResult] | None = None,
+) -> _DraftOutcome:
+    """Run verified-intake drafting, shape/validator/builder/review gates and optional draft PR.
+
+    Model calls only ever run through the injected ``draft_call``/``builder_call``/
+    ``reviewer_call`` (or ``executor`` wrapped by ``_run_drafter_call``). Local
+    authorization runs inside ``_guard_intake_action`` and all external model work
+    runs afterwards inside ``_reserve_draft_attempt``. Never merges or marks ready.
+    """
+    entry, problem = _load_verified_intake(
+        Path(root),
+        issue,
+        Path(home),
+        resolver=resolver or resolve_repository,
+        verifier=verifier or verify_intake,
+    )
+    if problem is not None or entry is None:
+        return problem or _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "intake_unverified")
+    data, size_problem = _extract_draft_input(entry)
+    if size_problem is not None or data is None:
+        return size_problem or _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "intake_malformed")
+    content_digest = str(entry.decision.get("content_digest") or "").lower()
+    if not _HEX64_RE.fullmatch(content_digest):
+        return _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "intake_digest_mismatch")
+
+    change_id = _change_id_for(issue, data.title)
+    try:
+        base_sha = _git_out(Path(root), "rev-parse", "--verify", f"{base_ref}^{{commit}}")
+    except RuntimeError:
+        return _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "base_ref_unavailable")
+
+    def _local_change_check() -> bool:
+        return _has_existing_change(Path(root), base_sha, change_id)
+
+    _exists, guard_problem = _guard_intake_action(
+        repository=entry.repository,
+        issue=issue,
+        home=Path(home),
+        root=Path(root),
+        entry=entry,
+        authorize=_local_change_check,
+        recheck=recheck or recheck_eligibility,
+    )
+    if guard_problem is not None:
+        return guard_problem
+    if _exists:
+        return _DraftOutcome(_DraftStatus.CHANGE_EXISTS, change_id)
+
+    def _attempt() -> _DraftOutcome:
+        effective_draft = draft_call
+        if effective_draft is None:
+
+            def effective_draft(
+                prompt: str, _budget: _RevisionBudget
+            ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
+                return _run_drafter_call(
+                    executor=executor, selection=selection, prompt=prompt, cwd=Path(root)
+                )
+
+        families = frozenset(route_family(r) for r in (selection or "", builder_route) if r)
+        rev_route, rev_problem = _select_reviewer_route(
+            reviewer_candidates, exclude_families=families
+        )
+
+        def _shape_gate(bundle: _DraftBundle, _budget: _RevisionBudget) -> _DraftOutcome | None:
+            return _check_draft_size_and_shape(bundle, data.acceptance_check)
+
+        def _validate_gate(bundle: _DraftBundle, _budget: _RevisionBudget) -> _DraftOutcome | None:
+            holder: list[_DraftOutcome | None] = []
+
+            def _check(change_dir: Path, _rels: tuple[Path, ...]) -> _DraftOutcome:
+                v = _run_validator_gate(
+                    worktree=change_dir.parents[2],
+                    change_dir=change_dir,
+                    base_ref=base_ref,
+                    runner=validator_runner,
+                )
+                holder.append(v)
+                return v or _DraftOutcome(_DraftStatus.AWAITING_APPROVAL, "validators_passed")
+
+            staged = _stage_draft_in_scratch(
+                Path(root),
+                issue=issue,
+                title=data.title,
+                base_ref=base_ref,
+                home=Path(home),
+                bundle=bundle,
+                check=_check,
+            )
+            return holder[-1] if holder else staged
+
+        def _builder_gate(bundle: _DraftBundle, _budget: _RevisionBudget) -> _DraftOutcome | None:
+            if builder_call is None:
+                return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "no builder callable")
+            return _evaluate_builder_payload(builder_call(bundle))
+
+        def _review_gate(bundle: _DraftBundle, _budget: _RevisionBudget) -> _DraftOutcome | None:
+            if rev_route is None or reviewer_call is None:
+                return rev_problem or _DraftOutcome(
+                    _DraftStatus.NO_INDEPENDENT_REVIEWER, "no reviewer callable"
+                )
+            return _evaluate_review_result(reviewer_call(rev_route, bundle))
+
+        try:
+            final_bundle, loop_problem = _run_revision_loop(
+                _build_fenced_prompt(data),
+                draft=effective_draft,
+                gates=[_shape_gate, _validate_gate, _builder_gate, _review_gate],
+                clock=clock,
+                max_revisions=max_revisions,
+                max_calls=max_calls,
+                wall_seconds=wall_seconds,
+            )
+        except RuntimeError as exc:
+            return _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, str(exc))
+        if loop_problem is not None or final_bundle is None:
+            return loop_problem or _DraftOutcome(_DraftStatus.SHAPE_INVALID, "missing draft")
+
+        if not publish:
+            files = sorted(final_bundle.files())
+            return _DraftOutcome(
+                _DraftStatus.AWAITING_APPROVAL,
+                f"draft_verified change={change_id} files={len(files)} digest={content_digest[:12]}",
+            )
+
+        from verdict.orchestration.spec_publish import _spec_branch_for
+
+        branch = _spec_branch_for(issue, data.title, revision=revision)
+        body = _render_spec_pr_body(
+            issue=issue,
+            change_id=change_id,
+            content_digest=content_digest,
+            title=data.title,
+            gates_passed=["shape", "validate", "builder", "review"],
+            families={
+                "drafter": route_family(selection or "") or "unrecorded",
+                "reviewer": route_family(rev_route) if rev_route else "unrecorded",
+            },
+            resolved_questions=(),
+        )
+        pub = publisher if publisher is not None else _publish_spec_draft_via_delivery
+        pub_box: list[_DraftOutcome] = []
+
+        def _do_publish(change_dir: Path, _rels: tuple[Path, ...]) -> _DraftOutcome:
+            out = pub(
+                base_plan=base_plan,
+                worktree=change_dir.parents[2],
+                change_id=change_id,
+                branch=branch,
+                title=data.title,
+                body=body,
+                repository=entry.repository,
+                runner=publish_runner or _default_validator_runner,
+            )
+            if not isinstance(out, _DraftOutcome):
+                raise TypeError("publisher must return _DraftOutcome")
+            pub_box.append(out)
+            return out
+
+        staged_pub = _stage_draft_in_scratch(
+            Path(root),
+            issue=issue,
+            title=data.title,
+            base_ref=base_ref,
+            home=Path(home),
+            bundle=final_bundle,
+            check=_do_publish,
+        )
+        return pub_box[0] if pub_box else staged_pub
+
+    return _reserve_draft_attempt(
+        home=Path(home),
+        repository=entry.repository,
+        issue=issue,
+        content_digest=content_digest,
+        run=_attempt,
+        clock=clock,
+    )
+
+
+def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePort:
+    """Build a SPECIFY port running ``_draft_spec`` with explicitly injected dependencies."""
+    payload = dict(deps)
+
+    def _port(ctx: StageContext) -> StageResult:
+        has_draft = payload.get("draft_call") is not None or (
+            payload.get("executor") is not None and bool(payload.get("selection"))
+        )
+        missing = [
+            name
+            for name, ok in (
+                ("draft_call", has_draft),
+                ("builder_call", payload.get("builder_call") is not None),
+                ("reviewer_call", payload.get("reviewer_call") is not None),
+            )
+            if not ok
+        ]
+        if missing:
+            return StageResult(
+                StoryEvent.BLOCK,
+                {
+                    "reason": "spec_draft_dependencies_missing:" + ",".join(missing),
+                    "draft_status": _DraftStatus.ROUTE_UNAVAILABLE.value,
+                },
+            )
+        try:
+            outcome = _draft_spec(
+                root=Path(ctx.repository), home=Path(home), issue=ctx.issue, **payload
+            )
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            return StageResult(
+                StoryEvent.BLOCK,
+                {
+                    "reason": f"spec_draft_error:{type(exc).__name__}",
+                    "draft_status": _DraftStatus.LIVE_CHECK_FAILED.value,
+                },
+            )
+        status = _DraftStatus(outcome.status)
+        if status is _DraftStatus.AWAITING_APPROVAL and outcome.pr_url:
+            return StageResult(
+                StoryEvent.DESIGN_STARTED,
+                {
+                    "reason": outcome.detail or "draft design PR open",
+                    "draft_status": status.value,
+                    "pr_url": outcome.pr_url,
+                },
+            )
+        reason = outcome.detail or status.value
+        if status is not _DraftStatus.AWAITING_APPROVAL:
+            reason = f"{status.value}:{outcome.detail}" if outcome.detail else status.value
+        return StageResult(StoryEvent.BLOCK, {"reason": reason, "draft_status": status.value})
+
+    return _port
