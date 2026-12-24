@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import Any
 
 from verdict.intake import IntakeExpectation, recheck_eligibility, verify_intake
+from verdict.orchestration.spec_draft import make_specify_boundary_port
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
-from verdict.story_lifecycle.controller import Ports
+from verdict.story_lifecycle.controller import Ports, StagePort
+from verdict.story_lifecycle.machine import NotInstalled
 from verdict.story_lifecycle.repository import (
     RepositoryUnresolvedError,
     reserve_run,
@@ -68,7 +70,9 @@ class _IntakePort:
         return {"status": result.reason or result.status, "detail": result.detail or result.reason}
 
 
-def build_ports(issue: int, *, home: Path, root: Path) -> Ports:
+def build_ports(
+    issue: int, *, home: Path, root: Path, intake_checked_specify: bool = False
+) -> Ports:
     """Build the controller ports for one issue without starting a run."""
     try:
         identity = resolve_repository(root)
@@ -123,10 +127,14 @@ def build_ports(issue: int, *, home: Path, root: Path) -> Ports:
             return {"status": "reserved", "reason": "adopted_reserved_run"}
         return None
 
+    specify: StagePort | NotInstalled = NotInstalled("specify")
+    if intake_checked_specify:
+        specify = make_specify_boundary_port(home=home)
     return Ports(
         intake=_IntakePort(repository=identity.repository, issue=issue, home=home, root=root),
         home=home,
         start_run=start_run,
         resolver=pinned_repository,
         reconcile_run=reconcile_run,
+        specify=specify,
     )
