@@ -309,6 +309,8 @@ def bind_first_run(
     start_run: Callable[[str], Any],
     lease: StoryLease | None = None,
     reconcile_run: Callable[[], Mapping[str, Any] | None] | None = None,
+    budget_ceilings: Mapping[str, int] | None = None,
+    wall_seconds: float = 86400.0,
 ) -> dict[str, Any]:
     """Recheck and bind an issue before recording or dispatching run start."""
     accepted = intake.accept(repository, issue)
@@ -323,7 +325,15 @@ def bind_first_run(
             "decision_sha256": current["intake_decision_sha256"],
         }
         intake.recheck(
-            expected, lambda: _ensure_story_bound(ledger, current, fence=fence, lease=lease)
+            expected,
+            lambda: _ensure_story_bound(
+                ledger,
+                current,
+                fence=fence,
+                lease=lease,
+                budget_ceilings=budget_ceilings,
+                wall_seconds=wall_seconds,
+            ),
         )
         intake.recheck(
             expected,
@@ -365,7 +375,11 @@ def bind_first_run(
     entries = ledger.fold()
     if not any(entry.kind == "story_bound" for entry in entries):
         _append(
-            ledger, "story_bound", {"self_digest": bound["self_digest"]}, fence=fence, lease=lease
+            ledger,
+            "story_bound",
+            _story_bound_fields(bound, budget_ceilings, wall_seconds),
+            fence=fence,
+            lease=lease,
         )
     intake.recheck(
         accepted,
@@ -383,8 +397,35 @@ def bind_first_run(
     return dict(bound)
 
 
+def _story_bound_fields(
+    binding: Mapping[str, Any], ceilings: Mapping[str, int] | None, wall_seconds: float
+) -> dict[str, Any]:
+    # Local absolute import avoids the budget -> binding IntakeGate import cycle.
+    from verdict.story_lifecycle.budget import DEFAULT_BUDGET_CEILINGS, budget_fields
+
+    raw_created = binding.get("created_at")
+    if not isinstance(raw_created, str) or not raw_created:
+        raise BindingConflictError("story_bound_timestamp_invalid")
+    try:
+        started_at = datetime.fromisoformat(raw_created.replace("Z", "+00:00")).timestamp()
+    except ValueError as exc:
+        raise BindingConflictError("story_bound_timestamp_invalid") from exc
+    policy = budget_fields(
+        dict(DEFAULT_BUDGET_CEILINGS if ceilings is None else ceilings),
+        story_started_at=started_at,
+        wall_seconds=wall_seconds,
+    )
+    return {"self_digest": str(binding["self_digest"]), **policy}
+
+
 def _ensure_story_bound(
-    ledger: StageLedger, binding: Mapping[str, Any], *, fence: int, lease: StoryLease | None
+    ledger: StageLedger,
+    binding: Mapping[str, Any],
+    *,
+    fence: int,
+    lease: StoryLease | None,
+    budget_ceilings: Mapping[str, int] | None = None,
+    wall_seconds: float = 86400.0,
 ) -> None:
     entries = ledger.fold()
     bound_entries = [entry for entry in entries if entry.kind == "story_bound"]
@@ -395,7 +436,11 @@ def _ensure_story_bound(
             raise BindingConflictError("story binding ledger mismatch")
         return
     _append(
-        ledger, "story_bound", {"self_digest": binding["self_digest"]}, fence=fence, lease=lease
+        ledger,
+        "story_bound",
+        _story_bound_fields(binding, budget_ceilings, wall_seconds),
+        fence=fence,
+        lease=lease,
     )
 
 

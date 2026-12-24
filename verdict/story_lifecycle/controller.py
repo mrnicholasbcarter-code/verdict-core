@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
+from verdict.orchestration.runtime import NodeRun
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.story_lifecycle.binding import (
     BindingStore,
@@ -16,6 +18,20 @@ from verdict.story_lifecycle.binding import (
     MergeAuthority,
     bind_first_run,
     seal_run,
+)
+from verdict.story_lifecycle.budget import (
+    DEFAULT_BUDGET_CEILINGS,
+    BudgetExhaustedError,
+    BudgetState,
+    debit,
+    failed_story,
+    restore_budget,
+)
+from verdict.story_lifecycle.checkpoint import (
+    CheckpointUnrestorableError,
+    SupervisorState,
+    checkpoint,
+    restore_checkpoint,
 )
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageEntry, StageLedger
@@ -38,6 +54,31 @@ class StoryResult:
 
 
 @dataclass(frozen=True, slots=True)
+class NodeCheckpoint:
+    """Ledger-backed per-node checkpoint adapter bound to the held story lease."""
+
+    lease: StoryLease
+
+    def save(
+        self,
+        nodes: Mapping[str, NodeRun],
+        processed_control_ids: set[str],
+        supervisor: SupervisorState,
+        counters: Mapping[str, int],
+    ) -> None:
+        checkpoint(self.lease, nodes, processed_control_ids, supervisor, counters)
+
+    def restore(
+        self,
+        nodes: Mapping[str, NodeRun],
+        processed_control_ids: set[str],
+        supervisor: SupervisorState,
+    ) -> dict[str, int]:
+        """Restore a saved node snapshot; raises CheckpointUnrestorableError if none exists."""
+        return restore_checkpoint(self.lease.ledger, nodes, processed_control_ids, supervisor)
+
+
+@dataclass(frozen=True, slots=True)
 class StageContext:
     """Bound inputs to an installed service. Effects must reconcile through the lease."""
 
@@ -50,6 +91,10 @@ class StageContext:
     lease: StoryLease
     research_basis: str | None
     execution_base: str | None
+    budget_remaining: Mapping[str, int] = field(default_factory=dict)
+    processed_control_ids: frozenset[str] = frozenset()
+    supervisor_restarts: int = 0
+    node_checkpoint: NodeCheckpoint | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +122,11 @@ class Ports:
     stages: Mapping[StoryState, StagePort | NotInstalled] = field(default_factory=dict)
     merge_authority: MergeAuthority | None = None
     reconcile_run: Callable[[str], Mapping[str, Any] | None] | None = None
+    budget_ceilings: Mapping[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_BUDGET_CEILINGS)
+    )
+    wall_seconds: float = 86400.0
+    clock: Callable[[], float] = time.time
 
     def seal_completion(
         self,
@@ -124,10 +174,14 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
     ledger = StageLedger(state_home, story_id)
     # Terminal replay is read-only, including lease bookkeeping.
     state = _state(ledger.fold())
+    if state is StoryState.FAILED or failed_story(ledger):
+        return StoryResult(StoryState.FAILED, story_id)
     if state in _STOPPED:
         return StoryResult(state, story_id)
     with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
         state = _state(ledger.fold())
+        if state is StoryState.FAILED or failed_story(ledger):
+            return StoryResult(StoryState.FAILED, story_id)
         if state in _STOPPED:
             return StoryResult(state, story_id)
         reconcile_reader = ports.reconcile_run
@@ -146,6 +200,8 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             start_run=ports.start_run,
             lease=lease,
             reconcile_run=_reconcile if reconcile_reader is not None else None,
+            budget_ceilings=ports.budget_ceilings,
+            wall_seconds=ports.wall_seconds,
         )
         if bound.get("story_id") != story_id:
             raise ValueError("binding_conflict")
@@ -221,11 +277,21 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             lease,
             revision("research_basis"),
             revision("execution_base"),
+            node_checkpoint=NodeCheckpoint(lease),
         )
-        return StoryResult(_dispatch(context, ports, entries), story_id)
+        return StoryResult(
+            _dispatch(context, ports, entries, intake=intake, expected=accepted), story_id
+        )
 
 
-def _dispatch(ctx: StageContext, ports: Ports, entries: list[StageEntry]) -> StoryState:
+def _dispatch(
+    ctx: StageContext,
+    ports: Ports,
+    entries: list[StageEntry],
+    *,
+    intake: IntakeGate,
+    expected: Mapping[str, Any],
+) -> StoryState:
     state, lease, ledger = ctx.state, ctx.lease, ctx.ledger
 
     def apply(event: StoryEvent, evidence: Mapping[str, Any]) -> StoryState:
@@ -257,7 +323,52 @@ def _dispatch(ctx: StageContext, ports: Ports, entries: list[StageEntry]) -> Sto
         ctx = replace(ctx, execution_base=base)
     if state is StoryState.EXECUTE and not ctx.execution_base:
         return block("research_basis_unreadable")
-    result = lease.perform_effect(lambda: port(ctx))
+
+    # Restore durable budget counters and wall deadline before taking a new debit.
+    try:
+        budget_state: BudgetState = restore_budget(ledger)
+    except ValueError:
+        return apply(StoryEvent.FAIL, {"reason": CheckpointUnrestorableError.code})
+
+    # Budgets always come from the persisted story_bound ceilings (budget_state.remaining),
+    # never from invocation-time ports.budget_ceilings which may differ on resume.
+    budget_name = "repair_attempts" if state is StoryState.CI_REPAIR else state.value.lower()
+    if budget_name not in budget_state.remaining:
+        return apply(StoryEvent.FAIL, {"reason": "unknown_budget", "budget": budget_name})
+    next_ordinal = budget_state.spent.get(budget_name, 0) + 1
+    dispatch_id = f"{ctx.story_id}:{budget_name}:{next_ordinal}"
+    try:
+        # Intake-gated fsynced debit lands before any dispatch; a crash never refunds it.
+        debit(lease, intake, expected, budget_name, dispatch_id=dispatch_id, clock=ports.clock)
+    except BudgetExhaustedError:
+        # debit() already appended and flushed the FAILED transition naming the budget.
+        return StoryState.FAILED
+    except ValueError as exc:
+        if str(exc) != "unknown_budget":
+            raise
+        return apply(StoryEvent.FAIL, {"reason": "unknown_budget", "budget": budget_name})
+
+    after_debit = restore_budget(ledger)
+    # Control ids of unmatched (possibly crashed) debits count as processed conservatively.
+    unmatched_control_ids = {
+        str(entry.fields["control_id"])
+        for entry in after_debit.unmatched
+        if entry.fields.get("control_id")
+    }
+    port_ctx = replace(
+        ctx,
+        budget_remaining=dict(after_debit.remaining),
+        processed_control_ids=frozenset(unmatched_control_ids),
+        supervisor_restarts=after_debit.spent.get("supervisor_restarts", 0),
+        node_checkpoint=NodeCheckpoint(lease),
+    )
+    result = lease.perform_effect(lambda: port(port_ctx))
+
+    # Record that this dispatch returned so its debit is not an unmatched crash debit.
+    lease.append(
+        "outcome", {"dispatch_id": dispatch_id, "status": "returned", "stage": state.value}
+    )
+
     if result is None:
         return state
     event, evidence = result.event, result.evidence
