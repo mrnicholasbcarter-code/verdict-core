@@ -10,10 +10,16 @@ from pathlib import Path
 from typing import Any
 
 from verdict.intake import IntakeExpectation, recheck_eligibility, verify_intake
-from verdict.orchestration.spec_draft import _make_specify_draft_port, make_specify_boundary_port
+from verdict.orchestration.spec_draft import (
+    _build_live_specify_draft_deps,
+    _make_approval_poll_port,
+    _make_specify_draft_port,
+    make_specify_boundary_port,
+)
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
+from verdict.story_lifecycle.budget import DEFAULT_BUDGET_CEILINGS
 from verdict.story_lifecycle.controller import Ports, StagePort
-from verdict.story_lifecycle.machine import NotInstalled
+from verdict.story_lifecycle.machine import NotInstalled, StoryState
 from verdict.story_lifecycle.repository import (
     RepositoryUnresolvedError,
     reserve_run,
@@ -77,6 +83,8 @@ def build_ports(
     root: Path,
     intake_checked_specify: bool = False,
     specify_draft: Mapping[str, Any] | None = None,
+    live_specify: bool = False,
+    live_deps_override: Mapping[str, Any] | None = None,
 ) -> Ports:
     """Build the controller ports for one issue without starting a run."""
     try:
@@ -138,6 +146,19 @@ def build_ports(
             specify = make_specify_boundary_port(home=home)
         else:
             specify = _make_specify_draft_port(home=home, deps=specify_draft)
+    stages: dict[StoryState, StagePort] = {}
+    ceilings = dict(DEFAULT_BUDGET_CEILINGS)
+    if live_specify:
+        deps = (
+            dict(live_deps_override)
+            if live_deps_override is not None
+            else _build_live_specify_draft_deps(root=root, home=home, issue=issue)
+        )
+        specify = _make_specify_draft_port(home=home, deps=deps)
+        stages[StoryState.WAIT_APPROVAL] = _make_approval_poll_port(
+            root=root, home=home, issue=issue
+        )
+        ceilings["wait_approval"] = 200
     return Ports(
         intake=_IntakePort(repository=identity.repository, issue=issue, home=home, root=root),
         home=home,
@@ -145,4 +166,6 @@ def build_ports(
         resolver=pinned_repository,
         reconcile_run=reconcile_run,
         specify=specify,
+        stages=stages,
+        budget_ceilings=ceilings,
     )
