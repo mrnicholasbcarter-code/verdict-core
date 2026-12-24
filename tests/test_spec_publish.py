@@ -46,6 +46,21 @@ class PubRunner:
             return CommandResult(0, "committed")
         if a[:2] == ["git", "rev-parse"]:
             return CommandResult(0, "d" * 40 + "\n")
+        if a[:2] == ["git", "diff"]:
+            return CommandResult(0, "openspec/changes/issue-42-widget/tasks.md\n")
+        if a[:3] == ["gh", "pr", "view"]:
+            return CommandResult(
+                0,
+                json.dumps(
+                    {
+                        "isDraft": True,
+                        "baseRefName": "main",
+                        "headRefName": "verdict/spec-issue-42-widget",
+                        "headRefOid": self.remote_sha or "d" * 40,
+                        "files": [{"path": "openspec/changes/issue-42-widget/tasks.md"}],
+                    }
+                ),
+            )
         if a[:2] == ["git", "ls-remote"]:
             out = (
                 f"{self.remote_sha}\trefs/heads/verdict/spec-issue-42-widget\n"
