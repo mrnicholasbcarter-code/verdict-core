@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -13,6 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from verdict.closeout.ledger import _canonical, _digest
+from verdict.story_lifecycle.effects import Effect, EffectGate
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import LedgerCorruptError, StageLedger
 
@@ -308,6 +308,7 @@ def bind_first_run(
     fence: int,
     start_run: Callable[[str], Any],
     lease: StoryLease | None = None,
+    reconcile_run: Callable[[], Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Recheck and bind an issue before recording or dispatching run start."""
     accepted = intake.accept(repository, issue)
@@ -327,7 +328,14 @@ def bind_first_run(
         intake.recheck(
             expected,
             lambda: _ensure_run_started(
-                ledger, story_id, fence=fence, start_run=start_run, lease=lease
+                ledger,
+                story_id,
+                fence=fence,
+                start_run=start_run,
+                lease=lease,
+                reconcile_run=reconcile_run,
+                repository=repository,
+                issue=issue,
             ),
         )
         return current
@@ -362,7 +370,14 @@ def bind_first_run(
     intake.recheck(
         accepted,
         lambda: _ensure_run_started(
-            ledger, story_id, fence=fence, start_run=start_run, lease=lease
+            ledger,
+            story_id,
+            fence=fence,
+            start_run=start_run,
+            lease=lease,
+            reconcile_run=reconcile_run,
+            repository=repository,
+            issue=issue,
         ),
     )
     return dict(bound)
@@ -384,6 +399,20 @@ def _ensure_story_bound(
     )
 
 
+class _DirectLease:
+    """Minimal lease interface when caller holds lock but passes no StoryLease."""
+
+    def __init__(self, ledger: StageLedger, fence: int) -> None:
+        self.ledger = ledger
+        self.fence = fence
+
+    def append(self, kind: str, fields: dict[str, Any]) -> Any:
+        return self.ledger.append(kind, fields, fence=self.fence)
+
+    def perform_effect(self, effect: Callable[[], Any]) -> Any:
+        return effect()
+
+
 def _ensure_run_started(
     ledger: StageLedger,
     story_id: str,
@@ -391,7 +420,11 @@ def _ensure_run_started(
     fence: int,
     start_run: Callable[[str], Any],
     lease: StoryLease | None,
+    reconcile_run: Callable[[], Mapping[str, Any] | None] | None = None,
+    repository: str = "",
+    issue: int = 0,
 ) -> None:
+    """Start run reservation once through EffectGate, adopting proven reservations."""
     entries = ledger.fold()
     intents = [
         entry
@@ -399,24 +432,56 @@ def _ensure_run_started(
         if entry.kind == "intent" and entry.fields.get("effect_kind") == "run_start"
     ]
     outcomes = {entry.fields.get("effect_id") for entry in entries if entry.kind == "outcome"}
-    if any(entry.fields.get("effect_id") not in outcomes for entry in intents):
-        raise ValueError("effect_unconfirmed")
+    active_lease = lease if lease is not None else cast("StoryLease", _DirectLease(ledger, fence))
+    gate = EffectGate(active_lease, repository, issue)
+    effect = Effect(
+        stage="INTAKE",
+        kind="run_start",
+        target=story_id,
+        ordinal=0,
+        identity={"story_id": story_id, "target": story_id},
+        retry_safety="local-proven-by-death",
+    )
+    pending = [e for e in intents if e.fields.get("effect_id") not in outcomes]
+    if pending:
+        # Crash between intent and outcome: adopt only a reservation proven
+        # read-only on disk; otherwise fail closed without calling start_run.
+        data: Mapping[str, Any] | None = None
+        if reconcile_run is not None:
+            try:
+                candidate = reconcile_run()
+                if isinstance(candidate, Mapping):
+                    data = candidate
+            except Exception:
+                data = None
+        observed = (
+            gate.reconcile(
+                effect,
+                lambda expected: {"identity": expected, **dict(data)} if data is not None else None,
+            )
+            if data is not None
+            else None
+        )
+        if observed is None or data is None or data.get("status") != "reserved":
+            raise ValueError("effect_unconfirmed")
+        fields = {"status": "reserved", "reason": str(data.get("reason") or "adopted_reserved_run")}
+        if pending[0].fields.get("effect_id") == gate.effect_id(effect):
+            gate.record_outcome(effect, fields)
+        else:
+            _append(
+                ledger,
+                "outcome",
+                {"effect_id": str(pending[0].fields["effect_id"]), **fields},
+                fence=fence,
+                lease=lease,
+            )
+        return
     if intents:
         return
-    effect_id = hashlib.sha256(f"{story_id}:run_start".encode()).hexdigest()
-    _append(
-        ledger,
-        "intent",
-        {"effect_id": effect_id, "effect_kind": "run_start", "target": story_id},
-        fence=fence,
-        lease=lease,
-    )
-    if lease is None:
-        result = start_run(story_id)
-    else:
-        result = lease.perform_effect(lambda: start_run(story_id))
+    gate.intent(effect)
+    result = active_lease.perform_effect(lambda: start_run(story_id))
     outcome = getattr(result, "outcome", None)
-    fields: dict[str, Any] = {"effect_id": effect_id}
+    fields = {}
     if outcome == "RESERVED":
         fields["status"] = "reserved"
         fields["reason"] = str(getattr(result, "reason", None) or "run_directory_reserved")
@@ -430,7 +495,7 @@ def _ensure_run_started(
                 "reason": str(getattr(result, "reason", "run_failed")),
             }
         )
-    _append(ledger, "outcome", fields, fence=fence, lease=lease)
+    gate.record_outcome(effect, fields)
 
 
 def _append(

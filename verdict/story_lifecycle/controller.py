@@ -76,6 +76,7 @@ class Ports:
     specify: StagePort | NotInstalled = field(default_factory=lambda: NotInstalled("specify"))
     stages: Mapping[StoryState, StagePort | NotInstalled] = field(default_factory=dict)
     merge_authority: MergeAuthority | None = None
+    reconcile_run: Callable[[str], Mapping[str, Any] | None] | None = None
 
     def seal_completion(
         self,
@@ -129,6 +130,12 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
         state = _state(ledger.fold())
         if state in _STOPPED:
             return StoryResult(state, story_id)
+        reconcile_reader = ports.reconcile_run
+
+        def _reconcile() -> Mapping[str, Any] | None:
+            assert reconcile_reader is not None
+            return reconcile_reader(story_id)
+
         bound = bind_first_run(
             intake,
             BindingStore(state_home, identity.repository, issue, digest),
@@ -138,6 +145,7 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             fence=lease.fence,
             start_run=ports.start_run,
             lease=lease,
+            reconcile_run=_reconcile if reconcile_reader is not None else None,
         )
         if bound.get("story_id") != story_id:
             raise ValueError("binding_conflict")

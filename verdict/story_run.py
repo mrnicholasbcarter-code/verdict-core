@@ -103,9 +103,30 @@ def build_ports(issue: int, *, home: Path, root: Path) -> Ports:
         )
         return StartedRun("RESERVED", "run_directory_reserved")
 
+    def reconcile_run(story_id: str) -> Mapping[str, Any] | None:
+        from verdict.story_lifecycle.repository import checked_state_path
+
+        if not story_id or Path(story_id).name != story_id:
+            return None
+        try:
+            record_path = checked_state_path(home, f"repos/{identity.key}/runs/{story_id}/run.json")
+            data = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if (
+            isinstance(data, dict)
+            and data.get("run_id") == story_id
+            and data.get("repository") == identity.repository
+            and data.get("state") == "reserved"
+            and data.get("populated") == 0
+        ):
+            return {"status": "reserved", "reason": "adopted_reserved_run"}
+        return None
+
     return Ports(
         intake=_IntakePort(repository=identity.repository, issue=issue, home=home, root=root),
         home=home,
         start_run=start_run,
         resolver=pinned_repository,
+        reconcile_run=reconcile_run,
     )
