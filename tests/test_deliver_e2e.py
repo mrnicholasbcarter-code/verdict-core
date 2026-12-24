@@ -26,6 +26,7 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / ".verdict"))
     from verdict.orchestration import deliver_service as _ds
+
     monkeypatch.setattr(_ds, "DEFAULT_READ_RUN_BINDING", lambda _run: None)
 
 
