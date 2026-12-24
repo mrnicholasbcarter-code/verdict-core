@@ -17,6 +17,7 @@ components the sort key used.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
@@ -202,11 +203,41 @@ def explain_selection(verdicts: Sequence[RouteVerdict]) -> dict[str, Any]:
 
 #: Ladder reasons that mean "no agentic proof recorded yet", typical of a new state directory.
 _MISSING_PROOF_REASONS = frozenset({"no_agentic_probe", "no_health_cache"})
+#: Rejection labels safe to summarize without exposing arbitrary provider text.
+_PLANNER_REJECTION_REASONS = frozenset(
+    {
+        "admission:outside_capacity_filter",
+        "admission:no_connection_evidence",
+        "admission:upstream_temporary",
+        "admission:cooldown:upstream_temporary",
+        "admission:not_found",
+        "quota_low",
+        "insufficient_context",
+        "passport_expired",
+        "missing_capability:tools",
+        "no_agentic_probe",
+        "no_health_cache",
+        "at_capacity",
+        "cooldown:provider",
+        "cooldown:route",
+        "quota",
+        "rate_limited",
+        "metered_excluded_by_planner_band",
+    }
+)
 #: Bounded, consented screen that records the missing agentic proof (``verdict identify``).
 SCREEN_COMMAND = (
     "verdict identify --screen --allow-live-probe --capacity free "
     "--max-per-provider 1 --max-routes 8"
 )
+
+
+def _planner_rejection_counts(verdicts: Sequence[RouteVerdict]) -> tuple[str, ...]:
+    """Return bounded counts for explicitly approved, non-sensitive planner flags."""
+    counts = Counter(v.reason for v in verdicts if v.reason in _PLANNER_REJECTION_REASONS)
+    return tuple(
+        f"{reason}={count if count <= 99 else '99+'}" for reason, count in sorted(counts.items())
+    )
 
 
 def missing_proof_hint(verdicts: Sequence[RouteVerdict], *, planner_band: bool = False) -> str:

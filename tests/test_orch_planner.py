@@ -1510,6 +1510,133 @@ async def test_plan_with_failover_empty_band_fails_closed(tmp_path, monkeypatch)
         )
 
 
+def test_planner_rejection_counts_are_safe_and_show_overflow() -> None:
+    from verdict.orchestration.contracts import CapacityClass, EligibilityStage, RouteVerdict
+    from verdict.orchestration.explain import _planner_rejection_counts
+
+    flags = (
+        "admission:outside_capacity_filter",
+        "admission:no_connection_evidence",
+        "admission:upstream_temporary",
+        "admission:cooldown:upstream_temporary",
+        "admission:not_found",
+        "quota_low",
+        "insufficient_context",
+        "passport_expired",
+        "missing_capability:tools",
+        "no_agentic_probe",
+        "no_health_cache",
+    )
+    verdicts = tuple(
+        RouteVerdict(
+            f"cc/model-{index}",
+            "cc",
+            EligibilityStage.DISCOVERED,
+            EligibilityStage.HEALTHY,
+            flag,
+            CapacityClass.SUBSCRIPTION,
+        )
+        for index, flag in enumerate(flags)
+    ) + tuple(
+        RouteVerdict(
+            f"cc/repeated-{index}",
+            "cc",
+            EligibilityStage.DISCOVERED,
+            EligibilityStage.HEALTHY,
+            "quota_low",
+            CapacityClass.SUBSCRIPTION,
+        )
+        for index in range(100)
+    )
+
+    counts = _planner_rejection_counts(verdicts)
+    assert "admission:outside_capacity_filter=1" in counts
+    assert "admission:no_connection_evidence=1" in counts
+    assert "admission:upstream_temporary=1" in counts
+    assert "admission:cooldown:upstream_temporary=1" in counts
+    assert "admission:not_found=1" in counts
+    assert "quota_low=99+" in counts
+    assert "insufficient_context=1" in counts
+    assert "passport_expired=1" in counts
+    assert "missing_capability:tools=1" in counts
+    assert "no_agentic_probe=1" in counts
+    assert "no_health_cache=1" in counts
+
+
+@pytest.mark.asyncio
+async def test_nonempty_planner_band_with_no_eligible_choice_stops_before_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_planner_band import NOW, _record, _score, _snapshot
+    from verdict.orchestration.contracts import CapacityClass, EligibilityStage, RouteVerdict
+    from verdict.orchestration.recovery import FailureIntelligence
+    from verdict.orchestration.run import plan_with_failover
+    from verdict.planner_band import PlannerBandError
+
+    snap = _snapshot(
+        _record("p/in-band", ("cc/in-band",), aa_intelligence=_score(90.0)),
+        _record("p/out-of-band", ("cc/out-of-band",), aa_intelligence=_score(10.0)),
+    )
+    monkeypatch.setattr("verdict.metadata.store.load_store", lambda: snap)
+    monkeypatch.setenv("VERDICT_DECISION_SIGNALS", "off")
+
+    selector_calls = []
+    executor_calls = []
+
+    class Selector:
+        def inventory_route_ids(self):
+            return ["cc/in-band", "cc/out-of-band"]
+
+        def set_planner_band(self, band):
+            pass
+
+        def select(self, req, *, now):
+            selector_calls.append(req)
+            return None, (
+                RouteVerdict(
+                    "cc/in-band",
+                    "cc",
+                    EligibilityStage.DISCOVERED,
+                    EligibilityStage.HEALTHY,
+                    "no_health_cache",
+                    CapacityClass.SUBSCRIPTION,
+                ),
+                RouteVerdict(
+                    "cc/out-of-band",
+                    "cc",
+                    EligibilityStage.DISCOVERED,
+                    EligibilityStage.HEALTHY,
+                    "no_agentic_probe",
+                    CapacityClass.SUBSCRIPTION,
+                ),
+            )
+
+    class Events:
+        def emit(self, kind, **data):
+            pass
+
+    async def executor(*args, **kwargs):
+        executor_calls.append((args, kwargs))
+
+    with pytest.raises(PlannerBandError) as exc:
+        await plan_with_failover(
+            "g",
+            repo=tmp_path,
+            selector=Selector(),  # type: ignore[arg-type]
+            executor=executor,  # type: ignore[arg-type]
+            classifier=FailureIntelligence(),
+            events=Events(),
+            now=lambda: NOW,
+        )
+
+    message = str(exc.value)
+    assert "no_frontier_or_fallback_planner" in message
+    assert "no_health_cache=1" in message
+    assert "no_agentic_probe" not in message
+    assert len(selector_calls) == 1
+    assert executor_calls == []
+
+
 @pytest.mark.asyncio
 async def test_plan_started_event_has_all_band_record_fields(tmp_path, monkeypatch) -> None:
     """Blocking #6: plan_started planner_band has all 9 PlannerBandResult fields."""
@@ -1640,20 +1767,15 @@ async def test_plan_with_failover_fails_closed_when_metadata_store_unavailable(
 async def test_plan_with_failover_blocks_when_band_has_only_metered_routes(
     tmp_path, monkeypatch
 ) -> None:
-    """Item 2: EligibilityLadder METERED filter → plan_with_failover raises OrchestrationError.
+    """Item 2: EligibilityLadder METERED filter → plan_with_failover raises PlannerBandError.
 
     When the only admissible frontier route is METERED, the EligibilityLadder's
     _assess_all band re-sort filter removes it from candidates and returns None.
-    plan_with_failover must then block (OrchestrationError) rather than dispatching
+    plan_with_failover must fail closed with PlannerBandError rather than dispatching
     to the METERED route.  The mock simulates what a real fixed ladder returns.
     """
     from tests.test_planner_band import NOW, _record, _score, _snapshot
-    from verdict.orchestration.contracts import (
-        CapacityClass,
-        EligibilityStage,
-        OrchestrationError,
-        RouteVerdict,
-    )
+    from verdict.orchestration.contracts import CapacityClass, EligibilityStage, RouteVerdict
     from verdict.orchestration.recovery import FailureIntelligence
     from verdict.orchestration.run import plan_with_failover
 
@@ -1712,7 +1834,9 @@ async def test_plan_with_failover_blocks_when_band_has_only_metered_routes(
             if kind == "plan_started":
                 plan_started_routes.append(str(data.get("route_id", "")))
 
-    with pytest.raises(OrchestrationError, match="none eligible"):
+    from verdict.planner_band import PlannerBandError
+
+    with pytest.raises(PlannerBandError, match="no_frontier_or_fallback_planner"):
         await plan_with_failover(
             "g",
             repo=tmp_path,

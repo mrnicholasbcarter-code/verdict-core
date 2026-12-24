@@ -38,7 +38,7 @@ from typing import Any, Literal
 from verdict.metadata.mapping import IdentityMap
 from verdict.metadata.records import ModelMetadataError
 from verdict.metadata.store import MetadataSnapshot, lookup_omniroute_id
-from verdict.orchestration.contracts import CapacityClass
+from verdict.orchestration.contracts import CapacityClass, OrchestrationError
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -383,7 +383,7 @@ class PlannerBandResult:
         return d
 
 
-class PlannerBandError(ValueError):
+class PlannerBandError(OrchestrationError):
     """Fail-closed error when no admissible route is in either planner band."""
 
 
