@@ -1199,3 +1199,180 @@ def _run_revision_loop(
         prompt = initial_prompt + _fence_feedback(
             f"{_DraftStatus(failure.status).value}: {failure.detail}"
         )
+
+
+_TASK_CB_RE = re.compile(r"^\s*-\s*\[([ xX])\]\s+(.*)$")
+_LEADING_NUM_RE = re.compile(r"^(\d+(?:\.\d+)*)\s+(.*)$")
+
+
+def _tasks_fingerprint(tasks_md: str) -> tuple[tuple[str, bool, str], ...]:
+    """Hash task wording, ignoring checkbox state, (post-merge) position and Evidence clauses."""
+    items: list[tuple[str, bool, str]] = []
+    lines = tasks_md.splitlines()
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        match = _TASK_CB_RE.match(line)
+        if not match:
+            idx += 1
+            continue
+        has_post = "(post-merge)" in line
+        rest = line.replace("(post-merge)", " ")
+        rest = _TASK_CB_RE.match(rest).group(2) if _TASK_CB_RE.match(rest) else match.group(2)  # type: ignore[union-attr]
+        num_match = _LEADING_NUM_RE.match(rest)
+        if num_match:
+            num, body = num_match.group(1), num_match.group(2)
+        else:
+            num, body = "", rest
+        parts = [body]
+        cursor = idx + 1
+        while cursor < len(lines):
+            nxt = lines[cursor]
+            if not nxt.strip() or nxt.lstrip().startswith("#") or _TASK_CB_RE.match(nxt):
+                break
+            parts.append(nxt)
+            cursor += 1
+        joined = "\n".join(parts)
+        substantive = re.split(r"(?:^|\s)Evidence:\s*", joined, maxsplit=1, flags=re.IGNORECASE)[0]
+        normalized = " ".join(substantive.split())
+        digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        items.append((num, has_post, digest))
+        idx = max(cursor, idx + 1)
+    return tuple(items)
+
+
+def _design_digest(proposal: str, design: str, specs: Mapping[str, str]) -> str:
+    files = {
+        "proposal.md": proposal.encode("utf-8"),
+        "design.md": design.encode("utf-8"),
+        **{f"specs/{cap}/spec.md": content.encode("utf-8") for cap, content in specs.items()},
+    }
+    h = hashlib.sha256()
+    for rel in sorted(files):
+        data = files[rel]
+        h.update(f"{rel}\0{len(data)}\0".encode("ascii"))
+        h.update(data)
+    return h.hexdigest()
+
+
+def _risk_tier_of(proposal: str) -> str:
+    match = re.search(r"(?m)^Risk tier:\s*(low|medium|high)\s*$", proposal)
+    return match.group(1) if match else "high"
+
+
+def _scrub_meta(text: str, cap: int = 300) -> str:
+    no_comments = _COMMENT_RE.sub("", str(text))
+    cleaned = "".join(ch for ch in no_comments if unicodedata.category(ch) != "Cf")
+    cleaned = _CLOSING_KEYWORD_RE.sub("[ref-redacted]", cleaned)
+    return " ".join(cleaned.split())[:cap]
+
+
+def _render_spec_pr_body(
+    *,
+    issue: int,
+    change_id: str,
+    content_digest: str,
+    title: str,
+    gates_passed: Sequence[str],
+    families: Mapping[str, str],
+    resolved_questions: Sequence[str],
+) -> str:
+    """Render a Verdict-owned design PR body from metadata only, never model prose."""
+    safe_change = _scrub_meta(change_id, 120)
+    safe_digest = _scrub_meta(content_digest, 80)
+    gates_lines = "\n".join(f"- {_scrub_meta(g, 120)}" for g in gates_passed) or "- none"
+    family_lines = (
+        "\n".join(
+            f"- {_scrub_meta(k, 40)}: {_scrub_meta(v, 60)}" for k, v in sorted(families.items())
+        )
+        or "- not recorded"
+    )
+    question_lines = (
+        "\n".join(f"- {_scrub_meta(q, 200)}" for q in resolved_questions) or "- None outstanding."
+    )
+    return (
+        f"# Spec draft: {_scrub_meta(title, 120)}\n\n"
+        f"Refs #{issue}\n\n"
+        f"Change: `{safe_change}`  \n"
+        f"Content digest: `{safe_digest}`\n\n"
+        f"## Gates passed\n{gates_lines}\n\n"
+        f"## Route families\n{family_lines}\n\n"
+        f"## Resolved builder questions\n{question_lines}\n\n"
+        "## Approval instruction\n"
+        "Review these OpenSpec files and merge this PR to approve the design. "
+        "Comments, reviews, labels or ready state alone do not approve it and never authorize a build. "
+        "Marking ready on GitHub before merging is required by GitHub for draft PRs.\n"
+    )
+
+
+def _require_approved_decision(
+    status: str, approval: _DraftApproval | None, latest_content_digest: str
+) -> tuple[_DraftApproval | None, _DraftOutcome | None]:
+    """Pure core of require_approved_design: refuse unless approved and digest matches."""
+    if (
+        status == "approved"
+        and approval is not None
+        and latest_content_digest
+        and approval.content_digest == latest_content_digest
+    ):
+        return approval, None
+    try:
+        mapped = _DraftStatus(status)
+    except ValueError:
+        mapped = _DraftStatus.UNKNOWN
+    return None, _DraftOutcome(mapped, f"{status}: design approval absent, stale or unverified")
+
+
+def _merge_snapshot_fields(
+    repo_root: Path, merge_sha: str, change_id: str, *, content_digest: str
+) -> tuple[dict[str, Any] | None, _DraftOutcome | None]:
+    """Read design files from an exact commit without touching any working checkout."""
+    if (
+        not isinstance(merge_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{40}", merge_sha.lower())
+        or not isinstance(change_id, str)
+        or "/" in change_id
+        or "\\" in change_id
+        or change_id in {".", ".."}
+        or not _HEX64_RE.fullmatch(content_digest)
+    ):
+        return None, _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "invalid snapshot identity")
+    sha = merge_sha.lower()
+    base_rel = f"openspec/changes/{change_id}"
+    try:
+        commit = _git_out(Path(repo_root), "rev-parse", "--verify", f"{sha}^{{commit}}")
+        if commit.lower() != sha:
+            return None, _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "merge commit mismatch")
+        proposal = _git_out(Path(repo_root), "show", f"{sha}:{base_rel}/proposal.md")
+        design = _git_out(Path(repo_root), "show", f"{sha}:{base_rel}/design.md")
+        tasks = _git_out(Path(repo_root), "show", f"{sha}:{base_rel}/tasks.md")
+    except (RuntimeError, OSError):
+        return None, _DraftOutcome(_DraftStatus.DESIGN_MISSING, "change missing at merge commit")
+    try:
+        listing = _git_out(
+            Path(repo_root), "ls-tree", "-r", "--name-only", sha, "--", f"{base_rel}/specs"
+        )
+    except (RuntimeError, OSError):
+        listing = ""
+    specs: dict[str, str] = {}
+    try:
+        for line in listing.splitlines():
+            if not line.endswith("/spec.md"):
+                continue
+            parts = line.split("/")
+            if len(parts) < 2 or not _CAPABILITY_RE.fullmatch(parts[-2]):
+                return None, _DraftOutcome(
+                    _DraftStatus.APPROVAL_INVALID, "invalid spec capability path"
+                )
+            specs[parts[-2]] = _git_out(Path(repo_root), "show", f"{sha}:{line}")
+    except (RuntimeError, OSError):
+        return None, _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "spec blob unreadable")
+    return (
+        {
+            "design_digest": _design_digest(proposal, design, specs),
+            "tasks_fingerprint": _tasks_fingerprint(tasks),
+            "risk_tier": _risk_tier_of(proposal),
+            "content_digest": content_digest,
+        },
+        None,
+    )
