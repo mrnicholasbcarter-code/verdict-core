@@ -2308,7 +2308,7 @@ def _build_live_specify_draft_deps(
     executor: Any = None,
     publish: bool = True,
 ) -> dict[str, Any]:
-    """Assemble live, non-metered-first drafter/builder and cross-family review deps."""
+    """Assemble live non-metered drafting, builder and cross-family review routes."""
     from types import SimpleNamespace
 
     from verdict.orchestration.contracts import TaskRequirements
@@ -2369,36 +2369,28 @@ def _build_live_specify_draft_deps(
         sizes = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)b(?:[^a-z0-9]|$)", tail)]
         return not sizes or max(sizes) >= 20.0
 
-    def _ordered_ids(verdicts: Sequence[Any], require_non_metered: bool) -> list[str]:
+    def _ordered_ids(verdicts: Sequence[Any]) -> list[str]:
         rows = [
             (idx, v)
             for idx, v in enumerate(verdicts)
-            if (_non_metered(v) if require_non_metered else _eligible(v))
-            and _usable_model_route(v.route_id)
+            if _non_metered(v) and _usable_model_route(v.route_id)
         ]
         rows.sort(key=lambda pair: (int(getattr(pair[1], "rank", 0) or 0), pair[0]))
         return [v.route_id for _idx, v in rows]
 
-    frontier_free = _ordered_ids(frontier_verdicts, True)
+    frontier_free = _ordered_ids(frontier_verdicts)
     if not frontier_free:
         raise RuntimeError("route_unavailable:no_non_metered_frontier")
     selection = frontier_free[0]
 
-    builder_pool = (
-        _ordered_ids(worker_verdicts, True) or _ordered_ids(worker_verdicts, False) or frontier_free
-    )
+    builder_pool = _ordered_ids(worker_verdicts)
+    if not builder_pool:
+        raise RuntimeError("route_unavailable:no_non_metered_builder")
     builder_route = builder_pool[0]
 
     excluded_families = {route_family(selection), route_family(builder_route)}
     reviewer_pool: list[str] = []
-    ordered_verdicts = sorted(
-        [*worker_verdicts, *frontier_verdicts],
-        key=lambda v: (0 if _non_metered(v) else 1, int(getattr(v, "rank", 0) or 0)),
-    )
-    for verdict in ordered_verdicts:
-        if not _eligible(verdict) or not _usable_model_route(verdict.route_id):
-            continue
-        route_id = verdict.route_id
+    for route_id in _ordered_ids([*worker_verdicts, *frontier_verdicts]):
         if route_family(route_id) not in excluded_families and route_id not in reviewer_pool:
             reviewer_pool.append(route_id)
     if not reviewer_pool:
