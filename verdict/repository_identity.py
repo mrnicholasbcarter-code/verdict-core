@@ -201,6 +201,7 @@ class DiagnosticClassification:
     checked: bool
     matched: frozenset[int | str]
     withheld: bool
+    label: str = ""
 
     @property
     def matched_set(self) -> frozenset[int | str]:
@@ -245,7 +246,7 @@ def _check_4(text: str) -> set[int | str]:
     )
     matched: set[int | str] = {word for word in words if word in lowered}
     for header in ("set-cookie", "x-api-key", "cookie"):
-        if re.search(r"(?im)(?:^|\\s)" + re.escape(header) + r":", text):
+        if re.search(r"(?i)(?:^|\s)" + re.escape(header) + r":", text):
             matched.add(header)
     return matched
 
@@ -295,7 +296,7 @@ def classify_diagnostic(
     try:
         raw = text if isinstance(text, bytes) else text.encode("utf-8", "strict")
         if not complete or (max_bytes is not None and len(raw) > max_bytes):
-            return DiagnosticClassification(label, False, frozenset(), True)
+            return DiagnosticClassification(label, False, frozenset(), True, label)
         decoded = raw.decode("utf-8", "strict")
         scanned = "".join(char for char in decoded if unicodedata.category(char) != "Cf")
         checks = (_check_1, _check_2, _check_3, _check_4, _check_5, _check_6, _check_7)
@@ -303,15 +304,17 @@ def classify_diagnostic(
         for check in checks:
             matched.update(check(scanned))
         frozen = frozenset(matched)
-        return DiagnosticClassification(label if matched else decoded, True, frozen, bool(matched))
+        return DiagnosticClassification(
+            label if matched else decoded, True, frozen, bool(matched), label
+        )
     except Exception:
-        return DiagnosticClassification(label, False, frozenset(), True)
+        return DiagnosticClassification(label, False, frozenset(), True, label)
 
 
-def tail_of(result: DiagnosticClassification, max_chars: int) -> str:
+def tail_of(result: DiagnosticClassification, max_chars: int, *, label: str = "") -> str:
     """Cut a tail only after classification has established the text is clean."""
     if result.withheld:
         return result.text
     if not result.checked:
-        return "diagnostic withheld"
+        return label or result.label or "diagnostic withheld"
     return result.text[-max_chars:] if max_chars else ""

@@ -129,7 +129,7 @@ def test_existing_open_pr_that_is_already_ready_is_refused_not_reused() -> None:
     result = _publish(runner)
     assert isinstance(result, PublishError)
     assert result.reason is PublishReason.PR_NOT_DRAFT
-    assert PR_URL in result.message
+    assert "already marked ready" in result.message
     assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)
     assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
 

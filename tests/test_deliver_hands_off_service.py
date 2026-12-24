@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
 from test_deliver_service import _make_run
 
 from verdict.orchestration.deliver_publish import CommandResult
@@ -26,6 +27,8 @@ class Runner:
         self.cwd_by_call.append(cwd)
         if list(argv[:3]) == ["git", "rev-parse", "HEAD"]:
             return CommandResult(0, self.head)
+        if list(argv[:3]) == ["git", "remote", "get-url"] or "get-url" in list(argv[:5]):
+            return CommandResult(0, "https://github.com/OWNER/REPO.git\n")
         if list(argv[:3]) == ["gh", "pr", "list"]:
             return CommandResult(0, "[]")
         if list(argv[:3]) == ["gh", "pr", "create"]:
@@ -39,6 +42,13 @@ class Runner:
             sha = self.refs.get(ref_arg, "")
             return CommandResult(0, f"{sha}\t{ref_arg}\n" if sha else "")
         return CommandResult(0, "")
+
+
+@pytest.fixture(autouse=True)
+def _clean_holder_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    from verdict.orchestration.deliver_worktree import DeliveryWorktree
+
+    monkeypatch.setattr(DeliveryWorktree, "_has_holder", lambda self: False)
 
 
 def repo(tmp_path: Path) -> tuple[Path, str]:
@@ -103,7 +113,10 @@ def test_manual_unbound_records_binding_and_repository(tmp_path: Path) -> None:
     root, sha = repo(tmp_path)
     run_dir = setup_run(tmp_path, sha)
     result = deliver_run(
-        request(run_dir, root, manual_unbound=True, run_ready_gate=False), runner=Runner(sha)
+        request(run_dir, root, manual_unbound=True, run_ready_gate=False),
+        runner=Runner(sha),
+        read_run_binding=lambda _r: None,
+        holder_scan=lambda _p: False,
     )
     assert result.status is DeliverStatus.DELIVERED
     data = json.loads((run_dir / "delivery.json").read_text())
@@ -163,11 +176,11 @@ def test_bound_delivery_records_bound_status(tmp_path: Path) -> None:
         "run_id": "run-1",
         "repository": "owner/repo",
         "issue_number": 1269,
-        "content_digest": "ignored",
+        "content_digest": "expected-digest",
         "integration_receipt_digest": plan.receipt_digest,
     }
     result = deliver_run(
-        request(run_dir, root, run_ready_gate=False),
+        request(run_dir, root, run_ready_gate=False, content_digest="expected-digest"),
         runner=Runner(sha),
         read_run_binding=lambda _run: binding,
     )
@@ -205,7 +218,9 @@ def test_push_uses_detached_worktree_and_leaves_caller_unchanged(
     monkeypatch.setattr(deliver_service, "DeliveryWorktree", CaptureWorktree)
     runner = Runner(sha)
     result = deliver_run(
-        request(run_dir, root, manual_unbound=True, run_ready_gate=False), runner=runner
+        request(run_dir, root, manual_unbound=True, run_ready_gate=False),
+        runner=runner,
+        read_run_binding=lambda _r: None,
     )
     assert result.status is DeliverStatus.DELIVERED
     push_index = next(i for i, call in enumerate(runner.calls) if call[:2] == ["git", "push"])
@@ -230,3 +245,28 @@ def test_push_uses_detached_worktree_and_leaves_caller_unchanged(
         ).stdout
         == status_before
     )
+
+
+def test_binding_content_digest_mismatch_refused(tmp_path: Path) -> None:
+    root, sha = repo(tmp_path)
+    run_dir = setup_run(tmp_path, sha)
+    binding = {
+        "run_id": "run-1",
+        "repository": "OWNER/REPO",
+        "issue_number": 1269,
+        "content_digest": "WRONG-DIGEST",
+        "integration_receipt_digest": "",
+    }
+    result = deliver_run(
+        request(
+            run_dir,
+            root,
+            manual_unbound=False,
+            run_ready_gate=False,
+            content_digest="expected-digest",
+        ),
+        runner=Runner(sha),
+        read_run_binding=lambda _run: binding,
+    )
+    assert result.status is DeliverStatus.REFUSED
+    assert result.reason == "run_repository_mismatch"

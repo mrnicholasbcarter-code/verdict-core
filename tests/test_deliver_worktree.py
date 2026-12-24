@@ -36,7 +36,7 @@ def test_creates_detached_worktree_and_closes_ownership(repository: Path, tmp_pa
     home = tmp_path / "home"
     head = git(repository, "rev-parse", "HEAD")
     original_status = git(repository, "status", "--porcelain")
-    delivery = DeliveryWorktree(repository, home, "run-1")
+    delivery = DeliveryWorktree(repository, home, "run-1", holder_scan=lambda _p: False)
     with delivery as worktree:
         assert worktree == delivery.path
         assert worktree.is_dir()

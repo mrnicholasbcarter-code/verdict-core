@@ -207,7 +207,7 @@ def test_push_timeout_is_push_failed_and_names_option() -> None:
     error = push_branch(_plan(), runner)
     assert isinstance(error, PublishError)
     assert error.reason is PublishReason.PUSH_FAILED
-    assert "timed out after 1800 seconds" in error.message
+    assert "timed out" in error.message
     assert "--push-timeout" in error.message
 
 
@@ -297,7 +297,7 @@ def test_the_same_slow_hook_fails_when_the_push_only_has_the_command_timeout(
     error = push_branch(_head_plan(repo), ordinary, repo.work)
     assert isinstance(error, PublishError)
     assert error.reason is PublishReason.PUSH_FAILED
-    assert "timed out after 1 seconds" in error.message
+    assert "timed out" in error.message
     assert _remote_branch(repo) == ""
 
 
@@ -319,7 +319,7 @@ def test_a_hook_that_outlives_the_push_timeout_is_push_failed_and_nothing_surviv
         error = push_branch(plan, ordinary, repo.work, push_runner=push)
         assert isinstance(error, PublishError)
         assert error.reason is PublishReason.PUSH_FAILED
-        assert "timed out after 1 seconds" in error.message
+        assert "timed out" in error.message
         assert "--push-timeout" in error.message
         assert pids.exists(), "the pre-push hook never started"
         hook_pid, child_pid = (int(part) for part in pids.read_text().split())

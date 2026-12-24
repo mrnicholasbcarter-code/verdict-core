@@ -29,7 +29,6 @@ from pathlib import Path
 
 from verdict.orchestration.deliver import DeliverPlan
 from verdict.repository_identity import (
-    DiagnosticClassification,
     OriginResolutionError,
     classify_diagnostic,
     tail_of,
@@ -174,19 +173,34 @@ def _resolve_target(
     return None
 
 
-def _detail(result: CommandResult, *, command: str = "git") -> str:
-    """Classify each whole captured stream before joining or cutting a tail."""
+def _detail(result: CommandResult, *, command: str = "git", timed_out: bool = False) -> str:
+    """Classify every non-empty stream whole before any tail cut or join.
+
+    Unproven results (``checked=False``) are withheld, never passed through.
+    """
+    code: int | str
+    if timed_out:
+        code = "timeout"
+    elif result.returncode is None:
+        code = "unknown"
+    else:
+        code = result.returncode
+    label = f"diagnostic withheld (command: {command}, exit: {code})"
     parts: list[str] = []
     for stream in (result.stdout, result.stderr):
         if not stream:
             continue
-        verdict = classify_diagnostic(stream, command=command, exit_code=result.returncode)
-        if verdict.withheld:
-            return verdict.text
-        parts.append(verdict.text.strip())
-    text = redact_text("\n".join(part for part in parts if part))
-    clean = DiagnosticClassification(text, True, frozenset(), False)
-    return tail_of(clean, MAX_ERROR_DETAIL)
+        verdict = classify_diagnostic(
+            stream,
+            command=command,
+            exit_code=None if timed_out else result.returncode,
+            timed_out=timed_out,
+        )
+        if verdict.withheld or not verdict.checked:
+            parts.append(verdict.text if verdict.withheld else label)
+        else:
+            parts.append(tail_of(verdict, MAX_ERROR_DETAIL, label=label))
+    return redact_text("\n".join(part for part in parts if part))
 
 
 def _error(
@@ -195,8 +209,9 @@ def _error(
     result: CommandResult | None = None,
     *,
     command: str = "git",
+    timed_out: bool = False,
 ) -> PublishError:
-    detail = _detail(result, command=command) if result is not None else ""
+    detail = _detail(result, command=command, timed_out=timed_out) if result is not None else ""
     text = f"{message}: {detail}" if detail else message
     return PublishError(reason, redact_text(text))
 
@@ -224,13 +239,20 @@ def check_tools(runner: CommandRunner, cwd: Path | None = None) -> PublishError 
     """Check that git and gh are installed and gh is authenticated."""
     git = runner(["git", "--version"], cwd)
     if git.returncode != 0:
-        return _error(PublishReason.GIT_MISSING, "git is not available", git)
+        return _error(
+            PublishReason.GIT_MISSING, "git is not available", git, command="git --version"
+        )
     gh = runner(["gh", "--version"], cwd)
     if gh.returncode != 0:
-        return _error(PublishReason.GH_MISSING, "gh is not available", gh)
+        return _error(PublishReason.GH_MISSING, "gh is not available", gh, command="gh --version")
     auth = runner(["gh", "auth", "status"], cwd)
     if auth.returncode != 0:
-        return _error(PublishReason.GH_UNAUTHENTICATED, "gh is not authenticated", auth)
+        return _error(
+            PublishReason.GH_UNAUTHENTICATED,
+            "gh is not authenticated",
+            auth,
+            command="gh auth status",
+        )
     return None
 
 
@@ -280,8 +302,10 @@ def _classify_push_failure(result: CommandResult, branch: str) -> PublishError:
     if timed_out is not None:
         return _error(
             PublishReason.PUSH_FAILED,
-            f"git push timed out after {timed_out.group(1)} seconds; "
-            "raise the limit with --push-timeout MINUTES",
+            "git push timed out; raise the limit with --push-timeout MINUTES",
+            result,
+            command="git push",
+            timed_out=True,
         )
     text = f"{result.stderr}\n{result.stdout}".lower()
     if any(marker in text for marker in _REF_CONFLICT_MARKERS):
@@ -328,6 +352,15 @@ def push_branch(
         return refused
     branch = plan.head_branch.strip()
     commit = plan.integration_commit.strip()
+    if expected_origin is not None:
+        try:
+            verify_push_destination(
+                Path(cwd) if cwd is not None else Path.cwd(),
+                expected_origin,
+                runner=lambda argv, run_cwd: runner(argv, run_cwd),
+            )
+        except OriginResolutionError as exc:
+            return PublishError(PublishReason(exc.code), exc.code)
     remote_sha, failure = _remote_branch_sha(runner, branch, cwd)
     if failure is not None:
         return failure
@@ -349,15 +382,6 @@ def push_branch(
     # force-push: a lease whose expectation is "absent" can only ever create the ref, so
     # it cannot overwrite or rewind a branch, which the design forbids. The pre-push hook
     # still runs.
-    if expected_origin is not None:
-        try:
-            verify_push_destination(
-                Path(cwd) if cwd is not None else Path.cwd(),
-                expected_origin,
-                runner=lambda argv, run_cwd: runner(argv, run_cwd),
-            )
-        except OriginResolutionError as exc:
-            return PublishError(PublishReason(exc.code), exc.code)
     result = (push_runner or runner)(
         [
             "git",
@@ -404,15 +428,19 @@ def check_worktree_at_commit(
             head,
         )
     head_sha = head.stdout.strip()
-    if not head_sha:
+    head_detail = _detail(head, command="git rev-parse")
+    if not head_sha or not head_detail:
         return _error(
             PublishReason.WORKTREE_NOT_AT_INTEGRATION_COMMIT,
             f"git rev-parse HEAD printed nothing in {where}; {fix}",
+            head,
+            command="git rev-parse",
         )
     if not (head_sha == commit or (len(commit) < len(head_sha) and head_sha.startswith(commit))):
         return _error(
             PublishReason.WORKTREE_NOT_AT_INTEGRATION_COMMIT,
-            f"{where} is at {head_sha}, not the integration commit {commit}; {fix}",
+            f"{where} is not at the integration commit {commit} ({head_detail}); {fix}",
+            command="git rev-parse",
         )
     # Explicit flags: a local ``status.showUntrackedFiles`` or submodule-ignore setting
     # must not hide a change from this check.
@@ -426,10 +454,11 @@ def check_worktree_at_commit(
             status,
         )
     if status.stdout.strip():
+        status_detail = _detail(status, command="git status")
         return _error(
             PublishReason.WORKTREE_NOT_AT_INTEGRATION_COMMIT,
-            f"{where} has uncommitted or untracked changes: "
-            f"{status.stdout.strip()[:MAX_ERROR_DETAIL]}; {fix}",
+            f"{where} has uncommitted or untracked changes: {status_detail}; {fix}",
+            command="git status",
         )
     return None
 
@@ -469,7 +498,9 @@ def find_open_pr(
         cwd,
     )
     if result.returncode != 0:
-        return None, _error(PublishReason.PR_LOOKUP_FAILED, "gh pr list failed", result)
+        return None, _error(
+            PublishReason.PR_LOOKUP_FAILED, "gh pr list failed", result, command="gh pr list"
+        )
     try:
         rows = json.loads(result.stdout or "[]")
     except json.JSONDecodeError:
@@ -480,17 +511,21 @@ def find_open_pr(
         url = row.get("url") if isinstance(row, dict) else None
         if not isinstance(url, str) or not url:
             continue
+        url_check = classify_diagnostic(url, command="gh pr list", exit_code=0)
+        safe_url = url if (not url_check.withheld and url_check.checked) else url_check.text
         is_draft = row.get("isDraft")
         if not isinstance(is_draft, bool):
             return None, _error(
                 PublishReason.PR_LOOKUP_FAILED,
-                f"gh pr list did not say whether open pull request {url} is a draft",
+                f"gh pr list did not say whether open pull request {safe_url} is a draft",
+                command="gh pr list",
             )
         if not is_draft:
             return None, _error(
                 PublishReason.PR_NOT_DRAFT,
-                f"open pull request {url} is already marked ready for review; "
+                f"open pull request {safe_url} is already marked ready for review; "
                 "verdict deliver reuses only a draft and never changes a ready pull request",
+                command="gh pr list",
             )
         return url, None
     return None, None
@@ -597,7 +632,9 @@ def create_draft_pr(
         with contextlib.suppress(OSError):
             os.unlink(name)
     if result.returncode != 0:
-        return None, _error(PublishReason.PR_CREATE_FAILED, "gh pr create failed", result)
+        return None, _error(
+            PublishReason.PR_CREATE_FAILED, "gh pr create failed", result, command="gh pr create"
+        )
     match = _PR_URL_RE.search(result.stdout)
     if match is None:
         return None, _error(PublishReason.PR_CREATE_FAILED, "gh pr create printed no PR URL")
