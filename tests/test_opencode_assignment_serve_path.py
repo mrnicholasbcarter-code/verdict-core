@@ -476,7 +476,11 @@ def test_the_probe_is_refused_by_the_real_serve_for_each_way_an_assignment_goes_
 ) -> None:
     """The refusal serve gives the probe is the one the executor recognises, in the form serve
     really writes it (nothing is stubbed between the real app and the executor's reader)."""
-    tampered = assignment_token(ROUTE)[:-2] + "AA"
+    original = assignment_token(ROUTE)
+    signed, tag = original.rsplit(".", 1)
+    # A fixed suffix can already match. Change the first tag character, away from padding bits.
+    tampered = signed + "." + ("B" if tag[0] == "A" else "A") + tag[1:]
+    assert tampered != original
     foreign = sign.assignment(
         _foreign_key(),
         route_id=ROUTE,
