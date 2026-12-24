@@ -837,6 +837,34 @@ def _follow_console(*, plain: bool, stream: Any = None) -> Any:
     return Console(file=target)
 
 
+def _check_spec_design_gate(repo: Path, change_id: str, home: Path | None = None) -> str | None:
+    """Guard Verdict-drafted ``issue-<N>-*`` changes before orchestrate builds them (task 5.4)."""
+    from verdict.orchestration.spec_draft import _drafted_issue_number, _require_approved_design
+    from verdict.paths import verdict_home
+
+    issue = _drafted_issue_number(change_id)
+    if issue is None:
+        return None
+    try:
+        approval, problem = _require_approved_design(
+            repo_root=Path(repo),
+            issue=issue,
+            change_id=change_id,
+            home=Path(home) if home is not None else verdict_home(),
+        )
+    except Exception as exc:
+        return f"design approval check failed closed ({type(exc).__name__})"
+    if approval is not None and problem is None:
+        return None
+    sval = (
+        getattr(problem.status, "value", str(problem.status))
+        if problem is not None
+        else "unapproved"
+    )
+    detail = f"{sval}: {problem.detail}" if problem is not None else "unapproved"
+    return f"spec design not approved ({detail})"
+
+
 def _orchestrate(args: argparse.Namespace) -> int:
     from verdict.orchestration.contracts import OrchestrationError, WorkGraph
     from verdict.orchestration.recovery import FailureIntelligence
@@ -849,6 +877,11 @@ def _orchestrate(args: argparse.Namespace) -> int:
     if change_id and (Path(change_id).name != change_id or change_id in (".", "..")):
         print("BLOCKED: --openspec-change must be a change id, not a path", file=sys.stderr)
         return 2
+    if change_id:
+        gate_refusal = _check_spec_design_gate(repo=repo, change_id=change_id)
+        if gate_refusal is not None:
+            print(f"BLOCKED: {gate_refusal}", file=sys.stderr)
+            return 2
     openspec_change_dir = repo / "openspec" / "changes" / change_id if change_id else None
     runs_root = Path(args.runs_dir)
     if not runs_root.is_absolute():
