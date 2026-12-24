@@ -56,7 +56,7 @@ from verdict.orchestration.contracts import (
     WorkNode,
 )
 from verdict.orchestration.credential_pools import POOL_COOLDOWN_CATEGORIES, backend_model, pool_of
-from verdict.orchestration.explain import missing_proof_hint
+from verdict.orchestration.explain import _planner_rejection_counts, missing_proof_hint
 from verdict.orchestration.harness import DEFAULT_REGISTRY
 from verdict.orchestration.planner import FrontierPlanner, PlanValidationError, hydrate_node_prompt
 from verdict.orchestration.worker_context import (
@@ -502,7 +502,31 @@ async def plan_with_failover(
         )
         choice, considered = selector.select(requirements, now=now())
         if choice is None:
-            hint = missing_proof_hint(considered, planner_band=_orch_band is not None)
+            in_band = (
+                tuple(
+                    verdict
+                    for verdict in considered
+                    if _pb_strip(str(verdict.route_id)) in _pb_keys
+                )
+                if _orch_band is not None
+                else considered
+            )
+            if _orch_band is not None and not last:
+                # The selector may report assessments outside the rating band;
+                # diagnostics must never imply they could have supplied a planner.
+                counts = _planner_rejection_counts(in_band)
+                hint = missing_proof_hint(in_band, planner_band=True)
+                detail = (
+                    f"; in-band rejection counts: {', '.join(counts)}"
+                    if counts
+                    else "; no in-band rejection detail"
+                )
+                raise PlannerBandError(
+                    "no_frontier_or_fallback_planner: none eligible (planner band is nonempty)"
+                    + detail
+                    + (f"; {hint}" if hint else "")
+                )
+            hint = missing_proof_hint(in_band, planner_band=_orch_band is not None)
             break
         # Build a band record for this planner choice (Decision 7, ADR-051).
         _pb_band_record: dict[str, Any] | None = None
