@@ -213,7 +213,7 @@ The principle: only an operator-merged change counts, and the last operator-merg
 | `size_not_drafted` | `size:L` or no size label | no |
 | `already_running` | Another drafter holds the lock | no |
 | `attempts_exhausted` | 3 attempts used for this content digest | no |
-| `route_unavailable` | No frontier-band drafter or no builder-class route | no |
+| `route_unavailable` | No frontier-band drafter, no builder-class route, or a failed drafter call whose detail names a bounded failure class and optional HTTP status, with no prompt, response body or credential | no |
 | `no_independent_reviewer` | No admitted route of another family | no |
 | `draft_unparseable`, `shape_invalid`, `oversize`, `secret_in_draft` | Output rejected (Decision 1, 3) | no |
 | `validate_failed`, `builder_blocked`, `review_failed` | A gate failed after the 2 revision rounds | no |

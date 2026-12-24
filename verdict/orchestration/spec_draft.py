@@ -39,9 +39,15 @@ from verdict.openspec_vendor.validate_openspec_change import (
 from verdict.openspec_vendor.validate_openspec_change import (
     REQUIRED_ARTIFACTS as _VENDOR_REQUIRED_ARTIFACTS,
 )
-from verdict.orchestration.contracts import AnswerOnlyExecutor, OrchestrationError, route_family
+from verdict.orchestration.contracts import (
+    AnswerOnlyExecutor,
+    OrchestrationError,
+    WorkerTerminal,
+    route_family,
+)
 from verdict.orchestration.deliver import slugify_title as _slugify_title
 from verdict.orchestration.deliver_publish import CommandRunner as _CmdRunner
+from verdict.orchestration.recovery import FailureIntelligence
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.security import redact_text
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
@@ -931,6 +937,54 @@ def _check_draft_size_and_shape(
 
 
 _OPENSPEC_PIN = "1.13.2"
+_DRAFTER_CATEGORY_RE = re.compile(r"[a-z][a-z0-9_]{0,40}")
+_DRAFTER_FAILURES = FailureIntelligence()
+_HTTP_STATUS_MIN = 100
+_HTTP_STATUS_MAX = 599
+
+
+def _http_status_code(value: Any) -> int | None:
+    """Keep only a real HTTP status. ``bool`` is an ``int`` subclass and is rejected."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if _HTTP_STATUS_MIN <= value <= _HTTP_STATUS_MAX:
+        return value
+    return None
+
+
+def _failed_drafter_terminal(terminal: Any) -> WorkerTerminal:
+    """Copy only classifier inputs; never retain prompt or credential-bearing text for output."""
+    retry_after = getattr(terminal, "retry_after_seconds", None)
+    output = getattr(terminal, "output", "")
+    return WorkerTerminal(
+        ok=bool(getattr(terminal, "ok", False)),
+        output=output if isinstance(output, str) else "",
+        error=str(getattr(terminal, "error", "") or ""),
+        status_code=_http_status_code(getattr(terminal, "status_code", None)),
+        stop_reason=str(getattr(terminal, "stop_reason", "") or ""),
+        retry_after_seconds=float(retry_after) if isinstance(retry_after, (int, float)) else None,
+    )
+
+
+def _classify_failed_drafter_call(terminal: Any) -> _DraftOutcome:
+    """Name a failed drafter call with a bounded class; never emit prompt, body or credentials."""
+    observed = _failed_drafter_terminal(terminal)
+    classified = _DRAFTER_FAILURES.classify(observed, now=datetime.now(timezone.utc))
+    category = (
+        classified.category if _DRAFTER_CATEGORY_RE.fullmatch(classified.category) else "unknown"
+    )
+    # Direct-gateway names some failures in ``error``; the shared classifier
+    # currently leaves the exact token ``empty_output`` as unknown.
+    if observed.error == "empty_output" or (
+        category == "unknown" and not observed.output.strip() and not observed.error
+    ):
+        category = "empty_output"
+    if category == "timeout" or observed.error == "timeout":
+        return _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "drafter_timeout")
+    detail = f"drafter_{category}"
+    if observed.status_code is not None:
+        detail = f"{detail} status={observed.status_code}"
+    return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, detail)
 
 
 def _run_drafter_call(
@@ -952,7 +1006,7 @@ def _run_drafter_call(
     except OrchestrationError:
         return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter refused")
     if not getattr(terminal, "ok", False):
-        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter call failed")
+        return None, _classify_failed_drafter_call(terminal)
     return _parse_draft_output(getattr(terminal, "output", ""))
 
 

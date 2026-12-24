@@ -123,6 +123,11 @@ Before each model dispatch, push, PR creation and build authorization the caller
 - **WHEN** the selected executor does not support answer-only execution
 - **THEN** no call is made and the outcome is `route_unavailable`
 
+#### Scenario: A failed drafter call names a bounded failure class
+
+- **WHEN** the answer-only executor returns an unsuccessful terminal
+- **THEN** the outcome is `route_unavailable` or `budget_exhausted`, the detail names the failure class and an HTTP status only when it is an integer from 100 to 599, and the detail contains no prompt, response body or credential
+
 ### Requirement: The drafter is a frontier-band route and the reviewer is of another family
 
 The drafter SHALL be selected through the planner band (ADR-051) with no route name in code or configuration and no metered route. The builder check SHALL use a worker-class route. The independent review SHALL use a route whose family differs from the drafter's. If no drafter is admitted the outcome SHALL be `route_unavailable`; if no route of another family is admitted it SHALL be `no_independent_reviewer`. Neither SHALL publish anything.
