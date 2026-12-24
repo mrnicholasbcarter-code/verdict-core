@@ -41,6 +41,7 @@ from verdict.openspec_vendor.validate_openspec_change import (
 )
 from verdict.orchestration.contracts import AnswerOnlyExecutor, OrchestrationError, route_family
 from verdict.orchestration.deliver import slugify_title as _slugify_title
+from verdict.orchestration.deliver_publish import CommandRunner as _CmdRunner
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.security import redact_text
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
@@ -1309,6 +1310,7 @@ def _render_spec_pr_body(
         "Review these OpenSpec files and merge this PR to approve the design. "
         "Comments, reviews, labels or ready state alone do not approve it and never authorize a build. "
         "Marking ready on GitHub before merging is required by GitHub for draft PRs.\n"
+        f"Create token: {safe_digest[:24]}\n"
     )
 
 
@@ -1621,9 +1623,15 @@ def _design_status(
     if not isinstance(body, str) or change_id not in body:
         return _DraftOutcome(_DraftStatus.UNKNOWN, "pr_origin_unverified", pr_url=pr_url)
     token_ok = (
-        f"<!-- verdict-create:{create_token} -->" in body
+        (
+            f"<!-- verdict-create:{create_token} -->" in body
+            or f"Create token: {create_token}" in body
+        )
         if create_token
-        else _CREATE_MARKER_RE.search(body) is not None
+        else (
+            _CREATE_MARKER_RE.search(body) is not None
+            or re.search(r"(?m)^Create token: [0-9a-f]{16,}$", body) is not None
+        )
     )
     if not token_ok:
         return _DraftOutcome(_DraftStatus.UNKNOWN, "create_token_missing", pr_url=pr_url)
@@ -2050,3 +2058,110 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
         return StageResult(StoryEvent.BLOCK, {"reason": reason, "draft_status": status.value})
 
     return _port
+
+
+def _drafted_issue_number(change_id: str) -> int | None:
+    """Return the issue number for Verdict-drafted change ids ``issue-<N>-<slug>``, else None."""
+    if not isinstance(change_id, str):
+        return None
+    m = re.fullmatch(r"issue-([1-9][0-9]*)-[a-z0-9][a-z0-9-]*", change_id)
+    return int(m.group(1)) if m else None
+
+
+def _verified_operator_and_digest(
+    repo_root: Path, issue: int, home: Path
+) -> tuple[str, str, str, _DraftOutcome | None]:
+    """Load verified intake and return (repository, operator_login, content_digest, problem)."""
+    entry, problem = _load_verified_intake(Path(repo_root), issue, Path(home))
+    if problem is not None or entry is None:
+        return "", "", "", problem or _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "no_entry")
+    op = entry.decision.get("operator") if isinstance(entry.decision, Mapping) else None
+    login = op.get("login") if isinstance(op, Mapping) else None
+    cd = entry.decision.get("content_digest") if isinstance(entry.decision, Mapping) else None
+    if not isinstance(login, str) or not login.strip():
+        return "", "", "", _DraftOutcome(_DraftStatus.UNKNOWN, "operator_login_unverified")
+    if not isinstance(cd, str) or not _HEX64_RE.fullmatch(cd.lower()):
+        return "", "", "", _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "intake_digest_mismatch")
+    return entry.repository, login, cd.lower(), None
+
+
+def _live_design_status(
+    *,
+    repo_root: Path,
+    issue: int,
+    change_id: str,
+    home: Path,
+    runner: _CmdRunner | None = None,
+    fetch_spec_prs: Callable[[str], Any] | None = None,
+    validate_at_merge: Callable[[Path, str, str], tuple[bool, str]] | None = None,
+    read_change_at_merge: Callable[[Path, str, str], Mapping[str, Any] | None] | None = None,
+    is_ancestor: Callable[[Path, str], bool] | None = None,
+) -> _DraftOutcome:
+    """Run live read-only GitHub/git checks via intake_reads and bind intake content_digest."""
+    from verdict import intake_reads
+    from verdict.orchestration import deliver_publish
+
+    repository, login, cd, problem = _verified_operator_and_digest(
+        Path(repo_root), issue, Path(home)
+    )
+    if problem is not None:
+        return problem
+    effective_runner: _CmdRunner = runner if runner is not None else deliver_publish.run_command
+
+    def _fetch(_prefix: str) -> Any:
+        if fetch_spec_prs is not None:
+            return fetch_spec_prs(_prefix)
+        rows = intake_reads._read_spec_pr_rows(effective_runner, Path(repo_root), repository, issue)
+        if rows is None:
+            raise RuntimeError("pr_rows_unreadable")
+        return rows
+
+    out = _design_status(
+        repo_root=Path(repo_root),
+        issue=issue,
+        change_id=change_id,
+        fetch_spec_prs=_fetch,
+        validate_at_merge=validate_at_merge or intake_reads._validate_spec_at_commit,
+        operator_login=login,
+        create_token=cd[:24],
+        read_change_at_merge=read_change_at_merge or intake_reads._read_spec_files_at_commit,
+        is_ancestor=is_ancestor if is_ancestor is not None else _is_ancestor_commit,
+    )
+    if out.status is _DraftStatus.APPROVED and out.approval is not None:
+        return replace(out, approval=replace(out.approval, content_digest=cd))
+    return out
+
+
+def _require_approved_design(
+    *,
+    repo_root: Path,
+    issue: int,
+    change_id: str,
+    home: Path,
+    runner: _CmdRunner | None = None,
+    fetch_spec_prs: Callable[[str], Any] | None = None,
+    validate_at_merge: Callable[[Path, str, str], tuple[bool, str]] | None = None,
+    read_change_at_merge: Callable[[Path, str, str], Mapping[str, Any] | None] | None = None,
+    is_ancestor: Callable[[Path, str], bool] | None = None,
+    expected_content_digest: str | None = None,
+) -> tuple[_DraftApproval | None, _DraftOutcome | None]:
+    """Task 5.4 gate: return approval only when approved and intake content_digest matches."""
+    out = _live_design_status(
+        repo_root=repo_root,
+        issue=issue,
+        change_id=change_id,
+        home=home,
+        runner=runner,
+        fetch_spec_prs=fetch_spec_prs,
+        validate_at_merge=validate_at_merge,
+        read_change_at_merge=read_change_at_merge,
+        is_ancestor=is_ancestor,
+    )
+    _repository, _login, fresh_cd, iprob = _verified_operator_and_digest(
+        Path(repo_root), issue, Path(home)
+    )
+    if iprob is not None or not fresh_cd:
+        return None, iprob or _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "intake_digest_missing")
+    latest_cd = expected_content_digest.lower() if expected_content_digest is not None else fresh_cd
+    sval = getattr(out.status, "value", str(out.status))
+    return _require_approved_decision(sval, out.approval, latest_cd)
