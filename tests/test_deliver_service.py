@@ -26,6 +26,7 @@ from verdict.orchestration.deliver_service import (
     write_delivery_record,
 )
 from verdict.orchestration.receipt import EventLog, write_run_receipt
+from verdict.repository_identity import resolve_origin
 
 VERIFY = ("pytest", "-q", "tests/test_a.py")
 INTEGRATION = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0"
@@ -68,6 +69,8 @@ class FakeRunner:
         self.timeouts: list[float | None] = []
         self.handlers = handlers or {}
 
+        self._remote_refs: dict[str, str] = {}
+
     def __call__(
         self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None
     ) -> CommandResult:
@@ -78,10 +81,22 @@ class FakeRunner:
                 return result
         if list(argv) == ["git", "rev-parse", "HEAD"]:
             return CommandResult(0, INTEGRATION + "\n")
+        if argv[:3] == ["git", "remote", "get-url"]:
+            return CommandResult(0, "https://github.com/mrnicholasbcarter-code/verdict-core.git\n")
         if argv[:3] == ["gh", "pr", "list"]:
             return CommandResult(0, "[]")
         if argv[:3] == ["gh", "pr", "create"]:
             return CommandResult(0, PR_URL + "\n")
+        if argv[:2] == ["git", "push"]:
+            spec = argv[-1]
+            if ":" in spec:
+                local, remote_ref = spec.split(":", 1)
+                self._remote_refs[remote_ref] = local.lstrip("+")
+            return CommandResult(0, "")
+        if argv and argv[0] == "git" and "ls-remote" in argv[:5]:
+            ref_arg = next((a for a in reversed(argv) if a.startswith("refs/heads/")), "")
+            sha = self._remote_refs.get(ref_arg, "")
+            return CommandResult(0, f"{sha}\t{ref_arg}\n" if sha else "")
         return CommandResult(0, "")
 
     @property
@@ -92,7 +107,18 @@ class FakeRunner:
 
 
 def _request(run_dir: Path, **kw: Any) -> DeliverRunRequest:
+    # These historical publisher fixtures intentionally exercise manual-unbound delivery.
+    kw.setdefault("manual_unbound", True)
     return DeliverRunRequest(run_dir=run_dir, issue_number=1269, issue_title="Deliver it!", **kw)
+
+
+@pytest.fixture(autouse=True)
+def _fake_binding_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Legacy unit fixtures read an empty, readable binding store (confirmed absent)."""
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setattr(_ds, "DEFAULT_READ_RUN_BINDING", lambda _run: None)
+    monkeypatch.setattr(_ds.DeliveryWorktree, "_has_holder", lambda self: False)
 
 
 def _clock() -> datetime:
@@ -422,7 +448,11 @@ def test_default_runner_is_used_when_none_given(
     seen = FakeRunner()
     monkeypatch.setattr(deliver_service, "run_command", seen)
     run_dir = _make_run(tmp_path)
-    outcome = deliver_run(_request(run_dir), clock=_clock)
+    push_dir = tmp_path / "pushdir"
+    push_dir.mkdir()
+    outcome = deliver_run(
+        _request(run_dir, repo_dir=push_dir), clock=_clock, holder_scan=lambda _p: False
+    )
     assert outcome.status is DeliverStatus.DELIVERED
     assert seen.calls
     # only the push carries the push timeout; every other command keeps the runner's default
@@ -520,7 +550,7 @@ def test_ready_pr_without_record_is_adopted(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path)
     row = json.dumps([{"number": 77, "url": PR_URL, "isDraft": False, "headRefOid": INTEGRATION}])
     runner = FakeRunner(handlers={("gh", "pr", "list"): CommandResult(0, row)})
-    outcome = deliver_run(_request(run_dir, repository="acme/repo"), runner=runner, clock=_clock)
+    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
     assert outcome.status is DeliverStatus.DELIVERED
     assert outcome.ready is True
     assert outcome.ready_reason == "adopted_ready_pr"
@@ -529,3 +559,429 @@ def test_ready_pr_without_record_is_adopted(tmp_path: Path) -> None:
     assert record.ready_reason == "adopted_ready_pr"
     assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
     assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)
+
+
+def test_push_from_keeps_the_checkout_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    root = tmp_path / "explicit"
+    root.mkdir()
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["config", "user.email", "t@example.org"],
+        ["config", "user.name", "t"],
+    ):
+        subprocess.run(["git", "-C", str(root), *args], check=True)
+    (root / "a.txt").write_text("one\n")
+    subprocess.run(["git", "-C", str(root), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "one"], check=True)
+    subprocess.run(
+        ["git", "-C", str(root), "remote", "add", "origin", "https://github.com/acme/repo.git"],
+        check=True,
+    )
+    # Separate linked worktree (isolated from origin_root and cwd) dirtied with untracked file.
+    wt_sep = tmp_path / "separate-wt"
+    subprocess.run(
+        ["git", "-C", str(root), "worktree", "add", "--detach", str(wt_sep), "HEAD"],
+        check=True,
+        capture_output=True,
+    )
+    (wt_sep / "dirty.txt").write_text("dirty\n")
+    run_dir = _make_run(tmp_path)
+    home = tmp_path / "vh"
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+
+    # Separate clean worktree at wrong commit / dirty -> worktree_not_at_integration_commit
+    outcome = deliver_run(
+        _request(
+            run_dir, repo_dir=wt_sep, repo_root=root, manual_unbound=True, run_ready_gate=False
+        ),
+        runner=None,
+        clock=_clock,
+    )
+    assert outcome.status is DeliverStatus.FAILED, outcome
+    assert outcome.reason == "worktree_not_at_integration_commit", outcome
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert (wt_sep / "dirty.txt").is_file()
+
+    # Protected main checkout itself and symlink alias -> push_worktree_not_isolated before gate/push
+    monkeypatch.chdir(tmp_path)  # cwd outside protected root
+    for target in (root,):
+        out2 = deliver_run(
+            _request(
+                run_dir, repo_dir=target, repo_root=root, manual_unbound=True, run_ready_gate=False
+            ),
+            runner=FakeRunner(),
+            clock=_clock,
+        )
+        assert out2.reason == "push_worktree_not_isolated", out2
+    link = tmp_path / "alias-link"
+    link.symlink_to(wt_sep, target_is_directory=True)
+    out3 = deliver_run(
+        _request(run_dir, repo_dir=link, repo_root=root, manual_unbound=True, run_ready_gate=False),
+        runner=FakeRunner(),
+        clock=_clock,
+    )
+    assert out3.reason == "push_worktree_not_isolated", out3
+
+
+def test_run_directory_outside_a_checkout_is_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    root = tmp_path / "src-checkout"
+    root.mkdir()
+    for args in (
+        ["init", "-q"],
+        ["config", "user.email", "t@example.org"],
+        ["config", "user.name", "t"],
+    ):
+        subprocess.run(["git", "-C", str(root), *args], check=True)
+    (root / "a.txt").write_text("one\n")
+    subprocess.run(["git", "-C", str(root), "add", "a.txt"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "one"], check=True)
+    sha = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(root), "remote", "add", "origin", "https://github.com/acme/repo.git"],
+        check=True,
+    )
+    outside = tmp_path / "outside-runs"
+    outside.mkdir()
+    monkeypatch.chdir(tmp_path)
+    run_dir = _make_run(outside)
+    events = run_dir / "events.jsonl"
+    events.write_text(events.read_text().replace(INTEGRATION, sha))
+    from verdict.orchestration.receipt import write_run_receipt as _wr
+
+    _wr(run_dir)
+    home = tmp_path / "vh2"
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+
+    refs: dict[str, str] = {}
+
+    class LocalGitRunner:
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def __call__(self, argv, cwd, *, timeout=None):
+            self.calls.append(list(argv))
+            if "push" in argv[:5] and argv[0] == "git":
+                spec = argv[-1]
+                if ":" in spec:
+                    local, rr = spec.split(":", 1)
+                    refs[rr] = local.lstrip("+")
+                return CommandResult(0, "")
+            if "ls-remote" in argv[:5] and argv[0] == "git":
+                ref_arg = next((a for a in reversed(argv) if a.startswith("refs/heads/")), "")
+                sha = refs.get(ref_arg, "")
+                return CommandResult(0, f"{sha}\t{ref_arg}\n" if sha else "")
+            if argv and argv[0] == "gh":
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return CommandResult(0, "[]")
+                if argv[:3] == ["gh", "pr", "create"]:
+                    return CommandResult(0, "https://github.com/acme/repo/pull/9\n")
+                return CommandResult(0, "{}")
+            proc = subprocess.run(list(argv), cwd=cwd, capture_output=True, text=True, check=False)
+            return CommandResult(proc.returncode, proc.stdout, proc.stderr)
+
+    runner = LocalGitRunner()
+    outcome = deliver_run(
+        DeliverRunRequest(
+            run_dir=run_dir,
+            issue_number=1269,
+            issue_title="outside",
+            manual_unbound=True,
+            repo_root=root,
+            run_ready_gate=False,
+        ),
+        runner=runner,
+        clock=_clock,
+        holder_scan=lambda _p: False,
+    )
+    assert outcome.status is DeliverStatus.DELIVERED, outcome
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.repository == "acme/repo"
+    assert record.binding == "manual_unbound"
+    status_out = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert status_out == ""
+    assert not (root / ".verdict").exists()
+
+
+def _origin_repo(tmp_path: Path, name: str, url: str) -> Path:
+    import subprocess
+
+    r = tmp_path / name
+    r.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(r)], check=True)
+    subprocess.run(["git", "-C", str(r), "config", "user.email", "t@e.org"], check=True)
+    subprocess.run(["git", "-C", str(r), "config", "user.name", "t"], check=True)
+    (r / "f").write_text("x")
+    subprocess.run(["git", "-C", str(r), "add", "f"], check=True)
+    subprocess.run(["git", "-C", str(r), "commit", "-qm", "i"], check=True)
+    subprocess.run(["git", "-C", str(r), "remote", "add", "origin", url], check=True)
+    return r
+
+
+def test_repository_changed_between_attempts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_a = _origin_repo(tmp_path, "repo-a", "https://github.com/acme/repo.git")
+    repo_b = _origin_repo(tmp_path, "repo-b", "https://github.com/other/repo.git")
+    # Align run integration commit to repo_a HEAD sha
+    import subprocess as _sp
+
+    from verdict.orchestration.receipt import write_run_receipt as _wr
+
+    sha_a = _sp.run(
+        ["git", "-C", str(repo_a), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    run_dir = _make_run(tmp_path)
+    (run_dir / "events.jsonl").write_text(
+        (run_dir / "events.jsonl").read_text().replace(INTEGRATION, sha_a)
+    )
+    _wr(run_dir)
+
+    # Fake runner returns repo_a sha for HEAD checks and origin for get-url
+    def make_run(sha_val: str, origin_url: str) -> Any:
+        class _R(FakeRunner):
+            def __call__(
+                self, argv: Any, cwd: Path | None, *, timeout: float | None = None
+            ) -> CommandResult:
+                if list(argv[:3]) == ["git", "remote", "get-url"] or "get-url" in list(argv)[:6]:
+                    return CommandResult(0, origin_url + "\n")
+                if list(argv) == ["git", "rev-parse", "HEAD"]:
+                    return CommandResult(0, sha_val + "\n")
+                return super().__call__(argv, cwd, timeout=timeout)
+
+        return _R()
+
+    home = tmp_path / "vh"
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+    first = deliver_run(
+        _request(run_dir, repo_root=repo_a, manual_unbound=True, run_ready_gate=False),
+        runner=make_run(sha_a, "https://github.com/acme/repo.git"),
+        clock=_clock,
+    )
+    assert first.status is DeliverStatus.DELIVERED, first
+    # Second attempt: origin changed to another repository (request repository omitted)
+    second = deliver_run(
+        _request(run_dir, repo_root=repo_b, manual_unbound=True, run_ready_gate=False),
+        runner=make_run(sha_a, "https://github.com/other/repo.git"),
+        clock=_clock,
+    )
+    assert second.reason == "delivery_record_mismatch", second
+    assert second.status is not DeliverStatus.DELIVERED
+
+
+def test_initial_validation_mismatch_is_run_repository_mismatch_never_origin_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    repo = tmp_path / "realrepo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/OriginOwner/OriginRepo.git",
+        ],
+        check=True,
+    )
+    run_dir = _make_run(tmp_path)
+    outcome = deliver_run(
+        _request(run_dir, repo_root=repo, repository="OtherOwner/OtherRepo", manual_unbound=True),
+        runner=FakeRunner(),
+        clock=_clock,
+    )
+    assert outcome.reason == "run_repository_mismatch", outcome
+    assert outcome.reason != "origin_changed"
+
+
+def test_stored_record_mismatch_is_delivery_record_mismatch_never_origin_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_a = _origin_repo(tmp_path, "st-a", "https://github.com/acme/repo.git")
+    repo_b = _origin_repo(tmp_path, "st-b", "https://github.com/changed-origin/repo.git")
+    import subprocess as _sp
+
+    from verdict.orchestration.receipt import write_run_receipt as _wr
+
+    sha_a = _sp.run(
+        ["git", "-C", str(repo_a), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    run_dir = _make_run(tmp_path)
+    (run_dir / "events.jsonl").write_text(
+        (run_dir / "events.jsonl").read_text().replace(INTEGRATION, sha_a)
+    )
+    _wr(run_dir)
+
+    class _R(FakeRunner):
+        sha = sha_a
+        origin = "https://github.com/acme/repo.git"
+
+        def __call__(
+            self, argv: Any, cwd: Path | None, *, timeout: float | None = None
+        ) -> CommandResult:
+            if "get-url" in list(argv)[:6]:
+                return CommandResult(0, self.origin + "\n")
+            if list(argv) == ["git", "rev-parse", "HEAD"]:
+                return CommandResult(0, self.sha + "\n")
+            return super().__call__(argv, cwd, timeout=timeout)
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh2"))
+    first = deliver_run(
+        _request(run_dir, repo_root=repo_a, manual_unbound=True, run_ready_gate=False),
+        runner=_R(),
+        clock=_clock,
+    )
+    assert first.status is DeliverStatus.DELIVERED, first
+    r2 = _R()
+    r2.origin = "https://github.com/changed-origin/repo.git"
+    second = deliver_run(
+        _request(run_dir, repo_root=repo_b, manual_unbound=True, run_ready_gate=False),
+        runner=r2,
+        clock=_clock,
+    )
+    assert second.reason == "delivery_record_mismatch", second
+    assert second.reason != "origin_changed"
+
+
+def test_ssh_userinfo_rules(tmp_path: Path) -> None:
+    import subprocess
+
+    from verdict.repository_identity import OriginResolutionError
+
+    for url, bad in (
+        ("ssh://git@github.com/a/b", False),
+        ("ssh://git:FAKE@github.com/a/b", True),
+        ("ssh://other@github.com/a/b", True),
+        ("git@github.com:a/b", False),
+    ):
+        r = tmp_path / ("u" + str(abs(hash(url))))
+        subprocess.run(["git", "init", "-q", str(r)], check=True)
+        subprocess.run(["git", "-C", str(r), "remote", "add", "origin", url], check=True)
+        if bad:
+            with pytest.raises(OriginResolutionError) as exc:
+                resolve_origin(r)
+            assert exc.value.code == "origin_credentials_in_url"
+        else:
+            assert resolve_origin(r).repository == "a/b"
+
+
+def test_credential_on_another_host_is_refused(tmp_path: Path) -> None:
+    import subprocess
+
+    from verdict.repository_identity import OriginResolutionError
+
+    r = tmp_path / "otherhost"
+    subprocess.run(["git", "init", "-q", str(r)], check=True)
+    subprocess.run(
+        ["git", "-C", str(r), "remote", "add", "origin", "https://u:fakepass@gitlab.example/a/b"],
+        check=True,
+    )
+    with pytest.raises(OriginResolutionError) as exc:
+        resolve_origin(r)
+    assert exc.value.code == "origin_credentials_in_url"
+
+
+def test_record_repository_compared_without_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_a = _origin_repo(tmp_path, "case-a", "https://github.com/Acme/Repo.git")
+    repo_b = _origin_repo(tmp_path, "case-b", "https://github.com/acme/repo.git")
+    import subprocess as _sp
+
+    from verdict.orchestration.receipt import write_run_receipt as _wr
+
+    sha_a = _sp.run(
+        ["git", "-C", str(repo_a), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    run_dir = _make_run(tmp_path)
+    (run_dir / "events.jsonl").write_text(
+        (run_dir / "events.jsonl").read_text().replace(INTEGRATION, sha_a)
+    )
+    _wr(run_dir)
+
+    class _R(FakeRunner):
+        def __call__(
+            self, argv: Any, cwd: Path | None, *, timeout: float | None = None
+        ) -> CommandResult:
+            if "get-url" in list(argv)[:6]:
+                return CommandResult(0, "https://github.com/Acme/Repo.git\n")
+            if list(argv) == ["git", "rev-parse", "HEAD"]:
+                return CommandResult(0, sha_a + "\n")
+            return super().__call__(argv, cwd, timeout=timeout)
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh3"))
+    first = deliver_run(
+        _request(run_dir, repo_root=repo_a, manual_unbound=True, run_ready_gate=False),
+        runner=_R(),
+        clock=_clock,
+    )
+    assert first.status is DeliverStatus.DELIVERED, first
+    second = deliver_run(
+        _request(run_dir, repo_root=repo_b, manual_unbound=True, run_ready_gate=False),
+        runner=_R(),
+        clock=_clock,
+    )
+    assert second.status is DeliverStatus.ALREADY_DELIVERED, second
+    assert second.reason != "delivery_record_mismatch"
+
+
+def test_home_key_is_case_insensitive() -> None:
+    from verdict.repository_identity import resolve_origin
+
+    def runner(argv, cwd):
+        if "--push" in argv:
+            return type("R", (), {"returncode": 0, "stdout": b"git@github.com:Acme/Proj.git\n"})()
+        return type("R", (), {"returncode": 0, "stdout": b"https://github.com/acme/proj.git\n"})()
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as d:
+        a = resolve_origin(Path(d), runner=runner)
+        b = resolve_origin(
+            Path(d),
+            runner=lambda argv, cwd, **k: type(
+                "R", (), {"returncode": 0, "stdout": b"https://github.com/acme/proj.git\n"}
+            )(),
+        )
+        assert a.key == b.key
+
+
+def test_different_names_are_different_repositories() -> None:
+    import tempfile
+
+    from verdict.repository_identity import resolve_origin
+
+    with tempfile.TemporaryDirectory() as d:
+        one = resolve_origin(
+            Path(d),
+            runner=lambda argv, cwd, **k: type(
+                "R", (), {"returncode": 0, "stdout": b"https://github.com/acme/repo-one.git\n"}
+            )(),
+        )
+        two = resolve_origin(
+            Path(d),
+            runner=lambda argv, cwd, **k: type(
+                "R", (), {"returncode": 0, "stdout": b"https://github.com/acme/repo-two.git\n"}
+            )(),
+        )
+        assert one.repository != two.repository
+        assert one.key != two.key

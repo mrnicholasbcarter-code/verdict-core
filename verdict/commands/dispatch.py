@@ -202,30 +202,38 @@ def _cmd_pr_watch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> 
 def _cmd_deliver(args: argparse.Namespace) -> None:
     """Handle ``verdict deliver`` CLI command."""
     from verdict.commands.parsers_deliver import EXIT_FAILED, EXIT_REFUSED
+    from verdict.orchestration import deliver_service as _ds
     from verdict.orchestration.deliver_publish import resolve_origin_repo, run_command
     from verdict.orchestration.deliver_review import DEFAULT_GATEWAY, make_cross_family_reviewer
     from verdict.orchestration.deliver_service import DeliverRunRequest, DeliverStatus, deliver_run
 
+    repo_root_arg = getattr(args, "repo", None)
+    push_from_arg = getattr(args, "push_from", None)
+    base_repo_root = (
+        Path(repo_root_arg).expanduser().resolve() if repo_root_arg else Path.cwd().resolve()
+    )
     run_dir = _resolve_run_dir(args.run, args.runs_dir)
-    repo_dir = Path.cwd()
+    push_from = Path(push_from_arg).expanduser() if push_from_arg else None
     request = DeliverRunRequest(
         run_dir=run_dir,
         issue_number=args.issue,
         issue_title=args.issue_title,
         base_branch=args.base,
         dry_run=args.dry_run,
+        manual_unbound=bool(getattr(args, "manual_unbound", False)),
         ci_deadline_s=args.ci_deadline * 60.0,
         run_ready_gate=not args.no_ready,
         push_timeout_s=args.push_timeout * 60.0,
-        repo_dir=repo_dir,
-        repository=resolve_origin_repo(run_command, repo_dir),
+        repo_dir=push_from,
+        repo_root=base_repo_root,
+        repository=resolve_origin_repo(run_command, base_repo_root),
     )
     reviewer = make_cross_family_reviewer(
-        repo=Path.cwd(),
+        repo=base_repo_root,
         out_dir=run_dir / "deliver-review",
         gateway=os.environ.get("VERDICT_GATEWAY", DEFAULT_GATEWAY),
     )
-    outcome = deliver_run(request, reviewer=reviewer)
+    outcome = deliver_run(request, reviewer=reviewer, read_run_binding=_ds.DEFAULT_READ_RUN_BINDING)
 
     if args.json:
         print(json.dumps(outcome.to_dict(), indent=2, default=str))

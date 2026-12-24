@@ -55,6 +55,23 @@ def register(subparsers: Any) -> None:
     )
     parser.add_argument("--runs-dir", default=".verdict/runs", help="Orchestration runs directory")
     parser.add_argument(
+        "--repo",
+        default=None,
+        metavar="DIR",
+        help="Checkout used to resolve the target origin repository (default: git top-level of cwd)",
+    )
+    parser.add_argument(
+        "--push-from",
+        default=None,
+        metavar="DIR",
+        help="Push from exactly this clean directory at the integration commit instead of a push worktree",
+    )
+    parser.add_argument(
+        "--manual-unbound",
+        action="store_true",
+        help="Explicit operator manual delivery of an unbound run (confirmed missing binding)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print the planned branch, title and body; push and create nothing",
