@@ -2108,7 +2108,7 @@ def _live_design_status(
         return problem
     effective_runner: _CmdRunner = runner if runner is not None else deliver_publish.run_command
 
-    captured_rows: list[Any] = []
+    captured_by_number: dict[int, Mapping[str, Any]] = {}
 
     def _fetch(_prefix: str) -> Any:
         if fetch_spec_prs is not None:
@@ -2117,14 +2117,17 @@ def _live_design_status(
             rows = intake_reads._read_spec_pr_rows(
                 effective_runner, Path(repo_root), repository, issue
             )
-        if not isinstance(rows, list):
+        if not isinstance(rows, (list, tuple)):
             return rows
         filtered = [
             r
             for r in rows
             if isinstance(r, Mapping) and str(r.get("headRefName", "")).startswith(_prefix)
         ]
-        captured_rows[:] = filtered
+        for r in filtered:
+            num = _pr_number_of(r)
+            if num is not None:
+                captured_by_number[num] = r
         return filtered
 
     out = _design_status(
@@ -2139,14 +2142,7 @@ def _live_design_status(
         is_ancestor=is_ancestor if is_ancestor is not None else _is_ancestor_commit,
     )
     if out.status is _DraftStatus.APPROVED and out.approval is not None:
-        chosen = next(
-            (
-                r
-                for r in captured_rows
-                if isinstance(r, Mapping) and _pr_number_of(r) == out.approval.pr_number
-            ),
-            None,
-        )
+        chosen = captured_by_number.get(out.approval.pr_number)
         body_text = str(chosen.get("body") or "") if chosen is not None else ""
         m_digest = re.search(r"(?m)^Content digest:[ \t]*`?([0-9a-fA-F]{64})`?[ \t]*$", body_text)
         if m_digest is None or m_digest.group(1).lower() != cd:
