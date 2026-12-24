@@ -120,7 +120,11 @@ def restore_checkpoint(
     processed_control_ids: set[str],
     supervisor: SupervisorState,
 ) -> dict[str, int]:
-    """Restore into the run before dispatch. Never fall back to an older snapshot."""
+    """Restore into the run before dispatch. Never fall back to an older snapshot.
+
+    Raises CheckpointUnrestorableError when no checkpoint exists yet (first run);
+    callers must skip restore until at least one checkpoint entry was written.
+    """
     entries = ledger.fold()
     try:
         latest = next(e for e in reversed(entries) if e.kind == "checkpoint")

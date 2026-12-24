@@ -97,9 +97,15 @@ def harness(tmp_path: Path) -> Harness:
     return Harness(root, root / "home", repo, FakeIntake(), ledger, [1_000.0])
 
 
-def seed_state(ledger: StageLedger, target: StoryState) -> None:
-    """Append real transition-table entries from INTAKE to target at fence=1."""
-    if target is StoryState.INTAKE:
+def seed_state(ledger: StageLedger, target: StoryState, start: StoryState | None = None) -> None:
+    """Append real transition-table entries to target at fence=1 (from current state by default)."""
+    if start is None:
+        start = StoryState.INTAKE
+        for entry in reversed(ledger.fold()):
+            if entry.kind == "transition":
+                start = StoryState(str(entry.fields["to"]))
+                break
+    if target is start:
         return
     skip_events = {
         StoryEvent.BLOCK,
@@ -120,8 +126,8 @@ def seed_state(ledger: StageLedger, target: StoryState) -> None:
     # Breadth-first search over the typed table for a guard-clean path.
     from collections import deque
 
-    queue: deque[tuple[StoryState, list[StoryEvent]]] = deque([(StoryState.INTAKE, [])])
-    seen = {StoryState.INTAKE}
+    queue: deque[tuple[StoryState, list[StoryEvent]]] = deque([(start, [])])
+    seen = {start}
     path: list[StoryEvent] | None = None
     while queue and path is None:
         state, prefix = queue.popleft()
@@ -135,7 +141,7 @@ def seed_state(ledger: StageLedger, target: StoryState) -> None:
                 seen.add(tr.target)
                 queue.append((tr.target, [*prefix, event]))
     assert path is not None, f"no clean seed path to {target}"
-    state = StoryState.INTAKE
+    state = start
     for event in path:
         state = transition(state, event, {}, ledger=ledger, fence=1)
 
@@ -520,3 +526,131 @@ def test_malformed_debit_and_legacy_story_bound_fail_closed(harness: Harness) ->
     )
     with pytest.raises(ValueError, match="invalid_debit"):
         restore_budget(ledger)
+
+
+def test_resume_uses_persisted_ceilings_even_when_ports_omit_budget(harness: Harness) -> None:
+    seed_state(harness.ledger, StoryState.SPECIFY)
+    calls: list[str] = []
+
+    first = advance(
+        harness.repo,
+        42,
+        ports=harness.ports(
+            budget_ceilings={"specify": 5},
+            wall_seconds=3600.0,
+            specify=lambda ctx: calls.append("a") or None,
+        ),
+    )
+    assert first.state is StoryState.SPECIFY
+    assert restore_budget(harness.ledger).spent["specify"] == 1
+
+    # Invocation-time ports carry a different narrower mapping omitting 'specify';
+    # resume MUST use the persisted story_bound ceilings and still dispatch.
+    seen_remaining: list[int] = []
+
+    def second_port(ctx: StageContext) -> None:
+        seen_remaining.append(ctx.budget_remaining["specify"])
+        return None
+
+    second = advance(
+        harness.repo,
+        42,
+        ports=harness.ports(budget_ceilings={"plan": 1}, wall_seconds=10.0, specify=second_port),
+    )
+    assert second.state is StoryState.SPECIFY  # Never BLOCKED unknown_budget.
+    assert seen_remaining == [3]  # Recorded ceiling 5 minus 2 spent, not invocation ceiling.
+    assert restore_budget(harness.ledger).remaining["specify"] == 3
+
+
+def test_stage_missing_from_persisted_ceilings_fails_closed_failed_not_wedge(
+    harness: Harness,
+) -> None:
+    seed_state(harness.ledger, StoryState.SPECIFY)
+    # Bind story_bound with subset ceilings containing ONLY specify.
+    bound = advance(
+        harness.repo,
+        42,
+        ports=harness.ports(
+            budget_ceilings={"specify": 5}, wall_seconds=3600.0, specify=lambda _ctx: None
+        ),
+    )
+    assert bound.state is StoryState.SPECIFY
+    # Move story to CI_REPAIR whose budget ('repair_attempts') is absent from persisted ceilings.
+    seed_state(harness.ledger, StoryState.CI_REPAIR, start=StoryState.SPECIFY)
+
+    calls: list[str] = []
+    # Default Ports budget_ceilings DOES include repair_attempts (old code passed pre-check
+    # and then died on uncaught ValueError('unknown_budget') from debit()).
+    res = advance(
+        harness.repo,
+        42,
+        ports=harness.ports(stages={StoryState.CI_REPAIR: lambda _c: calls.append("ran") or None}),
+    )
+    assert res.state is StoryState.FAILED
+    assert calls == []
+    assert last_transition(harness.ledger).fields["evidence"] == {
+        "reason": "unknown_budget",
+        "budget": "repair_attempts",
+    }
+    before = harness.ledger.path.read_bytes()
+    again = advance(
+        harness.repo, 42, ports=harness.ports(stages={StoryState.CI_REPAIR: lambda _c: None})
+    )
+    assert again.state is StoryState.FAILED
+    assert harness.ledger.path.read_bytes() == before
+
+
+def test_shared_effect_id_one_outcome_leaves_one_unmatched_debit_and_exclusions(
+    harness: Harness,
+) -> None:
+    from verdict.orchestration.contracts import WorkNode
+    from verdict.orchestration.runtime import NodeRun
+    from verdict.story_lifecycle.checkpoint import checkpoint
+
+    ledger = harness.ledger
+    ledger.append(
+        "story_bound",
+        {
+            "self_digest": "d" * 64,
+            "ceilings": {"effect_retries": 5},
+            "story_started_at": 10.0,
+            "wall_seconds": 100.0,
+        },
+        fence=0,
+    )
+    gate = IntakeGate(FakeIntake())
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        n = NodeRun(WorkNode("n", "test", owned_files=("a.py",), verification_command=("pytest",)))
+        checkpoint(lease, {"n": n}, set(), SupervisorState(0, 90.0), {})
+        for route, cid in (("r-first", "c-first"), ("r-second", "c-second")):
+            debit(
+                lease,
+                gate,
+                {"seq": 7, "decision_sha256": "a" * 64},
+                "effect_retries",
+                effect_id="shared-effect-id",
+                node_id="n",
+                route=route,
+                pool="pool-1",
+                control_id=cid,
+                clock=lambda: 20.0,
+            )
+        # Only ONE outcome arrives for the shared effect id (the other attempt's outcome lost to crash).
+        lease.append("outcome", {"effect_id": "shared-effect-id", "status": "ok"})
+
+    state = restore_budget(ledger)
+    assert state.spent["effect_retries"] == 2
+    assert state.remaining["effect_retries"] == 3
+    assert len(state.unmatched) == 1  # Never 0 when only one outcome exists for two debits.
+    unmatched = state.unmatched[0].fields
+    # FIFO pairing matches debit 1 to the outcome and leaves debit 2 unmatched.
+    assert unmatched["route"] == "r-second"
+
+    restored_node = NodeRun(
+        WorkNode("n", "test", owned_files=("a.py",), verification_command=("pytest",))
+    )
+    ids: set[str] = set()
+    restore_checkpoint(ledger, {"n": restored_node}, ids, SupervisorState(0, 0.0))
+    assert restored_node.excluded_routes == {"r-second"}
+    assert "r-first" not in restored_node.excluded_routes
+    assert "c-second" in ids and "c-first" not in ids

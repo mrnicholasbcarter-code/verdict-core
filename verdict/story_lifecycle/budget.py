@@ -109,12 +109,14 @@ def fold_budget(entries: list[StageEntry]) -> BudgetState:
     remaining = policy["ceilings"]
     spent = dict.fromkeys(remaining, 0)
     attempts: dict[str, int] = {}
-    outcomes: dict[tuple[str, str], int] = {}
+    outcome_seqs: dict[tuple[str, str], list[int]] = {}
     for entry in entries:
         if entry.kind == "outcome":
-            for key in ("dispatch_id", "effect_id"):
-                if entry.fields.get(key):
-                    outcomes[key, entry.fields[key]] = entry.seq
+            for name in ("dispatch_id", "effect_id"):
+                value = entry.fields.get(name)
+                if value:
+                    outcome_seqs.setdefault((name, value), []).append(entry.seq)
+    consumed: dict[tuple[str, str], int] = {}
     unmatched = []
     for entry in entries:
         if entry.kind != "debit":
@@ -134,8 +136,17 @@ def fold_budget(entries: list[StageEntry]) -> BudgetState:
         node = fields["node_id"]
         if node is not None and fields["dispatch_id"] is not None:
             attempts[node] = attempts.get(node, 0) + amount
-        key = "dispatch_id" if fields["dispatch_id"] else "effect_id"
-        if outcomes.get((key, fields[key]), 0) < entry.seq:
+        # Pair outcomes to debits of the same id one-to-one in order: one outcome for a
+        # retry never marks two debits matched (an unrecorded crash debit stays unmatched).
+        key_name = "dispatch_id" if fields["dispatch_id"] else "effect_id"
+        key = (key_name, fields[key_name])
+        seqs = outcome_seqs.get(key, [])
+        idx = consumed.get(key, 0)
+        while idx < len(seqs) and seqs[idx] <= entry.seq:
+            idx += 1
+        if idx < len(seqs):
+            consumed[key] = idx + 1
+        else:
             unmatched.append(entry)
     return BudgetState(
         remaining, spent, f["story_started_at"] + f["wall_seconds"], attempts, tuple(unmatched)

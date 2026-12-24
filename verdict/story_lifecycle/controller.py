@@ -74,6 +74,7 @@ class NodeCheckpoint:
         processed_control_ids: set[str],
         supervisor: SupervisorState,
     ) -> dict[str, int]:
+        """Restore a saved node snapshot; raises CheckpointUnrestorableError if none exists."""
         return restore_checkpoint(self.lease.ledger, nodes, processed_control_ids, supervisor)
 
 
@@ -329,9 +330,11 @@ def _dispatch(
     except ValueError:
         return apply(StoryEvent.FAIL, {"reason": CheckpointUnrestorableError.code})
 
+    # Budgets always come from the persisted story_bound ceilings (budget_state.remaining),
+    # never from invocation-time ports.budget_ceilings which may differ on resume.
     budget_name = "repair_attempts" if state is StoryState.CI_REPAIR else state.value.lower()
-    if budget_name not in ports.budget_ceilings:
-        return block("unknown_budget")
+    if budget_name not in budget_state.remaining:
+        return apply(StoryEvent.FAIL, {"reason": "unknown_budget", "budget": budget_name})
     next_ordinal = budget_state.spent.get(budget_name, 0) + 1
     dispatch_id = f"{ctx.story_id}:{budget_name}:{next_ordinal}"
     try:
@@ -340,9 +343,14 @@ def _dispatch(
     except BudgetExhaustedError:
         # debit() already appended and flushed the FAILED transition naming the budget.
         return StoryState.FAILED
+    except ValueError as exc:
+        if str(exc) != "unknown_budget":
+            raise
+        return apply(StoryEvent.FAIL, {"reason": "unknown_budget", "budget": budget_name})
 
     after_debit = restore_budget(ledger)
-    unprocessed_control_ids = {
+    # Control ids of unmatched (possibly crashed) debits count as processed conservatively.
+    unmatched_control_ids = {
         str(entry.fields["control_id"])
         for entry in after_debit.unmatched
         if entry.fields.get("control_id")
@@ -350,7 +358,7 @@ def _dispatch(
     port_ctx = replace(
         ctx,
         budget_remaining=dict(after_debit.remaining),
-        processed_control_ids=frozenset(unprocessed_control_ids),
+        processed_control_ids=frozenset(unmatched_control_ids),
         supervisor_restarts=after_debit.spent.get("supervisor_restarts", 0),
         node_checkpoint=NodeCheckpoint(lease),
     )
