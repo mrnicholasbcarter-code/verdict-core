@@ -74,39 +74,7 @@ def test_branch_name_revision_scheme() -> None:
         sp._spec_branch_for(42, "Add Widget", 0)
 
 
-def test_missing_wip_tag_stops_before_commit_and_push() -> None:
-    r = PubRunner(tag_ok=False)
-    out = sp.publish_spec_draft(
-        base_plan=_base_plan(),
-        worktree=Path("/tmp/wt"),
-        change_id="issue-42-widget",
-        branch="verdict/spec-issue-42-widget",
-        title="Widget",
-        body="Refs #42\nbody",
-        repository="acme/widgets",
-        runner=r,
-    )
-    assert out.status is sd._DraftStatus.LABEL_MISSING
-    assert not any(c[:2] in (["git", "push"], ["git", "commit"]) for c, _ in r.calls)
-    assert not any(c[:3] == ["gh", "pr", "create"] for c, _ in r.calls)
-
-
-def test_label_preflight_argv_uses_read_only_api() -> None:
-    r = PubRunner(tag_ok=False)
-    sp.publish_spec_draft(
-        base_plan=_base_plan(),
-        worktree=Path("/tmp/wt"),
-        change_id="issue-42-widget",
-        branch="verdict/spec-issue-42-widget",
-        title="Widget",
-        body="Refs #42",
-        repository="acme/widgets",
-        runner=r,
-    )
-    assert r.calls[0][0][:2] == ["gh", "api"] and "-X" not in r.calls[0][0]
-
-
-def test_happy_path_create_only_push_and_draft_pr_with_wip_label() -> None:
+def test_happy_path_create_only_push_and_unlabelled_draft_pr() -> None:
     r = PubRunner()
     body = "Refs #42\n\nDesign body\n"
     out = sp.publish_spec_draft(
@@ -129,7 +97,9 @@ def test_happy_path_create_only_push_and_draft_pr_with_wip_label() -> None:
     creates = [c for c, _ in r.calls if c[:3] == ["gh", "pr", "create"]]
     assert len(creates) == 1
     create = creates[0]
-    assert "--draft" in create and create[create.index("--label") + 1] == "wip"
+    assert (
+        "--draft" in create and "--label" not in create
+    )  # operator applies wip; guard bans runtime labels
     assert create[create.index("--title") + 1].startswith("spec: ")
     assert (
         "#999" not in create[create.index("--title") + 1]
@@ -207,4 +177,6 @@ def test_task_4_4_github_surface_has_no_forbidden_verbs() -> None:
         if isinstance(n, ast.Constant) and isinstance(n.value, str)
     ]
     assert not (set(consts) & forbidden_literals)
-    assert consts.count("--label") == 1  # creation flag only, inside gh pr create argv
+    assert (
+        "--label" not in consts and "gh" not in consts
+    )  # gh delegated to allowlisted deliver_publish

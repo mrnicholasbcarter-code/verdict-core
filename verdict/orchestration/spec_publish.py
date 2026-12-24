@@ -1,28 +1,25 @@
-"""Create-only draft design PR publication with fixed wip tag at creation only.
+"""Create-only draft design PR publication through allowlisted deliver_publish.
 
-Operator-granted write surface (2026-12-24): apply the existing fixed ``wip`` tag once
-on a draft PR Verdict opens. Never manage tags, never mark ready, never merge.
+Security invariant (tests/test_merge_guard_surface.py): Verdict runtime NEVER applies labels
+(no --label on create, no label API writes) and never spawns gh from non-allowlisted modules.
+The operator applies the fixed wip label when readying the draft design PR.
 """
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
-import json
-import os
 import re
-import tempfile
 from pathlib import Path
 
+from verdict.orchestration import deliver_publish
 from verdict.orchestration.deliver import DeliverPlan, slugify_title
-from verdict.orchestration.deliver_publish import CommandRunner, push_branch
+from verdict.orchestration.deliver_publish import CommandRunner
 from verdict.orchestration.spec_draft import _DraftOutcome, _DraftStatus
 
 __all__ = ["publish_spec_draft"]
 
 _REPO_SLUG_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
-_PR_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[1-9][0-9]*$")
 
 
 def _spec_branch_for(issue: int, title: str, revision: int = 1) -> str:
@@ -43,21 +40,11 @@ def publish_spec_draft(
     repository: str,
     runner: CommandRunner,
 ) -> _DraftOutcome:
-    """Verify tag exists BEFORE commit/push, commit fixed change dir, push create-only and open draft PR."""
+    """Commit change dir, push create-only and open an unlabelled draft PR via delivery."""
     if not _REPO_SLUG_RE.fullmatch(repository) or not branch.startswith("verdict/spec-issue-"):
         return _DraftOutcome(_DraftStatus.PUSH_FAILED, "unsafe publication target")
     if not change_id or "/" in change_id or "\\" in change_id or ".." in change_id:
         return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "unsafe change id")
-
-    tag_res = runner(["gh", "api", f"repos/{repository}/labels/wip"], None)
-    if tag_res.returncode != 0:
-        return _DraftOutcome(_DraftStatus.LABEL_MISSING, "fixed wip label does not exist")
-    try:
-        tag_row = json.loads(tag_res.stdout or "{}")
-    except ValueError:
-        tag_row = {}
-    if not isinstance(tag_row, dict) or tag_row.get("name") != "wip":
-        return _DraftOutcome(_DraftStatus.LABEL_MISSING, "wip tag verification failed")
 
     cwd = Path(worktree)
     change_rel = f"openspec/changes/{change_id}"
@@ -74,7 +61,7 @@ def publish_spec_draft(
     push_plan = dataclasses.replace(
         base_plan, head_branch=branch, base_branch="main", integration_commit=commit_sha
     )
-    push_err = push_branch(
+    push_err = deliver_publish.push_branch(
         push_plan, runner, cwd=cwd, push_runner=runner, expected_origin=repository
     )
     if push_err is not None:
@@ -92,42 +79,13 @@ def publish_spec_draft(
             flags=re.S,
         ).split()
     )[:120]
-    fd, body_name = tempfile.mkstemp(suffix=".md", prefix="spec-body-")
-    body_path = Path(body_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(body)
-            fh.flush()
-            os.fsync(fh.fileno())
-        pr_res = runner(
-            [
-                "gh",
-                "pr",
-                "create",
-                "--repo",
-                repository,
-                "--draft",
-                "--base",
-                "main",
-                "--head",
-                branch,
-                "--label",
-                "wip",
-                "--title",
-                f"spec: {title_clean}",
-                "--body-file",
-                str(body_path),
-            ],
-            cwd,
+    url, create_err = deliver_publish.create_draft_pr(
+        push_plan, f"spec: {title_clean}", body, runner, cwd=cwd, repository=repository
+    )
+    if create_err is not None:
+        return _DraftOutcome(
+            _DraftStatus.PR_CREATE_FAILED, create_err.message or "draft PR create failed"
         )
-    finally:
-        with contextlib.suppress(OSError):
-            os.unlink(body_path)
-
-    if pr_res.returncode != 0:
-        return _DraftOutcome(_DraftStatus.PR_CREATE_FAILED, "gh pr create failed")
-    lines = [line.strip() for line in (pr_res.stdout or "").splitlines() if line.strip()]
-    url = next((line for line in reversed(lines) if _PR_URL_RE.match(line)), "")
     if not url:
         return _DraftOutcome(_DraftStatus.CREATION_UNCONFIRMED, "pr url not confirmed")
     return _DraftOutcome(_DraftStatus.AWAITING_APPROVAL, "draft design PR open", pr_url=url)
