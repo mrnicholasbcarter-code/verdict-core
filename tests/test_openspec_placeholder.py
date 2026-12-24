@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
-from verdict.openspec_lifecycle import _is_placeholder_only
+from verdict.openspec_lifecycle import _check_placeholder_sections, _is_placeholder_only
 
 
 @pytest.mark.parametrize(
@@ -84,3 +86,41 @@ def test_real_sentence_with_placeholder_word_is_not_placeholder() -> None:
     assert not _is_placeholder_only("N/A is not an acceptable placeholder. Please provide details.")
     assert not _is_placeholder_only("The TBD items must be filled in later.")
     assert not _is_placeholder_only("TODO: implement this feature correctly")
+
+
+def test_story_design_decisions_are_not_misread_as_empty() -> None:
+    """The active or archived story design is present and passes placeholder checks."""
+    changes_dir = Path(__file__).parents[1] / "openspec" / "changes"
+    active_change = changes_dir / "story-spec-drafting"
+    archived_changes = changes_dir / "archive"
+    change_dirs = [active_change, *sorted(archived_changes.glob("????-??-??-story-spec-drafting"))]
+    change_dir = next((path for path in change_dirs if path.is_dir()), None)
+
+    assert change_dir is not None, "story-spec-drafting change directory is missing"
+    design_file = change_dir / "design.md"
+    assert design_file.is_file(), f"design file is missing: {design_file}"
+    assert _check_placeholder_sections(change_dir) == []
+
+
+def test_empty_design_decisions_remain_blocked(tmp_path: Path) -> None:
+    """An empty required Decisions section stays a placeholder failure."""
+    (tmp_path / "design.md").write_text(
+        """# Design
+
+## Context
+Context is present.
+
+## Goals / Non-Goals
+Goals are present.
+
+## Decisions
+
+## Risks / Trade-offs
+Risk is described.
+""",
+        encoding="utf-8",
+    )
+
+    errors = _check_placeholder_sections(tmp_path)
+
+    assert "design.md: section '## Decisions' contains only placeholder content" in errors
