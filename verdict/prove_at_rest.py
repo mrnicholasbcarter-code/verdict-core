@@ -1787,9 +1787,14 @@ class Prober:
                     continue
                 if self._record_screen(route, result, now):
                     survivors.add(route.route_id)
-                elif _pool_of(route) in _cooled_pools(self.cache, now):
-                    # Fresh account-level negative this screen: never half-open.
-                    failed_pools.add(_pool_of(route))
+                else:
+                    # A rejected named route did not lose its slot to the request cap.
+                    if stats.reprobe is not None and route.route_id in stats.reprobe["queued"]:
+                        stats.reprobe["queued"].remove(route.route_id)
+                        stats.reprobe["skipped"][route.route_id] = "screen_failed"
+                    if _pool_of(route) in _cooled_pools(self.cache, now):
+                        # Fresh account-level negative this screen: never half-open.
+                        failed_pools.add(_pool_of(route))
         # Half-open only for pre-screen cooled pools with no fresh account
         # failure this screen. Ordering cannot re-grant a revoked shared pool.
         self._screen_failed_pools |= failed_pools

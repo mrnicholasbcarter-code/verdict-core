@@ -1227,3 +1227,24 @@ def test_screen_dispatches_only_remaining_hard_budget(
     assert len(screens[0]) == 4
     assert stats.requests == 10
     assert len(survivors) == 4
+
+
+def test_reprobe_failed_screen_is_not_a_request_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def screen(provider: str, model_ids: list[str], timeout: float) -> dict[str, dict[str, Any]]:
+        return {m: {"status": "error", "statusCode": 404, "error": "private"} for m in model_ids}
+
+    prober, sent = _reprobe_prober(
+        tmp_path,
+        monkeypatch,
+        [AdmittedRoute("pa/m", "pa", "free")],
+        max_requests=4,
+        reprobe_routes=frozenset({"pa/m"}),
+        screen_transport=screen,
+    )
+    stats = CycleStats()
+    prober.run_agentic_probes(stats)
+    assert stats.requests == stats.screened == 1
+    assert sent == []
+    assert stats.to_dict()["reprobe"] == {"queued": [], "skipped": {"pa/m": "screen_failed"}}
