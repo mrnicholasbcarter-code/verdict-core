@@ -28,7 +28,7 @@ from verdict.intake_record import (
 )
 from verdict.intake_text import ParsedText, parse_issue_text
 from verdict.orchestration.deliver_publish import CommandResult, CommandRunner
-from verdict.repository_identity import resolve_repository
+from verdict.repository_identity import resolve_repository, same_repository
 
 
 @dataclass(frozen=True)
@@ -307,7 +307,7 @@ def recheck_eligibility(
         identity = resolve_repository(root.resolve())
     except (ValueError, OSError):
         return EligibilityResult("failed", "repository_unknown")
-    if identity.repository.lower() != repository.lower():
+    if not same_repository(identity.repository, repository):
         return EligibilityResult("failed", "repository_unknown")
 
     reads, parsed = _read_issue(identity.repository, issue, runner or _run_command, identity.root)

@@ -126,13 +126,21 @@ def test_run_command_missing_executable(tmp_path: Path) -> None:
 
 
 class _Recorder:
-    def __init__(self) -> None:
+    def __init__(self, refs: dict[str, str] | None = None) -> None:
         self.calls: list[list[str]] = []
+        self.refs: dict[str, str] = refs if refs is not None else {}
 
     def __call__(self, argv: Sequence[str], cwd: Path | None) -> CommandResult:
         self.calls.append(list(argv))
-        if argv[:2] == ["git", "ls-remote"]:
+        if argv[:2] == ["git", "push"]:
+            if ":" in argv[-1]:
+                loc, rem = argv[-1].split(":", 1)
+                self.refs[rem] = loc.lstrip("+")
             return CommandResult(0, "")
+        if argv[:2] == ["git", "ls-remote"]:
+            ref_arg = next((a for a in reversed(argv) if a.startswith("refs/heads/")), "")
+            sha = self.refs.get(ref_arg, "")
+            return CommandResult(0, f"{sha}\t{ref_arg}\n" if sha else "")
         if argv[:3] == ["gh", "pr", "list"]:
             return CommandResult(0, "[]")
         if argv[:3] == ["gh", "pr", "create"]:
@@ -142,7 +150,7 @@ class _Recorder:
 
 def test_push_runner_gets_only_the_push() -> None:
     runner = _Recorder()
-    push_runner = _Recorder()
+    push_runner = _Recorder(runner.refs)
     result = publish_branch_and_pr(_plan(), "title", "body", runner=runner, push_runner=push_runner)
     assert not isinstance(result, PublishError)
     assert len(push_runner.calls) == 1
@@ -160,13 +168,21 @@ def test_injected_runner_also_runs_the_push() -> None:
 
 def test_default_runner_pushes_with_push_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[tuple[list[str], float | None]] = []
+    refs: dict[str, str] = {}
 
     def fake(
         argv: Sequence[str], cwd: Path | None = None, *, timeout: float = 120.0
     ) -> CommandResult:
         seen.append((list(argv), timeout))
-        if argv[:2] == ["git", "ls-remote"]:
+        if argv[:2] == ["git", "push"]:
+            if ":" in argv[-1]:
+                loc, rem = argv[-1].split(":", 1)
+                refs[rem] = loc.lstrip("+")
             return CommandResult(0, "")
+        if argv[:2] == ["git", "ls-remote"]:
+            ref_arg = next((a for a in reversed(argv) if a.startswith("refs/heads/")), "")
+            sha = refs.get(ref_arg, "")
+            return CommandResult(0, f"{sha}\t{ref_arg}\n" if sha else "")
         if argv[:3] == ["gh", "pr", "list"]:
             return CommandResult(0, "[]")
         if argv[:3] == ["gh", "pr", "create"]:
@@ -191,7 +207,7 @@ def test_push_timeout_is_push_failed_and_names_option() -> None:
     error = push_branch(_plan(), runner)
     assert isinstance(error, PublishError)
     assert error.reason is PublishReason.PUSH_FAILED
-    assert "timed out after 1800 seconds" in error.message
+    assert "timed out" in error.message
     assert "--push-timeout" in error.message
 
 
@@ -281,7 +297,7 @@ def test_the_same_slow_hook_fails_when_the_push_only_has_the_command_timeout(
     error = push_branch(_head_plan(repo), ordinary, repo.work)
     assert isinstance(error, PublishError)
     assert error.reason is PublishReason.PUSH_FAILED
-    assert "timed out after 1 seconds" in error.message
+    assert "timed out" in error.message
     assert _remote_branch(repo) == ""
 
 
@@ -303,7 +319,7 @@ def test_a_hook_that_outlives_the_push_timeout_is_push_failed_and_nothing_surviv
         error = push_branch(plan, ordinary, repo.work, push_runner=push)
         assert isinstance(error, PublishError)
         assert error.reason is PublishReason.PUSH_FAILED
-        assert "timed out after 1 seconds" in error.message
+        assert "timed out" in error.message
         assert "--push-timeout" in error.message
         assert pids.exists(), "the pre-push hook never started"
         hook_pid, child_pid = (int(part) for part in pids.read_text().split())

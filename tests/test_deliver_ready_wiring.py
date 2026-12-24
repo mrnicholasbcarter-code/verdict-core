@@ -34,6 +34,8 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / ".config"))
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / ".verdict"))
+    monkeypatch.setattr(deliver_service, "DEFAULT_READ_RUN_BINDING", lambda _run: None)
+    monkeypatch.setattr(deliver_service.DeliveryWorktree, "_has_holder", lambda self: False)
 
 
 class GhRunner(FakeRunner):
@@ -46,7 +48,7 @@ class GhRunner(FakeRunner):
 
     def __call__(self, argv: Sequence[str], cwd: Path | None) -> CommandResult:
         call = list(argv)
-        if call[:3] == ["gh", "pr", "view"] and call[3:4] == [PR_URL]:
+        if call[:3] == ["gh", "pr", "view"] and PR_URL in call:
             self.calls.append(call)
             return CommandResult(0, json.dumps({"headRefOid": self.head}))
         if call[:2] == ["gh", "api"] and call[2].endswith("/status"):
@@ -91,6 +93,7 @@ def test_gate_is_called_after_publish_with_the_right_arguments(
     reviewer = FakeReviewer()
     calls = _spy_gate(monkeypatch)
     repo = tmp_path / "repo"
+    repo.mkdir(exist_ok=True)
     deliver_run(
         _request(run_dir, ci_deadline_s=90.0, repo_dir=repo),
         runner=runner,
