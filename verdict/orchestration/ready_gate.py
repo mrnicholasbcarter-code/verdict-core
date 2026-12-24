@@ -12,6 +12,7 @@ approves, closes or labels anything. See the ``verdict-deliver`` OpenSpec change
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import time
@@ -172,6 +173,7 @@ class PrReadyReason(str, Enum):
     INVALID_REQUEST = "invalid_request"
     GH_FAILED = "gh_failed"
     MERGE_GUARD_FAILED = "merge_guard_failed"
+    RECORD_WRITE_FAILED = "record_write_failed"
 
 
 class NoCrossFamilyReviewerError(Exception):
@@ -186,6 +188,8 @@ class CrossFamilyReviewRequest:
     base_branch: str
     pr_ref: str
     exclude_families: frozenset[str]
+    #: Optional detached review checkout at ``head_sha``; None uses the reviewer's default repo.
+    repo: Path | None = None
 
 
 CrossFamilyReviewer = Callable[[CrossFamilyReviewRequest], ReviewResult]
@@ -212,6 +216,27 @@ class PrReadyOutcome:
     extra_review: ExtraReviewSummary | None = None
     #: Merge-guard decision, returned to the caller only (not yet persisted; see task 2.x of #1436).
     #: It never changes whether the PR is marked ready.
+    merge_guard: str | None = None
+
+
+@dataclass(frozen=True)
+class GateEvidence:
+    """Review and CI evidence collected for one exact head before ``gh pr ready``."""
+
+    passed: bool
+    reason: PrReadyReason | None = None
+    message: str = ""
+    review_ran: bool = False
+    polls: int = 0
+    extra_review: ExtraReviewSummary | None = None
+    review_level: str = ""
+    review_status: str = ""
+    review_route: str = ""
+    review_family: str = ""
+    review_blocking: int = 0
+    review_digest: str = ""
+    checks: tuple[dict[str, str], ...] = ()
+    head_sha: str = ""
     merge_guard: str | None = None
 
 
@@ -385,6 +410,52 @@ def _read_check_runs(
     return runs, len(runs) >= total, None
 
 
+def _poll_checks_detail(
+    runner: CommandRunner, head_sha: str, cwd: Path | None, repository: str | None = None
+) -> tuple[str, CommandResult | None, tuple[dict[str, str], ...]]:
+    """One check poll plus per-check ``{name, status, conclusion}`` details when green."""
+    runs, complete, failure = _read_check_runs(runner, head_sha, cwd, repository)
+    if failure is not None:
+        return "pending", failure, ()
+    statuses, failure = _gh_json(
+        runner, ["gh", "api", f"{_repo_scope(repository)}/commits/{head_sha}/status"], cwd
+    )
+    if failure is not None:
+        return "pending", failure, ()
+    run_state = _check_runs_state(runs)
+    if not complete and run_state != "red":
+        run_state = "pending"  # the server reported runs we never saw
+    states = {run_state, _statuses_state(statuses)}
+    if "red" in states:
+        return "red", None, ()
+    evidence = states - {"none"}
+    state = "green" if evidence == {"green"} else "pending"
+    if state != "green":
+        return state, None, ()
+    details: list[dict[str, str]] = []
+    for item in runs:
+        if isinstance(item, Mapping) and item.get("conclusion") in _CHECK_GREEN:
+            details.append(
+                {
+                    "name": str(item.get("name") or ""),
+                    "status": str(item.get("status") or "completed"),
+                    "conclusion": str(item.get("conclusion") or ""),
+                }
+            )
+    status_items = statuses.get("statuses") if isinstance(statuses, Mapping) else None
+    if isinstance(status_items, list):
+        for item in status_items:
+            if isinstance(item, Mapping) and item.get("state") in _CHECK_GREEN:
+                details.append(
+                    {
+                        "name": str(item.get("context") or ""),
+                        "status": "completed",
+                        "conclusion": str(item.get("state") or ""),
+                    }
+                )
+    return state, None, tuple(details)
+
+
 def _poll_checks(
     runner: CommandRunner, head_sha: str, cwd: Path | None, repository: str | None = None
 ) -> tuple[str, CommandResult | None]:
@@ -393,22 +464,8 @@ def _poll_checks(
     The two CI mechanisms (check runs and legacy commit statuses) are neutral when one of
     them has no evidence at all; with no evidence in both, the answer is ``pending``.
     """
-    runs, complete, failure = _read_check_runs(runner, head_sha, cwd, repository)
-    if failure is not None:
-        return "pending", failure
-    statuses, failure = _gh_json(
-        runner, ["gh", "api", f"{_repo_scope(repository)}/commits/{head_sha}/status"], cwd
-    )
-    if failure is not None:
-        return "pending", failure
-    run_state = _check_runs_state(runs)
-    if not complete and run_state != "red":
-        run_state = "pending"  # the server reported runs we never saw
-    states = {run_state, _statuses_state(statuses)}
-    if "red" in states:
-        return "red", None
-    evidence = states - {"none"}
-    return ("green" if evidence == {"green"} else "pending"), None
+    state, failure, _details = _poll_checks_detail(runner, head_sha, cwd, repository)
+    return state, failure
 
 
 def _verify_head(
@@ -444,6 +501,304 @@ def _verify_head(
     return None
 
 
+def _safe_family(route_id: str) -> str:
+    if not route_id.strip():
+        return ""
+    try:
+        return str(route_family(route_id))
+    except ValueError:
+        return ""
+
+
+def _evidence_from_stop(
+    stop: PrReadyOutcome,
+    *,
+    plan: DeliverPlan,
+    summary: ExtraReviewSummary | None,
+    head_sha: str,
+    review_status: str,
+    review_route: str,
+    review_blocking: int,
+    review_digest: str,
+) -> GateEvidence:
+    return GateEvidence(
+        passed=False,
+        reason=stop.reason,
+        message=stop.message,
+        review_ran=stop.review_ran,
+        polls=stop.polls,
+        extra_review=summary,
+        review_level=plan.review.level,
+        review_status=review_status,
+        review_route=review_route,
+        review_family=_safe_family(review_route),
+        review_blocking=review_blocking,
+        review_digest=review_digest,
+        checks=(),
+        head_sha=head_sha,
+    )
+
+
+def collect_pr_ready_evidence(
+    plan: DeliverPlan,
+    *,
+    pr_ref: str,
+    head_sha: str,
+    reviewer: CrossFamilyReviewer | None = None,
+    runner: CommandRunner = run_command,
+    cwd: Path | None = None,
+    repository: str | None = None,
+    deadline_s: float = DEFAULT_CI_DEADLINE_S,
+    poll_interval_s: float = DEFAULT_CI_POLL_INTERVAL_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    force_review: bool = False,
+) -> GateEvidence:
+    """Collect review and per-check CI evidence on ``head_sha`` without calling ``gh pr ready``.
+
+    Runs the extra cross-family review when the in-run review was not family-level (or
+    ``force_review`` is set), verifies head and green checks on exact ``head_sha``, and
+    returns structured evidence the caller persists before marking the PR ready.
+    """
+    ref = pr_ref.strip()
+    sha = head_sha.strip().lower()
+    if not ref or not sha or not all(c in "0123456789abcdef" for c in sha):
+        stop = _stop(
+            PrReadyReason.INVALID_REQUEST, "a pull request reference and head sha are required"
+        )
+        return _evidence_from_stop(
+            stop,
+            plan=plan,
+            summary=None,
+            head_sha=sha,
+            review_status="",
+            review_route="",
+            review_blocking=0,
+            review_digest="",
+        )
+    if not math.isfinite(deadline_s) or deadline_s <= 0:
+        stop = _stop(
+            PrReadyReason.INVALID_REQUEST,
+            f"the checks deadline must be a finite number of seconds above zero, got {deadline_s!r}",
+        )
+        return _evidence_from_stop(
+            stop,
+            plan=plan,
+            summary=None,
+            head_sha=sha,
+            review_status="",
+            review_route="",
+            review_blocking=0,
+            review_digest="",
+        )
+
+    review_ran = False
+    summary: ExtraReviewSummary | None = None
+    review_status = plan.review.status
+    review_route = plan.review.route_id
+    review_blocking = plan.review.blocking
+    if force_review or plan.review.level != _FAMILY_LEVEL:
+        stopped, summary = _run_extra_review(plan, sha, ref, reviewer)
+        review_ran = reviewer is not None
+        review_status = summary.status if summary is not None else ""
+        review_route = summary.route_id if summary is not None else ""
+        review_blocking = summary.blocking if summary is not None else 0
+        if stopped is not None:
+            return _evidence_from_stop(
+                replace(stopped, extra_review=summary),
+                plan=plan,
+                summary=summary,
+                head_sha=sha,
+                review_status=review_status,
+                review_route=review_route,
+                review_blocking=review_blocking,
+                review_digest="",
+            )
+
+    review_detail = summary.detail if summary is not None else plan.review.reviewer
+    review_family = (
+        _safe_family(review_route)
+        if review_ran or (force_review or plan.review.level != _FAMILY_LEVEL)
+        else (plan.review.reviewer_family or _safe_family(review_route))
+    )
+    canonical_review = json.dumps(
+        {
+            "status": review_status,
+            "route_id": review_route,
+            "family": review_family,
+            "blocking": review_blocking,
+            "detail": review_detail,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    review_digest = "sha256:" + hashlib.sha256(canonical_review).hexdigest()
+
+    moved = _verify_head(runner, ref, sha, cwd, review_ran=review_ran, repository=repository)
+    if moved is not None:
+        return _evidence_from_stop(
+            replace(moved, extra_review=summary),
+            plan=plan,
+            summary=summary,
+            head_sha=sha,
+            review_status=review_status,
+            review_route=review_route,
+            review_blocking=review_blocking,
+            review_digest=review_digest,
+        )
+
+    deadline = clock() + deadline_s
+    polls = 0
+    check_details: tuple[dict[str, str], ...] = ()
+    while True:
+        polls += 1
+        state, failure, details = _poll_checks_detail(runner, sha, cwd, repository)
+        if failure is not None:
+            stop = _stop(
+                PrReadyReason.GH_FAILED,
+                f"gh api checks failed: {failure.stderr}",
+                review_ran=review_ran,
+                polls=polls,
+                extra_review=summary,
+            )
+            return _evidence_from_stop(
+                stop,
+                plan=plan,
+                summary=summary,
+                head_sha=sha,
+                review_status=review_status,
+                review_route=review_route,
+                review_blocking=review_blocking,
+                review_digest=review_digest,
+            )
+        if state == "red":
+            stop = _stop(
+                PrReadyReason.CI_RED,
+                f"a check failed on {sha}",
+                review_ran=review_ran,
+                polls=polls,
+                extra_review=summary,
+            )
+            return _evidence_from_stop(
+                stop,
+                plan=plan,
+                summary=summary,
+                head_sha=sha,
+                review_status=review_status,
+                review_route=review_route,
+                review_blocking=review_blocking,
+                review_digest=review_digest,
+            )
+        if state == "green":
+            check_details = details
+            break
+        remaining = deadline - clock()
+        if remaining <= 0:
+            stop = _stop(
+                PrReadyReason.CI_PENDING,
+                f"checks on {sha} still pending after {deadline_s:g}s",
+                review_ran=review_ran,
+                polls=polls,
+                extra_review=summary,
+            )
+            return _evidence_from_stop(
+                stop,
+                plan=plan,
+                summary=summary,
+                head_sha=sha,
+                review_status=review_status,
+                review_route=review_route,
+                review_blocking=review_blocking,
+                review_digest=review_digest,
+            )
+        sleep(min(poll_interval_s, remaining))
+
+    moved = _verify_head(
+        runner, ref, sha, cwd, review_ran=review_ran, polls=polls, repository=repository
+    )
+    if moved is not None:
+        return _evidence_from_stop(
+            replace(moved, extra_review=summary),
+            plan=plan,
+            summary=summary,
+            head_sha=sha,
+            review_status=review_status,
+            review_route=review_route,
+            review_blocking=review_blocking,
+            review_digest=review_digest,
+        )
+    try:
+        decision = evaluate_merge_guard({"head_sha": sha}, None)
+        guard_note = (
+            "allowed"
+            if decision.allowed
+            else "refused (skeleton, no evidence collected): " + "; ".join(decision.refusals)
+        )
+    except Exception as exc:
+        stop = _stop(
+            PrReadyReason.MERGE_GUARD_FAILED,
+            f"merge guard failed, pull request stays a draft: {type(exc).__name__}",
+            review_ran=review_ran,
+            polls=polls,
+            extra_review=summary,
+        )
+        return _evidence_from_stop(
+            stop,
+            plan=plan,
+            summary=summary,
+            head_sha=sha,
+            review_status=review_status,
+            review_route=review_route,
+            review_blocking=review_blocking,
+            review_digest=review_digest,
+        )
+    return GateEvidence(
+        passed=True,
+        reason=None,
+        message="review and checks green on exact head",
+        review_ran=review_ran,
+        polls=polls,
+        extra_review=summary,
+        review_level=plan.review.level,
+        review_status=review_status,
+        review_route=review_route,
+        review_family=review_family,
+        review_blocking=review_blocking,
+        review_digest=review_digest,
+        checks=check_details,
+        head_sha=sha,
+        merge_guard=guard_note,
+    )
+
+
+def mark_pr_ready(
+    *,
+    pr_ref: str,
+    repository: str | None,
+    runner: CommandRunner = run_command,
+    cwd: Path | None = None,
+    review_ran: bool = False,
+    polls: int = 0,
+    extra_review: ExtraReviewSummary | None = None,
+    merge_guard: str | None = None,
+) -> PrReadyOutcome:
+    """Run ``gh pr ready`` only; callers persist evidence before and verify readback after."""
+    ref = pr_ref.strip()
+    repo_args = ["--repo", repository] if repository else []
+    ready = runner(["gh", "pr", "ready", *repo_args, ref], cwd)
+    if ready.returncode != 0:
+        return _stop(
+            PrReadyReason.GH_FAILED,
+            f"gh pr ready failed: {ready.stderr or ready.stdout}",
+            review_ran=review_ran,
+            polls=polls,
+            extra_review=extra_review,
+        )
+    return PrReadyOutcome(
+        True, None, "pull request marked ready", review_ran, polls, extra_review, merge_guard
+    )
+
+
 def run_pr_ready_gate(
     plan: DeliverPlan,
     *,
@@ -457,105 +812,49 @@ def run_pr_ready_gate(
     poll_interval_s: float = DEFAULT_CI_POLL_INTERVAL_S,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    before_mark_ready: Callable[[GateEvidence], PrReadyOutcome | None] | None = None,
 ) -> PrReadyOutcome:
     """Mark the draft pull request ready only when review and checks are green.
 
     Order: (1) read the in-run review level from ``plan``; (2) when it was not
     family-level (route-level or unknown), run the extra cross-family review;
-    (3) wait for checks on exactly ``head_sha``; (4) ``gh pr ready``. Every stop
-    leaves the pull request a draft.
+    (3) wait for checks on exactly ``head_sha``; (4) ``before_mark_ready`` if given
+    (caller persists durable evidence; a non-None return stops before ready);
+    (5) ``gh pr ready``. Every stop leaves the pull request unchanged.
     """
-    ref = pr_ref.strip()
-    sha = head_sha.strip().lower()
-    if not ref or not sha or not all(c in "0123456789abcdef" for c in sha):
-        return _stop(
-            PrReadyReason.INVALID_REQUEST, "a pull request reference and head sha are required"
-        )
-    if not math.isfinite(deadline_s) or deadline_s <= 0:
-        # nan and inf never expire (``remaining <= 0`` is never true); zero never waits.
-        return _stop(
-            PrReadyReason.INVALID_REQUEST,
-            f"the checks deadline must be a finite number of seconds above zero, got {deadline_s!r}",
-        )
-
-    review_ran = False
-    summary: ExtraReviewSummary | None = None
-    if plan.review.level != _FAMILY_LEVEL:
-        stopped, summary = _run_extra_review(plan, sha, ref, reviewer)
-        review_ran = reviewer is not None
-        if stopped is not None:
-            return replace(stopped, extra_review=summary)
-
-    moved = _verify_head(runner, ref, sha, cwd, review_ran=review_ran, repository=repository)
-    if moved is not None:
-        return replace(moved, extra_review=summary)
-
-    deadline = clock() + deadline_s
-    polls = 0
-    while True:
-        polls += 1
-        state, failure = _poll_checks(runner, sha, cwd, repository)
-        if failure is not None:
-            return _stop(
-                PrReadyReason.GH_FAILED,
-                f"gh api checks failed: {failure.stderr}",
-                review_ran=review_ran,
-                polls=polls,
-                extra_review=summary,
-            )
-        if state == "red":
-            return _stop(
-                PrReadyReason.CI_RED,
-                f"a check failed on {sha}",
-                review_ran=review_ran,
-                polls=polls,
-                extra_review=summary,
-            )
-        if state == "green":
-            break
-        remaining = deadline - clock()
-        if remaining <= 0:
-            return _stop(
-                PrReadyReason.CI_PENDING,
-                f"checks on {sha} still pending after {deadline_s:g}s",
-                review_ran=review_ran,
-                polls=polls,
-                extra_review=summary,
-            )
-        sleep(min(poll_interval_s, remaining))
-
-    # The wait may have lasted up to the deadline: promote only the commit that was checked.
-    moved = _verify_head(
-        runner, ref, sha, cwd, review_ran=review_ran, polls=polls, repository=repository
+    ev = collect_pr_ready_evidence(
+        plan,
+        pr_ref=pr_ref,
+        head_sha=head_sha,
+        reviewer=reviewer,
+        runner=runner,
+        cwd=cwd,
+        repository=repository,
+        deadline_s=deadline_s,
+        poll_interval_s=poll_interval_s,
+        clock=clock,
+        sleep=sleep,
     )
-    if moved is not None:
-        return replace(moved, extra_review=summary)
-    try:
-        # Switch off (the default) refuses, so this only records; it never blocks or merges.
-        decision = evaluate_merge_guard({"head_sha": sha}, None)
-        guard_note = (
-            "allowed"
-            if decision.allowed
-            else "refused (skeleton, no evidence collected): " + "; ".join(decision.refusals)
+    if not ev.passed:
+        return PrReadyOutcome(
+            False,
+            ev.reason,
+            ev.message,
+            review_ran=ev.review_ran,
+            polls=ev.polls,
+            extra_review=ev.extra_review,
         )
-    except Exception as exc:
-        return _stop(
-            PrReadyReason.MERGE_GUARD_FAILED,
-            f"merge guard failed, pull request stays a draft: {type(exc).__name__}",
-            review_ran=review_ran,
-            polls=polls,
-            extra_review=summary,
-        )
-    repo_args = ["--repo", repository] if repository else []
-    ready = runner(["gh", "pr", "ready", *repo_args, ref], cwd)
-    if ready.returncode != 0:
-        return _stop(
-            PrReadyReason.GH_FAILED,
-            f"gh pr ready failed: {ready.stderr or ready.stdout}",
-            review_ran=review_ran,
-            polls=polls,
-            extra_review=summary,
-        )
-    return PrReadyOutcome(
-        True, None, "pull request marked ready", review_ran, polls, summary, guard_note
+    if before_mark_ready is not None:
+        stop_before = before_mark_ready(ev)
+        if stop_before is not None:
+            return stop_before
+    return mark_pr_ready(
+        pr_ref=pr_ref,
+        repository=repository,
+        runner=runner,
+        cwd=cwd,
+        review_ran=ev.review_ran,
+        polls=ev.polls,
+        extra_review=ev.extra_review,
+        merge_guard=ev.merge_guard,
     )

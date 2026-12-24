@@ -357,13 +357,13 @@ def test_important_ready_gate_receives_resolved_origin_repo(
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
     seen_repo: list[str | None] = []
 
+    from verdict.orchestration.ready_gate import PrReadyOutcome
+
     def fake_gate(plan: Any, **kwargs: Any) -> Any:
         seen_repo.append(kwargs.get("repository"))
-        return type(
-            "G",
-            (),
-            {"ready": False, "reason": None, "review_ran": False, "polls": 0, "extra_review": None},
-        )()
+        return PrReadyOutcome(
+            ready=False, reason=None, review_ran=False, polls=0, extra_review=None
+        )
 
     monkeypatch.setattr(deliver_service, "run_pr_ready_gate", fake_gate)
     # Supply confirmed-absent store callback (returns None = confirmed absent after successful read)

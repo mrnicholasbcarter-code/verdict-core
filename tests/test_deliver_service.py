@@ -112,6 +112,74 @@ def _request(run_dir: Path, **kw: Any) -> DeliverRunRequest:
     return DeliverRunRequest(run_dir=run_dir, issue_number=1269, issue_title="Deliver it!", **kw)
 
 
+class ReadyGhRunner(FakeRunner):
+    """GitHub fake for gate-green, row-2 PR snapshot and post-ready readback calls."""
+
+    def __init__(
+        self,
+        *,
+        head: str = INTEGRATION,
+        repo_slug: str | None = None,
+        body: str = "",
+        checks: str = "success",
+        handlers: dict[tuple[str, ...], CommandResult] | None = None,
+        snapshot_overrides: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(handlers)
+        from verdict.repository_identity import resolve_repository
+
+        self.snapshot_overrides = dict(snapshot_overrides or {})
+        self.head = str(self.snapshot_overrides.get("headRefOid", head))
+        self.is_draft = True
+        self.body = body
+        self.checks = checks
+        self.repo_slug = repo_slug or resolve_repository(Path.cwd()).repository
+
+    def __call__(
+        self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None
+    ) -> CommandResult:
+        call = list(argv)
+        if call[:3] == ["gh", "pr", "ready"] and ("gh", "pr", "ready") not in self.handlers:
+            self.calls.append(call)
+            self.timeouts.append(timeout)
+            self.is_draft = False
+            return CommandResult(0, "")
+        if call[:3] == ["gh", "pr", "view"] and ("gh", "pr", "view") not in self.handlers:
+            payload = {
+                "number": 77,
+                "url": PR_URL,
+                "state": "OPEN",
+                "isDraft": self.is_draft,
+                "headRefOid": self.head,
+                "baseRefName": "main",
+                "headRefName": BRANCH,
+                "baseRepository": {"nameWithOwner": self.repo_slug},
+                "headRepository": {"nameWithOwner": self.repo_slug},
+                "headRepositoryOwner": {"login": self.repo_slug.split("/")[0]},
+                "body": self.body,
+            }
+            payload.update(self.snapshot_overrides)
+            self.calls.append(call)
+            self.timeouts.append(timeout)
+            return CommandResult(0, json.dumps(payload))
+        if call[:2] == ["gh", "api"] and ("gh", "api") not in self.handlers:
+            if "/check-runs" in call[2]:
+                status = "completed" if self.checks in ("success", "failure") else "in_progress"
+                conc = self.checks if status == "completed" else None
+                run = {"name": "ci", "status": status, "conclusion": conc}
+                return CommandResult(0, json.dumps({"total_count": 1, "check_runs": [run]}))
+            if call[2].endswith("/status"):
+                st = "success" if self.checks == "success" else "pending"
+                self.calls.append(call)
+                self.timeouts.append(timeout)
+                return CommandResult(0, json.dumps({"state": st, "total_count": 0, "statuses": []}))
+        if call == ["git", "rev-parse", "HEAD"]:
+            self.calls.append(call)
+            self.timeouts.append(timeout)
+            return CommandResult(0, self.head + "\n")
+        return super().__call__(argv, cwd, timeout=timeout)
+
+
 @pytest.fixture(autouse=True)
 def _fake_binding_store(monkeypatch: pytest.MonkeyPatch) -> None:
     """Legacy unit fixtures read an empty, readable binding store (confirmed absent)."""
@@ -119,6 +187,7 @@ def _fake_binding_store(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(_ds, "DEFAULT_READ_RUN_BINDING", lambda _run: None)
     monkeypatch.setattr(_ds.DeliveryWorktree, "_has_holder", lambda self: False)
+    monkeypatch.setattr(_ds.ReviewWorktree, "_has_holder", lambda self: False)
 
 
 def _clock() -> datetime:
@@ -262,13 +331,50 @@ def test_resume_recovers_only_linked_draft(tmp_path: Path) -> None:
     assert deliver_run(request, runner=LostResponse()).reason == "creation_unconfirmed"
     row = dict(url=PR_URL, state="OPEN", isDraft=True, headRefOid=INTEGRATION, body="unrelated")
     linked = dict(row, body=captured[0])
+
+    def make_linked_runner(
+        candidate: dict[str, Any], all_rows: list[dict[str, Any]]
+    ) -> ReadyGhRunner:
+        class _LinkedRunner(ReadyGhRunner):
+            def __call__(
+                self, argv: Any, cwd: Any, *, timeout: float | None = None
+            ) -> CommandResult:
+                call = list(argv)
+                if call[:3] == ["gh", "pr", "view"]:
+                    payload = {
+                        "number": 77,
+                        "url": candidate["url"],
+                        "state": "OPEN",
+                        "isDraft": self.is_draft,
+                        "headRefOid": candidate["headRefOid"],
+                        "baseRefName": "main",
+                        "headRefName": BRANCH,
+                        "baseRepository": {"nameWithOwner": self.repo_slug},
+                        "headRepository": {"nameWithOwner": self.repo_slug},
+                        "body": candidate["body"],
+                    }
+                    return CommandResult(0, json.dumps(payload))
+                return super().__call__(argv, cwd, timeout=timeout)
+
+        return _LinkedRunner(
+            handlers={("gh", "pr", "list"): CommandResult(0, json.dumps(all_rows))}
+        )
+
     for rows, expected in [
         ([row], False),
         ([linked, dict(linked, state="CLOSED")], False),
         ([row] * 99 + [linked], False),  # lookup cap reached: uniqueness is unknown
         ([row, linked], True),
     ]:
-        runner = FakeRunner({("gh", "pr", "list"): CommandResult(0, json.dumps(rows))})
+        candidate = next(
+            (
+                r
+                for r in rows
+                if r.get("url") == PR_URL and "<!-- verdict-create:" in r.get("body", "")
+            ),
+            row,
+        )
+        runner = make_linked_runner(candidate, rows)
         outcome = deliver_run(request, runner=runner)
         assert outcome.ok is expected
         assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)
@@ -280,7 +386,7 @@ def test_resume_recovers_only_linked_draft(tmp_path: Path) -> None:
 
 def test_second_deliver_is_idempotent(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path)
-    first = deliver_run(_request(run_dir), runner=FakeRunner(), clock=_clock)
+    first = deliver_run(_request(run_dir), runner=ReadyGhRunner(), clock=_clock)
     second_runner = FakeRunner()
     second = deliver_run(
         _request(run_dir),
@@ -428,7 +534,7 @@ def test_to_dict_is_json_serializable_for_every_status(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path)
     outcomes: list[DeliverOutcome] = [
         deliver_run(_request(run_dir, dry_run=True), runner=FakeRunner(), clock=_clock),
-        deliver_run(_request(run_dir), runner=FakeRunner(), clock=_clock),
+        deliver_run(_request(run_dir), runner=ReadyGhRunner(), clock=_clock),
         deliver_run(_request(run_dir), runner=FakeRunner(), clock=_clock),
         deliver_run(_request(tmp_path / "missing"), runner=FakeRunner(), clock=_clock),
     ]
@@ -499,7 +605,7 @@ def test_record_copied_from_another_run_of_the_same_issue_is_a_mismatch(
 
 def test_record_that_matches_this_run_is_still_already_delivered(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path)
-    deliver_run(_request(run_dir), runner=FakeRunner(), clock=_clock)
+    deliver_run(_request(run_dir), runner=ReadyGhRunner(), clock=_clock)
     runner = FakeRunner()
     outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
     assert outcome.status is DeliverStatus.ALREADY_DELIVERED
@@ -546,17 +652,56 @@ def test_open_pr_that_is_already_ready_fails_with_pr_not_draft_and_is_not_record
 
 
 def test_ready_pr_without_record_is_adopted(tmp_path: Path) -> None:
-    """An interrupted delivery whose PR was already ready is adopted, not refused."""
+    """Interrupted ready PR correlated by pending identity + exact evidence is adopted (D5)."""
+    from verdict.orchestration import deliver_service as _ds
+
     run_dir = _make_run(tmp_path)
-    row = json.dumps([{"number": 77, "url": PR_URL, "isDraft": False, "headRefOid": INTEGRATION}])
-    runner = FakeRunner(handlers={("gh", "pr", "list"): CommandResult(0, row)})
+    runner = ReadyGhRunner()
+    runner.is_draft = False
+    # Seed verified run-bound pending identity via helper.
+    plan = _ds.plan_delivery(_request(run_dir))
+    assert isinstance(plan, _ds.DeliverPlan)
+    _ds._write_delivery_pending(
+        run_dir,
+        _ds._DeliveryPending(
+            run_id=plan.run_id,
+            issue_number=plan.issue_number,
+            repository=runner.repo_slug,
+            pr_url=PR_URL,
+            branch=plan.head_branch,
+            base_branch=plan.base_branch,
+            integration_commit=plan.integration_commit,
+            receipt_digest=plan.receipt_digest,
+            events_digest=plan.events_digest,
+            head_sha=INTEGRATION,
+            created=True,
+            created_at="2026-11-26T12:00:00Z",
+        ),
+    )
+    _ds._write_delivery_evidence(
+        run_dir,
+        _ds._DeliveryEvidence(
+            repository=runner.repo_slug,
+            pr_url=PR_URL,
+            head_sha=INTEGRATION,
+            reviewer_route="gm/gemini-3",
+            reviewer_family="google",
+            review_status="PASS",
+            review_digest="sha256:" + "1" * 64,
+            checks=({"name": "ci", "status": "completed", "conclusion": "success"},),
+            collected_at="2026-11-26T12:00:00Z",
+            ci_polls=1,
+        ),
+    )
     outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
-    assert outcome.status is DeliverStatus.DELIVERED
-    assert outcome.ready is True
-    assert outcome.ready_reason == "adopted_ready_pr"
+    assert outcome.status is DeliverStatus.ADOPTED_READY
+    assert outcome.ok and outcome.ready is True
+    assert outcome.ready_reason == "adopted_ready"
+    assert outcome.evidence == "recorded"
     record = read_delivery_record(run_dir)
-    assert record.ready is True
-    assert record.ready_reason == "adopted_ready_pr"
+    assert record is not None and record.ready is True and record.evidence == "recorded"
+    assert not (run_dir / _ds.PENDING_FILE).exists()
+    assert not (run_dir / _ds.EVIDENCE_FILE).exists()
     assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
     assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)
 
@@ -918,14 +1063,16 @@ def test_record_repository_compared_without_case(
     )
     _wr(run_dir)
 
-    class _R(FakeRunner):
+    class _R(ReadyGhRunner):
+        def __init__(self) -> None:
+            super().__init__(head=sha_a, repo_slug="Acme/Repo")
+            self.is_draft = True
+
         def __call__(
             self, argv: Any, cwd: Path | None, *, timeout: float | None = None
         ) -> CommandResult:
             if "get-url" in list(argv)[:6]:
                 return CommandResult(0, "https://github.com/Acme/Repo.git\n")
-            if list(argv) == ["git", "rev-parse", "HEAD"]:
-                return CommandResult(0, sha_a + "\n")
             return super().__call__(argv, cwd, timeout=timeout)
 
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh3"))
@@ -940,8 +1087,10 @@ def test_record_repository_compared_without_case(
         runner=_R(),
         clock=_clock,
     )
-    assert second.status is DeliverStatus.ALREADY_DELIVERED, second
+    # Non-ready final record is retryable (row 1); case-only repository spelling is NOT a mismatch.
+    assert second.status is DeliverStatus.DELIVERED, second
     assert second.reason != "delivery_record_mismatch"
+    assert second.reason != "origin_changed"
 
 
 def test_home_key_is_case_insensitive() -> None:
@@ -985,3 +1134,660 @@ def test_different_names_are_different_repositories() -> None:
         )
         assert one.repository != two.repository
         assert one.key != two.key
+
+
+# --- deliver-hands-off section 2: pending record, evidence, journal and adoption ---
+
+
+class _RecordingReviewer:
+    def __init__(self, result: Any = None) -> None:
+        from verdict.orchestration.contracts import ReviewResult
+
+        self.result = result if result is not None else ReviewResult("PASS", "ocr", "cx/gpt-5.5")
+        self.requests: list[Any] = []
+
+    def __call__(self, request: Any) -> Any:
+        self.requests.append(request)
+        return self.result
+
+
+def _seed_pending_record(run_dir: Path, **overrides: Any) -> Path:
+    from verdict.orchestration import deliver_service as _ds
+    from verdict.repository_identity import resolve_repository
+
+    plan = _ds.plan_delivery(_request(run_dir))
+    assert isinstance(plan, _ds.DeliverPlan)
+    data: dict[str, Any] = {
+        "run_id": plan.run_id,
+        "issue_number": plan.issue_number,
+        "repository": resolve_repository(Path.cwd()).repository,
+        "pr_url": PR_URL,
+        "branch": plan.head_branch,
+        "base_branch": plan.base_branch,
+        "integration_commit": plan.integration_commit,
+        "receipt_digest": plan.receipt_digest,
+        "events_digest": plan.events_digest,
+        "head_sha": plan.integration_commit.lower(),
+        "created": True,
+        "created_at": "2026-11-26T12:00:00Z",
+    }
+    data.update(overrides)
+    return _ds._write_delivery_pending(run_dir, _ds._DeliveryPending(**data))
+
+
+def _seed_ready_evidence(run_dir: Path, **overrides: Any) -> Path:
+    from verdict.orchestration import deliver_service as _ds
+    from verdict.repository_identity import resolve_repository
+
+    data: dict[str, Any] = {
+        "repository": resolve_repository(Path.cwd()).repository,
+        "pr_url": PR_URL,
+        "head_sha": INTEGRATION,
+        "reviewer_route": "cx/gpt-5.5",
+        "reviewer_family": "gpt",
+        "review_status": "PASS",
+        "review_digest": "sha256:" + "3" * 64,
+        "checks": ({"name": "ci", "status": "completed", "conclusion": "success"},),
+        "collected_at": "2026-11-26T12:00:00Z",
+        "ci_polls": 1,
+    }
+    data.update(overrides)
+    return _ds._write_delivery_evidence(run_dir, _ds._DeliveryEvidence(**data))
+
+
+def test_pending_record_is_written_before_the_ready_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    runner = ReadyGhRunner()
+    from verdict.orchestration import ready_gate as _rg
+
+    real_collect = _rg.collect_pr_ready_evidence
+    observed: list[dict[str, Any]] = []
+
+    def spy_collect(plan: Any, **kwargs: Any) -> Any:
+        p = run_dir / _ds.PENDING_FILE
+        assert p.is_file(), "pending record must exist before the gate runs"
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        assert raw["schema"] == "verdict.delivery-pending/v1"
+        assert raw["ready"] is False
+        assert raw["reason"] == "ready_gate_pending"
+        assert raw["run_id"] == plan.run_id
+        assert raw["issue_number"] == plan.issue_number
+        assert raw["pr_url"] == PR_URL
+        assert raw["branch"] == plan.head_branch
+        assert raw["base_branch"] == plan.base_branch
+        assert raw["integration_commit"] == plan.integration_commit
+        assert raw["receipt_digest"] == plan.receipt_digest
+        assert raw["events_digest"] == plan.events_digest
+        assert raw["repository"] == runner.repo_slug
+        assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
+        observed.append(raw)
+        return real_collect(plan, **kwargs)
+
+    monkeypatch.setattr(_rg, "collect_pr_ready_evidence", spy_collect)
+    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+    assert outcome.status is DeliverStatus.DELIVERED and outcome.ready is True
+    assert len(observed) == 1
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.ready is True
+    assert not (run_dir / _ds.PENDING_FILE).exists()
+    assert not (run_dir / _ds.EVIDENCE_FILE).exists()
+
+
+def test_pending_write_failure_leaves_a_draft_and_runs_no_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    runner = ReadyGhRunner()
+    rev = _RecordingReviewer()
+    real_aw = _ds._atomic_write
+
+    def fail_pending(path: Path, data: bytes) -> None:
+        if Path(path).name == _ds.PENDING_FILE:
+            raise OSError("simulated disk full")
+        real_aw(path, data)
+
+    monkeypatch.setattr(_ds, "_atomic_write", fail_pending)
+    outcome = deliver_run(_request(run_dir), runner=runner, reviewer=rev, clock=_clock)
+    assert outcome.status is DeliverStatus.FAILED
+    assert outcome.reason == "record_write_failed"
+    assert not outcome.ok
+    assert runner.is_draft is True  # PR stays a draft
+    assert rev.requests == []  # no review call
+    assert not any(c[:2] == ["gh", "api"] for c in runner.calls)  # no check-run calls
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / DELIVERY_DIGEST_FILE).exists()
+
+
+def test_evidence_is_written_before_gh_pr_ready_and_failure_blocks_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    runner = ReadyGhRunner()
+    from verdict.orchestration import ready_gate as _rg
+
+    real_mark = _rg.mark_pr_ready
+    seen: list[dict[str, Any]] = []
+
+    def spy_mark(**kwargs: Any) -> Any:
+        ep = run_dir / _ds.EVIDENCE_FILE
+        assert ep.is_file(), "evidence must be written before gh pr ready"
+        raw = json.loads(ep.read_text(encoding="utf-8"))
+        assert raw["schema"] == "verdict.delivery-ready-evidence/v1"
+        assert raw["head_sha"] == INTEGRATION
+        assert raw["review_status"] == "PASS"
+        assert raw["reviewer_route"] and raw["review_digest"].startswith("sha256:")
+        assert raw["collected_at"]
+        assert raw["pr_url"] == PR_URL
+        assert raw["repository"] == runner.repo_slug
+        assert raw["checks"] and all(
+            c["conclusion"] in {"success", "neutral", "skipped"} for c in raw["checks"]
+        )
+        seen.append(raw)
+        return real_mark(**kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(_rg, "mark_pr_ready", spy_mark)
+        outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+    assert outcome.status is DeliverStatus.DELIVERED and outcome.ready is True
+    assert len(seen) == 1
+    assert not (run_dir / _ds.PENDING_FILE).exists()
+    assert not (run_dir / _ds.EVIDENCE_FILE).exists()
+
+    # Failure writing evidence ends record_write_failed with NO `gh pr ready`.
+    run_dir2 = _make_run(tmp_path / "second")
+    runner2 = ReadyGhRunner()
+    real_aw = _ds._atomic_write
+
+    def fail_evidence(path: Path, data: bytes) -> None:
+        if Path(path).name == _ds.EVIDENCE_FILE:
+            raise OSError("simulated disk full")
+        real_aw(path, data)
+
+    monkeypatch.setattr(_ds, "_atomic_write", fail_evidence)
+    out2 = deliver_run(_request(run_dir2), runner=runner2, clock=_clock)
+    assert out2.status is DeliverStatus.FAILED and out2.reason == "record_write_failed"
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner2.calls)
+    assert runner2.is_draft is True
+    assert not (run_dir2 / DELIVERY_FILE).exists()
+
+
+def test_resume_from_pending_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+
+    # Draft PR at accepted head: gate runs without push or create.
+    run_dir = _make_run(tmp_path / "draft")
+    _seed_pending_record(run_dir)
+    runner = ReadyGhRunner()
+    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+    assert outcome.status is DeliverStatus.DELIVERED and outcome.ready is True
+    assert runner.mutating == []
+    assert not any(c[:2] == ["git", "push"] for c in runner.calls)
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)
+    assert len([c for c in runner.calls if c[:3] == ["gh", "pr", "ready"]]) == 1
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.ready is True
+    assert not (run_dir / _ds.PENDING_FILE).exists()
+
+    # Pending + ready + unrecorded head -> head_moved, PR untouched.
+    run_dir2 = _make_run(tmp_path / "unrecorded-ready")
+    _seed_pending_record(run_dir2)
+    unrec = "9" * 40
+    runner2 = ReadyGhRunner(head=unrec)
+    runner2.is_draft = False
+    rev2 = _RecordingReviewer()
+    out2 = deliver_run(_request(run_dir2), runner=runner2, reviewer=rev2, clock=_clock)
+    assert out2.reason == "head_moved" and not out2.ok
+    assert rev2.requests == []
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner2.calls)
+    assert not (run_dir2 / DELIVERY_FILE).exists()
+    assert (run_dir2 / _ds.PENDING_FILE).exists()
+
+    # Retargeted draft -> pr_not_draft BEFORE head validation (even at unrecorded head).
+    run_dir3 = _make_run(tmp_path / "retargeted")
+    _seed_pending_record(run_dir3)
+    runner3 = ReadyGhRunner(
+        head=unrec, snapshot_overrides={"baseRefName": "release-2", "headRefOid": unrec}
+    )
+    out3 = deliver_run(_request(run_dir3), runner=runner3, clock=_clock)
+    assert out3.reason == "pr_not_draft"
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner3.calls)
+    assert not (run_dir3 / DELIVERY_FILE).exists()
+
+    # Closed PR -> pr_not_open and changes nothing.
+    run_dir4 = _make_run(tmp_path / "closed")
+    p4 = _seed_pending_record(run_dir4)
+    before4 = p4.read_bytes()
+    runner4 = ReadyGhRunner(snapshot_overrides={"state": "CLOSED"})
+    out4 = deliver_run(_request(run_dir4), runner=runner4, clock=_clock)
+    assert out4.reason == "pr_not_open"
+    assert p4.read_bytes() == before4
+    assert runner4.mutating == []
+    assert not (run_dir4 / DELIVERY_FILE).exists()
+
+
+def test_retry_after_failed_final_write_adopts_the_ready_pr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    runner1 = ReadyGhRunner()
+
+    def fail_final(run_dir_arg: Path, record: Any) -> Path:
+        raise OSError("simulated disk full")
+
+    with monkeypatch.context() as m:
+        m.setattr(_ds, "write_delivery_record", fail_final)
+        first = deliver_run(_request(run_dir), runner=runner1, clock=_clock)
+    assert first.status is DeliverStatus.FAILED
+    assert first.reason == "record_write_failed"
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert any(c[:3] == ["gh", "pr", "ready"] for c in runner1.calls)
+    # PR was marked ready with pending and evidence retained on disk.
+    pending_raw = json.loads((run_dir / _ds.PENDING_FILE).read_text(encoding="utf-8"))
+    ev_raw = json.loads((run_dir / _ds.EVIDENCE_FILE).read_text(encoding="utf-8"))
+    assert pending_raw["pr_url"] == PR_URL
+    assert ev_raw["pr_url"] == PR_URL and ev_raw["head_sha"] == INTEGRATION
+
+    # Retry: adopt without push, create, review or `gh pr ready`.
+    runner2 = ReadyGhRunner()
+    runner2.is_draft = False
+    rev2 = _RecordingReviewer()
+    second = deliver_run(_request(run_dir), runner=runner2, reviewer=rev2, clock=_clock)
+    assert second.status is DeliverStatus.ADOPTED_READY
+    assert second.ok and second.ready is True
+    assert second.ready_reason == "adopted_ready"
+    assert second.evidence == "recorded"
+    assert rev2.requests == []
+    assert runner2.mutating == []
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner2.calls)
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.ready is True and record.ready_reason == "adopted_ready"
+    assert not (run_dir / _ds.PENDING_FILE).exists()
+    assert not (run_dir / _ds.EVIDENCE_FILE).exists()
+
+
+def test_foreign_ready_pr_stays_pr_not_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration import deliver_service as _ds
+    from verdict.orchestration.deliver_service import DeliveryRecord
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    # Open ready PR with neither pending nor matching marker -> pr_not_draft.
+    run_dir = _make_run(tmp_path)
+    row = json.dumps([{"number": 77, "url": PR_URL, "isDraft": False, "headRefOid": INTEGRATION}])
+    runner = ReadyGhRunner(handlers={("gh", "pr", "list"): CommandResult(0, row)})
+    runner.is_draft = False
+    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+    assert outcome.reason == "pr_not_draft"
+    assert not outcome.ready
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in runner.calls)
+
+    # Ready PR with intent file present but marker absent from PR body -> step 4 pr_not_draft.
+    run_dir2 = _make_run(tmp_path / "no-marker")
+    plan = _ds.plan_delivery(_request(run_dir2))
+    assert isinstance(plan, _ds.DeliverPlan)
+    nr = DeliveryRecord(
+        run_id=plan.run_id,
+        issue_number=plan.issue_number,
+        pr_url=PR_URL,
+        branch=plan.head_branch,
+        base_branch=plan.base_branch,
+        integration_commit=plan.integration_commit,
+        receipt_digest=plan.receipt_digest,
+        events_digest=plan.events_digest,
+        delivered_at="2026-11-26T12:00:00Z",
+        created=True,
+        ready=False,
+        ready_reason="ci_red",
+        repository=runner.repo_slug,
+    )
+    _ds.write_delivery_record(run_dir2, nr)
+    (run_dir2 / "pr-create.intent").write_text("a" * 32, encoding="ascii")
+    runner2 = ReadyGhRunner()
+    runner2.is_draft = False
+    runner2.body = "body without the run marker"
+    before = (run_dir2 / DELIVERY_FILE).read_bytes()
+    out2 = deliver_run(_request(run_dir2), runner=runner2, clock=_clock)
+    assert out2.reason == "pr_not_draft"
+    assert (run_dir2 / DELIVERY_FILE).read_bytes() == before
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner2.calls)
+
+
+def test_pr_readied_by_hand_after_failed_checks_is_revalidated_not_adopted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration import deliver_service as _ds
+    from verdict.orchestration.contracts import ReviewResult
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    # Checks red on current head -> revalidation ends ci_red, no adoption, PR untouched.
+    run_dir = _make_run(tmp_path)
+    _seed_pending_record(run_dir)
+    runner = ReadyGhRunner(checks="failure")
+    runner.is_draft = False
+    rev = _RecordingReviewer()
+    outcome = deliver_run(_request(run_dir), runner=runner, reviewer=rev, clock=_clock)
+    assert outcome.status is DeliverStatus.FAILED
+    assert outcome.reason == "ci_red"
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
+    assert not any(c[:3] == ["gh", "pr", "edit"] for c in runner.calls)
+    assert runner.is_draft is False  # left as-is, never re-drafted
+    assert len(rev.requests) == 1  # review ran in revalidation
+    assert rev.requests[0].head_sha == INTEGRATION
+    assert rev.requests[0].repo is not None
+    assert str(rev.requests[0].repo).endswith("review/worktree")
+    assert (run_dir / _ds.PENDING_FILE).exists()
+
+    # Review fails -> named gate reason `review_failed`.
+    run_dir2 = _make_run(tmp_path / "rev-fail")
+    _seed_pending_record(run_dir2)
+    runner2 = ReadyGhRunner()
+    runner2.is_draft = False
+    failing_rev = _RecordingReviewer(
+        ReviewResult("ERROR", "ocr", "cx/gpt-5.5", detail="reviewer failed")
+    )
+    out2 = deliver_run(_request(run_dir2), runner=runner2, reviewer=failing_rev, clock=_clock)
+    assert out2.status is DeliverStatus.FAILED and out2.reason == "review_failed"
+    assert not (run_dir2 / DELIVERY_FILE).exists()
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner2.calls)
+
+    # Now checks pass and review passes -> adopted with evidence `revalidated`, never gh pr ready.
+    runner3 = ReadyGhRunner(checks="success")
+    runner3.is_draft = False
+    rev3 = _RecordingReviewer()
+    out3 = deliver_run(_request(run_dir), runner=runner3, reviewer=rev3, clock=_clock)
+    assert out3.status is DeliverStatus.ADOPTED_READY
+    assert out3.evidence == "revalidated" and out3.ready_reason == "adopted_ready"
+    assert out3.ok and out3.ready is True
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner3.calls)
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.ready is True and record.evidence == "revalidated"
+
+
+def test_evidence_for_an_older_head_is_revalidated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    _seed_pending_record(run_dir)
+    _seed_ready_evidence(run_dir, head_sha="0" * 40)
+    runner = ReadyGhRunner()
+    runner.is_draft = False
+    rev = _RecordingReviewer()
+    outcome = deliver_run(_request(run_dir), runner=runner, reviewer=rev, clock=_clock)
+    assert outcome.status is DeliverStatus.ADOPTED_READY
+    assert outcome.evidence == "revalidated"
+    assert len(rev.requests) == 1  # old-head evidence was not used as authority
+    assert rev.requests[0].head_sha == INTEGRATION
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.evidence == "revalidated" and record.ready is True
+
+
+@pytest.mark.parametrize("pr_is_draft", [True, False])
+def test_unrecorded_head_is_not_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pr_is_draft: bool
+) -> None:
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    first = deliver_run(
+        _request(run_dir, run_ready_gate=False), runner=ReadyGhRunner(), clock=_clock
+    )
+    assert first.status is DeliverStatus.DELIVERED
+    assert (run_dir / _ds.PENDING_FILE).exists()
+    before = (run_dir / DELIVERY_FILE).read_bytes()
+
+    unrec = "f" * 40
+    runner = ReadyGhRunner(head=unrec)
+    runner.is_draft = pr_is_draft
+    rev = _RecordingReviewer()
+    outcome = deliver_run(_request(run_dir), runner=runner, reviewer=rev, clock=_clock)
+    assert outcome.reason == "head_moved"
+    assert outcome.reason != "pr_not_draft"
+    assert outcome.status is DeliverStatus.REFUSED
+    assert (run_dir / DELIVERY_FILE).read_bytes() == before
+    assert rev.requests == []
+    assert runner.mutating == []
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
+
+    # Cross-repository (fork) head repository is pr_not_draft, even at accepted SHA.
+    runner_fork = ReadyGhRunner(
+        snapshot_overrides={"headRepository": {"nameWithOwner": "someone-fork/other-repo"}}
+    )
+    runner_fork.is_draft = pr_is_draft
+    out_fork = deliver_run(
+        _request(run_dir), runner=runner_fork, reviewer=_RecordingReviewer(), clock=_clock
+    )
+    assert out_fork.reason == "pr_not_draft"
+    assert (run_dir / DELIVERY_FILE).read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("run_id", "story-other-run"),
+        ("issue_number", 9999),
+        ("branch", "other-branch"),
+        ("base_branch", "other-base"),
+        ("integration_commit", "0" * 40),
+        ("receipt_digest", "sha256:" + "0" * 64),
+        ("events_digest", "sha256:" + "1" * 64),
+        ("repository", "other-owner/other-repo"),
+    ],
+)
+def test_pending_record_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, bad: Any
+) -> None:
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    p = _seed_pending_record(run_dir, **{field: bad})
+    before = p.read_bytes()
+    runner = ReadyGhRunner()
+    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+    assert outcome.status is DeliverStatus.FAILED
+    assert outcome.reason == "delivery_record_mismatch"
+    assert runner.calls == []
+    assert p.read_bytes() == before
+    assert not (run_dir / DELIVERY_FILE).exists()
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_interrupted_final_replacement_journal_recovers_idempotently(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_at: int
+) -> None:
+    from dataclasses import replace as _replace
+
+    from verdict.orchestration import deliver_service as _ds
+
+    run_dir = _make_run(tmp_path)
+    first = deliver_run(_request(run_dir), runner=ReadyGhRunner(checks="failure"), clock=_clock)
+    assert first.ready is False
+    old_record = read_delivery_record(run_dir)
+    assert old_record is not None
+    prior_bytes = (run_dir / DELIVERY_FILE).read_bytes()
+    prior_sha = (run_dir / DELIVERY_DIGEST_FILE).read_text(encoding="utf-8")
+    next_record = _replace(
+        old_record, ready=True, ready_reason="", delivered_at="2026-11-27T00:00:00Z"
+    )
+
+    real_aw = _ds._atomic_write
+    calls: list[int] = []
+
+    def crash_on_call(path: Path, data: bytes) -> None:
+        # Only intercept writes of final-record files (skip pending/evidence if any).
+        calls.append(1)
+        # write_delivery_record performs exactly three _atomic_write calls.
+        count_in_wdr = getattr(crash_on_call, "n", 0) + 1
+        crash_on_call.n = count_in_wdr  # type: ignore[attr-defined]
+        if count_in_wdr == fail_at:
+            raise OSError(f"injected crash at step {fail_at}")
+        real_aw(path, data)
+
+    with monkeypatch.context() as m:
+        m.setattr(_ds, "_atomic_write", crash_on_call)
+        with pytest.raises(OSError, match="injected crash"):
+            _ds.write_delivery_record(run_dir, next_record)
+
+    # Reconcile twice: recovery is idempotent and yields verified prior pair before commit.
+    _ds._reconcile_delivery_journal(run_dir, old_record.run_id, old_record.issue_number)
+    _ds._reconcile_delivery_journal(run_dir, old_record.run_id, old_record.issue_number)
+    assert (run_dir / DELIVERY_FILE).read_bytes() == prior_bytes
+    assert (run_dir / DELIVERY_DIGEST_FILE).read_text(encoding="utf-8") == prior_sha
+    assert read_delivery_record(run_dir) == old_record
+    assert not (run_dir / _ds.JOURNAL_FILE).exists()
+
+    # Clean commit writes the new verified pair and clears journal.
+    _ds.write_delivery_record(run_dir, next_record)
+    committed = read_delivery_record(run_dir)
+    assert committed is not None and committed.ready is True
+    assert not (run_dir / _ds.JOURNAL_FILE).exists()
+
+
+def _write_ci_repair_file(run_dir: Path, records: list[dict[str, Any]]) -> None:
+    from verdict.orchestration import deliver_service as _ds
+
+    data = (
+        json.dumps({"schema": "verdict.ci-repair/v1", "records": records}, sort_keys=True) + "\n"
+    ).encode()
+    _ds._atomic_write(run_dir / "ci_repair.json", data)
+    _ds._atomic_write(run_dir / "ci_repair.sha256", (_ds._digest(data) + "\n").encode())
+
+
+def test_repair_lineage_heads_and_evidence_rules(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    _seed_pending_record(run_dir)
+    h0 = INTEGRATION
+    hb = "a" * 40
+    hc = "b" * 40
+    records = [
+        {
+            "head": h0,
+            "parent": "1" * 40,
+            "origin": "delivery",
+            "tree_digest": "t0",
+            "attempt": 0,
+            "state": "observed",
+        },
+        {
+            "head": hb,
+            "parent": h0,
+            "origin": "loop_fix",
+            "tree_digest": "t1",
+            "attempt": 1,
+            "state": "superseded",
+        },
+        {
+            "head": hc,
+            "parent": hb,
+            "origin": "loop_fix",
+            "tree_digest": "t2",
+            "attempt": 2,
+            "state": "observed",
+        },
+    ]
+    _write_ci_repair_file(run_dir, records)
+
+    # Historic integration H0 or superseded repair hb -> head_not_current (not head_moved).
+    for hist in (h0, hb):
+        runner_h = ReadyGhRunner(head=hist)
+        out_h = deliver_run(_request(run_dir), runner=runner_h, clock=_clock)
+        assert out_h.reason == "head_not_current", (hist, out_h)
+
+    # Unrecorded head on chain -> head_moved.
+    runner_u = ReadyGhRunner(head="c" * 40)
+    out_u = deliver_run(_request(run_dir), runner=runner_u, clock=_clock)
+    assert out_u.reason == "head_moved"
+
+    # Ready PR at current repair tip hc with matching recorded evidence -> adopted.
+    _seed_ready_evidence(run_dir, head_sha=hc)
+    runner_ok = ReadyGhRunner(head=hc)
+    runner_ok.is_draft = False
+    out_ok = deliver_run(_request(run_dir), runner=runner_ok, clock=_clock)
+    assert out_ok.status is DeliverStatus.ADOPTED_READY and out_ok.ready is True
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner_ok.calls)
+
+    # Fresh case: ready PR at current tip without matching persisted evidence -> ready_unproven, no fresh review.
+    run_dir2 = _make_run(tmp_path / "no-ev")
+    _seed_pending_record(run_dir2)
+    _write_ci_repair_file(run_dir2, records)
+    runner_ne = ReadyGhRunner(head=hc)
+    runner_ne.is_draft = False
+    rev_ne = _RecordingReviewer()
+    out_ne = deliver_run(_request(run_dir2), runner=runner_ne, reviewer=rev_ne, clock=_clock)
+    assert out_ne.reason == "ready_unproven"
+    assert rev_ne.requests == []  # never substitute fresh review with lineage
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner_ne.calls)
+
+    # Corrupt lineage digest -> fails closed record_invalid (no fallback to integration commit).
+    (run_dir2 / "ci_repair.json").write_bytes(b'{"tampered": true}\n')
+    runner_c = ReadyGhRunner(head=h0)
+    out_c = deliver_run(_request(run_dir2), runner=runner_c, clock=_clock)
+    assert out_c.reason == "record_invalid"
+    assert out_c.status is DeliverStatus.FAILED
+    assert rev_ne.requests == []
+
+
+def test_ready_pr_with_run_marker_and_no_pending_record_is_adopted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec scenario: open ready PR carries run's marker, accepted head, branches match + evidence."""
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    token = "ab" * 16
+    (run_dir / "pr-create.intent").write_text(token, encoding="ascii")
+    marker_line = f"<!-- verdict-create:{token} -->"
+    body = "Refs #1269\n\n" + marker_line + "\n"
+    _seed_ready_evidence(run_dir)
+
+    runner = ReadyGhRunner(body=body)
+    runner.is_draft = False
+    row = json.dumps(
+        [
+            {
+                "number": 77,
+                "url": PR_URL,
+                "state": "OPEN",
+                "isDraft": False,
+                "headRefOid": INTEGRATION,
+                "body": body,
+            }
+        ]
+    )
+    runner.handlers[("gh", "pr", "list")] = CommandResult(0, row)
+    rev = _RecordingReviewer()
+    outcome = deliver_run(_request(run_dir), runner=runner, reviewer=rev, clock=_clock)
+    assert outcome.status is DeliverStatus.ADOPTED_READY
+    assert outcome.evidence == "recorded"
+    assert rev.requests == []
+    assert runner.mutating == []
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.ready is True and record.ready_reason == "adopted_ready"

@@ -13,7 +13,15 @@ from typing import Any
 
 import pytest
 
-from tests.test_deliver_service import INTEGRATION, PR_URL, FakeRunner, _clock, _make_run, _request
+from tests.test_deliver_service import (
+    BRANCH,
+    INTEGRATION,
+    PR_URL,
+    FakeRunner,
+    _clock,
+    _make_run,
+    _request,
+)
 from verdict import cli
 from verdict.orchestration import deliver_service, ready_gate
 from verdict.orchestration.contracts import ReviewFinding, ReviewResult
@@ -45,12 +53,37 @@ class GhRunner(FakeRunner):
         super().__init__()
         self.checks = checks
         self.head = head
+        self.is_draft = True
+        from verdict.repository_identity import resolve_repository
+
+        self.repo_slug = resolve_repository(Path.cwd()).repository
 
     def __call__(self, argv: Sequence[str], cwd: Path | None) -> CommandResult:
         call = list(argv)
+        if call[:3] == ["gh", "pr", "ready"]:
+            self.is_draft = False
+            self.calls.append(call)
+            return CommandResult(0, "")
         if call[:3] == ["gh", "pr", "view"] and PR_URL in call:
             self.calls.append(call)
-            return CommandResult(0, json.dumps({"headRefOid": self.head}))
+            return CommandResult(
+                0,
+                json.dumps(
+                    {
+                        "number": 77,
+                        "url": PR_URL,
+                        "state": "OPEN",
+                        "isDraft": self.is_draft,
+                        "headRefOid": self.head,
+                        "baseRefName": "main",
+                        "headRefName": BRANCH,
+                        "baseRepository": {"nameWithOwner": self.repo_slug},
+                        "headRepository": {"nameWithOwner": self.repo_slug},
+                        "headRepositoryOwner": {"login": self.repo_slug.split("/")[0]},
+                        "body": "",
+                    }
+                ),
+            )
         if call[:2] == ["gh", "api"] and call[2].endswith("/status"):
             self.calls.append(call)
             return CommandResult(0, json.dumps({"state": "success", "total_count": 0}))
@@ -257,7 +290,8 @@ def test_old_record_without_ready_fields_reads_with_defaults(tmp_path: Path) -> 
     assert record.extra_review_detail == ""
     assert record.ci_polls == 0
     again = deliver_run(_request(run_dir), runner=GhRunner(), clock=_clock)
-    assert again.status is DeliverStatus.ALREADY_DELIVERED
+    # Missing `ready` defaults False -> non-ready final record is retryable, not terminal.
+    assert again.status is not DeliverStatus.ALREADY_DELIVERED
 
 
 def _cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *argv: str) -> Any:
