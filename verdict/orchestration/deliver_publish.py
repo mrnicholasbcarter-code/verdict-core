@@ -28,6 +28,13 @@ from enum import Enum
 from pathlib import Path
 
 from verdict.orchestration.deliver import DeliverPlan
+from verdict.repository_identity import (
+    DiagnosticClassification,
+    OriginResolutionError,
+    classify_diagnostic,
+    tail_of,
+    verify_push_destination,
+)
 from verdict.security import redact_text
 
 DEFAULT_COMMAND_TIMEOUT_S = 120.0
@@ -40,6 +47,7 @@ _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _PR_URL_RE = re.compile(r"https?://\S+/pull/\d+")
 _REF_REJECTED_RE = re.compile(r"^\s*!\s*\[", re.MULTILINE)
+_REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _REF_CONFLICT_MARKERS = ("non-fast-forward", "fetch first", "already exists", "stale info")
 _PUSH_FAILED_LINE = "failed to push some refs"
 _TIMED_OUT_RE = re.compile(r"^command timed out after (\S+)s$")
@@ -121,6 +129,10 @@ class PublishReason(str, Enum):
     PR_CREATE_FAILED = "pr_create_failed"
     PR_NOT_DRAFT = "pr_not_draft"
     WORKTREE_NOT_AT_INTEGRATION_COMMIT = "worktree_not_at_integration_commit"
+    ORIGIN_CHANGED = "origin_changed"
+    ORIGIN_CREDENTIALS_IN_URL = "origin_credentials_in_url"
+    ORIGIN_UNRESOLVED = "origin_unresolved"
+    ORIGIN_AMBIGUOUS = "origin_ambiguous"
 
 
 @dataclass(frozen=True)
@@ -140,15 +152,51 @@ class PublishResult:
         return not self.created
 
 
-def _detail(result: CommandResult) -> str:
-    text = "\n".join(part.strip() for part in (result.stdout, result.stderr) if part.strip())
-    return redact_text(text)[-MAX_ERROR_DETAIL:]
+def _require_repo_slug(repo: str) -> str:
+    """Validate a GitHub OWNER/REPO slug before using it in a command."""
+    if not isinstance(repo, str) or not _REPOSITORY_RE.fullmatch(repo):
+        raise ValueError("repository must be a safe OWNER/REPO slug")
+    owner, name = repo.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        raise ValueError("repository must be a safe OWNER/REPO slug")
+    return repo
+
+
+def _resolve_target(
+    repository: str | None, cwd: Path | None, runner: CommandRunner | None = None
+) -> str | None:
+    if repository is not None:
+        return _require_repo_slug(repository)
+    if runner is not None:
+        discovered = resolve_origin_repo(runner, cwd)
+        if discovered:
+            return _require_repo_slug(discovered)
+    return None
+
+
+def _detail(result: CommandResult, *, command: str = "git") -> str:
+    """Classify each whole captured stream before joining or cutting a tail."""
+    parts: list[str] = []
+    for stream in (result.stdout, result.stderr):
+        if not stream:
+            continue
+        verdict = classify_diagnostic(stream, command=command, exit_code=result.returncode)
+        if verdict.withheld:
+            return verdict.text
+        parts.append(verdict.text.strip())
+    text = redact_text("\n".join(part for part in parts if part))
+    clean = DiagnosticClassification(text, True, frozenset(), False)
+    return tail_of(clean, MAX_ERROR_DETAIL)
 
 
 def _error(
-    reason: PublishReason, message: str, result: CommandResult | None = None
+    reason: PublishReason,
+    message: str,
+    result: CommandResult | None = None,
+    *,
+    command: str = "git",
 ) -> PublishError:
-    detail = _detail(result) if result is not None else ""
+    detail = _detail(result, command=command) if result is not None else ""
     text = f"{message}: {detail}" if detail else message
     return PublishError(reason, redact_text(text))
 
@@ -191,7 +239,12 @@ def _remote_branch_sha(
 ) -> tuple[str | None, PublishError | None]:
     result = runner(["git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}"], cwd)
     if result.returncode != 0:
-        return None, _error(PublishReason.PUSH_FAILED, "could not read remote branch", result)
+        return None, _error(
+            PublishReason.PUSH_FAILED,
+            "could not read remote branch",
+            result,
+            command="git ls-remote",
+        )
     for line in result.stdout.splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[1] == f"refs/heads/{branch}":
@@ -233,7 +286,10 @@ def _classify_push_failure(result: CommandResult, branch: str) -> PublishError:
     text = f"{result.stderr}\n{result.stdout}".lower()
     if any(marker in text for marker in _REF_CONFLICT_MARKERS):
         return _error(
-            PublishReason.BRANCH_EXISTS, f"remote branch {branch!r} already exists", result
+            PublishReason.BRANCH_EXISTS,
+            f"remote branch {branch!r} already exists",
+            result,
+            command="git push",
         )
     # A pre-push hook that exits non-zero aborts git before any ref is sent: git
     # exits 1 and prints only its summary line, with no per-ref "! [..." status.
@@ -242,8 +298,13 @@ def _classify_push_failure(result: CommandResult, branch: str) -> PublishError:
         and _PUSH_FAILED_LINE in text
         and _REF_REJECTED_RE.search(text) is None
     ):
-        return _error(PublishReason.VGATE_REJECTED, "pre-push gate rejected the push", result)
-    return _error(PublishReason.PUSH_FAILED, "git push failed", result)
+        return _error(
+            PublishReason.VGATE_REJECTED,
+            "pre-push gate rejected the push",
+            result,
+            command="git push",
+        )
+    return _error(PublishReason.PUSH_FAILED, "git push failed", result, command="git push")
 
 
 def push_branch(
@@ -252,6 +313,7 @@ def push_branch(
     cwd: Path | None = None,
     *,
     push_runner: CommandRunner | None = None,
+    expected_origin: str | None = None,
 ) -> PublishError | None:
     """Push the integration commit to the head branch as a create-only push; never overwrite.
 
@@ -287,6 +349,15 @@ def push_branch(
     # force-push: a lease whose expectation is "absent" can only ever create the ref, so
     # it cannot overwrite or rewind a branch, which the design forbids. The pre-push hook
     # still runs.
+    if expected_origin is not None:
+        try:
+            verify_push_destination(
+                Path(cwd) if cwd is not None else Path.cwd(),
+                expected_origin,
+                runner=lambda argv, run_cwd: runner(argv, run_cwd),
+            )
+        except OriginResolutionError as exc:
+            return PublishError(PublishReason(exc.code), exc.code)
     result = (push_runner or runner)(
         [
             "git",
@@ -299,6 +370,14 @@ def push_branch(
     )
     if result.returncode != 0:
         return _classify_push_failure(result, branch)
+    confirmed_sha, confirm_error = _remote_branch_sha(runner, branch, cwd)
+    if confirm_error is not None:
+        return PublishError(PublishReason.PUSH_FAILED, confirm_error.message)
+    if confirmed_sha is None or confirmed_sha.lower() != commit.lower():
+        return _error(
+            PublishReason.PUSH_FAILED,
+            f"remote branch {branch} absent or not at integration commit after push",
+        )
     return None
 
 
@@ -365,6 +444,10 @@ def find_open_pr(
     An open PR that is ready is ``pr_not_draft``; one whose draft state cannot be read
     is ``pr_lookup_failed``.
     """
+    try:
+        repository = _resolve_target(repository, cwd, runner)
+    except ValueError:
+        return None, _error(PublishReason.PR_LOOKUP_FAILED, "a safe OWNER/REPO target is required")
     repo_args = ["--repo", repository] if repository else []
     result = runner(
         [
@@ -422,6 +505,10 @@ def find_ready_pr(
     whose pull request was already marked ready. A lookup failure is treated as no
     match so the normal publish path still produces its own error.
     """
+    try:
+        repository = _resolve_target(repository, cwd, runner)
+    except ValueError:
+        return None
     repo_args = ["--repo", repository] if repository else []
     result = runner(
         [
@@ -481,6 +568,12 @@ def create_draft_pr(
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(body)
+        try:
+            repository = _resolve_target(repository, cwd, runner)
+        except ValueError:
+            return None, _error(
+                PublishReason.PR_CREATE_FAILED, "a safe OWNER/REPO target is required"
+            )
         repo_args = ["--repo", repository] if repository else []
         result = runner(
             [
@@ -589,6 +682,8 @@ def publish_branch_and_pr(
     push_runner: CommandRunner | None = None,
     cwd: Path | None = None,
     intent: Path | None = None,
+    repository: str | None = None,
+    expected_origin: str | None = None,
 ) -> PublishResult | PublishError:
     """Push the head branch and create or reuse the draft PR.
 
@@ -606,10 +701,16 @@ def publish_branch_and_pr(
         return unavailable
     if push_runner is None and runner is run_command:
         push_runner = functools.partial(run_command, timeout=DEFAULT_PUSH_TIMEOUT_S)
-    repository = plan.repository or resolve_origin_repo(runner, cwd)
+    repository = repository or getattr(plan, "repository", None)
+    try:
+        repository = _resolve_target(repository, cwd, runner)
+    except ValueError:
+        return _error(PublishReason.PR_LOOKUP_FAILED, "a safe OWNER/REPO target is required")
     if intent is not None and os.path.lexists(intent):
         return _recover_create(intent, plan, runner, cwd, repository)
-    pushed = push_branch(plan, runner, cwd, push_runner=push_runner)
+    pushed = push_branch(
+        plan, runner, cwd, push_runner=push_runner, expected_origin=expected_origin
+    )
     if pushed is not None:
         return pushed
     branch = plan.head_branch.strip()
@@ -631,7 +732,7 @@ def publish_branch_and_pr(
             finally:
                 os.close(directory)
         except FileExistsError:
-            return _recover_create(intent, plan, runner, cwd)
+            return _recover_create(intent, plan, runner, cwd, repository)
         except OSError:
             return PublishError(
                 PublishReason.CREATION_UNCONFIRMED,

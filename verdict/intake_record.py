@@ -92,10 +92,10 @@ class IntakeStore:
 
     @classmethod
     def for_issue(cls, repository: str, issue_number: int) -> IntakeStore:
-        from verdict.repository_identity import resolve_repository
+        from verdict.repository_identity import resolve_repository, same_repository
 
         identity = resolve_repository(Path.cwd().resolve())
-        if identity.repository.lower() != repository.lower():
+        if not same_repository(identity.repository, repository):
             raise IntakeVerificationError("intake_identity_mismatch")
         return cls(verdict_home(), identity.repository, issue_number)
 

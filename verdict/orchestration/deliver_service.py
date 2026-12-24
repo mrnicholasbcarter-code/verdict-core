@@ -19,6 +19,7 @@ See the ``verdict-deliver`` OpenSpec change.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import functools
 import hashlib
 import json
@@ -44,21 +45,26 @@ from verdict.orchestration.deliver_publish import (
     CommandRunner,
     PublishError,
     PublishResult,
+    resolve_origin_repo,
     run_command,
 )
 from verdict.orchestration.deliver_publish import check_worktree_at_commit as _check_worktree
 from verdict.orchestration.deliver_publish import find_ready_pr as _find_ready_pr
 from verdict.orchestration.deliver_publish import publish_branch_and_pr as _publish
 from verdict.orchestration.deliver_render import render_pull_request
+from verdict.orchestration.deliver_worktree import DeliveryBusyError, DeliveryWorktree
 from verdict.orchestration.ready_gate import (
     DEFAULT_CI_DEADLINE_S,
     CrossFamilyReviewer,
     run_pr_ready_gate,
 )
+from verdict.paths import verdict_home
+from verdict.repository_identity import resolve_repository, same_repository
 
 DELIVERY_FILE = "delivery.json"
 DELIVERY_DIGEST_FILE = "delivery.sha256"
 DELIVERY_SCHEMA = "verdict.delivery/1"
+_DEFAULT_RUN_COMMAND = run_command
 READY_SKIPPED = "skipped"
 
 Clock = Callable[[], datetime]
@@ -84,11 +90,26 @@ class DeliverServiceReason(str, Enum):
 class DeliverRunRequest(DeliverRequest):
     """A ``DeliverRequest`` plus how to run it."""
 
+    manual_unbound: bool = False
     dry_run: bool = False
+    #: Explicit ``--push-from DIR`` (library ``repo_dir``): push from exactly this directory.
     repo_dir: Path | None = None
+    #: Explicit ``--repo DIR``: checkout used to resolve origin identity (default cwd).
+    repo_root: Path | None = None
     ci_deadline_s: float = DEFAULT_CI_DEADLINE_S
     run_ready_gate: bool = True
     push_timeout_s: float = DEFAULT_PUSH_TIMEOUT_S
+
+
+@dataclass(frozen=True)
+class RunBinding:
+    """Verified run-to-repository binding supplied by the lifecycle port."""
+
+    run_id: str
+    repository: str
+    issue_number: int
+    content_digest: str
+    integration_receipt_digest: str
 
 
 @dataclass(frozen=True)
@@ -114,6 +135,9 @@ class DeliveryRecord:
     extra_review_blocking: int = 0
     extra_review_detail: str = ""
     ci_polls: int = 0
+    retained_worktrees: tuple[str, ...] = ()
+    binding: str = "bound"
+    repository: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -139,6 +163,9 @@ class DeliveryRecord:
             "extra_review_blocking": self.extra_review_blocking,
             "extra_review_detail": self.extra_review_detail,
             "ci_polls": self.ci_polls,
+            "retained_worktrees": list(self.retained_worktrees),
+            "binding": self.binding,
+            "repository": self.repository,
         }
 
 
@@ -294,6 +321,13 @@ def read_delivery_record(run_dir: Path) -> DeliveryRecord | None:
         extra_review_blocking=_count(raw.get("extra_review_blocking")),
         extra_review_detail=str(raw.get("extra_review_detail") or ""),
         ci_polls=_count(raw.get("ci_polls")),
+        retained_worktrees=tuple(
+            str(item) for item in raw.get("retained_worktrees", []) if isinstance(item, str)
+        )
+        if isinstance(raw.get("retained_worktrees", []), list)
+        else (),
+        binding=str(raw.get("binding") or "bound"),
+        repository=str(raw.get("repository") or ""),
     )
 
 
@@ -320,12 +354,10 @@ def _refused(refusal: DeliverRefusal) -> DeliverOutcome:
     )
 
 
-def _record_mismatches(record: DeliveryRecord, plan: DeliverPlan) -> list[str]:
-    """Names of the identity fields where a stored record differs from the current run.
-
-    A record is only reusable for the very run and commit it was written for: the issue
-    number alone would let a valid record copied from another run suppress publication.
-    """
+def _record_mismatches(
+    record: DeliveryRecord, plan: DeliverPlan, expected_repository: str | None = None
+) -> list[str]:
+    """Identity fields where a stored record differs from the current run (repo case-insensitive)."""
     pairs: tuple[tuple[str, object, object], ...] = (
         ("issue_number", record.issue_number, plan.issue_number),
         ("run_id", record.run_id, plan.run_id),
@@ -333,7 +365,11 @@ def _record_mismatches(record: DeliveryRecord, plan: DeliverPlan) -> list[str]:
         ("receipt_digest", record.receipt_digest, plan.receipt_digest),
         ("events_digest", record.events_digest, plan.events_digest),
     )
-    return [name for name, stored, current in pairs if stored != current]
+    out = [name for name, stored, current in pairs if stored != current]
+    want_repo = expected_repository or plan.repository
+    if record.repository and want_repo and not same_repository(record.repository, want_repo):
+        out.append("repository")
+    return out
 
 
 def _push_timeout_s(request: DeliverRunRequest | DeliverRequest) -> float | None:
@@ -351,6 +387,7 @@ def deliver_run(
     runner: CommandRunner | None = None,
     clock: Clock | None = None,
     reviewer: CrossFamilyReviewer | None = None,
+    read_run_binding: Callable[[str], RunBinding | Mapping[str, Any] | None] | None = None,
 ) -> DeliverOutcome:
     """Deliver a verified COMPLETE run as a draft pull request. Never raises on refusal.
 
@@ -384,6 +421,7 @@ def deliver_run(
     run_dir = Path(request.run_dir)
     dry_run = bool(getattr(request, "dry_run", False))
     repo_dir = getattr(request, "repo_dir", None)
+    repo_root = getattr(request, "repo_root", None)
 
     try:
         existing = read_delivery_record(run_dir)
@@ -395,7 +433,7 @@ def deliver_run(
             message=f"delivery record for run {plan.run_id} is not trustworthy: {exc}",
         )
     if existing is not None:
-        mismatched = _record_mismatches(existing, plan)
+        mismatched = _record_mismatches(existing, plan, request.repository)
         if mismatched:
             return _outcome(
                 plan,
@@ -440,44 +478,198 @@ def deliver_run(
             body=rendered.body,
         )
 
-    # The push runs the repository's pre-push hook, which takes far longer than an ordinary
-    # command, so it gets its own timeout. An injected runner runs every command itself.
+    active_runner = runner or run_command
+    push_from = Path(repo_dir).expanduser().resolve() if repo_dir is not None else None
+    origin_root = (
+        Path(repo_root).expanduser().resolve()
+        if repo_root is not None
+        else push_from
+        if push_from is not None
+        else Path.cwd().resolve()
+    )
+    identity = None
+    try:
+        identity = resolve_repository(origin_root)
+        origin_repo: str | None = identity.repository
+    except (OSError, ValueError):
+        origin_repo = (
+            resolve_origin_repo(active_runner, origin_root) or request.repository or plan.repository
+        )
+    explicit_root = repo_root is not None or push_from is not None
+    publish_repo = origin_repo if explicit_root else (request.repository or plan.repository)
+    if (
+        explicit_root
+        and request.repository
+        and origin_repo
+        and not same_repository(request.repository, origin_repo)
+    ):
+        return _outcome(
+            plan,
+            DeliverStatus.REFUSED,
+            reason="run_repository_mismatch",
+            message="requested repository differs from origin",
+        )
+
+    binding_status = "bound"
+    try:
+        raw_binding = read_run_binding(plan.run_id) if read_run_binding is not None else None
+    except Exception:
+        return _outcome(
+            plan,
+            DeliverStatus.REFUSED,
+            reason="run_binding_missing",
+            message="binding store is unreadable",
+        )
+    if raw_binding is None:
+        if not bool(getattr(request, "manual_unbound", False)):
+            return _outcome(
+                plan,
+                DeliverStatus.REFUSED,
+                reason="run_binding_missing",
+                message="no run binding exists",
+            )
+        binding_status = "manual_unbound"
+    else:
+        try:
+            if isinstance(raw_binding, Mapping):
+                raw_binding = RunBinding(
+                    run_id=raw_binding["run_id"],
+                    repository=raw_binding["repository"],
+                    issue_number=raw_binding["issue_number"],
+                    content_digest=raw_binding["content_digest"],
+                    integration_receipt_digest=raw_binding["integration_receipt_digest"],
+                )
+            if not isinstance(raw_binding, RunBinding):
+                raise ValueError("malformed binding")
+            if (
+                not all(
+                    isinstance(value, str) and value
+                    for value in (
+                        raw_binding.run_id,
+                        raw_binding.repository,
+                        raw_binding.content_digest,
+                        raw_binding.integration_receipt_digest,
+                    )
+                )
+                or isinstance(raw_binding.issue_number, bool)
+                or not isinstance(raw_binding.issue_number, int)
+            ):
+                raise ValueError("malformed binding")
+        except (KeyError, TypeError, ValueError):
+            return _outcome(
+                plan,
+                DeliverStatus.REFUSED,
+                reason="run_binding_missing",
+                message="binding is malformed",
+            )
+        expected_digest = getattr(plan, "content_digest", None)
+        if (
+            raw_binding.run_id != plan.run_id
+            or (
+                origin_repo is not None and not same_repository(raw_binding.repository, origin_repo)
+            )
+            or (origin_repo is None and raw_binding.repository != (request.repository or ""))
+            or raw_binding.issue_number != plan.issue_number
+            or raw_binding.integration_receipt_digest != plan.receipt_digest
+            or (
+                isinstance(expected_digest, str)
+                and bool(expected_digest)
+                and raw_binding.content_digest != expected_digest
+            )
+        ):
+            return _outcome(
+                plan,
+                DeliverStatus.REFUSED,
+                reason="run_repository_mismatch",
+                message="run binding does not match delivery identity",
+            )
+
     push_runner = (
         None if runner is not None else functools.partial(run_command, timeout=push_timeout_s)
     )
-    worktree_error = _check_worktree(
-        plan, runner or run_command, Path(repo_dir) if repo_dir is not None else None
-    )
-    if worktree_error is not None:
+    retained_worktrees: tuple[str, ...] = ()
+    try:
+        with contextlib.ExitStack() as stack:
+            if push_from is not None:
+                repo_key = (
+                    identity.key
+                    if identity is not None
+                    else "local-"
+                    + hashlib.sha256(
+                        str((push_from or origin_root).resolve()).encode()
+                    ).hexdigest()[:12]
+                )
+                lock_dir = verdict_home() / "repos" / repo_key / "deliver"
+                lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                lock_file = (lock_dir / f"{plan.run_id}.lock").open("a+b")
+                stack.callback(lock_file.close)
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise DeliveryBusyError("delivery_in_progress") from None
+                stack.callback(lambda: fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN))
+                cwd: Path | None = push_from
+            else:
+                worktree_owner = DeliveryWorktree(
+                    origin_root,
+                    verdict_home(),
+                    plan.run_id,
+                    plan.integration_commit,
+                    runner=active_runner,
+                )
+                cwd = stack.enter_context(worktree_owner)
+                retained_worktrees = tuple(
+                    str(item.worktree_path) for item in worktree_owner.retained
+                )
+            worktree_error = _check_worktree(plan, active_runner, cwd)
+            if worktree_error is not None:
+                return _outcome(
+                    plan,
+                    DeliverStatus.FAILED,
+                    reason=worktree_error.reason.value,
+                    message=worktree_error.message,
+                    title=rendered.title,
+                    body=rendered.body,
+                )
+            adopted = (
+                _find_ready_pr(plan, active_runner, cwd, publish_repo)
+                if publish_repo is not None
+                else None
+            )
+            if adopted is not None:
+                result: PublishResult | PublishError = adopted
+                adopted_ready = True
+            else:
+                result = _publish(
+                    plan,
+                    rendered.title,
+                    rendered.body,
+                    runner=active_runner,
+                    push_runner=push_runner,
+                    cwd=cwd,
+                    intent=run_dir / "pr-create.intent",
+                    repository=publish_repo,
+                    expected_origin=(
+                        origin_repo
+                        if identity is not None and active_runner is _DEFAULT_RUN_COMMAND
+                        else None
+                    ),
+                )
+                adopted_ready = False
+    except DeliveryBusyError:
         return _outcome(
             plan,
-            DeliverStatus.FAILED,
-            reason=worktree_error.reason.value,
-            message=worktree_error.message,
-            title=rendered.title,
-            body=rendered.body,
+            DeliverStatus.REFUSED,
+            reason="delivery_in_progress",
+            message="another delivery is in progress for this run",
         )
-    active_runner = runner or run_command
-    cwd = Path(repo_dir) if repo_dir is not None else None
-    adopted = (
-        _find_ready_pr(plan, active_runner, cwd, plan.repository)
-        if plan.repository is not None
-        else None
-    )
-    if adopted is not None:
-        result: PublishResult | PublishError = adopted
-        adopted_ready = True
-    else:
-        result = _publish(
+    except (OSError, ValueError, RuntimeError):
+        return _outcome(
             plan,
-            rendered.title,
-            rendered.body,
-            runner=active_runner,
-            push_runner=push_runner,
-            cwd=cwd,
-            intent=run_dir / "pr-create.intent",
+            DeliverStatus.REFUSED,
+            reason="push_worktree_not_isolated",
+            message="delivery worktree could not be isolated or prepared",
         )
-        adopted_ready = False
     if isinstance(result, PublishError):
         return _outcome(
             plan,
@@ -501,6 +693,7 @@ def deliver_run(
         "extra_review_detail": "",
         "ci_polls": 0,
     }
+    gate_cwd = origin_root
     if bool(getattr(request, "run_ready_gate", True)) and not adopted_ready:
         gate = run_pr_ready_gate(
             plan,
@@ -508,7 +701,7 @@ def deliver_run(
             head_sha=plan.integration_commit,
             reviewer=reviewer,
             runner=active_runner,
-            cwd=cwd,
+            cwd=gate_cwd,
             repository=plan.repository,
             deadline_s=deadline_s,
         )
@@ -539,6 +732,13 @@ def deliver_run(
         events_digest=plan.events_digest,
         delivered_at=stamp,
         created=result.created,
+        binding=binding_status,
+        repository=(origin_repo if explicit_root else None)
+        or request.repository
+        or plan.repository
+        or origin_repo
+        or "",
+        retained_worktrees=retained_worktrees,
         **ready_fields,
     )
     try:
@@ -580,6 +780,7 @@ __all__ = [
     "DeliverServiceReason",
     "DeliverStatus",
     "DeliveryRecord",
+    "RunBinding",
     "deliver_run",
     "read_delivery_record",
     "write_delivery_record",

@@ -18,6 +18,7 @@ from verdict.orchestration.deliver_publish import (
     PublishResult,
     find_open_pr,
     publish_branch_and_pr,
+    push_branch,
 )
 
 SHA = "a" * 40
@@ -59,6 +60,7 @@ class FakeRunner:
     def __init__(self, *, handlers: dict[tuple[str, ...], CommandResult] | None = None) -> None:
         self.calls: list[list[str]] = []
         self.handlers = handlers or {}
+        self._remote_refs: dict[str, str] = {}
 
     def __call__(self, argv: Sequence[str], cwd: Path | None) -> CommandResult:
         self.calls.append(list(argv))
@@ -69,6 +71,16 @@ class FakeRunner:
             return CommandResult(0, "[]")
         if argv[:3] == ["gh", "pr", "create"]:
             return CommandResult(0, PR_URL + "\n")
+        if argv[:2] == ["git", "push"]:
+            spec = argv[-1]
+            if ":" in spec:
+                local, remote_ref = spec.split(":", 1)
+                self._remote_refs[remote_ref] = local.lstrip("+")
+            return CommandResult(0, "")
+        if argv and argv[0] == "git" and "ls-remote" in argv[:5]:
+            ref_arg = next((a for a in reversed(argv) if a.startswith("refs/heads/")), "")
+            sha = self._remote_refs.get(ref_arg, "")
+            return CommandResult(0, f"{sha}\t{ref_arg}\n" if sha else "")
         return CommandResult(0, "")
 
 
@@ -77,7 +89,9 @@ def _publish(runner: Callable[..., CommandResult], plan: DeliverPlan | None = No
 
 
 def test_happy_path_argv_sequence_and_url() -> None:
-    runner = FakeRunner()
+    runner = FakeRunner(
+        handlers={("git", "remote", "get-url"): CommandResult(0, "git@github.com:acme/repo.git\n")}
+    )
     result = _publish(runner)
     assert result == PublishResult(pr_url=PR_URL, branch="verdict/issue-7-add-thing", created=True)
     assert not result.reused
@@ -85,8 +99,9 @@ def test_happy_path_argv_sequence_and_url() -> None:
     assert runner.calls[1] == ["gh", "--version"]
     assert runner.calls[2] == ["gh", "auth", "status"]
     assert PUSH_ARGV in runner.calls
-    create = runner.calls[-1]
-    assert create[:4] == ["gh", "pr", "create", "--draft"]
+    create = next(c for c in runner.calls if c[:3] == ["gh", "pr", "create"])
+    assert "--draft" in create
+    assert create[create.index("--repo") + 1] == "acme/repo"
     assert create[create.index("--base") + 1] == "main"
     assert create[create.index("--head") + 1] == "verdict/issue-7-add-thing"
     assert "--body-file" in create
@@ -278,3 +293,267 @@ def test_publish_derives_repo_from_origin_when_plan_has_none() -> None:
     assert isinstance(result, PublishResult)
     listing = next(c for c in runner.calls if c[:3] == ["gh", "pr", "list"])
     assert listing[listing.index("--repo") + 1] == "acme/repo"
+
+
+def test_delivery_client_has_no_label_or_merge_operation() -> None:
+    import inspect
+
+    from verdict.orchestration import deliver_publish
+
+    source = inspect.getsource(deliver_publish)
+    assert '"label"' not in source and "'label'" not in source
+    assert '"--add-label"' not in source and "--remove-label" not in source
+    assert '"merge:auto"' not in source
+    for name in dir(deliver_publish):
+        assert "label" not in name.lower()
+    # Also check publisher argv from happy path contains no label or merge operations
+    runner = FakeRunner()
+    outcome = publish_branch_and_pr(_plan(), "Title", "Refs #7", runner=runner)
+    assert isinstance(outcome, PublishResult), outcome
+    for call in runner.calls:
+        assert "label" not in call
+        assert "merge" not in call
+        assert "merge:auto" not in call
+
+
+def test_expected_origin_change_blocks_before_push() -> None:
+    from verdict.orchestration.deliver_publish import PublishReason, push_branch
+
+    seen: list[list[str]] = []
+
+    def runner(argv, cwd):
+        seen.append(list(argv))
+        if argv[:2] == ["git", "remote"]:
+            # Both fetch and push URL now point to a different single clean repository.
+            return CommandResult(0, "https://github.com/other/repo.git\n")
+        if argv[:2] == ["git", "ls-remote"] or "ls-remote" in argv:
+            return CommandResult(0, "")
+        return CommandResult(0, "")
+
+    result = push_branch(_plan(), runner, expected_origin="acme/repo")
+    assert isinstance(result, PublishError)
+    assert result.reason is PublishReason.ORIGIN_CHANGED
+    assert result.message == "origin_changed"
+    assert not any(call[:2] == ["git", "push"] for call in seen)
+
+
+def test_push_failure_with_credential_url_withholds_stderr() -> None:
+    from verdict.orchestration.deliver_publish import PublishError, push_branch
+
+    fake_password = "fakepass9876543210abcdef"
+
+    def runner(argv, cwd):
+        if "ls-remote" in argv:
+            return CommandResult(0, "")
+        if "push" in argv:
+            stderr = f"remote: fatal: unable to access 'https://user:{fake_password}@github.com/acme/repo.git': denied\n"
+            return CommandResult(1, "", stderr)
+        return CommandResult(0, "")
+
+    result = push_branch(_plan(), runner)
+    assert isinstance(result, PublishError)
+    combined = f"{result.message} {result!r}"
+    assert fake_password not in combined, "credential leaked into PublishError"
+    assert "diagnostic withheld (command: git push, exit: 1)" in result.message
+
+
+def test_origin_resolution_forms_and_refusal(tmp_path: Path) -> None:
+    import subprocess
+
+    from verdict.repository_identity import OriginResolutionError, resolve_origin
+
+    for url in (
+        "https://github.com/Acme/Proj.git",
+        "git@github.com:Acme/Proj.git",
+        "ssh://git@github.com/Acme/Proj.git",
+    ):
+        p = tmp_path / ("r" + str(len(url)))
+        p.mkdir()
+        subprocess.run(["git", "init", "-q", str(p)], check=True)
+        subprocess.run(["git", "-C", str(p), "remote", "add", "origin", url], check=True)
+        assert resolve_origin(p).repository == "Acme/Proj"
+    bad = tmp_path / "cred"
+    bad.mkdir()
+    subprocess.run(["git", "init", "-q", str(bad)], check=True)
+    subprocess.run(
+        ["git", "-C", str(bad), "remote", "add", "origin", "https://u:FAKE@github.com/a/b"],
+        check=True,
+    )
+    with pytest.raises(OriginResolutionError) as exc:
+        resolve_origin(bad)
+    assert exc.value.code == "origin_credentials_in_url"
+
+
+def test_non_github_origin_is_ambiguous_and_absent_origin_is_unresolved(tmp_path: Path) -> None:
+    import subprocess
+
+    from verdict.repository_identity import OriginResolutionError, resolve_origin
+
+    p = tmp_path / "non"
+    p.mkdir()
+    subprocess.run(["git", "init", "-q", str(p)], check=True)
+    subprocess.run(
+        ["git", "-C", str(p), "remote", "add", "origin", "https://example.com/a/b"], check=True
+    )
+    with pytest.raises(OriginResolutionError) as e1:
+        resolve_origin(p)
+    assert e1.value.code == "origin_ambiguous"
+    q = tmp_path / "none"
+    q.mkdir()
+    subprocess.run(["git", "init", "-q", str(q)], check=True)
+    with pytest.raises(OriginResolutionError) as e2:
+        resolve_origin(q)
+    assert e2.value.code == "origin_unresolved"
+
+
+def test_every_gh_call_names_the_repository() -> None:
+    runner = FakeRunner()
+    result = publish_branch_and_pr(
+        _plan(), "Title", "Refs #7", runner=runner, repository="acme/repo"
+    )
+    assert isinstance(result, PublishResult), result
+    gh_calls = [
+        c
+        for c in runner.calls
+        if c and c[0] == "gh" and c[:2] not in (["gh", "--version"], ["gh", "auth"])
+    ]
+    assert gh_calls
+    for call in gh_calls:
+        assert "--repo" in call, call
+        assert call[call.index("--repo") + 1] == "acme/repo"
+
+
+def test_fork_checkout_targets_origin_not_upstream(tmp_path: Path) -> None:
+    import subprocess
+
+    p = tmp_path / "fork"
+    p.mkdir()
+    subprocess.run(["git", "init", "-q", str(p)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(p),
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/fork-owner/widgets.git",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(p),
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/orig-owner/widgets.git",
+        ],
+        check=True,
+    )
+    runner = FakeRunner()
+    result = publish_branch_and_pr(
+        _plan(), "Title", "Refs #7", runner=runner, cwd=p, repository="fork-owner/widgets"
+    )
+    assert isinstance(result, PublishResult), result
+    for call in runner.calls:
+        joined = " ".join(call)
+        assert "orig-owner" not in joined, joined
+        if call[:2] in (["gh", "pr"],):
+            assert (
+                "fork-owner/widgets" in call
+                or "--repo" not in call
+                or call[call.index("--repo") + 1] == "fork-owner/widgets"
+            )
+
+
+def test_existing_wrong_head_before_push_is_branch_exists() -> None:
+    runner = FakeRunner(
+        handlers={
+            ("git", "ls-remote"): CommandResult(
+                0, "b" * 40 + "\trefs/heads/" + _plan().head_branch + "\n"
+            )
+        }
+    )
+    result = push_branch(_plan(), runner)
+    assert isinstance(result, PublishError)
+    assert result.reason is PublishReason.BRANCH_EXISTS
+    assert not any(c[:2] == ["git", "push"] for c in runner.calls)
+
+
+def test_push_timeout_is_push_failed() -> None:
+    runner = FakeRunner(
+        handlers={("git", "push"): CommandResult(124, "", "command timed out after 1800s")}
+    )
+    result = push_branch(_plan(), runner)
+    assert isinstance(result, PublishError)
+    assert result.reason is PublishReason.PUSH_FAILED
+    assert "1800" in result.message
+
+
+def test_both_urls_becoming_another_repository_is_changed() -> None:
+    runner = FakeRunner(
+        handlers={
+            ("git", "remote", "get-url"): CommandResult(
+                0, "https://github.com/new-owner/new-repo.git\n"
+            )
+        }
+    )
+    result = push_branch(_plan(), runner, expected_origin="acme/repo")
+    assert isinstance(result, PublishError)
+    assert result.reason is PublishReason.ORIGIN_CHANGED
+    assert not any(c[:2] == ["git", "push"] for c in runner.calls)
+
+
+def test_wrong_head_after_successful_push_is_push_failed() -> None:
+    # Remote readback returns a different commit after push despite push rc=0.
+    ls_calls = []
+
+    def runner(argv, cwd):
+        if "ls-remote" in argv:
+            ls_calls.append(1)
+            if len(ls_calls) == 1:
+                return CommandResult(0, "")
+            return CommandResult(0, "c" * 40 + "\trefs/heads/" + _plan().head_branch + "\n")
+        if argv[:2] == ["git", "push"]:
+            return CommandResult(0, "")
+        return CommandResult(0, "")
+
+    result = push_branch(_plan(), runner)
+    assert isinstance(result, PublishError), "wrong remote head after push was accepted"
+    assert result.reason is PublishReason.PUSH_FAILED
+
+
+def test_missing_branch_after_push_is_push_failed() -> None:
+    calls: list[list[str]] = []
+
+    def run(argv, cwd):
+        calls.append(list(argv))
+        if argv[:3] == ["gh", "pr", "create"]:
+            return CommandResult(0, PR_URL + "\n")
+        return CommandResult(0, "")  # branch never appears on ls-remote
+
+    out = publish_branch_and_pr(_plan(), "Title", "Refs #7", runner=run)
+    assert isinstance(out, PublishError), "absent branch after push was accepted"
+    assert out.reason is PublishReason.PUSH_FAILED
+    assert not any(c[:3] == ["gh", "pr", "create"] for c in calls)
+
+
+def test_failed_listing_after_push_is_push_failed() -> None:
+    calls = []
+
+    def runner(argv, cwd):
+        calls.append(list(argv))
+        if "ls-remote" in argv and calls.count(argv) == 1:
+            return CommandResult(0, "")
+        if "ls-remote" in argv:
+            return CommandResult(1, "", "fatal: could not read from remote repository")
+        if argv[:2] == ["git", "push"]:
+            return CommandResult(0, "")
+        return CommandResult(0, "")
+
+    result = push_branch(_plan(), runner)
+    assert isinstance(result, PublishError), "failed listing after push did not fail delivery"
+    assert result.reason is PublishReason.PUSH_FAILED

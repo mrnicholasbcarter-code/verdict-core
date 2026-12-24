@@ -107,7 +107,7 @@ def guard(evidence: dict[str, Any]) -> str | None:
         identity = repository_identity.resolve_repository(root)
     except ValueError:
         return "merge_origin: unresolved origin"
-    if not bound.isascii() or identity.repository.lower() != bound.lower():
+    if not repository_identity.same_repository(identity.repository, bound):
         return "merge_origin: repository mismatch"
     try:
         repository_home(identity)

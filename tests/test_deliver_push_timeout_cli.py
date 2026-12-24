@@ -120,7 +120,8 @@ def test_without_an_injected_runner_the_publisher_gets_a_push_runner_with_the_re
     monkeypatch.setattr(deliver_service, "_publish", publisher)
     monkeypatch.setattr(deliver_service, "_check_worktree", lambda *_a, **_k: None)
     outcome = deliver_run(
-        _request(run_dir, push_timeout_s=2700.0, run_ready_gate=False), clock=_clock
+        _request(run_dir, push_timeout_s=2700.0, run_ready_gate=False, repo_dir=tmp_path),
+        clock=_clock,
     )
     assert outcome.status is DeliverStatus.DELIVERED
     (kwargs,) = publisher.kwargs
@@ -139,7 +140,7 @@ def test_the_default_request_pushes_with_the_default_push_timeout(
     publisher = _Publisher()
     monkeypatch.setattr(deliver_service, "_publish", publisher)
     monkeypatch.setattr(deliver_service, "_check_worktree", lambda *_a, **_k: None)
-    deliver_run(_request(run_dir, run_ready_gate=False), clock=_clock)
+    deliver_run(_request(run_dir, run_ready_gate=False, repo_dir=tmp_path), clock=_clock)
     assert publisher.kwargs[0]["push_runner"].keywords == {"timeout": DEFAULT_PUSH_TIMEOUT_S}
 
 
@@ -151,7 +152,9 @@ def test_an_injected_runner_runs_the_push_and_the_publisher_gets_no_push_runner(
     runner = FakeRunner()
     monkeypatch.setattr(deliver_service, "_publish", publisher)
     deliver_run(
-        _request(run_dir, push_timeout_s=2700.0, run_ready_gate=False), runner=runner, clock=_clock
+        _request(run_dir, push_timeout_s=2700.0, run_ready_gate=False, repo_dir=tmp_path),
+        runner=runner,
+        clock=_clock,
     )
     (kwargs,) = publisher.kwargs
     assert kwargs.get("push_runner") is None
@@ -177,6 +180,9 @@ def test_cli_push_timeout_reaches_the_publishers_push_runner_in_seconds(
         "--push-timeout",
         "45",
         "--no-ready",
+        "--manual-unbound",
+        "--push-from",
+        str(tmp_path),
     )
     (kwargs,) = publisher.kwargs
     assert kwargs["push_runner"].keywords == {"timeout": 2700.0}
@@ -197,6 +203,7 @@ def test_cli_push_timeout_applies_to_the_git_push_call_and_to_no_other_command(
         "--push-timeout",
         "45",
         "--no-ready",
+        "--manual-unbound",
     )
     pushes = [
         t for c, t in zip(runner.calls, runner.timeouts, strict=True) if c[:2] == ["git", "push"]
