@@ -64,6 +64,11 @@ Non-goals:
 
 ## Decisions
 
+- Drafting starts only from the newest verified accepted intake; fresh authorized issue checks guard dispatch, push, PR creation and build authorization.
+- The drafter and builder check use their specified route roles; the independent reviewer is from a different family than the drafter. Model output remains data, and all generated paths and publication content are validated before use.
+- Builder and independent-review checks precede opening the draft PR. Operator approval comes afterward: merging the PR is approval; comments, labels, readiness or an unmerged draft are not.
+- Drafting stops before push unless the separately proposed `wip` write permission is granted; this design does not grant that permission.
+
 ### 1. Issue text is data (ADR-052 decision 5)
 
 - **Precondition: `verify_intake`, before any model call.** `draft_spec` takes a repository and an issue number, never a caller-built object. It resolves the repository with delivery's shared origin resolver (never from the current directory), then calls `verify_intake(repository, issue, home)` with the per-repository Verdict home. That helper is the source of the initial acceptance: `draft_spec` does not read `decision.json`, `started.json` or any digest file, and does not re-implement the checks. The helper returns the newest log entry only if it verifies and is `accepted`, and otherwise a named non-acceptance and never an older record: `no_intake`, `intake_in_progress`, `intake_not_accepted`, `intake_digest_mismatch`, `intake_malformed`. Each is reported as `intake_unverified` with that name as the detail, and nothing is sent to a model. **A newer incomplete or refused claim blocks drafting even if an older accepted record still verifies**: that is the helper's rule and this change relies on it. A returned record whose `repository` is not the resolved repository is `repository_mismatch`. Size comes from the returned `labels`, the operator from the returned `operator`, the title from the returned `title`; nothing else is trusted. `verify_intake` reads only the local append-only log, so it cannot see the live issue; the live check is Decision 1a.
