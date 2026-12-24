@@ -509,3 +509,10 @@ def test_record_operator_supersession_keeps_old_record_in_history() -> None:
     assert s2["history"][0]["merge_sha"] == SHA
     assert s2["history"][1]["supersedes"] == SHA
     assert s2["first_approved_at"] == "2026-12-20T11:00:00Z"
+
+
+def test_expected_branch_outside_prefix_matches_exact_branch() -> None:
+    row = _pr(headRefName="custom-design-branch")
+    out = _status(prs=[row], expected_branch="custom-design-branch")
+    assert out.status is sd._DraftStatus.APPROVED
+    assert out.pr_url == row["url"]

@@ -1389,17 +1389,17 @@ def _design_status(
     ):
         return _DraftOutcome(_DraftStatus.UNKNOWN, "LIVE_CHECK_FAILED: invalid_pr_list")
 
-    candidates = [
+    base_pool = [
         item
         for item in fetched
-        if isinstance(item.get("headRefName"), str)
-        and item["headRefName"].startswith(prefix)
-        and (item.get("baseRefName") in (None, "main"))
+        if isinstance(item.get("headRefName"), str) and (item.get("baseRefName") in (None, "main"))
     ]
-    if expected_branch:
-        exact = [item for item in candidates if item["headRefName"] == expected_branch]
-        if exact:
-            candidates = exact
+    exact = (
+        [item for item in base_pool if item["headRefName"] == expected_branch]
+        if expected_branch
+        else []
+    )
+    candidates = exact or [item for item in base_pool if item["headRefName"].startswith(prefix)]
     if not candidates:
         return _DraftOutcome(_DraftStatus.AWAITING_APPROVAL, "no_design_pr")
 
