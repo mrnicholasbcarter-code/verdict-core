@@ -26,6 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import Any
 
 from verdict.orchestration.deliver import DeliverPlan
 from verdict.repository_identity import (
@@ -569,6 +570,57 @@ def _repo_slug_from_json(value: object, owner_fallback: object = None) -> str:
         if isinstance(name, str) and name and login:
             return f"{login}/{name}"
     return ""
+
+
+def _read_pr_files_snapshot(
+    runner: CommandRunner, cwd: Path | None, url_or_number: str, repository: str
+) -> dict[str, Any] | None:
+    """Read-only draft PR shape via gh pr view.
+
+    Returns normalized keys ``is_draft`` (bool | None), ``base`` (str), ``head`` (str),
+    ``head_sha`` (lowercase str) and ``files`` (list of repo-relative path strings),
+    or None when the PR cannot be read or parsed.
+    """
+    result = runner(
+        [
+            "gh",
+            "pr",
+            "view",
+            url_or_number,
+            "--repo",
+            repository,
+            "--json",
+            "isDraft,baseRefName,headRefName,headRefOid,files",
+        ],
+        cwd,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        raw = json.loads(result.stdout or "")
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    files_raw = raw.get("files")
+    if not isinstance(files_raw, list):
+        return None
+    paths: list[str] = []
+    for item in files_raw:
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            paths.append(str(item["path"]))
+        elif isinstance(item, str):
+            paths.append(item)
+        else:
+            return None
+    is_draft = raw.get("isDraft")
+    return {
+        "is_draft": is_draft if isinstance(is_draft, bool) else None,
+        "base": str(raw.get("baseRefName") or ""),
+        "head": str(raw.get("headRefName") or ""),
+        "head_sha": str(raw.get("headRefOid") or "").strip().lower(),
+        "files": paths,
+    }
 
 
 def read_pr_snapshot(
