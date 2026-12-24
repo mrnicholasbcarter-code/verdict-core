@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -21,7 +22,7 @@ from verdict.repository_identity import RepositoryIdentity
 REPO = "acme/widgets"
 ISSUE = 42
 FIXTURES = Path(__file__).parent / "fixtures" / "build_issue"
-PY = "/home/nick/dev/verdict-core-1434/.venv/bin/python"
+PY = sys.executable
 
 
 def _fixture(name: str) -> dict[str, Any]:
