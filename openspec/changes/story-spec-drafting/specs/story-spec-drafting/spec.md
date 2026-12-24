@@ -214,19 +214,19 @@ Before any file is written, Verdict SHALL reject output that is not the expected
 - **WHEN** the draft contains a string that `redact_text` would redact
 - **THEN** the outcome is `secret_in_draft` and nothing is pushed
 
-### Requirement: The design PR is a draft, labelled wip, scoped to one change directory
+### Requirement: The design PR is an unlabelled draft, scoped to one change directory
 
-Verdict SHALL confirm the label `wip` exists (read-only) and otherwise stop with `label_missing`, never creating a label. It SHALL record a push intent (branch, commit SHA, content digest, create token) before pushing, name the resolver's repository and remote in every `git` and `gh` call, write the change in a detached scratch worktree of `origin/main`, commit only `openspec/changes/<id>/`, and push `verdict/spec-issue-<N>-<slug>` (or `-r<k>` for a redraft) with the create-only push through the pre-push hook. It SHALL open a draft pull request against `main` titled `spec: <title>` with the label `wip`, a Verdict-written body containing `Refs #N` and no closing keyword and no model text. It SHALL refuse to push if the diff leaves the change directory, and SHALL verify after creation that the PR is a draft with the expected head, base, files and label. It SHALL NOT mark the PR ready, comment, create, edit or remove any label, apply `merge:auto`, edit the issue, approve or merge.
+Verdict SHALL never apply, create, edit or remove a label and SHALL open the design pull request with no `--label` flag and no label API write (repository merge-guard tests forbid runtime label application). It SHALL record a push intent (branch, commit SHA, content digest, create token) before pushing, name the resolver's repository and remote in every `git` and `gh` call, write the change in a detached scratch worktree of `origin/main`, commit only `openspec/changes/<id>/`, and push `verdict/spec-issue-<N>-<slug>` (or `-r<k>` for a redraft) with the create-only push through the pre-push hook. It SHALL open a draft pull request against `main` titled `spec: <title>` with a Verdict-written body containing `Refs #N`, the change id, a visible `Create token:` line and no closing keyword and no model text. It SHALL refuse to push if the diff leaves the change directory, and SHALL verify after creation that the PR is a draft with the expected head, base and files. The operator applies the fixed `wip` label manually if desired when readying the PR. It SHALL NOT mark the PR ready, comment, create, edit or remove any label, apply `merge:auto`, edit the issue, approve or merge.
 
 #### Scenario: Happy path
 
 - **WHEN** all gates pass
-- **THEN** one branch is pushed create-only, one draft PR titled `spec: <title>` with label `wip` and `Refs #N` exists, its files are all under `openspec/changes/<id>/`, and the outcome is `awaiting_approval` with the PR URL
+- **THEN** one branch is pushed create-only, one unlabelled draft PR titled `spec: <title>` with `Refs #N` and its create token exists, its files are all under `openspec/changes/<id>/`, and the outcome is `awaiting_approval` with the PR URL
 
-#### Scenario: The wip label does not exist
+#### Scenario: Verdict never applies a label
 
-- **WHEN** `gh label list` shows no `wip` label
-- **THEN** the outcome is `label_missing`, no label is created and nothing is pushed
+- **WHEN** Verdict creates its draft design PR
+- **THEN** no `--label` flag and no label API write is made, the PR starts unlabelled, and the operator applies `wip` by hand if desired when readying it
 
 #### Scenario: Crash between push and PR creation
 
