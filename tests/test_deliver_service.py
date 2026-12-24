@@ -31,7 +31,7 @@ from verdict.repository_identity import resolve_origin
 VERIFY = ("pytest", "-q", "tests/test_a.py")
 INTEGRATION = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0"
 PASS = {"status": "PASS", "reviewer": "ocr v1", "route_id": "gm/gemini-3", "findings": []}
-PR_URL = "https://github.com/acme/repo/pull/77"
+PR_URL = "https://github.com/mrnicholasbcarter-code/verdict-core/pull/77"
 FIXED = datetime(2026, 11, 26, 12, 0, 0, tzinfo=timezone.utc)
 BRANCH = "verdict/issue-1269-deliver-it"
 
@@ -153,7 +153,6 @@ class ReadyGhRunner(FakeRunner):
                 "headRefOid": self.head,
                 "baseRefName": "main",
                 "headRefName": BRANCH,
-                "baseRepository": {"nameWithOwner": self.repo_slug},
                 "headRepository": {"nameWithOwner": self.repo_slug},
                 "headRepositoryOwner": {"login": self.repo_slug.split("/")[0]},
                 "body": self.body,
@@ -349,7 +348,6 @@ def test_resume_recovers_only_linked_draft(tmp_path: Path) -> None:
                         "headRefOid": candidate["headRefOid"],
                         "baseRefName": "main",
                         "headRefName": BRANCH,
-                        "baseRepository": {"nameWithOwner": self.repo_slug},
                         "headRepository": {"nameWithOwner": self.repo_slug},
                         "body": candidate["body"],
                     }
@@ -1049,8 +1047,22 @@ def test_record_repository_compared_without_case(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo_a = _origin_repo(tmp_path, "case-a", "https://github.com/Acme/Repo.git")
-    repo_b = _origin_repo(tmp_path, "case-b", "https://github.com/acme/repo.git")
     import subprocess as _sp
+
+    repo_b = tmp_path / "case-b"
+    _sp.run(["git", "clone", "-q", str(repo_a), str(repo_b)], check=True)
+    _sp.run(
+        [
+            "git",
+            "-C",
+            str(repo_b),
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/acme/repo.git",
+        ],
+        check=True,
+    )
 
     from verdict.orchestration.receipt import write_run_receipt as _wr
 
@@ -1065,7 +1077,11 @@ def test_record_repository_compared_without_case(
 
     class _R(ReadyGhRunner):
         def __init__(self) -> None:
-            super().__init__(head=sha_a, repo_slug="Acme/Repo")
+            super().__init__(
+                head=sha_a,
+                repo_slug="Acme/Repo",
+                snapshot_overrides={"url": "https://github.com/Acme/Repo/pull/77"},
+            )
             self.is_draft = True
 
         def __call__(
@@ -1073,6 +1089,8 @@ def test_record_repository_compared_without_case(
         ) -> CommandResult:
             if "get-url" in list(argv)[:6]:
                 return CommandResult(0, "https://github.com/Acme/Repo.git\n")
+            if list(argv[:3]) == ["gh", "pr", "create"]:
+                return CommandResult(0, "https://github.com/Acme/Repo/pull/77\n")
             return super().__call__(argv, cwd, timeout=timeout)
 
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh3"))
@@ -1193,6 +1211,21 @@ def _seed_ready_evidence(run_dir: Path, **overrides: Any) -> Path:
     }
     data.update(overrides)
     return _ds._write_delivery_evidence(run_dir, _ds._DeliveryEvidence(**data))
+
+
+def test_foreign_pr_url_pending_resume_is_rejected(tmp_path: Path) -> None:
+    run_dir = _make_run(tmp_path)
+    foreign_url = "https://github.com/other-owner/verdict-core/pull/77"
+    _seed_pending_record(run_dir, pr_url=foreign_url)
+    runner = ReadyGhRunner(snapshot_overrides={"url": foreign_url})
+
+    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+
+    assert outcome.reason == "pr_not_draft"
+    assert not outcome.ready
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert any(call[:3] == ["gh", "pr", "view"] for call in runner.calls)
+    assert not any(call[:3] == ["gh", "pr", "ready"] for call in runner.calls)
 
 
 def test_pending_record_is_written_before_the_ready_gate(

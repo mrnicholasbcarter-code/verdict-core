@@ -77,7 +77,6 @@ class GhRunner(FakeRunner):
                         "headRefOid": self.head,
                         "baseRefName": "main",
                         "headRefName": BRANCH,
-                        "baseRepository": {"nameWithOwner": self.repo_slug},
                         "headRepository": {"nameWithOwner": self.repo_slug},
                         "headRepositoryOwner": {"login": self.repo_slug.split("/")[0]},
                         "body": "",

@@ -45,6 +45,9 @@ _TIMEOUT_RC = 124
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _PR_URL_RE = re.compile(r"https?://\S+/pull/\d+")
+_PR_SNAPSHOT_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([1-9][0-9]*)$"
+)
 _REF_REJECTED_RE = re.compile(r"^\s*!\s*\[", re.MULTILINE)
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _REF_CONFLICT_MARKERS = ("non-fast-forward", "fetch first", "already exists", "stale info")
@@ -589,7 +592,7 @@ def read_pr_snapshot(
             ref,
             "--json",
             "number,url,state,isDraft,headRefOid,baseRefName,headRefName,"
-            "headRepository,baseRepository,headRepositoryOwner,body",
+            "headRepository,headRepositoryOwner,body",
         ],
         cwd,
     )
@@ -609,6 +612,28 @@ def read_pr_snapshot(
     body = body_raw if isinstance(body_raw, str) else None
     url_raw = raw.get("url")
     url = url_raw.strip() if isinstance(url_raw, str) else ""
+    url_match = _PR_SNAPSHOT_URL_RE.fullmatch(url)
+    url_repo = f"{url_match.group(1)}/{url_match.group(2)}" if url_match else ""
+    url_number = int(url_match.group(3)) if url_match else 0
+    requested_url = _PR_SNAPSHOT_URL_RE.fullmatch(ref)
+    requested_number = (
+        int(requested_url.group(3)) if requested_url else int(ref) if ref.isdecimal() else 0
+    )
+    requested_repo = (
+        f"{requested_url.group(1)}/{requested_url.group(2)}" if requested_url else repo_slug
+    )
+    base_repo = (
+        url_repo
+        if num > 0
+        and num == url_number
+        and num == requested_number
+        and url_repo.casefold() == repo_slug.casefold()
+        and requested_repo.casefold() == repo_slug.casefold()
+        else ""
+    )
+    head_repo = _repo_slug_from_json(raw.get("headRepository"), raw.get("headRepositoryOwner"))
+    if head_repo.casefold() != repo_slug.casefold():
+        head_repo = ""
     return PrSnapshot(
         number=num,
         url=url,
@@ -617,8 +642,8 @@ def read_pr_snapshot(
         head_sha=str(raw.get("headRefOid") or "").strip().lower(),
         base_branch=str(raw.get("baseRefName") or ""),
         head_branch=str(raw.get("headRefName") or ""),
-        base_repo=_repo_slug_from_json(raw.get("baseRepository")),
-        head_repo=_repo_slug_from_json(raw.get("headRepository"), raw.get("headRepositoryOwner")),
+        base_repo=base_repo,
+        head_repo=head_repo,
         body=body,
     )
 

@@ -691,7 +691,7 @@ def _read_delivery_pending(run_dir: Path) -> _DeliveryPending | None:
     if not isinstance(created, bool):
         raise ValueError("delivery-pending.json invalid created")
     reason = raw.get("reason")
-    if not isinstance(reason, str) or not reason:
+    if reason != READY_GATE_PENDING_REASON:
         raise ValueError("delivery-pending.json invalid reason")
     created_at = raw.get("created_at")
     if not isinstance(created_at, str):
@@ -803,19 +803,42 @@ def _read_delivery_evidence(run_dir: Path) -> _DeliveryEvidence | None:
         if not isinstance(item, dict):
             raise ValueError("evidence check entry must be object")
         name, st, conc = item.get("name"), item.get("status"), item.get("conclusion")
-        if not isinstance(name, str) or not isinstance(st, str) or not isinstance(conc, str):
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(st, str)
+            or not isinstance(conc, str)
+        ):
             raise ValueError("evidence check fields malformed")
         checks.append({"name": name, "status": st, "conclusion": conc})
+    values = {
+        name: _s(name)
+        for name in (
+            "repository",
+            "pr_url",
+            "reviewer_route",
+            "reviewer_family",
+            "review_status",
+            "review_digest",
+            "collected_at",
+        )
+    }
+    if not values["reviewer_family"].strip() or not values["collected_at"].strip():
+        raise ValueError("evidence reviewer family and collected_at must be non-empty")
+    if not checks or any(c["status"] != "completed" for c in checks):
+        raise ValueError("evidence checks incomplete")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", values["review_digest"]):
+        raise ValueError("evidence bad review_digest")
     return _DeliveryEvidence(
-        repository=_s("repository"),
-        pr_url=_s("pr_url"),
+        repository=values["repository"],
+        pr_url=values["pr_url"],
         head_sha=head_sha,
-        reviewer_route=_s("reviewer_route"),
-        reviewer_family=_s("reviewer_family"),
-        review_status=_s("review_status"),
-        review_digest=_s("review_digest"),
+        reviewer_route=values["reviewer_route"],
+        reviewer_family=values["reviewer_family"],
+        review_status=values["review_status"],
+        review_digest=values["review_digest"],
         checks=tuple(checks),
-        collected_at=_s("collected_at"),
+        collected_at=values["collected_at"],
         ci_polls=polls,
     )
 
@@ -832,9 +855,16 @@ def _evidence_valid_for(
         and ev.head_sha == head_sha.lower()
         and ev.review_status == "PASS"
         and bool(ev.reviewer_route.strip())
-        and bool(ev.review_digest.startswith("sha256:"))
+        and bool(ev.reviewer_family.strip())
+        and bool(ev.collected_at.strip())
+        and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", ev.review_digest))
         and bool(ev.checks)
-        and all(c["conclusion"] in _CHECK_GREEN for c in ev.checks)
+        and all(
+            bool(c.get("name", "").strip())
+            and c.get("status") == "completed"
+            and c.get("conclusion") in _CHECK_GREEN
+            for c in ev.checks
+        )
     )
 
 
@@ -852,13 +882,17 @@ class _RepairLineage:
 
 def _read_repair_lineage(run_dir: Path, integration_commit: str) -> _RepairLineage | None:
     path = run_dir / _REPAIR_FILE
-    if not path.exists():
+    digest_path = run_dir / _REPAIR_SHA_FILE
+    if not path.exists() and not digest_path.exists():
         return None
-    raw_bytes = path.read_bytes()
-    digest_text = (run_dir / _REPAIR_SHA_FILE).read_text(encoding="utf-8").strip()
-    if digest_text != _digest(raw_bytes):
-        raise ValueError("record_invalid")
-    parsed = json.loads(raw_bytes)
+    try:
+        raw_bytes = path.read_bytes()
+        digest_text = digest_path.read_text(encoding="utf-8").strip()
+        if digest_text != _digest(raw_bytes):
+            raise ValueError("record_invalid")
+        parsed = json.loads(raw_bytes)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("record_invalid") from exc
     if not isinstance(parsed, dict):
         raise ValueError("record_invalid")
     records = parsed.get("records")
@@ -873,6 +907,7 @@ def _read_repair_lineage(run_dir: Path, integration_commit: str) -> _RepairLinea
     chain_tip = cur
     current_head = cur
     current_origin = "delivery"
+    current_tip_proven = False
     all_heads: set[str] = {cur}
 
     for index, rec in enumerate(records):
@@ -895,12 +930,15 @@ def _read_repair_lineage(run_dir: Path, integration_commit: str) -> _RepairLinea
             raise ValueError("record_invalid")
         if not isinstance(tree, str):
             raise ValueError("record_invalid")
+        if head in all_heads and not (index == 0 and origin == "delivery" and head == cur):
+            raise ValueError("record_invalid")
         all_heads.add(head)
         if index == 0 and origin == "delivery" and head == cur:
             # Initial H0 record naming the delivery's own pushed head.
             current_origin = origin
             if state in ("pushed", "observed"):
                 current_head = head
+                current_tip_proven = True
             continue
         if not _HEX40_RE.fullmatch(parent) or parent != chain_tip:
             raise ValueError("record_invalid")
@@ -909,8 +947,9 @@ def _read_repair_lineage(run_dir: Path, integration_commit: str) -> _RepairLinea
             if state in ("pushed", "observed"):
                 current_head = head
                 current_origin = origin
+                current_tip_proven = True
 
-    if chain_tip != current_head or current_origin == "pipeline_autofix":
+    if not current_tip_proven or chain_tip != current_head or current_origin == "pipeline_autofix":
         raise ValueError("record_invalid")
     return _RepairLineage(current_head=current_head, recorded_heads=frozenset(all_heads))
 
@@ -1421,7 +1460,7 @@ def _adopt_ready_pr(
             "ready": True,
             "ready_reason": ADOPTED_READY_REASON,
             "review_level": plan.review.level,
-            "reviewer_route": plan.review.route_id,
+            "reviewer_route": recorded_ev.reviewer_route,
             "extra_review_ran": False,
             "extra_review_route": "",
             "extra_review_status": "",
@@ -1807,14 +1846,7 @@ def _run_resume_delivery(
         if re.fullmatch(r"[0-9a-f]{32}", token):
             marker_line = f"<!-- verdict-create:{token} -->"
             marker_ok = marker_line in snapshot.body.splitlines()
-    final_correlation = (
-        existing is not None
-        and not existing.ready
-        and not has_intent
-        and snapshot is not None
-        and snapshot.url == existing.pr_url
-    )
-    correlation_ok = pending_correlation or marker_ok or final_correlation
+    correlation_ok = pending_correlation or marker_ok
 
     reason_code, lineage = _row2_identity_reason(
         snapshot,
