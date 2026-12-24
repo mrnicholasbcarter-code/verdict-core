@@ -7,6 +7,7 @@ never reads intake files itself: it calls ``verify_intake`` and ``recheck_eligib
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import fcntl
 import hashlib
@@ -16,6 +17,8 @@ import os
 import posixpath as _posixpath
 import re
 import secrets
+import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
@@ -34,6 +37,7 @@ from verdict.openspec_vendor.validate_openspec_change import (
 from verdict.openspec_vendor.validate_openspec_change import (
     REQUIRED_ARTIFACTS as _VENDOR_REQUIRED_ARTIFACTS,
 )
+from verdict.orchestration.contracts import AnswerOnlyExecutor, OrchestrationError
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.security import redact_text
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
@@ -862,4 +866,81 @@ def _check_draft_size_and_shape(
     for cap, content in bundle.specs.items():
         if "# Spec Delta" not in content or "### Requirement:" not in content:
             return _DraftOutcome(_DraftStatus.SHAPE_INVALID, f"invalid spec shape for {cap}")
+    return None
+
+
+_OPENSPEC_PIN = "1.13.2"
+
+
+def _run_drafter_call(
+    *, executor: Any, selection: str | None, prompt: str, cwd: Path, timeout_seconds: float = 600.0
+) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
+    """Run one tool-free drafter call on a selected route and parse strict output JSON."""
+    if not isinstance(selection, str) or not selection.strip():
+        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "no frontier drafter route")
+    try:
+        wrapped = AnswerOnlyExecutor(executor)
+    except OrchestrationError:
+        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "answer-only executor required")
+    try:
+        terminal = asyncio.run(
+            wrapped.run(prompt, route_id=selection, cwd=Path(cwd), timeout_seconds=timeout_seconds)
+        )
+    except TimeoutError:
+        return None, _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "drafter timeout")
+    except OrchestrationError:
+        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter refused")
+    if not getattr(terminal, "ok", False):
+        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter call failed")
+    return _parse_draft_output(getattr(terminal, "output", ""))
+
+
+def _default_validator_runner(argv: list[str], cwd: Path) -> Any:
+    return subprocess.run(argv, cwd=str(cwd), capture_output=True, text=True, timeout=300)
+
+
+def _run_validator_gate(
+    *,
+    worktree: Path,
+    change_dir: Path,
+    base_ref: str = "origin/main",
+    runner: Callable[[list[str], Path], Any] | None = None,
+) -> _DraftOutcome | None:
+    """Run the three lint-gate OpenSpec checks in order, stopping on first failure."""
+    execute = runner or _default_validator_runner
+    commands = [
+        (
+            "openspec_strict",
+            [
+                "npx",
+                "--yes",
+                f"@fission-ai/openspec@{_OPENSPEC_PIN}",
+                "validate",
+                "--all",
+                "--strict",
+                "--no-interactive",
+            ],
+        ),
+        (
+            "vendored",
+            [
+                sys.executable,
+                "verdict/openspec_vendor/validate_openspec_change.py",
+                str(Path(change_dir)),
+            ],
+        ),
+        (
+            "open_tasks",
+            [sys.executable, "scripts/check_openspec_tasks.py", "--base", base_ref, "--wip"],
+        ),
+    ]
+    for label, argv in commands:
+        res = execute(list(argv), Path(worktree))
+        if res.returncode != 0:
+            stream = (getattr(res, "stderr", "") or getattr(res, "stdout", "") or "").strip()
+            first_line = stream.splitlines()[0] if stream.splitlines() else ""
+            detail = f"{label} failed ({res.returncode})" + (
+                f": {first_line}" if first_line else ""
+            )
+            return _DraftOutcome(_DraftStatus.VALIDATE_FAILED, detail)
     return None
