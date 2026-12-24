@@ -3022,7 +3022,11 @@ def _action_story_run(**kwargs: Any) -> ActionResult:
 
     root = Path.cwd()
     try:
-        ports = build_ports(issue, home=verdict_home(), root=root)
+        try:
+            ports = build_ports(issue, home=verdict_home(), root=root, live_specify=True)
+        except (RuntimeError, ValueError, OSError):
+            # Live drafting routes unavailable in this environment: run truthful default NotInstalled SPECIFY.
+            ports = build_ports(issue, home=verdict_home(), root=root)
         for _ in range(100):
             result = advance(root, issue, ports=ports)
             state = result.state
@@ -3049,10 +3053,12 @@ def _action_story_run(**kwargs: Any) -> ActionResult:
             data={"status": "blocked", "reason": "stage_limit"}, ok=False, exit_code=2
         )
     except (ValueError, OSError, RuntimeError) as exc:
+        from verdict.security import redact_text
+
+        detail = " ".join(redact_text(str(exc)).split())[:240]
+        reason = detail or str(getattr(exc, "code", "story_run_failed"))
         return ActionResult(
-            data={"status": "blocked", "reason": getattr(exc, "code", "story_run_failed")},
-            ok=False,
-            exit_code=2,
+            data={"state": "blocked", "status": "blocked", "reason": reason}, ok=False, exit_code=2
         )
 
 

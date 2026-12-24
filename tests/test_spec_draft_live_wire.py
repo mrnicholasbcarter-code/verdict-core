@@ -1,0 +1,311 @@
+"""Live SPECIFY drafting and approval-poll wiring tests (#1271)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from verdict.actions.registry import _action_story_run
+from verdict.orchestration import spec_draft as sd
+from verdict.orchestration.contracts import (
+    CapacityClass,
+    EligibilityStage,
+    RouteVerdict,
+    route_family,
+)
+from verdict.repository_identity import RepositoryIdentity
+from verdict.story_lifecycle.controller import StoryResult
+from verdict.story_lifecycle.machine import StoryEvent, StoryState
+from verdict.story_run import build_ports
+
+
+def _verdict(route_id: str, capacity: CapacityClass) -> RouteVerdict:
+    return RouteVerdict(
+        route_id=route_id,
+        provider=route_id.split("/", 1)[0],
+        reached=EligibilityStage.TASK_ELIGIBLE,
+        failed_stage=None,
+        reason="eligible",
+        capacity_class=capacity,
+        rank=0,
+    )
+
+
+class _FakeSelector:
+    def __init__(self, frontier: list[RouteVerdict], worker: list[RouteVerdict]) -> None:
+        self.frontier = frontier
+        self.worker = worker
+        self.calls: list[Any] = []
+
+    def evaluate(self, requirements: Any, *, now: Any) -> tuple[RouteVerdict, ...]:
+        self.calls.append((requirements, now))
+        return tuple(self.frontier if requirements.frontier_worthy else self.worker)
+
+
+class _FakeExecutor:
+    answer_only_supported = True
+
+    def __init__(self, outcomes: list[Any]) -> None:
+        self.outcomes = list(outcomes)
+        self.calls: list[dict[str, Any]] = []
+
+    async def run(
+        self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float, tools: bool = True
+    ) -> Any:
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "route_id": route_id,
+                "cwd": cwd,
+                "timeout_seconds": timeout_seconds,
+                "tools": tools,
+            }
+        )
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+def _routes() -> tuple[list[RouteVerdict], list[RouteVerdict]]:
+    frontier = [
+        _verdict("pa/claude-alpha:free", CapacityClass.FREE),
+        _verdict("pb/gpt-beta:free", CapacityClass.FREE),
+        _verdict("pc/gemini-gamma:free", CapacityClass.SUBSCRIPTION),
+        _verdict("pm/claude-paid", CapacityClass.METERED),
+    ]
+    worker = [
+        _verdict("pb/gpt-beta:free", CapacityClass.FREE),
+        _verdict("pa/claude-alpha:free", CapacityClass.FREE),
+        _verdict("pc/gemini-gamma:free", CapacityClass.FREE),
+    ]
+    return frontier, worker
+
+
+def _deps(tmp_path: Path, executor: _FakeExecutor) -> dict[str, Any]:
+    frontier, worker = _routes()
+    selector = _FakeSelector(frontier, worker)
+    return sd._build_live_specify_draft_deps(
+        root=tmp_path,
+        home=tmp_path / "home",
+        issue=1271,
+        gateway="http://gateway.invalid",
+        selector_factory=lambda *args, **kwargs: selector,
+        executor=executor,
+    )
+
+
+def test_live_deps_assembly_and_cross_family_routes(tmp_path: Path) -> None:
+    executor = _FakeExecutor([])
+    deps = _deps(tmp_path, executor)
+    assert deps["draft_call"] is None
+    assert deps["executor"] is executor
+    assert deps["selection"] == "pa/claude-alpha:free"
+    assert deps["builder_route"] == "pb/gpt-beta:free"
+    assert deps["publish"] is True
+    assert deps["publish_runner"] is not None
+    assert deps["base_plan"].issue_number == 1271
+    assert deps["base_plan"].base_branch == "main"
+    excluded = {route_family(deps["selection"]), route_family(deps["builder_route"])}
+    candidates = deps["reviewer_candidates"]
+    assert candidates
+    assert all(route_family(route) not in excluded for route in candidates)
+    assert "pm/claude-paid" not in candidates
+
+
+def test_live_deps_refuse_metered_only_or_missing_cross_family(tmp_path: Path) -> None:
+    metered = [_verdict("pa/claude-paid", CapacityClass.METERED)]
+    with pytest.raises(RuntimeError, match="route_unavailable"):
+        sd._build_live_specify_draft_deps(
+            root=tmp_path,
+            home=tmp_path / "home",
+            issue=1,
+            selector_factory=lambda *a, **k: _FakeSelector(metered, metered),
+            executor=_FakeExecutor([]),
+        )
+
+    one_family = [_verdict("pa/claude-alpha:free", CapacityClass.FREE)]
+    with pytest.raises(RuntimeError, match="no_cross_family_reviewer"):
+        sd._build_live_specify_draft_deps(
+            root=tmp_path,
+            home=tmp_path / "home",
+            issue=1,
+            selector_factory=lambda *a, **k: _FakeSelector(one_family, one_family),
+            executor=_FakeExecutor([]),
+        )
+
+
+def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Path) -> None:
+    executor = _FakeExecutor(
+        [
+            SimpleNamespace(ok=True, output='{"blocking": []}'),
+            SimpleNamespace(ok=False, output='{"blocking": []}'),
+            SimpleNamespace(ok=True, output='{"status":"PASS","findings":[],"detail":"clean"}'),
+            SimpleNamespace(ok=True, output="not json"),
+            RuntimeError("gateway down"),
+        ]
+    )
+    deps = _deps(tmp_path, executor)
+    bundle = sd._DraftBundle(proposal="p", design="d", tasks="t", specs={})
+
+    assert sd._evaluate_builder_payload(deps["builder_call"](bundle)) is None
+    assert executor.calls[0]["tools"] is False
+    assert executor.calls[0]["route_id"] == deps["builder_route"]
+    failed_builder = sd._evaluate_builder_payload(deps["builder_call"](bundle))
+    assert failed_builder is not None
+
+    review = deps["reviewer_call"]("pc/gemini-gamma:free", bundle)
+    assert sd._evaluate_review_result(review) is None
+    assert executor.calls[2]["tools"] is False
+    for bad in (
+        deps["reviewer_call"]("pc/gemini-gamma:free", bundle),
+        deps["reviewer_call"]("pc/gemini-gamma:free", bundle),
+    ):
+        assert bad.status == "FAIL"
+        assert bad.findings
+        assert bad.findings_lost != 0
+
+
+def test_publish_runner_uses_extended_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[dict[str, Any]] = []
+
+    def _run(argv: list[str], **kwargs: Any) -> Any:
+        seen.append({"argv": argv, **kwargs})
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sd.subprocess, "run", _run)
+    deps = _deps(tmp_path, _FakeExecutor([]))
+    deps["publish_runner"](["custom-tool", "push"], tmp_path)
+    assert seen[0]["argv"] == ["custom-tool", "push"]
+    assert seen[0]["timeout"] == 900
+    assert seen[0]["cwd"] == str(tmp_path)
+
+
+def test_approval_poll_port_fails_closed_and_approves_only_verified(tmp_path: Path) -> None:
+    calls: list[dict[str, Any]] = []
+    approval = SimpleNamespace(merge_sha="a" * 40, pr_url="https://github.com/o/r/pull/1")
+    outcome = [approval, None, None]
+
+    def _checker(**kwargs: Any) -> tuple[Any, Any]:
+        calls.append(kwargs)
+        item = outcome.pop(0)
+        if isinstance(item, RuntimeError):
+            raise item
+        return item, None
+
+    port = sd._make_approval_poll_port(
+        root=tmp_path,
+        home=tmp_path / "home",
+        issue=9,
+        change_id_resolver=lambda: "issue-9-demo",
+        design_checker=_checker,
+    )
+    ctx = SimpleNamespace()
+    result = port(ctx)
+    assert result is not None
+    assert result.event is StoryEvent.DESIGN_APPROVED
+    assert result.evidence["merge_sha"] == "a" * 40
+    assert calls[0] == {
+        "repo_root": tmp_path,
+        "issue": 9,
+        "change_id": "issue-9-demo",
+        "home": tmp_path / "home",
+    }
+
+    assert port(ctx) is None
+    outcome.append(RuntimeError("checker failed"))
+    assert port(ctx) is None
+
+    no_change = sd._make_approval_poll_port(
+        root=tmp_path,
+        home=tmp_path / "home",
+        issue=9,
+        change_id_resolver=lambda: None,
+        design_checker=lambda **kw: (approval, None),
+    )
+    assert no_change(ctx) is None
+
+
+def test_approval_poll_port_default_change_id_from_intake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(sd, "_load_verified_intake", lambda *a, **k: (object(), None))
+    monkeypatch.setattr(
+        sd, "_extract_draft_input", lambda entry: (SimpleNamespace(title="Add Live Wire"), None)
+    )
+    approval = SimpleNamespace(merge_sha="b" * 40, pr_url="https://example.invalid/pr/1")
+
+    def _checker(**kwargs: Any) -> tuple[Any, Any]:
+        seen.append(kwargs["change_id"])
+        return approval, None
+
+    port = sd._make_approval_poll_port(
+        root=tmp_path, home=tmp_path, issue=12, design_checker=_checker
+    )
+    assert port(SimpleNamespace()) is not None
+    assert seen == ["issue-12-add-live-wire"]
+
+
+def test_build_ports_live_specify_wires_stage_ports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "verdict.story_run.resolve_repository",
+        lambda path: RepositoryIdentity(Path(path), "acme", "widgets"),
+    )
+    ports = build_ports(
+        5,
+        home=tmp_path / "home",
+        root=tmp_path,
+        live_specify=True,
+        live_deps_override={
+            "executor": _FakeExecutor([]),
+            "selection": "pa/claude-alpha:free",
+            "builder_call": lambda bundle: '{"blocking":[]}',
+            "reviewer_call": lambda route, bundle: SimpleNamespace(status="PASS"),
+        },
+    )
+    assert callable(ports.stage(StoryState.SPECIFY))
+    assert callable(ports.stage(StoryState.WAIT_APPROVAL))
+    assert ports.budget_ceilings["wait_approval"] >= 200
+    default_ports = build_ports(5, home=tmp_path / "home", root=tmp_path)
+    assert default_ports.budget_ceilings["wait_approval"] == 3
+
+
+def test_action_story_run_uses_live_wiring_and_handles_wait_and_dep_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import verdict.actions.registry as registry
+
+    captured: list[dict[str, Any]] = []
+    monkeypatch.setattr(registry, "verdict_home", lambda: tmp_path)
+    monkeypatch.setattr("pathlib.Path.cwd", lambda: tmp_path)
+
+    def _ports(issue: int, **kwargs: Any) -> Any:
+        captured.append(kwargs)
+        return object()
+
+    monkeypatch.setattr("verdict.story_run.build_ports", _ports)
+    monkeypatch.setattr(
+        "verdict.story_lifecycle.controller.advance",
+        lambda *a, **k: StoryResult(StoryState.WAIT_APPROVAL, "story-1-abc"),
+    )
+    res = _action_story_run(number=7)
+    assert not res.ok and res.exit_code == 2
+    assert res.data == {"state": "wait_approval", "story_id": "story-1-abc"}
+    assert captured[0]["live_specify"] is True
+
+    def _broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("route_unavailable:no_non_metered_frontier")
+
+    monkeypatch.setattr("verdict.story_run.build_ports", _broken)
+    refused = _action_story_run(number=7)
+    assert not refused.ok and refused.exit_code == 2
+    assert refused.data["state"] == "blocked"
+    assert "route_unavailable" in str(refused.data["reason"])
