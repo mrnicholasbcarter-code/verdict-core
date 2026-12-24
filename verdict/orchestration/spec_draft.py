@@ -624,6 +624,15 @@ _INSTRUCTIONS = (
     'Required JSON shape: proposal (markdown string), design (markdown string), tasks (markdown string with "- [ ] 1.1 ..." tasks), '
     'and specs as a JSON array (list) of objects, each with EXACT keys "capability" (kebab-case name string) and "content" '
     "(markdown string with ### Requirement: and #### Scenario: sections). specs must be an array of these objects, never a JSON object/dict."
+    "COMPLETE FORMAT CONTRACT: proposal markdown must have headings ## Why, ## What Changes, ## Capabilities, ## Impact; "
+    'must include a line "Risk tier: low" (or medium/high) and quote the ISSUE-DATA acceptance_check text verbatim. '
+    "design markdown must have ## Context, ## Goals / Non-Goals, ## Decisions (numbered 1. decisions, at most 12), "
+    "## Risks / Trade-offs, plus non-empty sections titled Security / trust implications, Routing / context / memory implications, "
+    'Migration / rollback, and ADR impact. tasks markdown must start with "# Tasks" and include "## 1." with "- [ ] 1.1 ..." tasks '
+    'and at least one task containing literal (post-merge); at most 30 tasks. Each spec content must include "# Spec Delta" and "### Requirement:". '
+    "Each capability name must match [a-z][a-z0-9-]{1,40} and be unique (at most 3 specs). "
+    "Size limits: proposal <=12288 bytes, design <=30720 bytes, tasks <=16384 bytes, each spec <=20480 bytes, total <=81920 bytes. "
+    "Never include HTML comments (<!-- or -->), closing keyword phrases like Closes #N, external URLs/links, hidden/control characters, or secrets."
 )
 
 
@@ -762,7 +771,10 @@ def _text_field_rejection(text: str) -> _DraftOutcome | None:
         or _CLOSING_KEYWORD_RE.search(text)
         or _links_escape_change(text)
     ):
-        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "shape_invalid")
+        return _DraftOutcome(
+            _DraftStatus.SHAPE_INVALID,
+            "shape_invalid: forbidden hidden/control characters, HTML comments (<!-- or -->), closing keyword phrases, or escaping URLs/links",
+        )
     return None
 
 
@@ -773,7 +785,10 @@ def _parse_draft_output(raw: str | bytes) -> tuple[_DraftBundle | None, _DraftOu
     except (UnicodeDecodeError, json.JSONDecodeError):
         return None, _DraftOutcome(_DraftStatus.DRAFT_UNPARSEABLE, "invalid_json")
     if not isinstance(parsed, dict) or set(parsed) != {"proposal", "design", "tasks", "specs"}:
-        return None, _DraftOutcome(_DraftStatus.SHAPE_INVALID, "invalid keys")
+        return None, _DraftOutcome(
+            _DraftStatus.SHAPE_INVALID,
+            "invalid keys: expected exact top-level keys proposal, design, tasks and specs (no others)",
+        )
     specs_raw = parsed["specs"]
     if (
         not isinstance(specs_raw, list)
@@ -798,9 +813,15 @@ def _parse_draft_output(raw: str | bytes) -> tuple[_DraftBundle | None, _DraftOu
             or not _CAPABILITY_RE.fullmatch(cap)
             or not isinstance(content, str)
         ):
-            return None, _DraftOutcome(_DraftStatus.SHAPE_INVALID, "invalid capability")
+            return None, _DraftOutcome(
+                _DraftStatus.SHAPE_INVALID,
+                "invalid capability: capability must match [a-z][a-z0-9-]{1,40} (start lowercase letter, 2-41 lowercase letters/digits/hyphens) and content must be a string",
+            )
         if cap in specs:
-            return None, _DraftOutcome(_DraftStatus.SHAPE_INVALID, "duplicate capability")
+            return None, _DraftOutcome(
+                _DraftStatus.SHAPE_INVALID,
+                "duplicate capability: each capability name must be unique",
+            )
         specs[cap] = content
     for text in (proposal, design, tasks, *specs.values()):
         rejection = _text_field_rejection(text)
@@ -879,14 +900,26 @@ def _check_draft_size_and_shape(
         if not _required_design_section_body(bundle.design, variants):
             return _DraftOutcome(_DraftStatus.SHAPE_INVALID, f"missing {_label}")
     if not acceptance_check or acceptance_check not in bundle.proposal:
-        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "acceptance check not quoted verbatim")
+        return _DraftOutcome(
+            _DraftStatus.SHAPE_INVALID,
+            "acceptance check not quoted verbatim: copy the exact acceptance_check text from ISSUE-DATA into proposal.md",
+        )
     if not re.search(r"(?m)^Risk tier:\s*(?:low|medium|high)\s*$", bundle.proposal):
-        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "missing Risk tier line")
+        return _DraftOutcome(
+            _DraftStatus.SHAPE_INVALID,
+            "missing Risk tier line: proposal.md must contain a line Risk tier: low (or medium or high)",
+        )
     if not _POST_MERGE_TASK_RE.search(bundle.tasks):
-        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "missing (post-merge) task")
+        return _DraftOutcome(
+            _DraftStatus.SHAPE_INVALID,
+            "missing (post-merge) task: tasks.md must contain at least one checkbox task with literal (post-merge)",
+        )
     for cap, content in bundle.specs.items():
         if "# Spec Delta" not in content or "### Requirement:" not in content:
-            return _DraftOutcome(_DraftStatus.SHAPE_INVALID, f"invalid spec shape for {cap}")
+            return _DraftOutcome(
+                _DraftStatus.SHAPE_INVALID,
+                f"invalid spec shape for {cap}: content must contain # Spec Delta and ### Requirement:",
+            )
     return None
 
 
