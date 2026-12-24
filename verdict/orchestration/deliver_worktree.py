@@ -349,8 +349,19 @@ class ReviewWorktree:
         self.repository_key = (
             repository_key or hashlib.sha256(str(self.repository_root).encode()).hexdigest()[:12]
         )
+        for component in (run_id, self.repository_key):
+            if (
+                not isinstance(component, str)
+                or not component
+                or component in {".", ".."}
+                or "/" in component
+                or "\\" in component
+            ):
+                raise ValueError("unsafe worktree path component")
         self.delivery_root = self.home / "repos" / self.repository_key / "deliver"
         self.run_dir = self.delivery_root / run_id
+        if not self.run_dir.resolve().is_relative_to(self.delivery_root.resolve()):
+            raise ValueError("review run directory escapes delivery root")
         self.attempt_dir = self.run_dir / self.attempt_id
         self.path = self.attempt_dir / "review" / "worktree"
         self.owner_path = self.attempt_dir / "owner.json"

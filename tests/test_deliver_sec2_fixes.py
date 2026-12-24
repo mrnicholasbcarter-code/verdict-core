@@ -183,7 +183,6 @@ def test_has_process_holder_detects_open_fd_from_external_cwd(
         assert proc.stdout is not None
         assert proc.stdout.readline().strip() == "ready"
         _neutralize_host_acl_noise(monkeypatch, proc.pid)
-        _neutralize_host_acl_noise(monkeypatch, proc.pid)
         assert _has_process_holder(target, None) is True
     finally:
         proc.terminate()
@@ -217,7 +216,6 @@ def test_has_process_holder_detects_deleted_open_fd(
     try:
         assert proc.stdout is not None
         assert proc.stdout.readline().strip() == "ready"
-        _neutralize_host_acl_noise(monkeypatch, proc.pid)
         _neutralize_host_acl_noise(monkeypatch, proc.pid)
         assert _has_process_holder(target, None) is True
     finally:
@@ -355,3 +353,24 @@ def test_revalidate_head_rejects_non_hex_head_without_worktree(
         reviewer=None,
     )
     assert not ev.passed and ev.reason is PrReadyReason.HEAD_MOVED and retained == ()
+
+
+@pytest.mark.parametrize(
+    "run_id,repo_key",
+    [
+        ("../../escape", "goodkey"),
+        ("/tmp/abs", "goodkey"),
+        ("normal", "../badkey"),
+        ("a/b", "goodkey"),
+    ],
+)
+def test_review_worktree_rejects_path_traversal_components(
+    tmp_path: Path, run_id: str, repo_key: str
+) -> None:
+    from verdict.orchestration.deliver_worktree import ReviewWorktree
+
+    home = tmp_path / "home"
+    home.mkdir()
+    with pytest.raises(ValueError):
+        ReviewWorktree(tmp_path, home, run_id, "a" * 40, repository_key=repo_key)
+    assert not (tmp_path / "escape").exists()

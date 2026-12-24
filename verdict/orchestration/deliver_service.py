@@ -1887,7 +1887,13 @@ def _run_resume_delivery(
             pr_url=snapshot.url if snapshot is not None else "",
         )
 
-    assert snapshot is not None and snapshot.is_draft is not None
+    if snapshot is None or snapshot.is_draft is None:
+        return _outcome(
+            plan,
+            DeliverStatus.REFUSED,
+            reason=DeliverServiceReason.PR_NOT_DRAFT.value,
+            message=DeliverServiceReason.PR_NOT_DRAFT.value,
+        )
     stamp = _timestamp(clock or _utc_now)
     created_flag = (
         existing.created if existing is not None else (pending.created if pending else False)
