@@ -409,11 +409,12 @@ def _reconcile_delivery_journal(run_dir: Path, run_id: str, issue_number: int) -
         return
 
     if json_digest == next_digest and sha_text == next_digest and json_bytes is not None:
-        parsed = json.loads(json_bytes)
+        record = read_delivery_record(run_dir)
         if (
-            isinstance(parsed, dict)
-            and parsed.get("schema") == DELIVERY_SCHEMA
-            and parsed.get("run_id") == run_id
+            record is not None
+            and record.run_id == run_id
+            and record.issue_number == issue_number
+            and sha_text == _digest(json_bytes)
         ):
             _unlink_fsynced(journal_path)
             return

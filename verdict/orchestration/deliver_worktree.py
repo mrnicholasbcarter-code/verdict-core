@@ -283,16 +283,29 @@ def _has_process_holder(target: Path, holder_scan: Callable[[Path], bool] | None
         except (FileNotFoundError, ProcessLookupError):
             continue
         try:
-            raw_target = os.readlink(entry / "cwd")
-        except (FileNotFoundError, ProcessLookupError):
-            continue
+            fd_entries = list((entry / "fd").iterdir())
         except PermissionError:
             if uid == euid:
                 return True
             continue
-        resolved = Path(raw_target).resolve(strict=False)
-        if resolved == target_root or target_root in resolved.parents:
-            return True
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        for link in (entry / "cwd", *fd_entries):
+            try:
+                raw_target = os.readlink(link)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                if uid == euid:
+                    return True
+                continue
+            if not raw_target.startswith("/"):
+                continue
+            if raw_target.endswith(" (deleted)"):
+                raw_target = raw_target[: -len(" (deleted)")]
+            resolved = Path(raw_target).resolve(strict=False)
+            if resolved == target_root or target_root in resolved.parents:
+                return True
     return False
 
 
