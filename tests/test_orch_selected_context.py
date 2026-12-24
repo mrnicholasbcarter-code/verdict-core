@@ -107,6 +107,16 @@ def repo(tmp_path):
     return root
 
 
+def expected_revision(repo, path):
+    if path == "code://symbols":
+        return subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "HEAD^{tree}"], text=True
+        ).strip()
+    # Research revisions cover the JSON string of the complete source, not the excerpt.
+    source = (repo / path).read_text(encoding="utf-8")
+    return "sha256:" + hashlib.sha256(json.dumps(source).encode()).hexdigest()
+
+
 def make(repo, window, *, callback=None, overflow=False, **policy):
     node = WorkNode(
         "widget",
@@ -169,9 +179,10 @@ async def test_selected_window_and_actual_pack_sources(repo, window):
     for source, unit, slot in zip(
         row["sources"], context.pack.units, context.pack.slots, strict=True
     ):
+        expected_rev = expected_revision(repo, unit.source_uri)
         assert source["excerpt_digest"] == unit.source_digest
         assert source["span"] == unit.span
-        assert source["revision"] == "unknown"
+        assert source["revision"] == expected_rev
         assert (
             source["rendered_content_digest"]
             == "sha256:" + hashlib.sha256(slot.content.encode()).hexdigest()
@@ -213,7 +224,10 @@ async def test_overflow_repack_reuses_exact_route_window_and_shrinks_full_input(
         assert estimate_tokens(prompt) <= row["input_token_budget"]
         assert len(prompt.encode()) <= row["budget_bytes"]
         assert len(hydrated.context.text.encode()) <= row["budget_bytes"]
-        assert row["sources"] == hydrated.evidence()["sources"]
+        assert row["sources"] == [
+            {**src, "revision": expected_revision(repo, src["path"])}
+            for src in hydrated.evidence()["sources"]
+        ]
     assert len(ex.prompts[1]) <= len(ex.prompts[0])
     assert ev.of("repack")
 

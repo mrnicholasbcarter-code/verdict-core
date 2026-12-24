@@ -1475,6 +1475,22 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         _cmd_pr_watch(parser, args)
     elif args.command == "deliver":
         _cmd_deliver(args)
+    elif args.command == "story":
+        if args.story_command != "run":
+            raise SystemExit(f"unknown story command: {args.story_command}")
+        from verdict.actions.registry import run_action
+
+        result = run_action("story-run", {"number": args.number})
+        if getattr(args, "json", False):
+            print(json.dumps(result.data, sort_keys=True))
+        else:
+            state = result.data.get("state") or result.data.get("status")
+            print(f"story: {state}")
+            for reason in result.data.get("reasons", []):
+                print(f"- {reason}")
+            if result.data.get("detail"):
+                print(f"detail: {result.data['detail']}")
+        raise SystemExit(result.exit_code)
     elif args.command == "build-issue":
         from verdict.actions.registry import run_action
 

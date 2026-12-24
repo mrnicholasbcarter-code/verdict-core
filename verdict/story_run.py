@@ -1,0 +1,111 @@
+"""Production intake and exclusive run reservation for the story lifecycle."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from verdict.intake import IntakeExpectation, recheck_eligibility, verify_intake
+from verdict.repository_identity import RepositoryIdentity, resolve_repository
+from verdict.story_lifecycle.controller import Ports
+from verdict.story_lifecycle.repository import (
+    RepositoryUnresolvedError,
+    reserve_run,
+    write_state_file,
+)
+
+
+@dataclass(frozen=True)
+class StartedRun:
+    outcome: str
+    reason: str | None = None
+
+
+class _IntakePort:
+    """Adapter over the shared intake API; never reads intake files directly."""
+
+    def __init__(self, *, repository: str, issue: int, home: Path, root: Path) -> None:
+        self.repository = repository
+        self.issue = issue
+        self.home = home
+        self.root = root
+
+    def verify_intake(self, repository: str, issue: int) -> Mapping[str, Any]:
+        entry = verify_intake(repository, issue, self.home)
+        return {
+            "status": entry.status,
+            "seq": entry.seq,
+            "decision_sha256": entry.decision_digest,
+            "content_digest": entry.decision["content_digest"],
+        }
+
+    def recheck_eligibility(
+        self, expected: object, authorize: Callable[[], Any]
+    ) -> Mapping[str, Any]:
+        if not isinstance(expected, Mapping):
+            raise ValueError("intake_malformed")
+        expectation = IntakeExpectation(
+            seq=int(expected["seq"]), digest=str(expected["decision_sha256"])
+        )
+
+        def _authorize(confirmed: Any) -> Any:
+            return authorize()
+
+        result = recheck_eligibility(
+            self.repository,
+            self.issue,
+            home=self.home,
+            root=self.root,
+            expected=expectation,
+            authorize=_authorize,
+        )
+        if result.status == "eligible":
+            return {"status": "accepted", "entry": result.entry}
+        return {"status": result.reason or result.status, "detail": result.detail or result.reason}
+
+
+def build_ports(issue: int, *, home: Path, root: Path) -> Ports:
+    """Build the controller ports for one issue without starting a run."""
+    try:
+        identity = resolve_repository(root)
+    except (OSError, ValueError) as exc:
+        raise RepositoryUnresolvedError(str(exc)) from exc
+
+    def pinned_repository(path: Path) -> RepositoryIdentity:
+        current = resolve_repository(path)
+        if current.key != identity.key or current.root != identity.root:
+            raise ValueError("origin_changed")
+        return identity
+
+    def start_run(story_id: str) -> StartedRun:
+        pinned_repository(root)
+        try:
+            run_dir = reserve_run(home, identity.key, story_id)
+        except FileExistsError:
+            return StartedRun("BLOCKED", "run_already_exists")
+        # Truthful reservation record: no workers exist (populated=0) and no run started yet.
+        record = {
+            "run_id": story_id,
+            "repository": identity.repository,
+            "issue_number": issue,
+            "state": "reserved",
+            "populated": 0,
+            "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+        write_state_file(
+            home,
+            run_dir.relative_to(home) / "run.json",
+            json.dumps(record, sort_keys=True).encode(),
+        )
+        return StartedRun("RESERVED", "run_directory_reserved")
+
+    return Ports(
+        intake=_IntakePort(repository=identity.repository, issue=issue, home=home, root=root),
+        home=home,
+        start_run=start_run,
+        resolver=pinned_repository,
+    )

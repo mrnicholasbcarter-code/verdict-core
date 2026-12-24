@@ -1,0 +1,285 @@
+"""Deterministic story-stage advancement over injected service ports."""
+
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, cast
+
+from verdict.repository_identity import RepositoryIdentity, resolve_repository
+from verdict.story_lifecycle.binding import (
+    BindingStore,
+    IntakeGate,
+    IntakePort,
+    MergeAuthority,
+    bind_first_run,
+    seal_run,
+)
+from verdict.story_lifecycle.lease import StoryLease
+from verdict.story_lifecycle.ledger import StageEntry, StageLedger
+from verdict.story_lifecycle.machine import (
+    InvalidTransitionError,
+    NotInstalled,
+    StoryEvent,
+    StoryState,
+    block_not_installed,
+    transition,
+)
+from verdict.story_lifecycle.repository import repository_state_dir
+from verdict.story_lifecycle.research import ResearchBasis
+
+
+@dataclass(frozen=True, slots=True)
+class StoryResult:
+    state: StoryState
+    story_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class StageContext:
+    """Bound inputs to an installed service. Effects must reconcile through the lease."""
+
+    repository: Path
+    identity: RepositoryIdentity
+    issue: int
+    story_id: str
+    state: StoryState
+    ledger: StageLedger
+    lease: StoryLease
+    research_basis: str | None
+    execution_base: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class StageResult:
+    """A verified service event. Return None instead when still waiting."""
+
+    event: StoryEvent
+    evidence: Mapping[str, Any] = field(default_factory=dict)
+
+
+StagePort = Callable[[StageContext], StageResult | None]
+_STOPPED = {StoryState.BLOCKED, StoryState.CANCELLED, StoryState.FAILED, StoryState.DONE}
+
+
+@dataclass(frozen=True, slots=True)
+class Ports:
+    """External services used by lifecycle advancement."""
+
+    intake: IntakePort
+    home: Path
+    start_run: Callable[[str], Any]
+    runner: Callable[..., Any] = subprocess.run
+    resolver: Callable[..., RepositoryIdentity] = resolve_repository
+    specify: StagePort | NotInstalled = field(default_factory=lambda: NotInstalled("specify"))
+    stages: Mapping[StoryState, StagePort | NotInstalled] = field(default_factory=dict)
+    merge_authority: MergeAuthority | None = None
+
+    def seal_completion(
+        self,
+        ledger: StageLedger,
+        *,
+        status: str,
+        integration_commit: str,
+        receipt_digest: str,
+        events_digest: str,
+        fence: int,
+    ) -> StageEntry:
+        """Seal a completed run only when its completion digests agree."""
+        completed = next(
+            (entry for entry in reversed(ledger.fold()) if entry.kind == "run_completed"), None
+        )
+        if completed is None or completed.fields.get("status") != "COMPLETE":
+            raise ValueError("run_not_complete")
+        for key, value in (("receipt_digest", receipt_digest), ("events_digest", events_digest)):
+            recorded = completed.fields.get(key)
+            if recorded is not None and recorded != value:
+                raise ValueError("run_digest_mismatch")
+        return cast(
+            StageEntry,
+            seal_run(
+                ledger, status, integration_commit, receipt_digest, events_digest, fence=fence
+            ),
+        )
+
+    def stage(self, state: StoryState) -> StagePort | NotInstalled:
+        if state in self.stages:
+            return self.stages[state]
+        if state is StoryState.SPECIFY:
+            return self.specify
+        return NotInstalled(state.value.lower())
+
+
+def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
+    """Advance one durable stage, failing closed at the first unwired service."""
+    identity = ports.resolver(repository)
+    state_home = repository_state_dir(repository, home=ports.home, resolver=ports.resolver)
+    intake = IntakeGate(ports.intake)
+    accepted = intake.accept(identity.repository, issue)
+    digest = str(accepted["content_digest"])
+    story_id = f"story-{issue}-{digest[:12]}"
+    ledger = StageLedger(state_home, story_id)
+    # Terminal replay is read-only, including lease bookkeeping.
+    state = _state(ledger.fold())
+    if state in _STOPPED:
+        return StoryResult(state, story_id)
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        state = _state(ledger.fold())
+        if state in _STOPPED:
+            return StoryResult(state, story_id)
+        bound = bind_first_run(
+            intake,
+            BindingStore(state_home, identity.repository, issue, digest),
+            ledger,
+            repository=identity.repository,
+            issue=issue,
+            fence=lease.fence,
+            start_run=ports.start_run,
+            lease=lease,
+        )
+        if bound.get("story_id") != story_id:
+            raise ValueError("binding_conflict")
+        entries = ledger.fold()
+        failed_start = any(
+            entry.kind == "outcome"
+            and entry.fields.get("status") == "failed"
+            and any(
+                intent.kind == "intent"
+                and intent.fields.get("effect_kind") == "run_start"
+                and intent.fields.get("effect_id") == entry.fields.get("effect_id")
+                for intent in entries
+            )
+            for entry in entries
+        )
+        if failed_start:
+            state = transition(
+                state,
+                StoryEvent.BLOCK,
+                {"reason": "run_start_failed"},
+                ledger=ledger,
+                fence=lease.fence,
+                lease=lease,
+            )
+            return StoryResult(state, story_id)
+        if state is StoryState.INTAKE:
+            state = transition(
+                state,
+                StoryEvent.INTAKE_ACCEPTED,
+                {"intake_seq": accepted["seq"], "content_digest": digest},
+                ledger=ledger,
+                fence=lease.fence,
+                lease=lease,
+            )
+            return StoryResult(state, story_id)
+        if state is StoryState.RESEARCH:
+            try:
+                base_revision = ResearchBasis(ledger, runner=ports.runner, lease=lease).record(
+                    repository, fence=lease.fence
+                )
+            except ValueError as exc:
+                if str(exc) != "research_basis_unreadable":
+                    raise
+                state = transition(
+                    state,
+                    StoryEvent.BLOCK,
+                    {"reason": "research_basis_unreadable"},
+                    ledger=ledger,
+                    fence=lease.fence,
+                    lease=lease,
+                )
+                return StoryResult(state, story_id)
+            state = transition(
+                state,
+                StoryEvent.RESEARCH_RECORDED,
+                {"base_revision": base_revision},
+                ledger=ledger,
+                fence=lease.fence,
+                lease=lease,
+            )
+            return StoryResult(state, story_id)
+
+        def revision(kind: str) -> str | None:
+            return next((e.fields["base_revision"] for e in entries if e.kind == kind), None)
+
+        context = StageContext(
+            repository,
+            identity,
+            issue,
+            story_id,
+            state,
+            ledger,
+            lease,
+            revision("research_basis"),
+            revision("execution_base"),
+        )
+        return StoryResult(_dispatch(context, ports, entries), story_id)
+
+
+def _dispatch(ctx: StageContext, ports: Ports, entries: list[StageEntry]) -> StoryState:
+    state, lease, ledger = ctx.state, ctx.lease, ctx.ledger
+
+    def apply(event: StoryEvent, evidence: Mapping[str, Any]) -> StoryState:
+        return transition(state, event, evidence, ledger=ledger, fence=lease.fence, lease=lease)
+
+    def block(reason: str) -> StoryState:
+        return apply(StoryEvent.BLOCK, {"reason": reason})
+
+    # A crash between recording the observation and advancing needs no second PR read.
+    if state is StoryState.WAIT_MERGE:
+        for entry in reversed(entries):
+            if entry.kind == "transition":
+                break
+            if entry.kind == "merge_observed":
+                return apply(StoryEvent.MERGE_OBSERVED, entry.fields)
+
+    port = ports.stage(state)
+    if isinstance(port, NotInstalled):
+        return block_not_installed(state, port, ledger=ledger, fence=lease.fence, lease=lease)
+    if state is StoryState.PLAN:
+        try:
+            base = ResearchBasis(ledger, runner=ports.runner, lease=lease).pin_execution_base(
+                ctx.repository, approved=True, fence=lease.fence
+            )
+        except ValueError as exc:
+            if str(exc) != "research_basis_unreadable":
+                raise
+            return block(str(exc))
+        ctx = replace(ctx, execution_base=base)
+    if state is StoryState.EXECUTE and not ctx.execution_base:
+        return block("research_basis_unreadable")
+    result = lease.perform_effect(lambda: port(ctx))
+    if result is None:
+        return state
+    event, evidence = result.event, result.evidence
+    if event is StoryEvent.BLOCK and evidence.get("reason") == "stage_not_installed":
+        raise InvalidTransitionError("stage_not_installed requires NotInstalled port")
+    if event is StoryEvent.CLOSEOUT_PASSED and any(entry.kind == "run_sealed" for entry in entries):
+        return block("run_already_sealed")
+    if (
+        event is StoryEvent.PLAN_CREATED
+        and ctx.research_basis != ctx.execution_base
+        and evidence.get("design_reverified") is not True
+    ):
+        return block("design_drift")
+    if event is StoryEvent.MERGE_OBSERVED and evidence.get("state") == "OPEN":
+        return state
+    if event is StoryEvent.MERGE_OBSERVED and evidence.get("state") == "CLOSED":
+        return block("pr_closed_unmerged")
+    try:
+        return apply(event, evidence)
+    except InvalidTransitionError as exc:
+        if str(exc) not in {"pr_closed_unmerged", "merged_head_mismatch"}:
+            raise
+        return block(str(exc))
+
+
+def _state(entries: list[StageEntry]) -> StoryState:
+    for entry in reversed(entries):
+        if entry.kind == "transition":
+            try:
+                return StoryState(str(entry.fields["to"]))
+            except (KeyError, ValueError):
+                return StoryState.FAILED
+    return StoryState.INTAKE
