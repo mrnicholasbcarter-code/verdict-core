@@ -53,6 +53,13 @@ _REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 _CAP = 32
 
 
+def _publish_spec_draft_via_delivery(**kwargs: Any) -> _DraftOutcome:
+    """Delegate to the narrow publication adapter after verified gates and grant checks."""
+    from verdict.orchestration.spec_publish import publish_spec_draft
+
+    return publish_spec_draft(**kwargs)
+
+
 class _DraftStatus(str, Enum):
     AWAITING_APPROVAL = "awaiting_approval"
     APPROVED = "approved"
