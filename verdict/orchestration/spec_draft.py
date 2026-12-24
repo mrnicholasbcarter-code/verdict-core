@@ -633,6 +633,13 @@ _INSTRUCTIONS = (
     "Each capability name must match [a-z][a-z0-9-]{1,40} and be unique (at most 3 specs). "
     "Size limits: proposal <=12288 bytes, design <=30720 bytes, tasks <=16384 bytes, each spec <=20480 bytes, total <=81920 bytes. "
     "Never include HTML comments (<!-- or -->), closing keyword phrases like Closes #N, external URLs/links, hidden/control characters, or secrets."
+    'VALIDATOR EXACT TEMPLATES: in proposal.md put "### New Capabilities" under ## Capabilities with bullets like - `foo-bar`: description '
+    '(capability names in specs array must match those bullets), put "## Impact" text including labels KNOWN:, INFERRED: and NOT AVAILABLE:, '
+    'and include a "## Acceptance Criteria" heading with acceptance bullet lines. In each spec object content use this exact skeleton: '
+    "# Spec Delta: <title>\n\n## ADDED Requirements\n\n### Requirement: <short name>\n<one or two sentence requirement>\n\n"
+    "#### Scenario: <name>\n- **WHEN** <condition>\n- **THEN** <expected result> (you may add more ### Requirement: blocks each with #### Scenario:). "
+    "Every design section must have a non-empty substantive body."
+    "In EVERY tasks.md task group include a task stating its verification method with words like verify, test or proof (for example - [ ] 1.2 Test and verify with pytest ...)."
 )
 
 
