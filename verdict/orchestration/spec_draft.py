@@ -14,8 +14,11 @@ import hmac
 import json
 import os
 import posixpath as _posixpath
+import posixpath as _pp
 import re
 import secrets
+import shutil
+import subprocess
 import tempfile
 import time
 import unicodedata
@@ -34,6 +37,7 @@ from verdict.openspec_vendor.validate_openspec_change import (
 from verdict.openspec_vendor.validate_openspec_change import (
     REQUIRED_ARTIFACTS as _VENDOR_REQUIRED_ARTIFACTS,
 )
+from verdict.orchestration.deliver import slugify_title as _slugify_title
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.security import redact_text
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
@@ -863,3 +867,114 @@ def _check_draft_size_and_shape(
         if "# Spec Delta" not in content or "### Requirement:" not in content:
             return _DraftOutcome(_DraftStatus.SHAPE_INVALID, f"invalid spec shape for {cap}")
     return None
+
+
+def _change_id_for(issue: int, title: str) -> str:
+    if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
+        raise ValueError("invalid issue number")
+    slug = _slugify_title(title or "") or "story"
+    return f"issue-{issue}-{slug}"
+
+
+def _bundle_items(bundle: _DraftBundle) -> list[tuple[str, str]]:
+    return [
+        ("proposal.md", bundle.proposal),
+        ("design.md", bundle.design),
+        ("tasks.md", bundle.tasks),
+        *[(f"specs/{cap}/spec.md", bundle.specs[cap]) for cap in sorted(bundle.specs)],
+    ]
+
+
+def _write_bundle_files(change_dir: Path, bundle: _DraftBundle) -> tuple[Path, ...]:
+    """Validate every fixed-table path first, then write files only inside ``change_dir``."""
+    items = _bundle_items(bundle)
+    rels: list[Path] = []
+    root = change_dir.resolve()
+    for rel, _content in items:
+        rel_path = Path(rel)
+        if (
+            rel_path.is_absolute()
+            or ".." in rel_path.parts
+            or ("specs" in rel_path.parts[0:1] and not _CAPABILITY_RE.fullmatch(rel_path.parts[1]))
+        ):
+            raise ValueError("unsafe draft path")
+        target = (change_dir / rel_path).resolve()
+        if target != root and not target.is_relative_to(root):
+            raise ValueError("draft path escapes change directory")
+        rels.append(rel_path)
+    for rel_path, (_rel, content) in zip(rels, items, strict=True):
+        target = change_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content.encode("utf-8"))
+    return tuple(rels)
+
+
+def _git_out(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60
+    )
+    if proc.returncode != 0:
+        raise RuntimeError("git command failed")
+    return proc.stdout.strip()
+
+
+def _has_existing_change(repo: Path, base_sha: str, change_id: str) -> bool:
+    children = _git_out(
+        repo, "ls-tree", "-d", "--name-only", base_sha, "--", "openspec/changes/"
+    ).splitlines()
+    for line in children:
+        if _pp.basename(line) == change_id:
+            return True
+    archived = _git_out(
+        repo, "ls-tree", "-d", "--name-only", base_sha, "--", "openspec/changes/archive/"
+    ).splitlines()
+    for line in archived:
+        name = _pp.basename(line)
+        if name == change_id or name.endswith("-" + change_id):
+            return True
+    return False
+
+
+def _stage_draft_in_scratch(
+    repo_root: Path,
+    *,
+    issue: int,
+    title: str,
+    base_ref: str,
+    home: Path,
+    bundle: _DraftBundle,
+    check: Callable[[Path, tuple[Path, ...]], _DraftOutcome],
+) -> _DraftOutcome:
+    """Materialize one draft in a detached scratch worktree and always remove it."""
+    change_id = _change_id_for(issue, title)
+    base_sha = _git_out(Path(repo_root), "rev-parse", "--verify", f"{base_ref}^{{commit}}")
+    if _has_existing_change(Path(repo_root), base_sha, change_id):
+        return _DraftOutcome(_DraftStatus.CHANGE_EXISTS, change_id)
+    scratch_root = Path(home) / "scratch"
+    scratch_root.mkdir(parents=True, exist_ok=True)
+    worktree = scratch_root / f"{change_id}-{secrets.token_hex(8)}"
+    add = subprocess.run(
+        ["git", "-C", str(Path(repo_root)), "worktree", "add", "--detach", str(worktree), base_sha],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if add.returncode != 0:
+        with contextlib.suppress(OSError):
+            worktree.rmdir()
+        raise RuntimeError("worktree_add_failed")
+    try:
+        change_dir = worktree / "openspec" / "changes" / change_id
+        change_dir.mkdir(parents=True, exist_ok=True)
+        rels = _write_bundle_files(change_dir, bundle)
+        return check(change_dir, rels)
+    finally:
+        subprocess.run(
+            ["git", "-C", str(Path(repo_root)), "worktree", "remove", "--force", str(worktree)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        if worktree.exists():
+            with contextlib.suppress(OSError):
+                shutil.rmtree(worktree)
