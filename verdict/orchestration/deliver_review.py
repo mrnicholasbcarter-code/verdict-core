@@ -99,9 +99,10 @@ def make_cross_family_reviewer(
                 "no implementer family is recorded, so no reviewer can be shown to be another family"
             )
         runner = factory(source())
+        review_repo = Path(request.repo) if request.repo is not None else Path(repo)
         result = asyncio.run(
             runner.review(
-                repo=Path(repo),
+                repo=review_repo,
                 base_ref=request.base_branch,
                 head_ref=request.head_sha,
                 background=(

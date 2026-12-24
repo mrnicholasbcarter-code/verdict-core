@@ -26,6 +26,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
 from collections.abc import Callable, Mapping
@@ -35,6 +36,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from verdict.orchestration.contracts import ReviewResult
 from verdict.orchestration.deliver import (
     DeliverPlan,
     DeliverReason,
@@ -45,18 +47,30 @@ from verdict.orchestration.deliver import (
 from verdict.orchestration.deliver_publish import (
     DEFAULT_PUSH_TIMEOUT_S,
     CommandRunner,
+    PrSnapshot,
     PublishError,
     PublishResult,
+    find_intent_marker_pr,
+    read_pr_snapshot,
     run_command,
 )
 from verdict.orchestration.deliver_publish import check_worktree_at_commit as _check_worktree
-from verdict.orchestration.deliver_publish import find_ready_pr as _find_ready_pr
 from verdict.orchestration.deliver_publish import publish_branch_and_pr as _publish
 from verdict.orchestration.deliver_render import render_pull_request
-from verdict.orchestration.deliver_worktree import DeliveryBusyError, DeliveryWorktree
+from verdict.orchestration.deliver_worktree import (
+    DeliveryBusyError,
+    DeliveryWorktree,
+    ReviewCheckoutError,
+    ReviewWorktree,
+)
 from verdict.orchestration.ready_gate import (
     DEFAULT_CI_DEADLINE_S,
     CrossFamilyReviewer,
+    CrossFamilyReviewRequest,
+    GateEvidence,
+    PrReadyOutcome,
+    PrReadyReason,
+    collect_pr_ready_evidence,
     run_pr_ready_gate,
 )
 from verdict.paths import verdict_home
@@ -67,12 +81,26 @@ DELIVERY_DIGEST_FILE = "delivery.sha256"
 DELIVERY_SCHEMA = "verdict.delivery/1"
 DEFAULT_READ_RUN_BINDING: Callable[[str], RunBinding | Mapping[str, Any] | None] | None = None
 READY_SKIPPED = "skipped"
+PENDING_FILE = "delivery-pending.json"
+PENDING_SCHEMA = "verdict.delivery-pending/v1"
+EVIDENCE_FILE = "delivery-ready-evidence.json"
+EVIDENCE_SCHEMA = "verdict.delivery-ready-evidence/v1"
+JOURNAL_FILE = "delivery-replace.json"
+JOURNAL_SCHEMA = "verdict.delivery-replace/v1"
+ADOPTED_READY_REASON = "adopted_ready"
+READY_GATE_PENDING_REASON = "ready_gate_pending"
+_CHECK_GREEN = frozenset({"success", "neutral", "skipped"})
+_REPAIR_FILE = "ci_repair.json"
+_REPAIR_SHA_FILE = "ci_repair.sha256"
+_PR_URL_RE = re.compile(r"https?://[^/\s]+/[^/\s]+/[^/\s]+/pull/\d+\Z")
+_HEX40_RE = re.compile(r"[0-9a-f]{40}\Z")
 
 Clock = Callable[[], datetime]
 
 
 class DeliverStatus(str, Enum):
     DELIVERED = "delivered"
+    ADOPTED_READY = "adopted_ready"
     ALREADY_DELIVERED = "already_delivered"
     DRY_RUN = "dry_run"
     REFUSED = "refused"
@@ -85,6 +113,13 @@ class DeliverServiceReason(str, Enum):
     DELIVERY_RECORD_INVALID = "delivery_record_invalid"
     DELIVERY_RECORD_MISMATCH = "delivery_record_mismatch"
     RECORD_WRITE_FAILED = "record_write_failed"
+    READY_UNPROVEN = "ready_unproven"
+    PR_NOT_OPEN = "pr_not_open"
+    PR_NOT_DRAFT = "pr_not_draft"
+    HEAD_MOVED = "head_moved"
+    HEAD_NOT_CURRENT = "head_not_current"
+    RECORD_INVALID = "record_invalid"
+    DELIVERY_INTERNAL_ERROR = "delivery_internal_error"
 
 
 @dataclass(frozen=True)
@@ -141,6 +176,7 @@ class DeliveryRecord:
     retained_worktrees: tuple[str, ...] = ()
     binding: str = "bound"
     repository: str = ""
+    evidence: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -169,6 +205,7 @@ class DeliveryRecord:
             "retained_worktrees": list(self.retained_worktrees),
             "binding": self.binding,
             "repository": self.repository,
+            "evidence": self.evidence,
         }
 
 
@@ -199,11 +236,13 @@ class DeliverOutcome:
     extra_review_detail: str = ""
     ci_polls: int = 0
     retained_worktrees: tuple[str, ...] = ()
+    evidence: str = ""
 
     @property
     def ok(self) -> bool:
         return self.status in {
             DeliverStatus.DELIVERED,
+            DeliverStatus.ADOPTED_READY,
             DeliverStatus.ALREADY_DELIVERED,
             DeliverStatus.DRY_RUN,
         }
@@ -237,6 +276,7 @@ class DeliverOutcome:
             "extra_review_detail": self.extra_review_detail,
             "ci_polls": self.ci_polls,
             "retained_worktrees": list(self.retained_worktrees),
+            "evidence": self.evidence,
         }
 
 
@@ -251,6 +291,14 @@ def _timestamp(clock: Clock) -> str:
     return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
@@ -259,27 +307,119 @@ def _atomic_write(path: Path, data: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(name, path)
+        _fsync_dir(path.parent)
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(name)
         raise
 
 
+def _unlink_fsynced(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    _fsync_dir(path.parent)
+
+
 def _digest(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def write_delivery_record(run_dir: Path, record: DeliveryRecord) -> Path:
-    """Write ``delivery.sha256`` then ``delivery.json`` atomically; return the json path.
+def _prior_pair_digest(run_dir: Path) -> str | None:
+    jp, sp = run_dir / DELIVERY_FILE, run_dir / DELIVERY_DIGEST_FILE
+    has_json, has_sha = jp.exists(), sp.exists()
+    if not has_json and not has_sha:
+        return None
+    if not has_json or not has_sha:
+        raise ValueError("unverified prior delivery pair")
+    jb = jp.read_bytes()
+    digest = _digest(jb)
+    if sp.read_text(encoding="utf-8").strip() != digest:
+        raise ValueError("delivery.json does not match delivery.sha256")
+    return digest
 
-    The digest goes first so a crash in between leaves no ``delivery.json``, which
-    reads as "not delivered" rather than as a corrupt record.
+
+def write_delivery_record(run_dir: Path, record: DeliveryRecord) -> Path:
+    """Journal-bound final replacement: journal -> delivery.sha256 -> delivery.json.
+
+    Writes ``delivery-replace.json`` atomically first so an interrupted replacement
+    is reconciled on the next entry under the run lock, replaces the digest first
+    and JSON last (durable JSON rename commits), verifies the committed pair and
+    only then removes the journal.
     """
     data = (json.dumps(record.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
-    _atomic_write(run_dir / DELIVERY_DIGEST_FILE, (_digest(data) + "\n").encode("utf-8"))
+    next_digest = _digest(data)
+    prior_digest = _prior_pair_digest(run_dir)
+    journal = {
+        "schema": JOURNAL_SCHEMA,
+        "run_id": record.run_id,
+        "issue_number": record.issue_number,
+        "prior_digest": prior_digest,
+        "next_digest": next_digest,
+    }
+    journal_path = run_dir / JOURNAL_FILE
+    _atomic_write(journal_path, (json.dumps(journal, sort_keys=True) + "\n").encode("utf-8"))
+    _atomic_write(run_dir / DELIVERY_DIGEST_FILE, (next_digest + "\n").encode("utf-8"))
     path = run_dir / DELIVERY_FILE
     _atomic_write(path, data)
+    # Verify the committed pair durably on disk before removing the journal.
+    if _digest(path.read_bytes()) != next_digest:
+        raise OSError("delivery pair verification failed after commit")
+    if (run_dir / DELIVERY_DIGEST_FILE).read_text(encoding="utf-8").strip() != next_digest:
+        raise OSError("delivery digest verification failed after commit")
+    with contextlib.suppress(OSError):
+        _unlink_fsynced(journal_path)
     return path
+
+
+def _reconcile_delivery_journal(run_dir: Path, run_id: str, issue_number: int) -> None:
+    """Reconcile a valid bound journal on entry under the lock; never authorize READY."""
+    journal_path = run_dir / JOURNAL_FILE
+    if not journal_path.exists():
+        return
+    raw = json.loads(journal_path.read_text(encoding="utf-8"))
+    if (
+        not isinstance(raw, dict)
+        or raw.get("schema") != JOURNAL_SCHEMA
+        or raw.get("run_id") != run_id
+        or raw.get("issue_number") != issue_number
+    ):
+        raise ValueError("delivery journal identity mismatch")
+    prior_digest = raw.get("prior_digest")
+    next_digest = raw.get("next_digest")
+    if prior_digest is not None and (
+        not isinstance(prior_digest, str) or not prior_digest.startswith("sha256:")
+    ):
+        raise ValueError("delivery journal malformed prior digest")
+    if not isinstance(next_digest, str) or not next_digest.startswith("sha256:"):
+        raise ValueError("delivery journal malformed next digest")
+
+    jp, sp = run_dir / DELIVERY_FILE, run_dir / DELIVERY_DIGEST_FILE
+    json_bytes = jp.read_bytes() if jp.exists() else None
+    sha_text = sp.read_text(encoding="utf-8").strip() if sp.exists() else None
+    json_digest = _digest(json_bytes) if json_bytes is not None else None
+
+    if json_digest == prior_digest:
+        # Uncommitted (or interrupted prior): keep/restore prior digest sidecar and prior JSON.
+        if sha_text == next_digest and sha_text != prior_digest:
+            if prior_digest is None:
+                _unlink_fsynced(sp)
+            else:
+                _atomic_write(sp, (prior_digest + "\n").encode("utf-8"))
+        elif sha_text != prior_digest:
+            raise ValueError("unreachable delivery digest combination")
+        _unlink_fsynced(journal_path)
+        return
+
+    if json_digest == next_digest and sha_text == next_digest and json_bytes is not None:
+        record = read_delivery_record(run_dir)
+        if (
+            record is not None
+            and record.run_id == run_id
+            and record.issue_number == issue_number
+            and sha_text == _digest(json_bytes)
+        ):
+            _unlink_fsynced(journal_path)
+            return
+    raise ValueError("unreachable delivery replacement combination")
 
 
 def read_delivery_record(run_dir: Path) -> DeliveryRecord | None:
@@ -333,6 +473,7 @@ def read_delivery_record(run_dir: Path) -> DeliveryRecord | None:
         else (),
         binding=str(raw.get("binding") or "bound"),
         repository=str(raw.get("repository") or ""),
+        evidence=str(raw.get("evidence") or ""),
     )
 
 
@@ -446,16 +587,1380 @@ def _expected_run_digest(run_dir: Path, request: DeliverRunRequest | DeliverRequ
 
 
 def _attach_retained(outcome: DeliverOutcome, retained: tuple[str, ...]) -> DeliverOutcome:
-    if not retained:
+    merged = list(dict.fromkeys([*outcome.retained_worktrees, *retained]))
+    if not merged:
         return outcome
-    lines = [
-        outcome.message,
-        "retained worktrees (left in place; remove manually after checking quiescence):",
+    existing_lines = set(outcome.message.splitlines())
+    additions = [
+        f"- {path}: git worktree remove --force {path}"
+        for path in merged
+        if f"- {path}: git worktree remove --force {path}" not in existing_lines
     ]
-    for path in retained:
-        lines.append(f"- {path}: git worktree remove --force {path}")
+    lines = list(outcome.message.splitlines())
+    if additions:
+        lines.append(
+            "retained worktrees (left in place; remove manually after checking quiescence):"
+        )
+        lines.extend(additions)
     return dataclasses.replace(
-        outcome, message="\n".join(line for line in lines if line), retained_worktrees=retained
+        outcome, message="\n".join(line for line in lines if line), retained_worktrees=tuple(merged)
+    )
+
+
+def _pr_number_from_url(url: str) -> int:
+    tail = url.rstrip("/").rsplit("/", 1)[-1]
+    if not tail.isdigit():
+        return 0
+    n = int(tail)
+    return n if n > 0 else 0
+
+
+def _same_repo_safe(a: str, b: str) -> bool:
+    try:
+        return bool(same_repository(a, b))
+    except (ValueError, OSError):
+        return False
+
+
+@dataclass(frozen=True)
+class _DeliveryPending:
+    run_id: str
+    issue_number: int
+    repository: str
+    pr_url: str
+    branch: str
+    base_branch: str
+    integration_commit: str
+    receipt_digest: str
+    events_digest: str
+    head_sha: str
+    created: bool
+    created_at: str
+    reason: str = READY_GATE_PENDING_REASON
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": PENDING_SCHEMA,
+            "run_id": self.run_id,
+            "issue_number": self.issue_number,
+            "repository": self.repository,
+            "pr_url": self.pr_url,
+            "branch": self.branch,
+            "base_branch": self.base_branch,
+            "integration_commit": self.integration_commit,
+            "receipt_digest": self.receipt_digest,
+            "events_digest": self.events_digest,
+            "head_sha": self.head_sha,
+            "ready": False,
+            "reason": self.reason,
+            "created": self.created,
+            "created_at": self.created_at,
+        }
+
+
+def _write_delivery_pending(run_dir: Path, pending: _DeliveryPending) -> Path:
+    data = (json.dumps(pending.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path = run_dir / PENDING_FILE
+    _atomic_write(path, data)
+    return path
+
+
+def _read_delivery_pending(run_dir: Path) -> _DeliveryPending | None:
+    path = run_dir / PENDING_FILE
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("delivery-pending.json is not readable JSON") from exc
+    if (
+        not isinstance(raw, dict)
+        or raw.get("schema") != PENDING_SCHEMA
+        or raw.get("ready") is not False
+    ):
+        raise ValueError("delivery-pending.json has invalid schema or ready flag")
+
+    def _str_field(name: str) -> str:
+        v = raw.get(name)
+        if not isinstance(v, str) or not v:
+            raise ValueError(f"delivery-pending.json missing {name}")
+        return v
+
+    issue = raw.get("issue_number")
+    if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
+        raise ValueError("delivery-pending.json invalid issue_number")
+    created = raw.get("created")
+    if not isinstance(created, bool):
+        raise ValueError("delivery-pending.json invalid created")
+    reason = raw.get("reason")
+    if reason != READY_GATE_PENDING_REASON:
+        raise ValueError("delivery-pending.json invalid reason")
+    created_at = raw.get("created_at")
+    if not isinstance(created_at, str):
+        raise ValueError("delivery-pending.json invalid created_at")
+    head_sha = _str_field("head_sha").lower()
+    if not _HEX40_RE.fullmatch(head_sha):
+        raise ValueError("delivery-pending.json invalid head_sha")
+    return _DeliveryPending(
+        run_id=_str_field("run_id"),
+        issue_number=issue,
+        repository=_str_field("repository"),
+        pr_url=_str_field("pr_url"),
+        branch=_str_field("branch"),
+        base_branch=_str_field("base_branch"),
+        integration_commit=_str_field("integration_commit"),
+        receipt_digest=_str_field("receipt_digest"),
+        events_digest=_str_field("events_digest"),
+        head_sha=head_sha,
+        created=created,
+        created_at=created_at,
+        reason=reason,
+    )
+
+
+def _pending_mismatches(
+    pending: _DeliveryPending, plan: DeliverPlan, origin_repo: str
+) -> list[str]:
+    pairs: tuple[tuple[str, object, object], ...] = (
+        ("run_id", pending.run_id, plan.run_id),
+        ("issue_number", pending.issue_number, plan.issue_number),
+        ("branch", pending.branch, plan.head_branch),
+        ("base_branch", pending.base_branch, plan.base_branch),
+        ("integration_commit", pending.integration_commit, plan.integration_commit),
+        ("receipt_digest", pending.receipt_digest, plan.receipt_digest),
+        ("events_digest", pending.events_digest, plan.events_digest),
+    )
+    out = [name for name, stored, current in pairs if stored != current]
+    if not _same_repo_safe(pending.repository, origin_repo):
+        out.append("repository")
+    if not _PR_URL_RE.fullmatch(pending.pr_url) or _pr_number_from_url(pending.pr_url) <= 0:
+        out.append("pr_url")
+    return out
+
+
+@dataclass(frozen=True)
+class _DeliveryEvidence:
+    repository: str
+    pr_url: str
+    head_sha: str
+    reviewer_route: str
+    reviewer_family: str
+    review_status: str
+    review_digest: str
+    checks: tuple[dict[str, str], ...]
+    collected_at: str
+    ci_polls: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": EVIDENCE_SCHEMA,
+            "repository": self.repository,
+            "pr_url": self.pr_url,
+            "head_sha": self.head_sha,
+            "reviewer_route": self.reviewer_route,
+            "reviewer_family": self.reviewer_family,
+            "review_status": self.review_status,
+            "review_digest": self.review_digest,
+            "checks": [dict(item) for item in self.checks],
+            "collected_at": self.collected_at,
+            "ci_polls": self.ci_polls,
+        }
+
+
+def _write_delivery_evidence(run_dir: Path, evidence: _DeliveryEvidence) -> Path:
+    data = (json.dumps(evidence.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path = run_dir / EVIDENCE_FILE
+    _atomic_write(path, data)
+    return path
+
+
+def _read_delivery_evidence(run_dir: Path) -> _DeliveryEvidence | None:
+    path = run_dir / EVIDENCE_FILE
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("delivery-ready-evidence.json unreadable") from exc
+    if not isinstance(raw, dict) or raw.get("schema") != EVIDENCE_SCHEMA:
+        raise ValueError("delivery-ready-evidence.json bad schema")
+
+    def _s(name: str) -> str:
+        v = raw.get(name)
+        if not isinstance(v, str):
+            raise ValueError(f"evidence missing {name}")
+        return v
+
+    head_sha = _s("head_sha").lower()
+    if not _HEX40_RE.fullmatch(head_sha):
+        raise ValueError("evidence bad head_sha")
+    polls = raw.get("ci_polls")
+    if isinstance(polls, bool) or not isinstance(polls, int) or polls < 0:
+        raise ValueError("evidence bad ci_polls")
+    checks_raw = raw.get("checks")
+    if not isinstance(checks_raw, list):
+        raise ValueError("evidence checks must be a list")
+    checks: list[dict[str, str]] = []
+    for item in checks_raw:
+        if not isinstance(item, dict):
+            raise ValueError("evidence check entry must be object")
+        name, st, conc = item.get("name"), item.get("status"), item.get("conclusion")
+        if (
+            not isinstance(name, str)
+            or not name.strip()
+            or not isinstance(st, str)
+            or not isinstance(conc, str)
+        ):
+            raise ValueError("evidence check fields malformed")
+        checks.append({"name": name, "status": st, "conclusion": conc})
+    values = {
+        name: _s(name)
+        for name in (
+            "repository",
+            "pr_url",
+            "reviewer_route",
+            "reviewer_family",
+            "review_status",
+            "review_digest",
+            "collected_at",
+        )
+    }
+    if not values["reviewer_family"].strip() or not values["collected_at"].strip():
+        raise ValueError("evidence reviewer family and collected_at must be non-empty")
+    if not checks or any(c["status"] != "completed" for c in checks):
+        raise ValueError("evidence checks incomplete")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", values["review_digest"]):
+        raise ValueError("evidence bad review_digest")
+    return _DeliveryEvidence(
+        repository=values["repository"],
+        pr_url=values["pr_url"],
+        head_sha=head_sha,
+        reviewer_route=values["reviewer_route"],
+        reviewer_family=values["reviewer_family"],
+        review_status=values["review_status"],
+        review_digest=values["review_digest"],
+        checks=tuple(checks),
+        collected_at=values["collected_at"],
+        ci_polls=polls,
+    )
+
+
+def _evidence_valid_for(
+    ev: _DeliveryEvidence | None, *, repository: str, pr_url: str, head_sha: str
+) -> bool:
+    if ev is None:
+        return False
+    return (
+        _same_repo_safe(ev.repository, repository)
+        and ev.pr_url == pr_url
+        and bool(_PR_URL_RE.fullmatch(ev.pr_url))
+        and ev.head_sha == head_sha.lower()
+        and ev.review_status == "PASS"
+        and bool(ev.reviewer_route.strip())
+        and bool(ev.reviewer_family.strip())
+        and bool(ev.collected_at.strip())
+        and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", ev.review_digest))
+        and bool(ev.checks)
+        and all(
+            bool(c.get("name", "").strip())
+            and c.get("status") == "completed"
+            and c.get("conclusion") in _CHECK_GREEN
+            for c in ev.checks
+        )
+    )
+
+
+def _remove_transients(run_dir: Path) -> None:
+    for name in (PENDING_FILE, EVIDENCE_FILE):
+        with contextlib.suppress(OSError):
+            _unlink_fsynced(run_dir / name)
+
+
+@dataclass(frozen=True)
+class _RepairLineage:
+    current_head: str
+    recorded_heads: frozenset[str]
+
+
+def _read_repair_lineage(run_dir: Path, integration_commit: str) -> _RepairLineage | None:
+    path = run_dir / _REPAIR_FILE
+    digest_path = run_dir / _REPAIR_SHA_FILE
+    if not path.exists() and not digest_path.exists():
+        return None
+    try:
+        raw_bytes = path.read_bytes()
+        digest_text = digest_path.read_text(encoding="utf-8").strip()
+        if digest_text != _digest(raw_bytes):
+            raise ValueError("record_invalid")
+        parsed = json.loads(raw_bytes)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("record_invalid") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("record_invalid")
+    records = parsed.get("records")
+    if records is None:
+        records = parsed.get("lineage")
+    if not isinstance(records, list) or not records:
+        raise ValueError("record_invalid")
+
+    allowed_origins = {"delivery", "loop_fix", "pipeline_autofix"}
+    allowed_states = {"intended", "pushed", "observed", "superseded", "abandoned"}
+    cur = integration_commit.lower()
+    chain_tip = cur
+    current_head = cur
+    current_origin = "delivery"
+    current_tip_proven = False
+    all_heads: set[str] = {cur}
+
+    for index, rec in enumerate(records):
+        if not isinstance(rec, dict):
+            raise ValueError("record_invalid")
+        head = str(rec.get("head") or "").lower()
+        parent_raw = rec.get("parent")
+        parent = str(parent_raw).lower() if isinstance(parent_raw, str) else ""
+        origin = rec.get("origin")
+        state = rec.get("state")
+        attempt = rec.get("attempt")
+        tree = rec.get("tree_digest")
+        if not _HEX40_RE.fullmatch(head):
+            raise ValueError("record_invalid")
+        if not isinstance(origin, str) or origin not in allowed_origins:
+            raise ValueError("record_invalid")
+        if not isinstance(state, str) or state not in allowed_states:
+            raise ValueError("record_invalid")
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or attempt < 0:
+            raise ValueError("record_invalid")
+        if not isinstance(tree, str):
+            raise ValueError("record_invalid")
+        if head in all_heads and not (index == 0 and origin == "delivery" and head == cur):
+            raise ValueError("record_invalid")
+        all_heads.add(head)
+        if index == 0 and origin == "delivery" and head == cur:
+            # Initial H0 record naming the delivery's own pushed head.
+            current_origin = origin
+            if state in ("pushed", "observed"):
+                current_head = head
+                current_tip_proven = True
+            continue
+        if not _HEX40_RE.fullmatch(parent) or parent != chain_tip:
+            raise ValueError("record_invalid")
+        if state in ("superseded", "pushed", "observed"):
+            chain_tip = head
+            if state in ("pushed", "observed"):
+                current_head = head
+                current_origin = origin
+                current_tip_proven = True
+
+    if not current_tip_proven or chain_tip != current_head or current_origin == "pipeline_autofix":
+        raise ValueError("record_invalid")
+    return _RepairLineage(current_head=current_head, recorded_heads=frozenset(all_heads))
+
+
+def _row2_identity_reason(
+    snapshot: PrSnapshot | None,
+    *,
+    plan: DeliverPlan,
+    origin_repo: str,
+    pending: _DeliveryPending | None,
+    correlation_ok: bool,
+    run_dir: Path,
+) -> tuple[str, _RepairLineage | None]:
+    """Decision-table row 2 ordered identity checks; (reason_code, lineage) with '' = pass."""
+    # 1. PR open.
+    if snapshot is None or snapshot.state != "OPEN":
+        return DeliverServiceReason.PR_NOT_OPEN.value, None
+    # 2. Base/head repository and base/head branch match run; unverifiable fields -> pr_not_draft.
+    if (
+        snapshot.is_draft is None
+        or snapshot.number <= 0
+        or not _PR_URL_RE.fullmatch(snapshot.url)
+        or not snapshot.base_repo
+        or not snapshot.head_repo
+        or not _same_repo_safe(snapshot.base_repo, origin_repo)
+        or not _same_repo_safe(snapshot.head_repo, origin_repo)
+        or snapshot.base_branch != plan.base_branch
+        or snapshot.head_branch != plan.head_branch
+    ):
+        return DeliverServiceReason.PR_NOT_DRAFT.value, None
+    if pending is not None and (
+        snapshot.url != pending.pr_url
+        or snapshot.number != _pr_number_from_url(pending.pr_url)
+        or pending.pr_url != snapshot.url
+    ):
+        return DeliverServiceReason.PR_NOT_DRAFT.value, None
+    # 3. Accepted head (repair lineage only after repository and branch validation).
+    try:
+        lineage = _read_repair_lineage(run_dir, plan.integration_commit)
+    except (ValueError, OSError):
+        return DeliverServiceReason.RECORD_INVALID.value, None
+    head = snapshot.head_sha.lower()
+    if lineage is None:
+        if head != plan.integration_commit.lower():
+            return DeliverServiceReason.HEAD_MOVED.value, None
+    elif head != lineage.current_head:
+        code = (
+            DeliverServiceReason.HEAD_NOT_CURRENT.value
+            if head in lineage.recorded_heads
+            else DeliverServiceReason.HEAD_MOVED.value
+        )
+        return code, lineage
+    # 4. Matching pending PR or original intent marker (or verified non-ready final identity).
+    if not correlation_ok:
+        return DeliverServiceReason.PR_NOT_DRAFT.value, lineage
+    return "", lineage
+
+
+def _readback_confirms_ready(
+    snap: PrSnapshot | None, *, plan: DeliverPlan, pr_url: str, head_sha: str, origin_repo: str
+) -> bool:
+    if snap is None:
+        return False
+    return (
+        snap.state == "OPEN"
+        and snap.is_draft is False
+        and snap.url == pr_url
+        and bool(_PR_URL_RE.fullmatch(snap.url))
+        and snap.head_sha.lower() == head_sha.lower()
+        and snap.base_branch == plan.base_branch
+        and snap.head_branch == plan.head_branch
+        and bool(snap.base_repo and snap.head_repo)
+        and _same_repo_safe(snap.base_repo, origin_repo)
+        and _same_repo_safe(snap.head_repo, origin_repo)
+    )
+
+
+def revalidate_head(
+    plan: DeliverPlan,
+    *,
+    pr_url: str,
+    head_sha: str,
+    origin_root: Path,
+    home: Path,
+    repository: str,
+    repository_key: str,
+    reviewer: CrossFamilyReviewer | None,
+    runner: CommandRunner | None = None,
+    deadline_s: float = DEFAULT_CI_DEADLINE_S,
+    holder_scan: Callable[[Path], bool] | None = None,
+) -> tuple[GateEvidence, tuple[str, ...]]:
+    """Re-run review (in a detached review worktree at ``head_sha``) and checks on exact head.
+
+    When ``head_sha`` cannot be fetched and checked out exactly, returns a
+    ``head_moved`` failure before running any review or collecting any checks.
+    Never calls ``gh pr ready`` and never modifies the pull request.
+    """
+    active_runner = runner or run_command
+    sha = head_sha.strip().lower()
+    if not _HEX40_RE.fullmatch(sha):
+        return (
+            GateEvidence(
+                passed=False,
+                reason=PrReadyReason.HEAD_MOVED,
+                message="accepted head sha is malformed",
+                review_level=plan.review.level,
+                head_sha=sha,
+            ),
+            (),
+        )
+    review_wt = ReviewWorktree(
+        origin_root,
+        home,
+        plan.run_id,
+        sha,
+        runner=active_runner,
+        repository_key=repository_key,
+        holder_scan=holder_scan,
+    )
+    ev: GateEvidence | None = None
+    try:
+        with review_wt as wt_path:
+
+            def scoped(request: CrossFamilyReviewRequest) -> ReviewResult:
+                assert reviewer is not None
+                return reviewer(dataclasses.replace(request, repo=wt_path))
+
+            ev = collect_pr_ready_evidence(
+                plan,
+                pr_ref=pr_url,
+                head_sha=sha,
+                reviewer=scoped if reviewer is not None else None,
+                runner=active_runner,
+                cwd=origin_root,
+                repository=repository,
+                deadline_s=deadline_s,
+                force_review=True,
+            )
+    except ReviewCheckoutError:
+        ev = GateEvidence(
+            passed=False,
+            reason=PrReadyReason.HEAD_MOVED,
+            message="accepted head could not be fetched and checked out exactly",
+            review_level=plan.review.level,
+            head_sha=sha,
+        )
+    assert ev is not None
+    retained = tuple(dict.fromkeys(str(r.worktree_path) for r in review_wt.retained))
+    return ev, retained
+
+
+def _ready_fields_from_evidence(
+    plan: DeliverPlan, ev: GateEvidence, *, ready: bool, ready_reason: str, evidence_mode: str = ""
+) -> dict[str, Any]:
+    summary = ev.extra_review
+    return {
+        "ready": ready,
+        "ready_reason": ready_reason,
+        "review_level": plan.review.level,
+        "reviewer_route": plan.review.route_id,
+        "extra_review_ran": ev.review_ran,
+        "extra_review_route": summary.route_id if summary is not None else "",
+        "extra_review_status": summary.status if summary is not None else "",
+        "extra_review_findings": summary.findings if summary is not None else 0,
+        "extra_review_blocking": summary.blocking if summary is not None else 0,
+        "extra_review_detail": summary.detail if summary is not None else "",
+        "ci_polls": ev.polls,
+        "evidence": evidence_mode,
+    }
+
+
+def _write_final_or_outcome(
+    run_dir: Path,
+    plan: DeliverPlan,
+    record: DeliveryRecord,
+    *,
+    ready_fields: dict[str, Any],
+    retained: tuple[str, ...],
+    title: str,
+    body: str,
+    success_status: DeliverStatus,
+    success_message: str,
+) -> DeliverOutcome:
+    record = dataclasses.replace(record, retained_worktrees=retained)
+    try:
+        record_path = write_delivery_record(run_dir, record)
+    except OSError:
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.RECORD_WRITE_FAILED.value,
+                message=f"pull request {record.pr_url} exists but the delivery record failed",
+                pr_url=record.pr_url,
+                title=title,
+                body=body,
+                created=record.created,
+                branch=record.branch,
+                delivered_at=record.delivered_at,
+                **ready_fields,
+            ),
+            retained,
+        )
+    except ValueError:
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.DELIVERY_RECORD_INVALID.value,
+                message="prior delivery pair is not trustworthy",
+                pr_url=record.pr_url,
+                title=title,
+                body=body,
+                created=record.created,
+                branch=record.branch,
+            ),
+            retained,
+        )
+    return _attach_retained(
+        _outcome(
+            plan,
+            success_status,
+            message=success_message,
+            pr_url=record.pr_url,
+            title=title,
+            body=body,
+            delivered_at=record.delivered_at,
+            created=record.created,
+            record_path=record_path,
+            branch=record.branch,
+            **ready_fields,
+        ),
+        retained,
+    )
+
+
+def _ready_fields_from_pr(
+    plan: DeliverPlan,
+    gate: PrReadyOutcome,
+    *,
+    ready: bool,
+    ready_reason: str,
+    evidence_mode: str = "",
+) -> dict[str, Any]:
+    summary = gate.extra_review
+    return {
+        "ready": ready,
+        "ready_reason": ready_reason,
+        "review_level": plan.review.level,
+        "reviewer_route": plan.review.route_id,
+        "extra_review_ran": gate.review_ran,
+        "extra_review_route": summary.route_id if summary is not None else "",
+        "extra_review_status": summary.status if summary is not None else "",
+        "extra_review_findings": summary.findings if summary is not None else 0,
+        "extra_review_blocking": summary.blocking if summary is not None else 0,
+        "extra_review_detail": summary.detail if summary is not None else "",
+        "ci_polls": gate.polls,
+        "evidence": evidence_mode,
+    }
+
+
+def _gate_and_mark_draft(
+    plan: DeliverPlan,
+    request: DeliverRunRequest | DeliverRequest,
+    *,
+    pr_url: str,
+    branch: str,
+    head_sha: str,
+    created_flag: bool,
+    binding_status: str,
+    origin_root: Path,
+    home: Path,
+    origin_repo: str,
+    identity_key: str,
+    reviewer: CrossFamilyReviewer | None,
+    active_runner: CommandRunner,
+    deadline_s: float,
+    clock: Clock | None,
+    holder_scan: Callable[[Path], bool] | None,
+    run_gate: bool,
+) -> DeliverOutcome:
+    run_dir = Path(request.run_dir)
+    title_body = render_pull_request(plan)
+    title, body = title_body.title, title_body.body
+    raw_repo_dir = getattr(request, "repo_dir", None)
+    gate_cwd = (
+        Path(str(raw_repo_dir)).expanduser().resolve() if raw_repo_dir is not None else origin_root
+    )
+    stamp = _timestamp(clock or _utc_now)
+
+    def build_record(rf: dict[str, Any]) -> DeliveryRecord:
+        return DeliveryRecord(
+            run_id=plan.run_id,
+            issue_number=plan.issue_number,
+            pr_url=pr_url,
+            branch=branch,
+            base_branch=plan.base_branch,
+            integration_commit=plan.integration_commit,
+            receipt_digest=plan.receipt_digest,
+            events_digest=plan.events_digest,
+            delivered_at=stamp,
+            created=created_flag,
+            binding=binding_status,
+            repository=origin_repo,
+            **rf,
+        )
+
+    if not run_gate:
+        gate0 = PrReadyOutcome(ready=False)
+        rf0 = _ready_fields_from_pr(plan, gate0, ready=False, ready_reason=READY_SKIPPED)
+        return _write_final_or_outcome(
+            run_dir,
+            plan,
+            build_record(rf0),
+            ready_fields=rf0,
+            retained=(),
+            title=title,
+            body=body,
+            success_status=DeliverStatus.DELIVERED,
+            success_message="draft pull request recorded without ready gate",
+        )
+
+    review_wt: ReviewWorktree | None = None
+    gate: PrReadyOutcome
+    try:
+        with contextlib.ExitStack() as review_stack:
+            if plan.review.level != "family" and reviewer is not None:
+                review_wt = ReviewWorktree(
+                    origin_root,
+                    home,
+                    plan.run_id,
+                    head_sha,
+                    runner=active_runner,
+                    repository_key=identity_key,
+                    holder_scan=holder_scan,
+                )
+                wt_path = review_stack.enter_context(review_wt)
+
+                def scoped(request: CrossFamilyReviewRequest) -> ReviewResult:
+                    assert reviewer is not None
+                    return reviewer(dataclasses.replace(request, repo=wt_path))
+
+                gate_reviewer: CrossFamilyReviewer | None = scoped
+            else:
+                gate_reviewer = reviewer
+
+            def persist_evidence(ev: GateEvidence) -> PrReadyOutcome | None:
+                if ev.review_status != "PASS":
+                    return PrReadyOutcome(
+                        False,
+                        PrReadyReason.REVIEW_FAILED,
+                        "review did not pass",
+                        review_ran=ev.review_ran,
+                        polls=ev.polls,
+                        extra_review=ev.extra_review,
+                    )
+                # Review worktree removed (or retained if holders exist) before gh pr ready.
+                review_stack.close()
+                evidence = _DeliveryEvidence(
+                    repository=origin_repo,
+                    pr_url=pr_url,
+                    head_sha=head_sha.lower(),
+                    reviewer_route=ev.review_route or plan.review.route_id,
+                    reviewer_family=ev.review_family,
+                    review_status=ev.review_status,
+                    review_digest=ev.review_digest,
+                    checks=ev.checks,
+                    collected_at=stamp,
+                    ci_polls=ev.polls,
+                )
+                try:
+                    _write_delivery_evidence(run_dir, evidence)
+                except OSError:
+                    return PrReadyOutcome(
+                        False,
+                        PrReadyReason.RECORD_WRITE_FAILED,
+                        "gate evidence write failed before marking pull request ready",
+                        review_ran=ev.review_ran,
+                        polls=ev.polls,
+                        extra_review=ev.extra_review,
+                    )
+                return None
+
+            gate = run_pr_ready_gate(
+                plan,
+                pr_ref=pr_url,
+                head_sha=head_sha,
+                reviewer=gate_reviewer,
+                runner=active_runner,
+                cwd=gate_cwd,
+                repository=origin_repo,
+                deadline_s=deadline_s,
+                before_mark_ready=persist_evidence,
+            )
+    except ReviewCheckoutError:
+        gate = PrReadyOutcome(
+            False, PrReadyReason.HEAD_MOVED, "review head could not be checked out at exact commit"
+        )
+
+    # Review worktree context has fully exited here; collect any retained paths after exit.
+    rev_retained = (
+        tuple(dict.fromkeys(str(r.worktree_path) for r in review_wt.retained))
+        if review_wt is not None
+        else ()
+    )
+
+    if gate.reason == PrReadyReason.RECORD_WRITE_FAILED:
+        rf_err = _ready_fields_from_pr(
+            plan, gate, ready=False, ready_reason=DeliverServiceReason.RECORD_WRITE_FAILED.value
+        )
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.RECORD_WRITE_FAILED.value,
+                message="gate evidence write failed before marking pull request ready",
+                pr_url=pr_url,
+                title=title,
+                body=body,
+                created=created_flag,
+                branch=branch,
+                **rf_err,
+            ),
+            rev_retained,
+        )
+
+    if not gate.ready:
+        gate_reason = gate.reason.value if gate.reason is not None else ""
+        rf = _ready_fields_from_pr(plan, gate, ready=False, ready_reason=gate_reason)
+        return _write_final_or_outcome(
+            run_dir,
+            plan,
+            build_record(rf),
+            ready_fields=rf,
+            retained=rev_retained,
+            title=title,
+            body=body,
+            success_status=DeliverStatus.DELIVERED,
+            success_message="draft pull request recorded with non-ready gate outcome",
+        )
+
+    # `gh pr ready` ran inside gate after durable evidence: verify exact-head readback now.
+    snap2 = read_pr_snapshot(active_runner, pr_url, repository=origin_repo, cwd=gate_cwd)
+    if not _readback_confirms_ready(
+        snap2, plan=plan, pr_url=pr_url, head_sha=head_sha, origin_repo=origin_repo
+    ):
+        rf_u = _ready_fields_from_pr(
+            plan, gate, ready=False, ready_reason=DeliverServiceReason.READY_UNPROVEN.value
+        )
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.READY_UNPROVEN.value,
+                message="pull request not proven ready at evidenced head after ready command",
+                pr_url=pr_url,
+                title=title,
+                body=body,
+                created=created_flag,
+                branch=branch,
+                **rf_u,
+            ),
+            rev_retained,
+        )
+
+    rf_ok = _ready_fields_from_pr(plan, gate, ready=True, ready_reason="")
+    record_ok = build_record(rf_ok)
+    out = _write_final_or_outcome(
+        run_dir,
+        plan,
+        record_ok,
+        ready_fields=rf_ok,
+        retained=rev_retained,
+        title=title,
+        body=body,
+        success_status=DeliverStatus.DELIVERED,
+        success_message="pull request marked ready at exact evidenced head",
+    )
+    if out.record_path is not None and out.status is DeliverStatus.DELIVERED and out.ready:
+        # Remove transients only after a ready delivery.json was successfully written.
+        _remove_transients(run_dir)
+    return out
+
+
+def _adopt_ready_pr(
+    plan: DeliverPlan,
+    request: DeliverRunRequest | DeliverRequest,
+    *,
+    snapshot: PrSnapshot,
+    binding_status: str,
+    origin_root: Path,
+    home: Path,
+    origin_repo: str,
+    identity_key: str,
+    reviewer: CrossFamilyReviewer | None,
+    active_runner: CommandRunner,
+    deadline_s: float,
+    clock: Clock | None,
+    holder_scan: Callable[[Path], bool] | None,
+    lineage: _RepairLineage | None,
+    created_flag: bool,
+) -> DeliverOutcome:
+    run_dir = Path(request.run_dir)
+    title_body = render_pull_request(plan)
+    title, body = title_body.title, title_body.body
+    stamp = _timestamp(clock or _utc_now)
+    try:
+        recorded_ev = _read_delivery_evidence(run_dir)
+    except (ValueError, OSError):
+        recorded_ev = None
+
+    if (
+        _evidence_valid_for(
+            recorded_ev, repository=origin_repo, pr_url=snapshot.url, head_sha=snapshot.head_sha
+        )
+        and recorded_ev is not None
+    ):
+        rf: dict[str, Any] = {
+            "ready": True,
+            "ready_reason": ADOPTED_READY_REASON,
+            "review_level": plan.review.level,
+            "reviewer_route": recorded_ev.reviewer_route,
+            "extra_review_ran": False,
+            "extra_review_route": "",
+            "extra_review_status": "",
+            "extra_review_findings": 0,
+            "extra_review_blocking": 0,
+            "extra_review_detail": "",
+            "ci_polls": recorded_ev.ci_polls,
+            "evidence": "recorded",
+        }
+        record = DeliveryRecord(
+            run_id=plan.run_id,
+            issue_number=plan.issue_number,
+            pr_url=snapshot.url,
+            branch=plan.head_branch,
+            base_branch=plan.base_branch,
+            integration_commit=plan.integration_commit,
+            receipt_digest=plan.receipt_digest,
+            events_digest=plan.events_digest,
+            delivered_at=stamp,
+            created=created_flag,
+            binding=binding_status,
+            repository=origin_repo,
+            **rf,
+        )
+        out = _write_final_or_outcome(
+            run_dir,
+            plan,
+            record,
+            ready_fields=rf,
+            retained=(),
+            title=title,
+            body=body,
+            success_status=DeliverStatus.ADOPTED_READY,
+            success_message="adopted ready pull request with recorded evidence",
+        )
+        if out.status is DeliverStatus.ADOPTED_READY and out.record_path is not None:
+            out = dataclasses.replace(out, reason=ADOPTED_READY_REASON)
+            _remove_transients(run_dir)
+        return out
+
+    if lineage is not None:
+        # With repair lineage only persisted exact-head evidence reconciles READY.
+        return _outcome(
+            plan,
+            DeliverStatus.FAILED,
+            reason=DeliverServiceReason.READY_UNPROVEN.value,
+            message="repair lineage present without matching persisted ready evidence",
+            pr_url=snapshot.url,
+            ready=False,
+            ready_reason=DeliverServiceReason.READY_UNPROVEN.value,
+            title=title,
+            body=body,
+            created=created_flag,
+            branch=plan.head_branch,
+        )
+
+    # Ordinary revalidation on current accepted head without calling `gh pr ready`.
+    ev, rev_retained = revalidate_head(
+        plan,
+        pr_url=snapshot.url,
+        head_sha=snapshot.head_sha,
+        origin_root=origin_root,
+        home=home,
+        repository=origin_repo,
+        repository_key=identity_key,
+        reviewer=reviewer,
+        runner=active_runner,
+        deadline_s=deadline_s,
+        holder_scan=holder_scan,
+    )
+    if not ev.passed or ev.review_status != "PASS":
+        reason_code = ev.reason.value if ev.reason is not None else "review_failed"
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=reason_code,
+                message=ev.message or reason_code,
+                pr_url=snapshot.url,
+                ready=False,
+                title=title,
+                body=body,
+                created=created_flag,
+                branch=plan.head_branch,
+            ),
+            rev_retained,
+        )
+
+    evidence = _DeliveryEvidence(
+        repository=origin_repo,
+        pr_url=snapshot.url,
+        head_sha=snapshot.head_sha.lower(),
+        reviewer_route=ev.review_route,
+        reviewer_family=ev.review_family,
+        review_status=ev.review_status,
+        review_digest=ev.review_digest,
+        checks=ev.checks,
+        collected_at=stamp,
+        ci_polls=ev.polls,
+    )
+    try:
+        _write_delivery_evidence(run_dir, evidence)
+    except OSError:
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.RECORD_WRITE_FAILED.value,
+                message="revalidated evidence write failed",
+                pr_url=snapshot.url,
+                title=title,
+                body=body,
+                created=created_flag,
+                branch=plan.head_branch,
+            ),
+            rev_retained,
+        )
+
+    rf = _ready_fields_from_evidence(
+        plan, ev, ready=True, ready_reason=ADOPTED_READY_REASON, evidence_mode="revalidated"
+    )
+    record = DeliveryRecord(
+        run_id=plan.run_id,
+        issue_number=plan.issue_number,
+        pr_url=snapshot.url,
+        branch=plan.head_branch,
+        base_branch=plan.base_branch,
+        integration_commit=plan.integration_commit,
+        receipt_digest=plan.receipt_digest,
+        events_digest=plan.events_digest,
+        delivered_at=stamp,
+        created=created_flag,
+        binding=binding_status,
+        repository=origin_repo,
+        retained_worktrees=rev_retained,
+        **rf,
+    )
+    out = _write_final_or_outcome(
+        run_dir,
+        plan,
+        record,
+        ready_fields=rf,
+        retained=rev_retained,
+        title=title,
+        body=body,
+        success_status=DeliverStatus.ADOPTED_READY,
+        success_message="adopted ready pull request after exact-head revalidation",
+    )
+    if out.status is DeliverStatus.ADOPTED_READY and out.record_path is not None:
+        out = dataclasses.replace(out, reason=ADOPTED_READY_REASON)
+        _remove_transients(run_dir)
+    return out
+
+
+def _run_fresh_delivery(
+    plan: DeliverPlan,
+    request: DeliverRunRequest | DeliverRequest,
+    *,
+    origin_root: Path,
+    home: Path,
+    origin_repo: str,
+    identity_key: str,
+    binding_status: str,
+    reviewer: CrossFamilyReviewer | None,
+    active_runner: CommandRunner,
+    push_runner: CommandRunner | None,
+    deadline_s: float,
+    clock: Clock | None,
+    holder_scan: Callable[[Path], bool] | None,
+    push_timeout_s: float,
+) -> DeliverOutcome:
+    run_dir = Path(request.run_dir)
+    repo_dir = getattr(request, "repo_dir", None)
+    rendered = render_pull_request(plan)
+    run_ready_flag = bool(getattr(request, "run_ready_gate", True))
+
+    pub: PublishResult | PublishError | None = None
+    worktree_error_out: DeliverOutcome | None = None
+    wt_owner: DeliveryWorktree | None = None
+    try:
+        with contextlib.ExitStack() as push_stack:
+            if repo_dir is not None:
+                cwd: Path = _validate_push_from(Path(repo_dir), origin_root)
+            else:
+                wt_owner = DeliveryWorktree(
+                    origin_root,
+                    home,
+                    plan.run_id,
+                    plan.integration_commit,
+                    runner=active_runner,
+                    repository_key=identity_key,
+                    acquire_lock=False,
+                    holder_scan=holder_scan,
+                )
+                cwd = push_stack.enter_context(wt_owner)
+
+            worktree_error = _check_worktree(plan, active_runner, cwd)
+            if worktree_error is not None:
+                worktree_error_out = _outcome(
+                    plan,
+                    DeliverStatus.FAILED,
+                    reason=worktree_error.reason.value,
+                    message=worktree_error.message,
+                    title=rendered.title,
+                    body=rendered.body,
+                )
+            else:
+                pub = _publish(
+                    plan,
+                    rendered.title,
+                    rendered.body,
+                    runner=active_runner,
+                    push_runner=push_runner,
+                    cwd=cwd,
+                    intent=run_dir / "pr-create.intent",
+                    repository=origin_repo,
+                    expected_origin=origin_repo,
+                )
+    except _IsolationRefusalError as exc:
+        return _outcome(plan, DeliverStatus.REFUSED, reason=exc.code, message=exc.code)
+    except (OSError, ValueError, RuntimeError) as exc:
+        code = (
+            str(exc)
+            if str(exc)
+            in {
+                "origin_credentials_in_url",
+                "origin_unresolved",
+                "origin_ambiguous",
+                "origin_changed",
+            }
+            else ""
+        )
+        return _outcome(
+            plan,
+            DeliverStatus.REFUSED,
+            reason=code or "push_worktree_not_isolated",
+            message=code or "push_worktree_not_isolated",
+        )
+
+    # Push worktree context has exited here: worktree removed before ready gate/CI wait.
+    retained_push = (
+        tuple(str(r.worktree_path) for r in wt_owner.retained) if wt_owner is not None else ()
+    )
+    if worktree_error_out is not None:
+        return _attach_retained(worktree_error_out, retained_push)
+    assert pub is not None
+    if isinstance(pub, PublishError):
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=pub.reason.value,
+                message=pub.message,
+                title=rendered.title,
+                body=rendered.body,
+            ),
+            retained_push,
+        )
+
+    pr_number = _pr_number_from_url(pub.pr_url)
+    if not pub.pr_url or not _PR_URL_RE.fullmatch(pub.pr_url) or pr_number <= 0:
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.REFUSED,
+                reason=DeliverServiceReason.PR_NOT_DRAFT.value,
+                message="published pull request URL does not match resolved repository",
+                title=rendered.title,
+                body=rendered.body,
+            ),
+            retained_push,
+        )
+
+    stamp = _timestamp(clock or _utc_now)
+    pending = _DeliveryPending(
+        run_id=plan.run_id,
+        issue_number=plan.issue_number,
+        repository=origin_repo,
+        pr_url=pub.pr_url,
+        branch=pub.branch,
+        base_branch=plan.base_branch,
+        integration_commit=plan.integration_commit,
+        receipt_digest=plan.receipt_digest,
+        events_digest=plan.events_digest,
+        head_sha=plan.integration_commit.lower(),
+        created=pub.created,
+        created_at=stamp,
+    )
+    try:
+        _write_delivery_pending(run_dir, pending)
+    except OSError:
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.RECORD_WRITE_FAILED.value,
+                message="delivery-pending.json write failed before ready gate; pull request left draft",
+                pr_url=pub.pr_url,
+                title=rendered.title,
+                body=rendered.body,
+                created=pub.created,
+                branch=pub.branch,
+            ),
+            retained_push,
+        )
+
+    out = _gate_and_mark_draft(
+        plan,
+        request,
+        pr_url=pub.pr_url,
+        branch=pub.branch,
+        head_sha=plan.integration_commit.lower(),
+        created_flag=pub.created,
+        binding_status=binding_status,
+        origin_root=origin_root,
+        home=home,
+        origin_repo=origin_repo,
+        identity_key=identity_key,
+        reviewer=reviewer,
+        active_runner=active_runner,
+        deadline_s=deadline_s,
+        clock=clock,
+        holder_scan=holder_scan,
+        run_gate=run_ready_flag,
+    )
+    return _attach_retained(out, retained_push)
+
+
+def _run_resume_delivery(
+    plan: DeliverPlan,
+    request: DeliverRunRequest | DeliverRequest,
+    *,
+    pending: _DeliveryPending | None,
+    existing: DeliveryRecord | None,
+    binding_status: str,
+    origin_root: Path,
+    home: Path,
+    origin_repo: str,
+    identity_key: str,
+    reviewer: CrossFamilyReviewer | None,
+    active_runner: CommandRunner,
+    deadline_s: float,
+    clock: Clock | None,
+    holder_scan: Callable[[Path], bool] | None,
+) -> DeliverOutcome:
+    run_dir = Path(request.run_dir)
+    intent_path = run_dir / "pr-create.intent"
+    has_intent = os.path.lexists(intent_path)
+
+    if pending is not None:
+        candidate_ref = pending.pr_url
+    elif existing is not None and not existing.ready:
+        candidate_ref = existing.pr_url
+    elif has_intent:
+        marker_url = find_intent_marker_pr(
+            plan, intent_path, runner=active_runner, cwd=origin_root, repository=origin_repo
+        )
+        if marker_url is None:
+            # Once intent exists, never issue another create and never push.
+            return _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason="creation_unconfirmed",
+                message="PR creation unconfirmed; no new create attempted. Reconcile the original PR.",
+            )
+        candidate_ref = marker_url
+    else:
+        candidate_ref = plan.head_branch
+
+    snapshot = read_pr_snapshot(
+        active_runner, candidate_ref, repository=origin_repo, cwd=origin_root
+    )
+
+    pending_correlation = (
+        pending is not None and snapshot is not None and snapshot.url == pending.pr_url
+    )
+    marker_ok = False
+    if has_intent and snapshot is not None and snapshot.body is not None:
+        try:
+            token = intent_path.read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            token = ""
+        if re.fullmatch(r"[0-9a-f]{32}", token):
+            marker_line = f"<!-- verdict-create:{token} -->"
+            marker_ok = marker_line in snapshot.body.splitlines()
+    correlation_ok = pending_correlation or marker_ok
+
+    reason_code, lineage = _row2_identity_reason(
+        snapshot,
+        plan=plan,
+        origin_repo=origin_repo,
+        pending=pending,
+        correlation_ok=correlation_ok,
+        run_dir=run_dir,
+    )
+    if reason_code:
+        status = (
+            DeliverStatus.FAILED
+            if reason_code
+            in {
+                DeliverServiceReason.RECORD_INVALID.value,
+                DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value,
+            }
+            else DeliverStatus.REFUSED
+        )
+        return _outcome(
+            plan,
+            status,
+            reason=reason_code,
+            message=f"pull request retry identity check failed: {reason_code}",
+            pr_url=snapshot.url if snapshot is not None else "",
+        )
+
+    if snapshot is None or snapshot.is_draft is None:
+        return _outcome(
+            plan,
+            DeliverStatus.REFUSED,
+            reason=DeliverServiceReason.PR_NOT_DRAFT.value,
+            message=DeliverServiceReason.PR_NOT_DRAFT.value,
+        )
+    stamp = _timestamp(clock or _utc_now)
+    created_flag = (
+        existing.created if existing is not None else (pending.created if pending else False)
+    )
+    if pending is None:
+        persist = _DeliveryPending(
+            run_id=plan.run_id,
+            issue_number=plan.issue_number,
+            repository=origin_repo,
+            pr_url=snapshot.url,
+            branch=plan.head_branch,
+            base_branch=plan.base_branch,
+            integration_commit=plan.integration_commit,
+            receipt_digest=plan.receipt_digest,
+            events_digest=plan.events_digest,
+            head_sha=snapshot.head_sha,
+            created=created_flag,
+            created_at=stamp,
+        )
+        try:
+            _write_delivery_pending(run_dir, persist)
+        except OSError:
+            return _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.RECORD_WRITE_FAILED.value,
+                message="delivery-pending.json write failed before gate",
+                pr_url=snapshot.url,
+            )
+
+    run_ready_flag = bool(getattr(request, "run_ready_gate", True))
+    if snapshot.is_draft:
+        return _gate_and_mark_draft(
+            plan,
+            request,
+            pr_url=snapshot.url,
+            branch=plan.head_branch,
+            head_sha=snapshot.head_sha,
+            created_flag=created_flag,
+            binding_status=binding_status,
+            origin_root=origin_root,
+            home=home,
+            origin_repo=origin_repo,
+            identity_key=identity_key,
+            reviewer=reviewer,
+            active_runner=active_runner,
+            deadline_s=deadline_s,
+            clock=clock,
+            holder_scan=holder_scan,
+            run_gate=run_ready_flag,
+        )
+    return _adopt_ready_pr(
+        plan,
+        request,
+        snapshot=snapshot,
+        binding_status=binding_status,
+        origin_root=origin_root,
+        home=home,
+        origin_repo=origin_repo,
+        identity_key=identity_key,
+        reviewer=reviewer,
+        active_runner=active_runner,
+        deadline_s=deadline_s,
+        clock=clock,
+        holder_scan=holder_scan,
+        lineage=lineage,
+        created_flag=created_flag,
     )
 
 
@@ -468,7 +1973,7 @@ def deliver_run(
     read_run_binding: Callable[[str], RunBinding | Mapping[str, Any] | None] | None = None,
     holder_scan: Callable[[Path], bool] | None = None,
 ) -> DeliverOutcome:
-    """Deliver a verified COMPLETE run as a draft pull request. Never raises on refusal."""
+    """Deliver a verified COMPLETE run through binding, publish, gate and final records."""
     deadline_s = float(getattr(request, "ci_deadline_s", DEFAULT_CI_DEADLINE_S))
     if not math.isfinite(deadline_s) or deadline_s <= 0:
         return _refused(
@@ -495,7 +2000,6 @@ def deliver_run(
     plan = decision
     run_dir = Path(request.run_dir)
     dry_run = bool(getattr(request, "dry_run", False))
-    repo_dir = getattr(request, "repo_dir", None)
     repo_root = getattr(request, "repo_root", None)
 
     if dry_run:
@@ -508,7 +2012,6 @@ def deliver_run(
             body=rendered_dry.body,
         )
 
-    # Resolve strict origin identity once from explicit --repo root or git root of cwd.
     origin_base = Path(repo_root).expanduser() if repo_root is not None else Path.cwd()
     try:
         identity = resolve_repository(origin_base)
@@ -520,7 +2023,7 @@ def deliver_run(
         )
     origin_root = identity.root
     origin_repo = identity.repository
-    if request.repository and not same_repository(request.repository, origin_repo):
+    if request.repository and not _same_repo_safe(request.repository, origin_repo):
         return _outcome(
             plan,
             DeliverStatus.REFUSED,
@@ -537,200 +2040,221 @@ def deliver_run(
             message="home_inside_checkout",
         )
 
-    try:
-        existing = read_delivery_record(run_dir)
-    except ValueError:
-        return _outcome(
-            plan,
-            DeliverStatus.FAILED,
-            reason=DeliverServiceReason.DELIVERY_RECORD_INVALID.value,
-            message=f"delivery record for run {plan.run_id} is not trustworthy",
-        )
-    if existing is not None:
-        mismatched = _record_mismatches(existing, plan, request.repository or origin_repo)
-        if mismatched:
-            return _outcome(
-                plan,
-                DeliverStatus.FAILED,
-                reason=DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value,
-                message=f"stored delivery record differs ({', '.join(mismatched)})",
-                pr_url=existing.pr_url,
-            )
-        return _outcome(
-            plan,
-            DeliverStatus.ALREADY_DELIVERED,
-            message=f"run {plan.run_id} was already delivered",
-            pr_url=existing.pr_url,
-            delivered_at=existing.delivered_at,
-            created=existing.created,
-            record_path=run_dir / DELIVERY_FILE,
-            branch=existing.branch or plan.head_branch,
-            ready=existing.ready,
-            ready_reason=existing.ready_reason,
-            review_level=existing.review_level,
-            reviewer_route=existing.reviewer_route,
-            extra_review_ran=existing.extra_review_ran,
-            extra_review_route=existing.extra_review_route,
-            extra_review_status=existing.extra_review_status,
-            extra_review_findings=existing.extra_review_findings,
-            extra_review_blocking=existing.extra_review_blocking,
-            extra_review_detail=existing.extra_review_detail,
-            ci_polls=existing.ci_polls,
-            retained_worktrees=existing.retained_worktrees,
-        )
-
-    rendered = render_pull_request(plan)
-    manual_unbound = bool(getattr(request, "manual_unbound", False))
-    reader = read_run_binding if read_run_binding is not None else DEFAULT_READ_RUN_BINDING
-    # Row 4: missing store/adapter is never confirmed absence, in either mode.
-    if reader is None:
-        return _outcome(
-            plan, DeliverStatus.REFUSED, reason="run_binding_missing", message="run_binding_missing"
-        )
-    try:
-        raw_binding = reader(plan.run_id)
-    except Exception:
-        return _outcome(
-            plan, DeliverStatus.REFUSED, reason="run_binding_missing", message="run_binding_missing"
-        )
-    binding_status = "bound"
-    if raw_binding is None:
-        if not manual_unbound:
-            return _outcome(
-                plan,
-                DeliverStatus.REFUSED,
-                reason="run_binding_missing",
-                message="no run binding exists",
-            )
-        binding_status = "manual_unbound"
-    else:
-        try:
-            if isinstance(raw_binding, Mapping):
-                raw_binding = RunBinding(
-                    run_id=raw_binding["run_id"],
-                    repository=raw_binding["repository"],
-                    issue_number=raw_binding["issue_number"],
-                    content_digest=raw_binding["content_digest"],
-                    integration_receipt_digest=str(
-                        raw_binding.get("integration_receipt_digest") or ""
-                    ),
-                )
-            if not isinstance(raw_binding, RunBinding):
-                raise ValueError("malformed binding")
-            if (
-                not all(
-                    isinstance(value, str) and value.strip()
-                    for value in (
-                        raw_binding.run_id,
-                        raw_binding.repository,
-                        raw_binding.content_digest,
-                    )
-                )
-                or isinstance(raw_binding.issue_number, bool)
-                or not isinstance(raw_binding.issue_number, int)
-                or not isinstance(raw_binding.integration_receipt_digest, str)
-            ):
-                raise ValueError("malformed binding")
-        except (KeyError, TypeError, ValueError):
-            return _outcome(
-                plan,
-                DeliverStatus.REFUSED,
-                reason="run_binding_missing",
-                message="run_binding_missing",
-            )
-        expected_digest = _expected_run_digest(run_dir, request)
-        if (
-            raw_binding.run_id != plan.run_id
-            or not same_repository(raw_binding.repository, origin_repo)
-            or raw_binding.issue_number != plan.issue_number
-            or (
-                bool(raw_binding.integration_receipt_digest)
-                and raw_binding.integration_receipt_digest != plan.receipt_digest
-            )
-            or (expected_digest is not None and raw_binding.content_digest != expected_digest)
-        ):
-            return _outcome(
-                plan,
-                DeliverStatus.REFUSED,
-                reason="run_repository_mismatch",
-                message="run_repository_mismatch",
-            )
-
     active_runner = runner or run_command
     push_runner = (
         None if runner is not None else functools.partial(run_command, timeout=push_timeout_s)
     )
-    worktree_owner: DeliveryWorktree | None = None
-    outcome_after: DeliverOutcome | None = None
-    result: PublishResult | PublishError | None = None
-    adopted_ready = False
+
     try:
-        with contextlib.ExitStack() as stack:
+        with contextlib.ExitStack() as outer_stack:
             lock_dir = home / "repos" / identity.key / "deliver"
             lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
             lock_dir.chmod(0o700)
             lock_file = (lock_dir / f"{plan.run_id}.lock").open("a+b")
-            stack.callback(lock_file.close)
+            outer_stack.callback(lock_file.close)
             try:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise DeliveryBusyError("delivery_in_progress") from None
-            stack.callback(lambda: fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN))
+            outer_stack.callback(lambda: fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN))
 
-            if repo_dir is not None:
-                cwd: Path = _validate_push_from(Path(repo_dir), origin_root)
-            else:
-                worktree_owner = DeliveryWorktree(
-                    origin_root,
-                    home,
-                    plan.run_id,
-                    plan.integration_commit,
-                    runner=active_runner,
-                    repository_key=identity.key,
-                    acquire_lock=False,
-                    holder_scan=holder_scan,
-                )
-                cwd = stack.enter_context(worktree_owner)
-
-            worktree_error = _check_worktree(plan, active_runner, cwd)
-            if worktree_error is not None:
-                outcome_after = _outcome(
+            # Reconcile any interrupted journal and read records under the run lock.
+            try:
+                _reconcile_delivery_journal(run_dir, plan.run_id, plan.issue_number)
+                existing = read_delivery_record(run_dir)
+            except (OSError, ValueError):
+                return _outcome(
                     plan,
                     DeliverStatus.FAILED,
-                    reason=worktree_error.reason.value,
-                    message=worktree_error.message,
-                    title=rendered.title,
-                    body=rendered.body,
+                    reason=DeliverServiceReason.DELIVERY_RECORD_INVALID.value,
+                    message=f"delivery record for run {plan.run_id} is not trustworthy",
                 )
-            else:
-                adopted = _find_ready_pr(plan, active_runner, cwd, origin_repo)
-                if adopted is not None:
-                    result = adopted
-                    adopted_ready = True
-                else:
-                    result = _publish(
+            if existing is not None:
+                mismatched = _record_mismatches(existing, plan, origin_repo)
+                if mismatched:
+                    return _outcome(
                         plan,
-                        rendered.title,
-                        rendered.body,
-                        runner=active_runner,
-                        push_runner=push_runner,
-                        cwd=cwd,
-                        intent=run_dir / "pr-create.intent",
-                        repository=origin_repo,
-                        expected_origin=origin_repo,
+                        DeliverStatus.FAILED,
+                        reason=DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value,
+                        message=f"stored delivery record differs ({', '.join(mismatched)})",
+                        pr_url=existing.pr_url,
                     )
-                    adopted_ready = False
-    except DeliveryBusyError:
-        return _attach_retained(
-            _outcome(
+                if existing.ready:
+                    _remove_transients(run_dir)
+                    return _outcome(
+                        plan,
+                        DeliverStatus.ALREADY_DELIVERED,
+                        message=f"run {plan.run_id} was already delivered",
+                        pr_url=existing.pr_url,
+                        delivered_at=existing.delivered_at,
+                        created=existing.created,
+                        record_path=run_dir / DELIVERY_FILE,
+                        branch=existing.branch or plan.head_branch,
+                        ready=existing.ready,
+                        ready_reason=existing.ready_reason,
+                        review_level=existing.review_level,
+                        reviewer_route=existing.reviewer_route,
+                        extra_review_ran=existing.extra_review_ran,
+                        extra_review_route=existing.extra_review_route,
+                        extra_review_status=existing.extra_review_status,
+                        extra_review_findings=existing.extra_review_findings,
+                        extra_review_blocking=existing.extra_review_blocking,
+                        extra_review_detail=existing.extra_review_detail,
+                        ci_polls=existing.ci_polls,
+                        retained_worktrees=existing.retained_worktrees,
+                        evidence=existing.evidence,
+                    )
+
+            # Row 4 binding availability check (preflight: leaves records unchanged).
+            manual_unbound = bool(getattr(request, "manual_unbound", False))
+            reader = read_run_binding if read_run_binding is not None else DEFAULT_READ_RUN_BINDING
+            if reader is None:
+                return _outcome(
+                    plan,
+                    DeliverStatus.REFUSED,
+                    reason="run_binding_missing",
+                    message="run_binding_missing",
+                )
+            try:
+                raw_binding = reader(plan.run_id)
+            except Exception:
+                return _outcome(
+                    plan,
+                    DeliverStatus.REFUSED,
+                    reason="run_binding_missing",
+                    message="run_binding_missing",
+                )
+            binding_status = "bound"
+            if raw_binding is None:
+                if not manual_unbound:
+                    return _outcome(
+                        plan,
+                        DeliverStatus.REFUSED,
+                        reason="run_binding_missing",
+                        message="no run binding exists",
+                    )
+                binding_status = "manual_unbound"
+            else:
+                try:
+                    if isinstance(raw_binding, Mapping):
+                        raw_binding = RunBinding(
+                            run_id=raw_binding["run_id"],
+                            repository=raw_binding["repository"],
+                            issue_number=raw_binding["issue_number"],
+                            content_digest=raw_binding["content_digest"],
+                            integration_receipt_digest=str(
+                                raw_binding.get("integration_receipt_digest") or ""
+                            ),
+                        )
+                    if not isinstance(raw_binding, RunBinding):
+                        raise ValueError("malformed binding")
+                    if (
+                        not all(
+                            isinstance(value, str) and value.strip()
+                            for value in (
+                                raw_binding.run_id,
+                                raw_binding.repository,
+                                raw_binding.content_digest,
+                            )
+                        )
+                        or isinstance(raw_binding.issue_number, bool)
+                        or not isinstance(raw_binding.issue_number, int)
+                        or not isinstance(raw_binding.integration_receipt_digest, str)
+                    ):
+                        raise ValueError("malformed binding")
+                except (KeyError, TypeError, ValueError):
+                    return _outcome(
+                        plan,
+                        DeliverStatus.REFUSED,
+                        reason="run_binding_missing",
+                        message="run_binding_missing",
+                    )
+                expected_digest = _expected_run_digest(run_dir, request)
+                if (
+                    raw_binding.run_id != plan.run_id
+                    or not _same_repo_safe(raw_binding.repository, origin_repo)
+                    or raw_binding.issue_number != plan.issue_number
+                    or (
+                        bool(raw_binding.integration_receipt_digest)
+                        and raw_binding.integration_receipt_digest != plan.receipt_digest
+                    )
+                    or (
+                        expected_digest is not None
+                        and raw_binding.content_digest != expected_digest
+                    )
+                ):
+                    return _outcome(
+                        plan,
+                        DeliverStatus.REFUSED,
+                        reason="run_repository_mismatch",
+                        message="run_repository_mismatch",
+                    )
+
+            # Pending record validation: mismatch rejects before any gh/push command.
+            try:
+                pending = _read_delivery_pending(run_dir)
+            except (ValueError, OSError):
+                return _outcome(
+                    plan,
+                    DeliverStatus.FAILED,
+                    reason=DeliverServiceReason.DELIVERY_RECORD_INVALID.value,
+                    message="delivery-pending.json is not trustworthy",
+                )
+            if pending is not None:
+                pm = _pending_mismatches(pending, plan, origin_repo)
+                if pm:
+                    return _outcome(
+                        plan,
+                        DeliverStatus.FAILED,
+                        reason=DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value,
+                        message=f"pending delivery record differs ({', '.join(pm)})",
+                        pr_url=pending.pr_url,
+                    )
+
+            has_resume_source = (
+                pending is not None
+                or (existing is not None and not existing.ready)
+                or os.path.lexists(run_dir / "pr-create.intent")
+            )
+            if has_resume_source:
+                return _run_resume_delivery(
+                    plan,
+                    request,
+                    pending=pending,
+                    existing=existing,
+                    binding_status=binding_status,
+                    origin_root=origin_root,
+                    home=home,
+                    origin_repo=origin_repo,
+                    identity_key=identity.key,
+                    reviewer=reviewer,
+                    active_runner=active_runner,
+                    deadline_s=deadline_s,
+                    clock=clock,
+                    holder_scan=holder_scan,
+                )
+            return _run_fresh_delivery(
                 plan,
-                DeliverStatus.REFUSED,
-                reason="delivery_in_progress",
-                message="another delivery is in progress for this run",
-            ),
-            tuple(str(r.worktree_path) for r in worktree_owner.retained)
-            if worktree_owner is not None
-            else (),
+                request,
+                origin_root=origin_root,
+                home=home,
+                origin_repo=origin_repo,
+                identity_key=identity.key,
+                binding_status=binding_status,
+                reviewer=reviewer,
+                active_runner=active_runner,
+                push_runner=push_runner,
+                deadline_s=deadline_s,
+                clock=clock,
+                holder_scan=holder_scan,
+                push_timeout_s=push_timeout_s,
+            )
+    except DeliveryBusyError:
+        return _outcome(
+            plan,
+            DeliverStatus.REFUSED,
+            reason="delivery_in_progress",
+            message="another delivery is in progress for this run",
         )
     except _IsolationRefusalError as exc:
         return _outcome(plan, DeliverStatus.REFUSED, reason=exc.code, message=exc.code)
@@ -747,132 +2271,22 @@ def deliver_run(
             }
             else ""
         )
+        if code:
+            return _outcome(plan, DeliverStatus.REFUSED, reason=code, message=code)
         return _outcome(
             plan,
-            DeliverStatus.REFUSED,
-            reason=code or "push_worktree_not_isolated",
-            message=code or "push_worktree_not_isolated",
+            DeliverStatus.FAILED,
+            reason=DeliverServiceReason.DELIVERY_INTERNAL_ERROR.value,
+            message="unexpected delivery failure",
         )
-
-    retained = (
-        tuple(str(item.worktree_path) for item in worktree_owner.retained)
-        if worktree_owner is not None
-        else ()
-    )
-    if outcome_after is not None:
-        return _attach_retained(outcome_after, retained)
-    assert result is not None
-    if isinstance(result, PublishError):
-        return _attach_retained(
-            _outcome(
-                plan,
-                DeliverStatus.FAILED,
-                reason=result.reason.value,
-                message=result.message,
-                title=rendered.title,
-                body=rendered.body,
-            ),
-            retained,
-        )
-
-    ready_fields: dict[str, Any] = {
-        "ready": adopted_ready,
-        "ready_reason": "adopted_ready_pr" if adopted_ready else READY_SKIPPED,
-        "review_level": plan.review.level,
-        "reviewer_route": plan.review.route_id,
-        "extra_review_ran": False,
-        "extra_review_route": "",
-        "extra_review_status": "",
-        "extra_review_findings": 0,
-        "extra_review_blocking": 0,
-        "extra_review_detail": "",
-        "ci_polls": 0,
-    }
-    gate_cwd = Path(repo_dir).expanduser().resolve() if repo_dir is not None else origin_root
-    if bool(getattr(request, "run_ready_gate", True)) and not adopted_ready:
-        gate = run_pr_ready_gate(
-            plan,
-            pr_ref=result.pr_url,
-            head_sha=plan.integration_commit,
-            reviewer=reviewer,
-            runner=active_runner,
-            cwd=gate_cwd,
-            repository=origin_repo,
-            deadline_s=deadline_s,
-        )
-        ready_fields.update(
-            ready=gate.ready,
-            ready_reason=gate.reason.value if gate.reason is not None else "",
-            extra_review_ran=gate.review_ran,
-            ci_polls=gate.polls,
-        )
-        if gate.extra_review is not None:
-            ready_fields.update(
-                extra_review_route=gate.extra_review.route_id,
-                extra_review_status=gate.extra_review.status,
-                extra_review_findings=gate.extra_review.findings,
-                extra_review_blocking=gate.extra_review.blocking,
-                extra_review_detail=gate.extra_review.detail,
-            )
-
-    stamp = _timestamp(clock or _utc_now)
-    record = DeliveryRecord(
-        run_id=plan.run_id,
-        issue_number=plan.issue_number,
-        pr_url=result.pr_url,
-        branch=result.branch,
-        base_branch=plan.base_branch,
-        integration_commit=plan.integration_commit,
-        receipt_digest=plan.receipt_digest,
-        events_digest=plan.events_digest,
-        delivered_at=stamp,
-        created=result.created,
-        binding=binding_status,
-        repository=origin_repo,
-        retained_worktrees=retained,
-        **ready_fields,
-    )
-    try:
-        record_path = write_delivery_record(run_dir, record)
-    except OSError:
-        return _attach_retained(
-            _outcome(
-                plan,
-                DeliverStatus.FAILED,
-                reason=DeliverServiceReason.RECORD_WRITE_FAILED.value,
-                message=f"pull request {result.pr_url} exists but the delivery record failed",
-                pr_url=result.pr_url,
-                title=rendered.title,
-                body=rendered.body,
-                created=result.created,
-                branch=result.branch,
-                **ready_fields,
-            ),
-            retained,
-        )
-    return _attach_retained(
-        _outcome(
-            plan,
-            DeliverStatus.DELIVERED,
-            message=(
-                "created draft pull request" if result.created else "reused open pull request"
-            ),
-            pr_url=result.pr_url,
-            title=rendered.title,
-            body=rendered.body,
-            delivered_at=stamp,
-            created=result.created,
-            record_path=record_path,
-            branch=result.branch,
-            **ready_fields,
-        ),
-        retained,
-    )
 
 
 __all__ = [
+    "ADOPTED_READY_REASON",
     "DELIVERY_DIGEST_FILE",
     "DELIVERY_FILE",
+    "EVIDENCE_FILE",
+    "PENDING_FILE",
     "DeliverOutcome",
     "DeliverReason",
     "DeliverRunRequest",
@@ -882,5 +2296,6 @@ __all__ = [
     "RunBinding",
     "deliver_run",
     "read_delivery_record",
+    "revalidate_head",
     "write_delivery_record",
 ]

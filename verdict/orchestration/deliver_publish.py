@@ -45,6 +45,9 @@ _TIMEOUT_RC = 124
 _BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 _SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _PR_URL_RE = re.compile(r"https?://\S+/pull/\d+")
+_PR_SNAPSHOT_URL_RE = re.compile(
+    r"^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([1-9][0-9]*)$"
+)
 _REF_REJECTED_RE = re.compile(r"^\s*!\s*\[", re.MULTILINE)
 _REPOSITORY_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _REF_CONFLICT_MARKERS = ("non-fast-forward", "fetch first", "already exists", "stale info")
@@ -531,63 +534,177 @@ def find_open_pr(
     return None, None
 
 
-def find_ready_pr(
-    plan: DeliverPlan, runner: CommandRunner, cwd: Path | None = None, repository: str | None = None
-) -> PublishResult | None:
-    """Return an open ready PR whose head and branch match the plan, if one exists.
+@dataclass(frozen=True)
+class PrSnapshot:
+    """Live PR identity and branch/head fields read from GitHub via ``gh pr view``."""
 
-    Used only when there is no delivery record yet, to adopt an interrupted delivery
-    whose pull request was already marked ready. A lookup failure is treated as no
-    match so the normal publish path still produces its own error.
-    """
+    number: int
+    url: str
+    state: str
+    is_draft: bool | None
+    head_sha: str
+    base_branch: str
+    head_branch: str
+    base_repo: str
+    head_repo: str
+    body: str | None
+
+
+def _repo_slug_from_json(value: object, owner_fallback: object = None) -> str:
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, dict):
+        nwo = value.get("nameWithOwner")
+        if isinstance(nwo, str) and nwo.strip():
+            return nwo.strip()
+        name = value.get("name")
+        owner = value.get("owner")
+        login = ""
+        if isinstance(owner, dict) and isinstance(owner.get("login"), str):
+            login = str(owner["login"])
+        elif isinstance(owner, str):
+            login = owner
+        elif isinstance(owner_fallback, dict) and isinstance(owner_fallback.get("login"), str):
+            login = str(owner_fallback["login"])
+        if isinstance(name, str) and name and login:
+            return f"{login}/{name}"
+    return ""
+
+
+def read_pr_snapshot(
+    runner: CommandRunner, pr_ref: str, *, repository: str, cwd: Path | None = None
+) -> PrSnapshot | None:
+    """Read live PR state/repository/branch/head fields with ``--repo``; None on read failure."""
     try:
-        repository = _resolve_target(repository, cwd, runner)
+        repo_slug = _require_repo_slug(repository)
     except ValueError:
         return None
-    repo_args = ["--repo", repository] if repository else []
+    ref = pr_ref.strip()
+    if not ref:
+        return None
     result = runner(
         [
             "gh",
             "pr",
-            "list",
-            *repo_args,
-            "--state",
-            "open",
-            "--head",
-            plan.head_branch.strip(),
-            "--base",
-            plan.base_branch.strip(),
+            "view",
+            "--repo",
+            repo_slug,
+            ref,
             "--json",
-            "number,url,isDraft,headRefOid",
-            "--limit",
-            "1",
+            "number,url,state,isDraft,headRefOid,baseRefName,headRefName,"
+            "headRepository,headRepositoryOwner,body",
         ],
         cwd,
     )
     if result.returncode != 0:
         return None
     try:
-        rows = json.loads(result.stdout or "[]")
-    except json.JSONDecodeError:
+        raw = json.loads(result.stdout or "")
+    except ValueError:
         return None
-    if not isinstance(rows, list) or len(rows) != 1:
+    if not isinstance(raw, dict):
         return None
-    row = rows[0]
-    if not isinstance(row, dict):
-        return None
-    url = row.get("url")
-    head = str(row.get("headRefOid") or "")
-    head_match = head == plan.integration_commit or (
-        len(plan.integration_commit) < 40 and head.startswith(plan.integration_commit)
+    number = raw.get("number")
+    num = number if isinstance(number, int) and not isinstance(number, bool) else 0
+    is_draft_raw = raw.get("isDraft")
+    is_draft = is_draft_raw if isinstance(is_draft_raw, bool) else None
+    body_raw = raw.get("body")
+    body = body_raw if isinstance(body_raw, str) else None
+    url_raw = raw.get("url")
+    url = url_raw.strip() if isinstance(url_raw, str) else ""
+    url_match = _PR_SNAPSHOT_URL_RE.fullmatch(url)
+    url_repo = f"{url_match.group(1)}/{url_match.group(2)}" if url_match else ""
+    url_number = int(url_match.group(3)) if url_match else 0
+    requested_url = _PR_SNAPSHOT_URL_RE.fullmatch(ref)
+    requested_number = (
+        int(requested_url.group(3)) if requested_url else int(ref) if ref.isdecimal() else 0
     )
-    if (
-        row.get("isDraft") is False
-        and isinstance(url, str)
-        and _PR_URL_RE.fullmatch(url)
-        and head_match
-    ):
-        return PublishResult(pr_url=url, branch=plan.head_branch.strip(), created=False)
-    return None
+    requested_repo = (
+        f"{requested_url.group(1)}/{requested_url.group(2)}" if requested_url else repo_slug
+    )
+    base_repo = (
+        url_repo
+        if num > 0
+        and num == url_number
+        and num == requested_number
+        and url_repo.casefold() == repo_slug.casefold()
+        and requested_repo.casefold() == repo_slug.casefold()
+        else ""
+    )
+    head_repo = _repo_slug_from_json(raw.get("headRepository"), raw.get("headRepositoryOwner"))
+    if head_repo.casefold() != repo_slug.casefold():
+        head_repo = ""
+    return PrSnapshot(
+        number=num,
+        url=url,
+        state=str(raw.get("state") or "").upper(),
+        is_draft=is_draft,
+        head_sha=str(raw.get("headRefOid") or "").strip().lower(),
+        base_branch=str(raw.get("baseRefName") or ""),
+        head_branch=str(raw.get("headRefName") or ""),
+        base_repo=base_repo,
+        head_repo=head_repo,
+        body=body,
+    )
+
+
+def find_intent_marker_pr(
+    plan: DeliverPlan,
+    intent: Path,
+    *,
+    runner: CommandRunner,
+    cwd: Path | None = None,
+    repository: str,
+) -> str | None:
+    """Find the single PR carrying this run's intent marker (draft, ready or closed).
+
+    Read-only: never creates or pushes. Returns None when the intent token is
+    malformed or zero/multiple matching PRs exist (caller fails closed with
+    ``creation_unconfirmed``).
+    """
+    try:
+        repo_slug = _require_repo_slug(repository)
+        token = intent.read_text(encoding="ascii")
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        return None
+    result = runner(
+        [
+            "gh",
+            "pr",
+            "list",
+            "--repo",
+            repo_slug,
+            "--state",
+            "all",
+            "--limit",
+            "100",
+            "--json",
+            "number,url,state,isDraft,headRefOid,body",
+        ],
+        cwd,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        rows = json.loads(result.stdout or "")
+    except ValueError:
+        return None
+    if not isinstance(rows, list) or len(rows) >= 100:
+        return None
+    marker = f"<!-- verdict-create:{token} -->"
+    urls: list[str] = []
+    for row in rows:
+        if (
+            isinstance(row, dict)
+            and isinstance(row.get("body"), str)
+            and marker in row["body"].splitlines()
+            and isinstance(row.get("url"), str)
+            and _PR_URL_RE.fullmatch(row["url"])
+        ):
+            urls.append(row["url"])
+    return urls[0] if len(urls) == 1 else None
 
 
 def create_draft_pr(

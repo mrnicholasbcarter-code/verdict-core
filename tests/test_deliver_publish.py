@@ -113,6 +113,102 @@ def _open_pr(**fields: object) -> CommandResult:
     return CommandResult(0, json.dumps([row]))
 
 
+def test_read_pr_snapshot_uses_supported_cli_json_and_url_identity() -> None:
+    response = {
+        "number": 42,
+        "url": PR_URL,
+        "state": "OPEN",
+        "isDraft": True,
+        "headRefOid": SHA,
+        "baseRefName": "main",
+        "headRefName": BRANCH,
+        "headRepository": {"name": "repo", "owner": {"login": "acme"}},
+        "headRepositoryOwner": {"login": "acme"},
+        "body": "body",
+    }
+    runner = FakeRunner(handlers={("gh", "pr", "view"): CommandResult(0, json.dumps(response))})
+
+    snapshot = deliver_publish.read_pr_snapshot(runner, PR_URL, repository="acme/repo")
+
+    assert snapshot is not None
+    assert snapshot.number == 42
+    assert snapshot.base_repo == "acme/repo"
+    assert snapshot.head_repo == "acme/repo"
+    command = runner.calls[0]
+    assert "baseRepository" not in command[command.index("--json") + 1].split(",")
+    assert command[command.index("--repo") + 1] == "acme/repo"
+
+
+@pytest.mark.parametrize("pr_ref", [PR_URL, "42"])
+def test_read_pr_snapshot_marks_response_number_mismatch_untrusted(pr_ref: str) -> None:
+    response = {
+        "number": 43,
+        "url": PR_URL,
+        "state": "OPEN",
+        "isDraft": False,
+        "headRefOid": SHA,
+        "baseRefName": "main",
+        "headRefName": BRANCH,
+        "headRepository": {"name": "repo", "owner": {"login": "acme"}},
+    }
+    runner = FakeRunner(handlers={("gh", "pr", "view"): CommandResult(0, json.dumps(response))})
+    snapshot = deliver_publish.read_pr_snapshot(runner, pr_ref, repository="acme/repo")
+
+    assert snapshot is not None
+    assert snapshot.state == "OPEN"
+    assert snapshot.is_draft is False
+    assert snapshot.base_repo == ""
+
+
+@pytest.mark.parametrize(
+    ("response", "untrusted_field"),
+    [
+        (
+            {
+                "number": 42,
+                "url": "https://github.com/other/repo/pull/42",
+                "baseRefName": "main",
+                "headRefName": BRANCH,
+                "headRefOid": SHA,
+                "headRepository": {"name": "repo", "owner": {"login": "acme"}},
+            },
+            "base_repo",
+        ),
+        (
+            {
+                "number": 43,
+                "url": PR_URL,
+                "baseRefName": "main",
+                "headRefName": BRANCH,
+                "headRefOid": SHA,
+                "headRepository": {"name": "repo", "owner": {"login": "acme"}},
+            },
+            "base_repo",
+        ),
+        (
+            {
+                "number": 42,
+                "url": PR_URL,
+                "baseRefName": "main",
+                "headRefName": BRANCH,
+                "headRefOid": SHA,
+                "headRepository": None,
+            },
+            "head_repo",
+        ),
+    ],
+)
+def test_read_pr_snapshot_rejects_unverifiable_or_foreign_identity(
+    response: dict[str, object], untrusted_field: str
+) -> None:
+    runner = FakeRunner(handlers={("gh", "pr", "view"): CommandResult(0, json.dumps(response))})
+    snapshot = deliver_publish.read_pr_snapshot(runner, PR_URL, repository="acme/repo")
+    assert snapshot is not None
+    assert snapshot.state == response.get("state", "")
+    assert getattr(snapshot, untrusted_field) == ""
+    assert snapshot.is_draft is response.get("isDraft")
+
+
 def test_existing_open_draft_pr_is_reused_without_second_create() -> None:
     runner = FakeRunner(handlers={("gh", "pr", "list"): _open_pr()})
     result = _publish(runner)

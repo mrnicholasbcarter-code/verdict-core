@@ -11,7 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from tests.test_deliver_service import BRANCH, INTEGRATION, PR_URL, FakeRunner, _make_run
+from tests.test_deliver_service import (
+    BRANCH,
+    INTEGRATION,
+    PR_URL,
+    FakeRunner,
+    ReadyGhRunner,
+    _make_run,
+)
 from verdict import cli
 from verdict.commands.parsers_deliver import EXIT_REFUSED
 from verdict.orchestration import deliver_service
@@ -71,11 +78,11 @@ def test_success_prints_draft_pr_url(
 
 
 def test_redelivery_is_idempotent(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    runner: FakeRunner,
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # First run produces terminal ready delivery.json; second run is read-only.
+    runner = ReadyGhRunner()
+    monkeypatch.setattr(deliver_service, "run_command", runner)
     run_dir = _make_run(tmp_path)
     _deliver(monkeypatch, run_dir)
     assert capsys.readouterr().out.strip() == PR_URL

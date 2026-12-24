@@ -7,11 +7,16 @@ model call runs and no real home directory is touched.
 from __future__ import annotations
 
 import inspect
+import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from tests.test_deliver_service import PR_URL as DELIVER_PR_URL
+from tests.test_deliver_service import _make_run as _deliver_make_run
+from tests.test_deliver_service import _request as _deliver_request
 from verdict import cli
 from verdict.orchestration import deliver_review, deliver_service
 from verdict.orchestration.contracts import ReviewFinding, ReviewResult
@@ -206,3 +211,172 @@ def test_error_helper_requires_the_review_result() -> None:
     assert replaced.status == "ERROR"
     assert replaced.detail == "blocked"
     assert replaced.route_id == "gm/gemini-3"
+
+
+# --- deliver-hands-off section 2: revalidation in a detached review worktree ---
+
+
+def _real_git_repo_with_two_commits(tmp_path: Path) -> tuple[Path, str, str]:
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    for argv in (
+        ["git", "init", "-q", "-b", "main"],
+        ["git", "config", "user.email", "t@example.org"],
+        ["git", "config", "user.name", "Test"],
+    ):
+        subprocess.run(["git", "-C", str(repo), *argv[1:]], check=True)
+    (repo / "a.py").write_text("x = 1\n")
+    subprocess.run(["git", "-C", str(repo), "add", "a.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "base"], check=True)
+    sha_a = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    (repo / "b.py").write_text("y = 2\n")
+    subprocess.run(["git", "-C", str(repo), "add", "b.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "repair"], check=True)
+    sha_b = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(bare)], check=True)
+    return repo, sha_a, sha_b
+
+
+def _git_real_gh_stub_runner(head_sha: str, gh_calls: list[list[str]]):
+    from verdict.orchestration.deliver_publish import CommandResult, run_command
+
+    def runner(argv: Any, cwd: Any) -> CommandResult:
+        call = [str(a) for a in argv]
+        if call and call[0] == "git":
+            # Real git execution: real detached worktree checkout and removal.
+            return run_command(call, cwd)
+        gh_calls.append(call)
+        if call[:3] == ["gh", "pr", "view"]:
+            return CommandResult(0, json.dumps({"headRefOid": head_sha}))
+        if call[:2] == ["gh", "api"] and "/check-runs" in call[2]:
+            return CommandResult(
+                0,
+                json.dumps(
+                    {
+                        "total_count": 1,
+                        "check_runs": [
+                            {"name": "ci", "status": "completed", "conclusion": "success"}
+                        ],
+                    }
+                ),
+            )
+        if call[:2] == ["gh", "api"] and call[2].endswith("/status"):
+            return CommandResult(0, json.dumps({"state": "success", "total_count": 0}))
+        return CommandResult(1, "", "unexpected gh call in revalidation test")
+
+    return runner
+
+
+def test_revalidation_reviews_the_repair_head_not_the_integration_commit(tmp_path: Path) -> None:
+    from dataclasses import replace as _replace
+
+    from verdict.orchestration import deliver_service as _ds
+
+    repo, sha_a, sha_b = _real_git_repo_with_two_commits(tmp_path)
+    assert sha_a != sha_b
+    run_dir = _deliver_make_run(tmp_path)
+    plan = _ds.plan_delivery(_deliver_request(run_dir))
+    assert isinstance(plan, _ds.DeliverPlan)
+    plan = _replace(plan, integration_commit=sha_a)
+
+    gh_calls: list[list[str]] = []
+    review_dirs: list[Path] = []
+    real_heads_in_review: list[str] = []
+
+    def reviewer(req: CrossFamilyReviewRequest) -> ReviewResult:
+        assert req.repo is not None
+        wt = Path(req.repo)
+        review_dirs.append(wt)
+        # Path layout <home>/repos/<key>/deliver/<run id>/<attempt id>/review/worktree.
+        assert wt.name == "worktree" and wt.parent.name == "review"
+        assert wt.parent.parent.parent.name == plan.run_id
+        out = subprocess.run(
+            ["git", "-C", str(wt), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        real_heads_in_review.append(out)
+        return ReviewResult("PASS", "ocr", "cx/gpt-5.5")
+
+    home = tmp_path / "vh"
+    ev, retained = _ds.revalidate_head(
+        plan,
+        pr_url=DELIVER_PR_URL,
+        head_sha=sha_b,
+        origin_root=repo,
+        home=home,
+        repository="acme/widgets",
+        repository_key="acme-widgets-test",
+        reviewer=reviewer,
+        runner=_git_real_gh_stub_runner(sha_b, gh_calls),
+        deadline_s=5.0,
+        holder_scan=lambda _p: False,
+    )
+    assert ev.passed is True and ev.head_sha == sha_b
+    assert ev.checks and all(c["conclusion"] == "success" for c in ev.checks)
+    assert retained == ()
+    assert real_heads_in_review == [sha_b]  # reviewed exact repair head, not integration commit
+    assert len(review_dirs) == 1 and not review_dirs[0].exists()  # real worktree removed
+    # Checks collected for repair sha_b only, never integration sha_a.
+    api_calls = [c[2] for c in gh_calls if len(c) >= 3 and c[:2] == ["gh", "api"]]
+    assert api_calls and all(f"/commits/{sha_b}/" in url for url in api_calls)
+    assert not any(f"/commits/{sha_a}/" in url for url in api_calls)
+    # Never marks or touches PR during revalidation.
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in gh_calls)
+
+
+def test_unfetchable_head_ends_head_moved_without_review(tmp_path: Path) -> None:
+    from dataclasses import replace as _replace
+
+    from verdict.orchestration import deliver_service as _ds
+    from verdict.orchestration.ready_gate import PrReadyReason
+
+    repo, sha_a, _sha_b = _real_git_repo_with_two_commits(tmp_path)
+    run_dir = _deliver_make_run(tmp_path)
+    plan = _ds.plan_delivery(_deliver_request(run_dir))
+    assert isinstance(plan, _ds.DeliverPlan)
+    plan = _replace(plan, integration_commit=sha_a)
+    missing_sha = "e" * 40
+
+    gh_calls: list[list[str]] = []
+    review_calls: list[CrossFamilyReviewRequest] = []
+
+    def reviewer(req: CrossFamilyReviewRequest) -> ReviewResult:
+        review_calls.append(req)
+        return ReviewResult("PASS", "ocr", "cx/gpt-5.5")
+
+    home = tmp_path / "vh"
+    ev, retained = _ds.revalidate_head(
+        plan,
+        pr_url=DELIVER_PR_URL,
+        head_sha=missing_sha,
+        origin_root=repo,
+        home=home,
+        repository="acme/widgets",
+        repository_key="acme-widgets-test",
+        reviewer=reviewer,
+        runner=_git_real_gh_stub_runner(missing_sha, gh_calls),
+        deadline_s=5.0,
+        holder_scan=lambda _p: False,
+    )
+    assert ev.passed is False
+    assert ev.reason is PrReadyReason.HEAD_MOVED
+    assert ev.reason.value == "head_moved"
+    assert review_calls == []  # no review run when head cannot be checked out
+    assert gh_calls == []  # no checks collected either
+    assert retained == ()
+    # No leftover review worktree directories or git worktree registrations remain.
+    assert not any(p.name == "worktree" and p.is_dir() for p in home.glob("**/*"))
+    wt_list = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert missing_sha not in wt_list
