@@ -7,7 +7,6 @@ logic lives here.
 from __future__ import annotations
 
 import contextlib
-import json
 from collections.abc import Callable
 from typing import Any, Literal, cast
 
@@ -20,24 +19,6 @@ from verdict.actions.base import (
     LaunchSpec,
 )
 from verdict.paths import resolve_decision_log_for_read, verdict_home
-from verdict.repository_identity import resolve_repository
-from verdict.story_lifecycle import (
-    binding,
-    controller,
-    lease,
-    ledger,
-    machine,
-    repository,
-    research,
-)
-from verdict.story_lifecycle.binding import MergeAuthority, ReadRunBindingPort, seal_run
-from verdict.story_lifecycle.controller import advance
-from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.repository import repository_state_dir, write_state_file
-from verdict.story_lifecycle.research import source_revisions
-from verdict.story_run import StoryStartUnwiredError, build_ports
-
-_STORY_LIFECYCLE_IMPORTS = (binding, controller, lease, ledger, machine, repository, research)
 
 # ---------------------------------------------------------------------------
 # Registry storage
@@ -140,6 +121,7 @@ ALIAS: dict[str, str] = {
     # command -> target action name
     "run": "route",
     "plan": "setup.plan",
+    "story.run": "story-run",
 }
 
 LAUNCH: dict[str, LaunchSpec] = {
@@ -3026,79 +3008,49 @@ def _register_builtins() -> None:
 def _action_story_run(**kwargs: Any) -> ActionResult:
     from pathlib import Path
 
-    from verdict.paths import verdict_home
-
-    issue = kwargs.get("number", kwargs.get("issue"))
-    if isinstance(issue, bool) or not isinstance(issue, int):
+    issue = kwargs.get("number")
+    if isinstance(issue, bool) or not isinstance(issue, int) or issue <= 0:
         return ActionResult(
             data={"status": "refused", "reason": "invalid_request", "reasons": ["invalid_request"]},
             ok=False,
             exit_code=3,
         )
-    evidence = kwargs.get("evidence")
-    projected = source_revisions(evidence) if isinstance(evidence, dict) else {}
-    home = verdict_home()
+
+    from verdict.story_lifecycle.controller import advance
+    from verdict.story_lifecycle.machine import StoryState
+    from verdict.story_run import build_ports
+
     root = Path.cwd()
-    ports = build_ports(issue, home=home, root=root)
-    last: Any = None
     try:
+        ports = build_ports(issue, home=verdict_home(), root=root)
         for _ in range(100):
-            last = advance(root, issue, ports=ports)
-            if last.state.value in {"done", "blocked", "cancelled", "failed"}:
-                break
-        else:
-            raise RuntimeError("story lifecycle did not reach a terminal or blocked state")
-        data: dict[str, Any] = {
-            "state": last.state.value,
-            "story_id": last.story_id,
-            "source_revisions": projected,
-        }
-        write_state_file(
-            home, f"stories/{last.story_id}/status.json", json.dumps(data, sort_keys=True).encode()
-        )
-        if kwargs.get("merge_requested"):
-            identity = resolve_repository(root)
-            MergeAuthority(ReadRunBindingPort(identity.repository, home)).authorize(
-                last.story_id, {"binding": "manual_unbound"}
-            )
-            data["merge"] = "denied"
-            return ActionResult(data=data, ok=False, exit_code=2)
-        if last.state.value == "done":
-            integration_commit = kwargs.get("integration_commit")
-            receipt_digest = kwargs.get("receipt_digest")
-            events_digest = kwargs.get("events_digest")
-            if all(
-                isinstance(value, str) and value
-                for value in (integration_commit, receipt_digest, events_digest)
-            ):
-                assert isinstance(integration_commit, str)
-                assert isinstance(receipt_digest, str)
-                assert isinstance(events_digest, str)
-                state_home = repository_state_dir(root, home=home, resolver=resolve_repository)
-                ledger = StageLedger(state_home, last.story_id)
-                seal_run(
-                    ledger, "COMPLETE", integration_commit, receipt_digest, events_digest, fence=0
+            result = advance(root, issue, ports=ports)
+            state = result.state
+            if state in {
+                StoryState.DONE,
+                StoryState.BLOCKED,
+                StoryState.FAILED,
+                StoryState.CANCELLED,
+                StoryState.READY,
+                StoryState.WAIT_APPROVAL,
+                StoryState.WAIT_CHECKS,
+                StoryState.WAIT_MERGE,
+                StoryState.WAIT_FRESHNESS,
+                StoryState.WAIT_CONFIRMATION,
+                StoryState.RECOVERING,
+            }:
+                done = state is StoryState.DONE
+                return ActionResult(
+                    data={"state": state.value.lower(), "story_id": result.story_id},
+                    ok=done,
+                    exit_code=0 if done else 2,
                 )
-                data["sealed"] = True
         return ActionResult(
-            data=data,
-            ok=last.state.value not in {"blocked", "cancelled", "failed"},
-            exit_code=0 if last.state.value not in {"blocked", "cancelled", "failed"} else 2,
+            data={"status": "blocked", "reason": "stage_limit"}, ok=False, exit_code=2
         )
-    except StoryStartUnwiredError as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         return ActionResult(
-            data={
-                "status": "blocked",
-                "reason": "story_start_run_unwired",
-                "detail": str(exc),
-                "source_revisions": projected,
-            },
-            ok=False,
-            exit_code=2,
-        )
-    except Exception as exc:
-        return ActionResult(
-            data={"status": "blocked", "reason": "story_run_failed", "detail": str(exc)},
+            data={"status": "blocked", "reason": getattr(exc, "code", "story_run_failed")},
             ok=False,
             exit_code=2,
         )

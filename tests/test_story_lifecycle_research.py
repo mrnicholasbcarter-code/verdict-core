@@ -185,3 +185,26 @@ def test_closed_unmerged_pr_blocks(tmp_path: Path):
         transition(
             StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, evidence, ledger=ledger, fence=1
         )
+
+
+def test_research_reentry_reuses_durable_read(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story")
+    ledger.append("research_basis", {"base_revision": "a" * 40}, fence=1)
+    basis = ResearchBasis(ledger, runner=lambda *a, **kw: pytest.fail("repeated git read"))
+    assert basis.record(tmp_path, fence=2) == "a" * 40
+    assert len(ledger.fold()) == 1
+    assert (
+        source_revisions({"sources": [{"path": "new.py", "revision": None}], "tasks": ["task.py"]})
+        == {}
+    )
+
+
+@pytest.mark.parametrize("code,stdout", [(1, "a" * 40), (0, "bad"), (0, None)])
+def test_invalid_git_result_never_pinned(tmp_path: Path, code: int, stdout: str | None) -> None:
+    ledger = StageLedger(tmp_path, "story")
+    basis = ResearchBasis(
+        ledger, runner=lambda argv, **kw: subprocess.CompletedProcess(argv, code, stdout)
+    )
+    with pytest.raises(ValueError, match="research_basis_unreadable"):
+        basis.record(tmp_path, fence=1)
+    assert ledger.fold() == []

@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from verdict.orchestration import controller_operations as operations
 from verdict.story_lifecycle.lease import (
     LockLostError,
     StoryBusyError,
@@ -44,6 +45,8 @@ def test_restored_ledger_fences_current_writer_without_writes(tmp_path: Path) ->
         with pytest.raises(StoryFencedOutError) as caught:
             lease.append("transition", {"state": "RESEARCH"})
         assert caught.value.code == "fenced_out"
+        with pytest.raises(StoryFencedOutError):
+            lease.perform_effect(lambda: pytest.fail("displaced writer dispatched"))
         assert ledger.path.read_bytes() == older
     finally:
         with pytest.raises(StoryFencedOutError):
@@ -67,10 +70,192 @@ def test_replaced_lock_refuses_append_and_effect(tmp_path: Path) -> None:
     with pytest.raises(LockLostError) as caught:
         lease.perform_effect(effect)
     assert caught.value.code == "lock_lost"
+    with pytest.raises(LockLostError):
+        lease.append("intent", {})
     assert not effect_called
     assert ledger.path.read_bytes() == before
     with pytest.raises(LockLostError):
         lease.release()
+
+
+@pytest.mark.parametrize("rollback", [True, False], ids=["same-fence-rollback", "higher-fence"])
+def test_changed_ledger_blocks_append_and_dispatch(tmp_path: Path, rollback: bool) -> None:
+    ledger = StageLedger(tmp_path, "story-changed")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    older = ledger.path.read_bytes()
+    lease.append("intent", {"effect_id": "first"})
+    if rollback:
+        ledger.path.write_bytes(older)
+    else:
+        ledger.append("lease", {"action": "acquire"}, fence=lease.fence + 1)
+    before = ledger.path.read_bytes()
+    try:
+        with pytest.raises(StoryFencedOutError):
+            lease.perform_effect(lambda: pytest.fail("lost intent or fence"))
+        with pytest.raises(StoryFencedOutError):
+            lease.append("outcome", {})
+    finally:
+        with pytest.raises(StoryFencedOutError):
+            lease.release()
+    assert ledger.path.read_bytes() == before
+
+
+def test_lock_replaced_during_ledger_verification_prevents_effect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = StageLedger(tmp_path, "story-replaced")
+    lease = StoryLease.acquire(ledger, ttl_seconds=10)
+    lock = ledger.directory / "lock"
+    fold = ledger.fold
+
+    def replace_during_fold():
+        entries = fold()
+        lock.unlink()
+        lock.touch()
+        return entries
+
+    monkeypatch.setattr(ledger, "fold", replace_during_fold)
+    try:
+        with pytest.raises(LockLostError):
+            lease.perform_effect(lambda: pytest.fail("lock changed during verification"))
+    finally:
+        with pytest.raises(LockLostError):
+            lease.release()
+
+
+def test_lock_symlink_cannot_change_target_permissions(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-symlink")
+    ledger.directory.mkdir(parents=True)
+    target = tmp_path / "unrelated"
+    target.touch()
+    target.chmod(0o644)
+    (ledger.directory / "lock").symlink_to(target)
+    with pytest.raises(LockLostError):
+        StoryLease.acquire(ledger, ttl_seconds=10)
+    assert target.stat().st_mode & 0o777 == 0o644
+    assert not ledger.path.exists()
+
+
+def test_takeover_before_worker_registration_then_clean_reacquire(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-early")
+    ledger.append("lease", {"action": "acquire"}, fence=1)
+    run_dir = tmp_path / "runs" / "story-early"
+    with StoryLease.acquire(ledger, ttl_seconds=10, run_dir=run_dir) as lease:
+        assert lease.recovering
+        assert lease.fence == 2
+        assert not run_dir.exists()
+    with StoryLease.acquire(ledger, ttl_seconds=10) as lease:
+        assert not lease.recovering
+        assert lease.fence == 3
+
+
+def test_contender_does_not_change_lock_metadata(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-lock")
+    with StoryLease.acquire(ledger, ttl_seconds=10):
+        lock = ledger.directory / "lock"
+        before = lock.stat()
+        with pytest.raises(StoryBusyError):
+            StoryLease.acquire(ledger, ttl_seconds=10)
+        assert lock.stat().st_ctime_ns == before.st_ctime_ns
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process signals")
+def test_sigkill_takeover_empties_generation_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = StageLedger(tmp_path, "story-killed")
+    run_dir = tmp_path / "runs" / "story-killed"
+    code = """
+import signal, sys
+from pathlib import Path
+from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.lease import StoryLease
+lease = StoryLease.acquire(StageLedger(Path(sys.argv[1]), "story-killed"), ttl_seconds=60)
+print("ready", flush=True)
+signal.pause()
+"""
+    with (
+        subprocess.Popen(
+            [sys.executable, "-c", code, str(tmp_path)], stdout=subprocess.PIPE
+        ) as owner,
+        subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"]) as worker,
+    ):
+        try:
+            assert owner.stdout and owner.stdout.readline() == b"ready\n"
+            operations.activate_generation(run_dir, "previous", time.monotonic() + 60)
+            operations.bind_controller(run_dir, "previous", operations.process_identity(owner.pid))
+            with operations._locked_state(run_dir) as state:
+                state["workers"] = [
+                    {"token": "previous", "identity": operations.process_identity(worker.pid)}
+                ]
+                state["containment"] = {"token": "previous"}
+            owner.kill()
+            assert owner.wait(timeout=5) == -signal.SIGKILL
+            assert worker.poll() is None
+
+            # Substitute only the kernel cgroup files; use real revocation, kill
+            # polling, cleanup and a live worker reaped by the test process.
+            leaf = tmp_path / "leaf"
+            leaf.mkdir()
+            monkeypatch.setattr(operations, "_containment_path", lambda record, token: leaf)
+            write, read = Path.write_text, Path.read_text
+            observed = []
+
+            def fake_write(path: Path, data: str, *args, **kwargs) -> int:
+                if path == leaf / "cgroup.kill":
+                    assert data == "1"
+                    assert operations.read_state(run_dir)["active"] is False
+                    assert ledger.fold()[-1].fields["state"] == "RECOVERING"
+                    worker.kill()
+                    worker.wait(timeout=5)
+                    return 1
+                return write(path, data, *args, **kwargs)
+
+            def fake_read(path: Path, *args, **kwargs) -> str:
+                if path == leaf / "cgroup.events":
+                    observed.append(worker.poll())
+                    return f"populated {int(worker.poll() is None)}\n"
+                return read(path, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "write_text", fake_write)
+            monkeypatch.setattr(Path, "read_text", fake_read)
+            with StoryLease.acquire(ledger, ttl_seconds=30, run_dir=run_dir) as replacement:
+                assert replacement.fence == 2
+                assert replacement.recovering
+                assert ledger.fold()[-1].fields["action"] == "takeover"
+                with pytest.raises(StoryBusyError) as busy:
+                    StoryLease.acquire(ledger, ttl_seconds=30)
+                assert busy.value.owner == replacement.owner
+
+                def dispatch() -> None:
+                    assert observed == [-signal.SIGKILL]
+                    assert operations.read_state(run_dir)["workers"] == []
+                    assert not leaf.exists()
+
+                replacement.perform_effect(dispatch)
+        finally:
+            owner.kill()
+            worker.kill()
+
+
+def test_uncertain_cleanup_never_releases_or_admits_next_dispatch(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-pending")
+    ledger.append("lease", {"action": "acquire"}, fence=1)
+    run_dir = tmp_path / "runs" / "story-pending"
+    operations.activate_generation(run_dir, "prior", time.monotonic() + 60)
+    operations.bind_controller(run_dir, "prior", None)
+    with operations._locked_state(run_dir) as state:
+        state["pending"] = ["unknown"]
+    for fence in (2, 3):
+        with (
+            pytest.raises(operations.OwnershipError, match="pending worker"),
+            StoryLease.acquire(ledger, ttl_seconds=10, run_dir=run_dir),
+        ):
+            pytest.fail("unverified takeover dispatched")
+        assert ledger.fold()[-1].fields["action"] == "takeover"
+        assert ledger.fold()[-1].fence == fence
+        with pytest.raises(operations.OwnershipError, match="run directory"):
+            StoryLease.acquire(ledger, ttl_seconds=10)
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGSTOP"), reason="requires POSIX process signals")

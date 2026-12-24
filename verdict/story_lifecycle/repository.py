@@ -53,6 +53,18 @@ def checked_state_path(home: Path, relative: str | os.PathLike[str]) -> Path:
     return candidate
 
 
+def reserve_run(home: Path, repository_key: str, story_id: str) -> Path:
+    """Reserve a new repository-scoped run without adopting an existing directory."""
+    if not story_id or Path(story_id).name != story_id or story_id == "..":
+        raise ValueError("state_path_unsafe")
+    parent = checked_state_path(home, f"repos/{repository_key}/runs")
+    _make_private_dirs(home, parent)
+    run = parent / story_id
+    run.mkdir(mode=0o700)
+    _fsync_dir(parent)
+    return run
+
+
 def write_state_file(home: Path, relative: str | os.PathLike[str], data: bytes) -> Path:
     """Write and fsync a private lifecycle file beneath home."""
     path = checked_state_path(home, relative)

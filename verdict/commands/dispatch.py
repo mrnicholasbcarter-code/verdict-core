@@ -1471,6 +1471,8 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     elif args.command == "story":
         if args.story_command != "run":
             raise SystemExit(f"unknown story command: {args.story_command}")
+        from verdict.actions.registry import run_action
+
         result = run_action("story-run", {"number": args.number})
         if getattr(args, "json", False):
             print(json.dumps(result.data, sort_keys=True))

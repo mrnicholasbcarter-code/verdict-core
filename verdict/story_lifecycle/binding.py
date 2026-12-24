@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -314,8 +315,17 @@ def bind_first_run(
     story_id = f"story-{issue}-{digest[:12]}"
     current = store.read()
     if current is not None:
+        if current.get("story_id") != story_id or current.get("content_digest") != digest:
+            raise BindingConflictError("binding run mismatch")
+        expected = {
+            "seq": current["intake_seq"],
+            "decision_sha256": current["intake_decision_sha256"],
+        }
         intake.recheck(
-            accepted,
+            expected, lambda: _ensure_story_bound(ledger, current, fence=fence, lease=lease)
+        )
+        intake.recheck(
+            expected,
             lambda: _ensure_run_started(
                 ledger, story_id, fence=fence, start_run=start_run, lease=lease
             ),
@@ -330,7 +340,7 @@ def bind_first_run(
         "content_digest": digest,
         "intake_seq": accepted["seq"],
         "intake_decision_sha256": accepted["decision_sha256"],
-        "created_at": "1970-01-01T00:00:00Z",
+        "created_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "writer": {"owner": f"pid:{os.getpid()}", "fence": fence},
     }
 
@@ -356,6 +366,22 @@ def bind_first_run(
         ),
     )
     return dict(bound)
+
+
+def _ensure_story_bound(
+    ledger: StageLedger, binding: Mapping[str, Any], *, fence: int, lease: StoryLease | None
+) -> None:
+    entries = ledger.fold()
+    bound_entries = [entry for entry in entries if entry.kind == "story_bound"]
+    if bound_entries:
+        if not any(
+            entry.fields.get("self_digest") == binding.get("self_digest") for entry in bound_entries
+        ):
+            raise BindingConflictError("story binding ledger mismatch")
+        return
+    _append(
+        ledger, "story_bound", {"self_digest": binding["self_digest"]}, fence=fence, lease=lease
+    )
 
 
 def _ensure_run_started(

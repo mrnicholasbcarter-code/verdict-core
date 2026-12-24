@@ -4,6 +4,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from verdict.repository_identity import RepositoryIdentity
 from verdict.story_lifecycle.controller import Ports, StoryResult, advance
 from verdict.story_lifecycle.ledger import StageLedger
@@ -177,3 +179,103 @@ def test_research_base_read_failure_is_blocked_and_persisted(tmp_path: Path) -> 
     )
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "research_basis_unreadable"
+
+
+@pytest.mark.parametrize(
+    "observation,expected",
+    [
+        ({}, "DONE"),
+        ({"state": "CLOSED"}, "pr_closed_unmerged"),
+        ({"consumed_head": "other"}, "merged_head_mismatch"),
+        ({"merge_commit_on_base": "yes"}, "merged_head_mismatch"),
+        ({"repository": "other/repo"}, "merged_head_mismatch"),
+        ({"pr_number": 11}, "merged_head_mismatch"),
+    ],
+)
+def test_installed_stages_and_external_merge(
+    tmp_path: Path, observation: dict[str, Any], expected: str
+) -> None:
+    from verdict.story_lifecycle.controller import StageContext, StageResult
+    from verdict.story_lifecycle.machine import StoryEvent as E
+
+    repo = tmp_path / "repo"
+    proof = tmp_path / "dod.json"
+    proof.write_text("{}")
+    revisions = iter(["a" * 40, "c" * 40])
+    commands = []
+    starts: list[str] = []
+
+    def runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=next(revisions))
+
+    target = {"repository": REPOSITORY, "base_branch": "main", "head": "h", "pr_number": 10}
+    events = {
+        StoryState.SPECIFY: (E.DESIGN_STARTED, {}),
+        StoryState.WAIT_APPROVAL: (E.DESIGN_APPROVED, {"design_digest": "approved"}),
+        StoryState.PLAN: (E.PLAN_CREATED, {"design_reverified": True}),
+        StoryState.EXECUTE: (E.RUN_COMPLETED, {}),
+        StoryState.VERIFY: (E.VERIFICATION_PASSED, {}),
+        StoryState.DELIVER: (E.DELIVERY_PUBLISHED, target),
+        StoryState.WAIT_CHECKS: (E.CHECKS_GREEN, target),
+        StoryState.READY: (E.MERGE_WAIT_STARTED, target),
+        StoryState.WAIT_MERGE: (
+            E.MERGE_OBSERVED,
+            {
+                **target,
+                "state": "MERGED",
+                "consumed_head": "h",
+                "merge_commit": "m",
+                "merged_at": "2026-01-01T00:00:00Z",
+                "merge_commit_on_base": True,
+                **observation,
+            },
+        ),
+        StoryState.CLOSEOUT: (
+            E.CLOSEOUT_PASSED,
+            {"status": "passed", "evidence": str(proof), "dod_check": True},
+        ),
+    }
+    seen = []
+
+    def dispatch(ctx: StageContext) -> StageResult | None:
+        if ctx.state is StoryState.WAIT_MERGE and ctx.state not in seen:
+            seen.append(ctx.state)
+            return None
+        if ctx.state in (StoryState.PLAN, StoryState.EXECUTE):
+            assert ctx.execution_base == "c" * 40
+            assert ctx.research_basis == "a" * 40
+        seen.append(ctx.state)
+        return StageResult(*events[ctx.state])
+
+    ports = Ports(
+        FakeIntake(),
+        tmp_path / "home",
+        starts.append,
+        runner,
+        lambda root: RepositoryIdentity(root, "Acme", "Project"),
+        stages={state: dispatch for state in events},
+    )
+    for _ in range(13):
+        result = advance(repo, 42, ports=ports)
+    assert starts == [result.story_id]
+    assert len(commands) == 2 and all("merge" not in arg for cmd in commands for arg in cmd)
+    ledger = StageLedger(
+        ports.home / "repos" / ports.resolver(repo).key / "lifecycle", result.story_id
+    )
+    before = ledger.path.read_bytes()
+    assert advance(repo, 42, ports=ports) == result
+    assert ledger.path.read_bytes() == before
+    entries = ledger.fold()
+    merges = [e for e in entries if e.kind == "merge_observed"]
+    if expected == "DONE":
+        assert result.state is StoryState.DONE
+        assert len(merges) == 1 and merges[0].fields["pr_number"] == 10
+        assert seen == [
+            *[*events, StoryState.CLOSEOUT][:9],
+            StoryState.WAIT_MERGE,
+            StoryState.CLOSEOUT,
+        ]
+    else:
+        assert result.state is StoryState.BLOCKED and not merges
+        assert [e for e in entries if e.kind == "transition"][-1].fields["reason"] == expected

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from verdict.closeout.ledger import GENESIS, _canonical, _digest
+from verdict.story_lifecycle.repository import write_state_file
 
 _SCHEMA_VERSION = "1.0"
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -160,20 +161,8 @@ class StageLedger:
             raise LedgerCorruptError(seq, str(exc)) from exc
 
     def _write_output(self, rel: str, data: bytes) -> Path:
-        path = self.directory / rel
-        self._private_mkdirs(path.parent)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "wb", closefd=False) as stream:
-                stream.write(data)
-                stream.flush()
-                os.fsync(stream.fileno())
-        finally:
-            os.close(fd)
-        _fsync_dir(path.parent)
-        return path
+        home = self.directory.parent.parent
+        return write_state_file(home, self.directory.relative_to(home) / rel, data)
 
     def _append_entry_bytes(self, data: bytes) -> None:
         self._private_mkdirs(self.directory)

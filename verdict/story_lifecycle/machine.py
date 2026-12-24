@@ -8,7 +8,6 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from verdict.closeout import status as closeout_status
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 
@@ -171,19 +170,16 @@ def transition(
     if event == StoryEvent.MERGE_OBSERVED:
         if evidence.get("state") == "CLOSED":
             raise InvalidTransitionError("pr_closed_unmerged")
+        # Lease, checkpoint and observation rows do not change the current state.
         previous = ledger.fold()
-        current = previous[-1].fields.get("to") if previous else None
-        if current != StoryState.WAIT_MERGE.value:
+        current = next((e for e in reversed(previous) if e.kind == "transition"), None)
+        if (
+            current is None
+            or current.fields.get("to") != state.value
+            or current.fields.get("event") != StoryEvent.MERGE_WAIT_STARTED.value
+        ):
             raise InvalidTransitionError("invalid_transition")
-        expected_raw = next(
-            (
-                entry.fields.get("evidence")
-                for entry in reversed(previous)
-                if entry.kind == "transition"
-                and entry.fields.get("event") == StoryEvent.MERGE_WAIT_STARTED.value
-            ),
-            None,
-        )
+        expected_raw = current.fields.get("evidence")
         if not isinstance(expected_raw, Mapping):
             raise InvalidTransitionError("merged_head_mismatch")
         expected: Mapping[str, Any] = expected_raw
@@ -199,10 +195,22 @@ def transition(
             or evidence.get("base_branch") != expected.get("base_branch")
             or evidence.get("head") != expected.get("head")
             or evidence.get("consumed_head") != expected.get("head")
-            or not evidence.get("merge_commit")
-            or not evidence.get("merge_commit_on_base")
+            or ("pr_number" in expected and evidence.get("pr_number") != expected["pr_number"])
+            or not isinstance(evidence.get("merge_commit"), str)
+            or not evidence["merge_commit"].strip()
+            or evidence.get("merge_commit_on_base") is not True
         ):
             raise InvalidTransitionError("merged_head_mismatch")
+        observed = next(
+            (e for e in previous if e.seq > current.seq and e.kind == "merge_observed"), None
+        )
+        if observed is not None:
+            if observed.fields != evidence:
+                raise InvalidTransitionError("merged_head_mismatch")
+        elif lease is not None:
+            lease.append("merge_observed", dict(evidence))
+        else:
+            ledger.append("merge_observed", dict(evidence), fence=fence)
     if event == StoryEvent.MERGE_WAIT_STARTED and (
         not evidence.get("repository")
         or not evidence.get("base_branch")
@@ -222,7 +230,15 @@ def transition(
     elif event == StoryEvent.MERGE_OBSERVED:
         fields["merge"] = {
             k: evidence[k]
-            for k in ("repository", "base_branch", "head", "merge_commit")
+            for k in (
+                "repository",
+                "base_branch",
+                "head",
+                "consumed_head",
+                "merge_commit",
+                "pr_number",
+                "merged_at",
+            )
             if k in evidence
         }
     else:
@@ -243,7 +259,7 @@ def block_not_installed(
     lease: StoryLease | None = None,
 ) -> StoryState:
     """Block only when the relevant stage is explicitly unwired."""
-    if not isinstance(port, NotInstalled):
+    if not isinstance(port, NotInstalled) or port.stage.lower() != state.value.lower():
         raise ValueError("stage_not_installed requires NotInstalled port")
     return transition(
         state,
@@ -255,18 +271,19 @@ def block_not_installed(
     )
 
 
+# Keep startup independent of closeout declaration validation (optional jsonschema).
 CLOSEOUT_STATE = {
-    closeout_status.NOT_STARTED: StoryState.INTAKE,
-    closeout_status.WAITING_INSTALL: StoryState.WAIT_CONFIRMATION,
-    closeout_status.NEEDS_FIRST: StoryState.CLOSEOUT,
-    closeout_status.WAITING_CHECKS: StoryState.WAIT_CONFIRMATION,
-    closeout_status.WAITING_WINDOW: StoryState.WAIT_FRESHNESS,
-    closeout_status.NEEDS_FRESH: StoryState.WAIT_FRESHNESS,
-    closeout_status.NEEDS_DRAFT: StoryState.CLOSEOUT,
-    closeout_status.DRAFT_INVALID: StoryState.BLOCKED,
-    closeout_status.AWAITING_CONFIRMATION: StoryState.WAIT_CONFIRMATION,
-    closeout_status.NEEDS_PERSON: StoryState.BLOCKED,
-    closeout_status.LEDGER_CORRUPT: StoryState.FAILED,
-    closeout_status.REFUSED: StoryState.BLOCKED,
-    closeout_status.WAIT_EXCEEDED: StoryState.BLOCKED,
+    "not_started": StoryState.INTAKE,
+    "waiting_install": StoryState.WAIT_CONFIRMATION,
+    "needs_first": StoryState.CLOSEOUT,
+    "waiting_checks": StoryState.WAIT_CONFIRMATION,
+    "waiting_window": StoryState.WAIT_FRESHNESS,
+    "needs_fresh": StoryState.WAIT_FRESHNESS,
+    "needs_draft": StoryState.CLOSEOUT,
+    "draft_invalid": StoryState.BLOCKED,
+    "awaiting_confirmation": StoryState.WAIT_CONFIRMATION,
+    "needs_person": StoryState.BLOCKED,
+    "ledger_corrupt": StoryState.FAILED,
+    "refused": StoryState.BLOCKED,
+    "on_main_wait_exceeded": StoryState.BLOCKED,
 }

@@ -454,3 +454,119 @@ def test_lock_replaced_after_intent_prevents_run_dispatch(tmp_path: Path, monkey
     assert ledger.fold()[-1].kind == "intent"
     with pytest.raises(LockLostError):
         lease.release()
+
+
+def test_existing_binding_rechecks_its_pinned_intake_authority(tmp_path):
+    from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
+
+    pinned = {"seq": 3, "decision_sha256": "a" * 64}
+
+    class Fake:
+        def __init__(self):
+            self.expected_values = []
+
+        def verify_intake(self, repository, issue):
+            return {
+                "status": "accepted",
+                "seq": 9,
+                "decision_sha256": "c" * 64,
+                "content_digest": "b" * 64,
+            }
+
+        def recheck_eligibility(self, expected, authorize):
+            self.expected_values.append(expected)
+            return {"status": "accepted", "authorized": authorize()}
+
+    store = BindingStore(tmp_path, REPO, 42, "b" * 64)
+    store.publish(
+        binding(
+            story_id="story-42-" + "b" * 12,
+            run_id="story-42-" + "b" * 12,
+            intake_seq=pinned["seq"],
+            intake_decision_sha256=pinned["decision_sha256"],
+            content_digest="b" * 64,
+        )
+    )
+    fake = Fake()
+    ledger = StageLedger(tmp_path, "story-42-" + "b" * 12)
+    bind_first_run(
+        IntakeGate(fake),
+        store,
+        ledger,
+        repository=REPO,
+        issue=42,
+        fence=1,
+        start_run=lambda _run_id: None,
+    )
+    assert fake.expected_values[0] == pinned
+
+
+def test_existing_binding_repairs_missing_story_bound_once(tmp_path):
+    from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
+
+    class Fake:
+        def verify_intake(self, repository, issue):
+            return {
+                "status": "accepted",
+                "seq": 1,
+                "decision_sha256": "b" * 64,
+                "content_digest": "a" * 64,
+            }
+
+        def recheck_eligibility(self, expected, authorize):
+            return {"status": "accepted", "authorized": authorize()}
+
+    story_id = "story-42-" + "a" * 12
+    store = BindingStore(tmp_path, REPO, 42, "a" * 64)
+    core = store.publish(binding(story_id=story_id, run_id=story_id))
+    ledger = StageLedger(tmp_path, story_id)
+    starts = []
+    bind_first_run(
+        IntakeGate(Fake()),
+        store,
+        ledger,
+        repository=REPO,
+        issue=42,
+        fence=2,
+        start_run=starts.append,
+    )
+    entries = ledger.fold()
+    assert [entry.kind for entry in entries].count("story_bound") == 1
+    assert [entry.kind for entry in entries].count("intent") == 1
+    assert (
+        next(entry for entry in entries if entry.kind == "story_bound").fields["self_digest"]
+        == core["self_digest"]
+    )
+    assert all(entry.fence == 2 for entry in entries)
+    assert starts == [story_id]
+
+
+def test_new_binding_created_at_is_current_utc_time(tmp_path):
+    from datetime import datetime, timezone
+
+    from verdict.story_lifecycle.binding import IntakeGate, bind_first_run
+
+    class Fake:
+        def verify_intake(self, repository, issue):
+            return {
+                "status": "accepted",
+                "seq": 1,
+                "decision_sha256": "b" * 64,
+                "content_digest": "a" * 64,
+            }
+
+        def recheck_eligibility(self, expected, authorize):
+            return {"status": "accepted", "authorized": authorize()}
+
+    result = bind_first_run(
+        IntakeGate(Fake()),
+        BindingStore(tmp_path, REPO, 42, "a" * 64),
+        StageLedger(tmp_path, "story-42-" + "a" * 12),
+        repository=REPO,
+        issue=42,
+        fence=1,
+        start_run=lambda _run_id: None,
+    )
+    timestamp = datetime.fromisoformat(result["created_at"].replace("Z", "+00:00"))
+    assert timestamp.tzinfo == timezone.utc
+    assert abs((datetime.now(timezone.utc) - timestamp).total_seconds()) < 10
