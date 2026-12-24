@@ -311,3 +311,47 @@ def test_reconcile_committed_pair_wrong_issue_keeps_journal(tmp_path: Path) -> N
     with pytest.raises(ValueError):
         _ds._reconcile_delivery_journal(run_dir, "run-1", 1269)
     assert journal_path.exists()
+
+
+def test_deliver_run_sanitizes_unexpected_internal_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration.deliver_service import DeliverStatus
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    monkeypatch.setattr(_ds, "DEFAULT_READ_RUN_BINDING", lambda _run: None)
+    run_dir = _make_run(tmp_path)
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("sekret-token-xyz-123")
+
+    monkeypatch.setattr(_ds, "_run_fresh_delivery", boom)
+    outcome = _ds.deliver_run(_request(run_dir), runner=ReadyGhRunner(), clock=_clock)
+    assert outcome.status is DeliverStatus.FAILED and outcome.reason == "delivery_internal_error"
+    rendered = json.dumps(outcome.to_dict())
+    assert "sekret-token-xyz-123" not in rendered and "sekret-token-xyz-123" not in outcome.message
+
+
+def test_revalidate_head_rejects_non_hex_head_without_worktree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from verdict.orchestration.ready_gate import PrReadyReason
+
+    def forbidden(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("ReviewWorktree must not be constructed for malformed sha")
+
+    monkeypatch.setattr(_ds, "ReviewWorktree", forbidden)
+    plan = SimpleNamespace(review=SimpleNamespace(level="family"), run_id="run-1")
+    ev, retained = _ds.revalidate_head(
+        plan,
+        pr_url=PR_URL,
+        head_sha="not-a-sha",
+        origin_root=Path("/tmp"),
+        home=Path("/tmp/h"),
+        repository="acme/repo",
+        repository_key="acme__repo",
+        reviewer=None,
+    )
+    assert not ev.passed and ev.reason is PrReadyReason.HEAD_MOVED and retained == ()

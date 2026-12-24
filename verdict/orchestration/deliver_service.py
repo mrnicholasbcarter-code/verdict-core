@@ -119,6 +119,7 @@ class DeliverServiceReason(str, Enum):
     HEAD_MOVED = "head_moved"
     HEAD_NOT_CURRENT = "head_not_current"
     RECORD_INVALID = "record_invalid"
+    DELIVERY_INTERNAL_ERROR = "delivery_internal_error"
 
 
 @dataclass(frozen=True)
@@ -1050,6 +1051,17 @@ def revalidate_head(
     """
     active_runner = runner or run_command
     sha = head_sha.strip().lower()
+    if not _HEX40_RE.fullmatch(sha):
+        return (
+            GateEvidence(
+                passed=False,
+                reason=PrReadyReason.HEAD_MOVED,
+                message="accepted head sha is malformed",
+                review_level=plan.review.level,
+                head_sha=sha,
+            ),
+            (),
+        )
     review_wt = ReviewWorktree(
         origin_root,
         home,
@@ -2240,6 +2252,27 @@ def deliver_run(
         )
     except _IsolationRefusalError as exc:
         return _outcome(plan, DeliverStatus.REFUSED, reason=exc.code, message=exc.code)
+    except (OSError, ValueError, RuntimeError) as exc:
+        # Never surface raw exception text (could embed origin URLs or credentials).
+        code = (
+            str(exc)
+            if str(exc)
+            in {
+                "origin_credentials_in_url",
+                "origin_unresolved",
+                "origin_ambiguous",
+                "origin_changed",
+            }
+            else ""
+        )
+        if code:
+            return _outcome(plan, DeliverStatus.REFUSED, reason=code, message=code)
+        return _outcome(
+            plan,
+            DeliverStatus.FAILED,
+            reason=DeliverServiceReason.DELIVERY_INTERNAL_ERROR.value,
+            message="unexpected delivery failure",
+        )
 
 
 __all__ = [
