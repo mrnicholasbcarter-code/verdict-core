@@ -750,9 +750,8 @@ def test_repository_changed_between_attempts(
         (run_dir / "events.jsonl").read_text().replace(INTEGRATION, sha_a)
     )
     _wr(run_dir)
-    # Fake runner returns repo_a sha for HEAD checks and origin for get-url
-    runner = FakeRunner()
 
+    # Fake runner returns repo_a sha for HEAD checks and origin for get-url
     def make_run(sha_val: str, origin_url: str) -> Any:
         class _R(FakeRunner):
             def __call__(
