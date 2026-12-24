@@ -1967,10 +1967,20 @@ def _draft_spec(
                 )
             return _evaluate_review_result(reviewer_call(rev_route, bundle))
 
+        base_draft_call = effective_draft
+
+        def _stamped_draft(
+            prompt: str, budget: _RevisionBudget
+        ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
+            bundle_out, draft_problem = base_draft_call(prompt, budget)
+            if bundle_out is None:
+                return None, draft_problem
+            return _with_verbatim_acceptance(bundle_out, data.acceptance_check), draft_problem
+
         try:
             final_bundle, loop_problem = _run_revision_loop(
                 _build_fenced_prompt(data),
-                draft=effective_draft,
+                draft=_stamped_draft,
                 gates=[_shape_gate, _validate_gate, _builder_gate, _review_gate],
                 clock=clock,
                 max_revisions=max_revisions,
@@ -2490,3 +2500,16 @@ def _make_approval_poll_port(
         return None
 
     return _port
+
+
+def _with_verbatim_acceptance(bundle: _DraftBundle, acceptance_check: str) -> _DraftBundle:
+    """Stamp verified intake acceptance_check verbatim into proposal so models never paraphrase it.
+
+    Shape and byte-size gates run after this on the stamped bundle, so oversize output is still refused.
+    """
+    if not acceptance_check or acceptance_check in bundle.proposal:
+        return bundle
+    proposal = (
+        bundle.proposal.rstrip("\n") + "\n\n## Acceptance check\n\n" + acceptance_check + "\n"
+    )
+    return replace(bundle, proposal=proposal)
