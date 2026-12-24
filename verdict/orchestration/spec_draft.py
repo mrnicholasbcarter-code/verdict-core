@@ -2251,23 +2251,42 @@ def _build_live_specify_draft_deps(
     def _non_metered(verdict: Any) -> bool:
         return _eligible(verdict) and _capacity(verdict) in ("free", "subscription")
 
-    frontier_free = [v.route_id for v in frontier_verdicts if _non_metered(v)]
+    def _usable_model_route(route_id: str) -> bool:
+        low = route_id.lower()
+        if any(tag in low for tag in ("auto-review", "embed", "rerank")):
+            return False
+        tail = low.rsplit("/", 1)[-1]
+        sizes = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)b(?:[^a-z0-9]|$)", tail)]
+        return not sizes or max(sizes) >= 20.0
+
+    def _ordered_ids(verdicts: Sequence[Any], require_non_metered: bool) -> list[str]:
+        rows = [
+            (idx, v)
+            for idx, v in enumerate(verdicts)
+            if (_non_metered(v) if require_non_metered else _eligible(v))
+            and _usable_model_route(v.route_id)
+        ]
+        rows.sort(key=lambda pair: (int(getattr(pair[1], "rank", 0) or 0), pair[0]))
+        return [v.route_id for _idx, v in rows]
+
+    frontier_free = _ordered_ids(frontier_verdicts, True)
     if not frontier_free:
         raise RuntimeError("route_unavailable:no_non_metered_frontier")
     selection = frontier_free[0]
 
-    worker_free = [v.route_id for v in worker_verdicts if _non_metered(v)]
-    worker_all = [v.route_id for v in worker_verdicts if _eligible(v)]
-    builder_pool = worker_free or worker_all or frontier_free
+    builder_pool = (
+        _ordered_ids(worker_verdicts, True) or _ordered_ids(worker_verdicts, False) or frontier_free
+    )
     builder_route = builder_pool[0]
 
     excluded_families = {route_family(selection), route_family(builder_route)}
     reviewer_pool: list[str] = []
     ordered_verdicts = sorted(
-        [*worker_verdicts, *frontier_verdicts], key=lambda v: 0 if _non_metered(v) else 1
+        [*worker_verdicts, *frontier_verdicts],
+        key=lambda v: (0 if _non_metered(v) else 1, int(getattr(v, "rank", 0) or 0)),
     )
     for verdict in ordered_verdicts:
-        if not _eligible(verdict):
+        if not _eligible(verdict) or not _usable_model_route(verdict.route_id):
             continue
         route_id = verdict.route_id
         if route_family(route_id) not in excluded_families and route_id not in reviewer_pool:
