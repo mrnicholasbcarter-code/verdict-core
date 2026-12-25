@@ -12,6 +12,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from verdict.orchestration.ci_repair_repro import RepairPolicy, require_repair_admission
+
 MAX_FIX_ATTEMPTS = 2
 MAX_RERUNS = 2
 DEFAULT_LOOP_DEADLINE_S = 10800.0
@@ -123,6 +125,43 @@ def observe_ci_repair(
     if spend_attempt:
         return start_ci_repair_attempt(run_dir)
     return record
+
+
+def record_ci_repair_exhausted(
+    run_dir: Path,
+    *,
+    attempts_spent: int,
+    attempts_cap: int,
+    last_failure: dict[str, Any],
+    policy: RepairPolicy | None = None,
+) -> dict[str, Any]:
+    """Persist a truthful exhausted outcome; this function never marks a pass."""
+    require_repair_admission(policy)
+    cap = _cap(attempts_cap)
+    if (
+        isinstance(attempts_spent, bool)
+        or not isinstance(attempts_spent, int)
+        or attempts_spent != cap
+    ):
+        raise CiRepairRecordError("attempts_exhausted")
+    head = _head(str(last_failure.get("head_sha") or ""))
+    ensure_ci_repair_record(run_dir, head_sha=head, attempts_cap=cap)
+    with CiRepairLock(run_dir):
+        record = load_ci_repair_record(run_dir)
+        if record["attempts"] != attempts_spent or record["attempts_cap"] != cap:
+            raise CiRepairRecordError("attempt_accounting_mismatch")
+        record.update(
+            {
+                "attempts": attempts_spent,
+                "attempts_spent": attempts_spent,
+                "attempt_state": "exhausted",
+                "status": "exhausted",
+                "last_failure": dict(last_failure),
+                "passed": False,
+            }
+        )
+        _save_unlocked(run_dir, record)
+        return record
 
 
 def _cap(value: int) -> int:
