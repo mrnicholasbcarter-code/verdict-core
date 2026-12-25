@@ -18,7 +18,7 @@ Each task is one PR. Tests live in `tests/` and are named in full.
       merge modules). Test: `::test_resolver_is_the_single_origin_source`.
       Tests: `test_merge_origin.py::test_refuses_unresolved_or_mismatched_origin`,
       `::test_home_never_taken_from_cwd`.
-- [ ] 2.2 [independent] `merge_trust.py`: validate the A1.1 signature against the pinned
+- [x] 2.2 [independent] `merge_trust.py`: validate the A1.1 signature against the pinned
       account ID and key held outside the checkout.
       Tests: `test_merge_trust.py::test_refuses_shared_login_label_without_operator_proof`,
       `::test_refuses_replayed_confirmation`, `::test_refuses_tampered_policy_file`,
