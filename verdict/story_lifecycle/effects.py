@@ -192,6 +192,8 @@ class EffectGate:
                 None,
             )
             payload = done.fields.get("result", {}) if done is not None else {}
+            if done is not None and done.fields.get("status") == "adopted":
+                return payload if isinstance(payload, dict) else None
             return payload.get("value") if isinstance(payload, dict) else None
         intent_count = sum(
             1
