@@ -26,14 +26,15 @@ class ResearchBasis:
         self.lease = lease
 
     def record(self, repository: Path, *, fence: int) -> str:
+        """Reuse recorded bases before rejecting late first-time capture."""
         entries = self.ledger.fold()
+        for entry in entries:
+            if entry.kind == "research_basis":
+                return str(entry.fields["base_revision"])
         if any(
             entry.fields.get("to") == "SPECIFY" for entry in entries if entry.kind == "transition"
         ):
             raise ValueError("research_basis_too_late")
-        for entry in entries:
-            if entry.kind == "research_basis":
-                return str(entry.fields["base_revision"])
         revision = self._read_head(repository)
         self._append("research_basis", {"base_revision": revision}, fence=fence)
         return revision
