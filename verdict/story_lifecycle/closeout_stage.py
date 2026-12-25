@@ -1,0 +1,95 @@
+"""CLOSEOUT stage: run the existing closeout cycle and close only on accepted evidence."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from verdict.orchestration.deliver_service import read_delivery_record
+from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
+from verdict.story_lifecycle.machine import StoryEvent
+from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
+
+
+def make_closeout_port(
+    *, root: Path, home: Path, issue: int, deps: Mapping[str, Any] | None = None
+) -> StagePort:
+    """Hold CLOSEOUT until accepted evidence exists. Never close the GitHub issue here."""
+    injected = dict(deps or {})
+
+    def _port(ctx: StageContext) -> StageResult | None:
+        approval, reason = _fresh_approval(ctx, root=root, home=home, issue=issue, deps=injected)
+        if approval is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": reason})
+        run_dir = _reserved_run_dir(home, ctx)
+        if run_dir is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "run_missing"})
+        try:
+            record = read_delivery_record(run_dir)
+        except ValueError:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        if record is None or record.run_id != ctx.story_id or not record.pr_url:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        observed = _observe_closeout(record.pr_url, root=root, deps=injected)
+        if not isinstance(observed, Mapping):
+            return None
+        if observed.get("status") == "needs_person":
+            return StageResult(StoryEvent.BLOCK, {"reason": "closeout_needs_person"})
+        evidence_path = observed.get("evidence")
+        if (
+            observed.get("status") == "passed"
+            and isinstance(evidence_path, str)
+            and Path(evidence_path).is_file()
+            and observed.get("dod_check") is True
+        ):
+            return StageResult(
+                StoryEvent.CLOSEOUT_PASSED,
+                {"status": "passed", "evidence": evidence_path, "dod_check": True},
+            )
+        return None
+
+    return _port
+
+
+def _observe_closeout(
+    pr_url: str, *, root: Path, deps: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    reader = deps.get("closeout_reader")
+    if callable(reader):
+        observed = reader(pr_url)
+        return observed if isinstance(observed, Mapping) else None
+    pr_number = _pr_number(pr_url)
+    if pr_number is None:
+        return None
+    # Imported here so `verdict story run` stays importable when jsonschema is absent.
+    from verdict.closeout import declaration, execute, identity
+    from verdict.closeout.cycle import production_runtime, run_story
+
+    loaded = declaration.load_declarations(Path(root) / "proof" / "closeout")
+    match = next(
+        (
+            item.declaration
+            for item in loaded
+            if item.declaration is not None and item.declaration.pr == pr_number
+        ),
+        None,
+    )
+    if match is None:
+        return None
+    try:
+        installed = identity.check_installed_main(execute.make_run(Path(root)), root=Path(root))
+    except identity.IdentityRefusalError:
+        return {"status": "waiting_install"}
+    result = run_story(match, production_runtime(installed))
+    if result.state == "needs_person":
+        return {"status": "needs_person", "reason": result.reason}
+    return {"status": result.state, "reason": result.reason}
+
+
+def _pr_number(pr_url: str) -> int | None:
+    tail = pr_url.rstrip("/").rsplit("/", 1)[-1]
+    if not tail.isdecimal():
+        return None
+    number = int(tail)
+    return number if number > 0 else None

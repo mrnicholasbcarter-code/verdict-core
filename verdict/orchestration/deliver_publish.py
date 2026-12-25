@@ -549,6 +549,7 @@ class PrSnapshot:
     base_repo: str
     head_repo: str
     body: str | None
+    merge_commit: str = ""
 
 
 def _repo_slug_from_json(value: object, owner_fallback: object = None) -> str:
@@ -644,7 +645,7 @@ def read_pr_snapshot(
             ref,
             "--json",
             "number,url,state,isDraft,headRefOid,baseRefName,headRefName,"
-            "headRepository,headRepositoryOwner,body",
+            "headRepository,headRepositoryOwner,body,mergeCommit",
         ],
         cwd,
     )
@@ -662,6 +663,10 @@ def read_pr_snapshot(
     is_draft = is_draft_raw if isinstance(is_draft_raw, bool) else None
     body_raw = raw.get("body")
     body = body_raw if isinstance(body_raw, str) else None
+    merge_raw = raw.get("mergeCommit")
+    merge_commit = ""
+    if isinstance(merge_raw, dict) and isinstance(merge_raw.get("oid"), str):
+        merge_commit = str(merge_raw["oid"]).strip().lower()
     url_raw = raw.get("url")
     url = url_raw.strip() if isinstance(url_raw, str) else ""
     url_match = _PR_SNAPSHOT_URL_RE.fullmatch(url)
@@ -697,6 +702,7 @@ def read_pr_snapshot(
         base_repo=base_repo,
         head_repo=head_repo,
         body=body,
+        merge_commit=merge_commit,
     )
 
 

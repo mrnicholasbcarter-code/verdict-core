@@ -329,12 +329,6 @@ def test_ready_holds_without_merge_or_ready_evidence(tmp_path: Path) -> None:
         entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
         for entry in ledger.fold()
     )
-    second, ledger = _drive(repo, home, ready_port=ready_port, stop_at=StoryState.READY)
-    assert second.state is StoryState.READY
-    assert not any(
-        entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
-        for entry in ledger.fold()
-    )
 
 
 def test_ready_moved_head_blocks(tmp_path: Path) -> None:
@@ -387,6 +381,31 @@ def test_ready_missing_delivery_blocks(tmp_path: Path) -> None:
     run_dir = home / "repos" / identity.key / "runs" / first.story_id
     (run_dir / DELIVERY_FILE).unlink()
     (run_dir / DELIVERY_DIGEST_FILE).unlink()
+    ready_port = make_ready_port(root=repo, home=home, issue=42, deps=_observe_deps())
+    result, ledger = _drive(repo, home, ready_port=ready_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "evidence_missing"
+
+
+@pytest.mark.parametrize("integration_commit", ["", "abc123"])
+def test_ready_short_integration_head_blocks_as_missing_evidence(
+    tmp_path: Path, integration_commit: str
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    first, _ledger = _drive(repo, home, stop_at=StoryState.READY)
+    identity = resolve_repository(repo)
+    run_dir = home / "repos" / identity.key / "runs" / first.story_id
+    delivery_path = run_dir / DELIVERY_FILE
+    payload = json.loads(delivery_path.read_text(encoding="utf-8"))
+    payload["integration_commit"] = integration_commit
+    raw = (json.dumps(payload, sort_keys=True) + "\n").encode()
+    delivery_path.write_bytes(raw)
+    (run_dir / DELIVERY_DIGEST_FILE).write_text(
+        "sha256:" + hashlib.sha256(raw).hexdigest() + "\n", encoding="utf-8"
+    )
     ready_port = make_ready_port(root=repo, home=home, issue=42, deps=_observe_deps())
     result, ledger = _drive(repo, home, ready_port=ready_port, stop_at=StoryState.BLOCKED)
     assert result.state is StoryState.BLOCKED

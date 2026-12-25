@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -121,8 +123,56 @@ def test_diagnose_persists_accounting_without_spending_an_attempt(
                 return CommandResult(0, "src/app.py\n", "")
             return CommandResult(1, "", "unexpected")
 
-    diagnose_red_ci(Runner(), head_sha=HEAD, repository="acme/widgets", run_dir=run_dir)
+    diagnose_red_ci(
+        Runner(), head_sha=HEAD, repository="acme/widgets", run_dir=run_dir, attempts_cap=0
+    )
     record = load_ci_repair_record(run_dir)
     assert record["attempts"] == 0
+    assert record["attempts_cap"] == 0
     assert record["head_sha"] == HEAD
     assert not (tmp_path / "ci_repair.json").exists()
+
+
+def test_attempt_count_never_exceeds_two(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    ensure_ci_repair_record(run_dir, head_sha=HEAD, attempts_cap=2)
+    for _ in range(5):
+        try:
+            start_ci_repair_attempt(run_dir)
+        except CiRepairRecordError as exc:
+            assert exc.code == "attempts_exhausted"
+    assert load_ci_repair_record(run_dir)["attempts"] == 2
+
+
+def test_killed_lock_holder_releases_lock_and_keeps_spent_attempts(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    ensure_ci_repair_record(run_dir, head_sha=HEAD)
+    start_ci_repair_attempt(run_dir)
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "from verdict.orchestration.ci_repair_store import CiRepairLock\n"
+            "lock = CiRepairLock(Path(sys.argv[1]))\n"
+            "lock.__enter__()\n"
+            "print('locked', flush=True)\n"
+            "time.sleep(30)\n",
+            str(run_dir),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout is not None
+        assert holder.stdout.readline().strip() == "locked"
+        with pytest.raises(CiRepairRecordError, match="loop_locked"):
+            start_ci_repair_attempt(run_dir)
+    finally:
+        holder.kill()
+        holder.wait(timeout=5)
+    again = start_ci_repair_attempt(run_dir)
+    assert again["attempts"] == 2

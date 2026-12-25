@@ -374,8 +374,6 @@ def _dispatch(
     event, evidence = result.event, result.evidence
     if event is StoryEvent.BLOCK and evidence.get("reason") == "stage_not_installed":
         raise InvalidTransitionError("stage_not_installed requires NotInstalled port")
-    if event is StoryEvent.CLOSEOUT_PASSED and any(entry.kind == "run_sealed" for entry in entries):
-        return block("run_already_sealed")
     if (
         event is StoryEvent.PLAN_CREATED
         and ctx.research_basis != ctx.execution_base
