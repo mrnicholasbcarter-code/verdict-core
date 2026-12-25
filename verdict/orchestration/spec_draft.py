@@ -1215,14 +1215,18 @@ class _RevisionBudget:
         return True
 
 
+def _load_gate_json(raw: str) -> object:
+    fence = (
+        re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", raw.strip(), re.DOTALL)
+        if isinstance(raw, str)
+        else None
+    )
+    return json.loads(fence[1] if fence else raw)
+
+
 def _evaluate_builder_payload(raw: str) -> _DraftOutcome | None:
     try:
-        fence = (
-            re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", raw.strip(), re.DOTALL)
-            if isinstance(raw, str)
-            else None
-        )
-        parsed = json.loads(fence[1] if fence else raw)
+        parsed = _load_gate_json(raw)
     except (TypeError, json.JSONDecodeError):
         return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "builder JSON malformed")
     if not isinstance(parsed, dict) or set(parsed) != {"blocking"}:
@@ -2561,7 +2565,7 @@ def _build_live_specify_draft_deps(
                 answer_only.run(prompt, route_id=route, cwd=call_cwd, timeout_seconds=600.0)
             )
             if getattr(terminal, "ok", False):
-                parsed = json.loads(str(getattr(terminal, "output", "")))
+                parsed = _load_gate_json(str(getattr(terminal, "output", "")))
                 if (
                     isinstance(parsed, dict)
                     and isinstance(parsed.get("status"), str)

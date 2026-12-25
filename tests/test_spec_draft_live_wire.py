@@ -201,6 +201,20 @@ def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Pa
         assert bad.findings_lost != 0
 
 
+def test_review_accepts_one_json_fence_without_losing_findings(tmp_path: Path) -> None:
+    passed = '```json\n{"status":"PASS","findings":[],"detail":"clean"}\n```'
+    failed = '```json\n{"status":"FAIL","findings":["missing link"]}\n```'
+    raw = [passed, failed, passed + " extra", passed + "\n" + passed, "```json\n{}\n```"]
+    executor = _FakeExecutor([SimpleNamespace(ok=True, output=text) for text in raw])
+    review = _deps(tmp_path, executor)["reviewer_call"]
+    bundle = sd._DraftBundle(proposal="p", design="d", tasks="t", specs={})
+    ok, blocked, *invalid = [review("pc/gemini-gamma:free", bundle) for _ in raw]
+    assert sd._evaluate_review_result(ok) is None
+    assert blocked.status == "FAIL" and blocked.findings == ["missing link"]
+    assert blocked.findings_lost == 0
+    assert all(result.status == "FAIL" and result.findings_lost for result in invalid)
+
+
 def test_publish_runner_uses_extended_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
