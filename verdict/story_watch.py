@@ -278,12 +278,25 @@ def watch_story(
     page = "Overview"
     live = Live(console=output, refresh_per_second=10, transient=False, auto_refresh=False)
     iterations = 0
+    force_refresh = False
+    last_view = None
+    last_snapshot = None
     try:
         live.start(refresh=False)
         while iterations < max_iterations:
             iterations += 1
-            snapshot = read_story(state_home, identity, number)
-            view = project(snapshot)
+            if last_view is None or force_refresh:
+                snapshot = read_story(state_home, identity, number, previous=last_snapshot)
+                view = project(snapshot)
+                last_snapshot = snapshot
+                last_view = view
+                force_refresh = False
+            elif last_view.state not in {StoryState.DONE, StoryState.FAILED, StoryState.CANCELLED}:
+                snapshot = read_story(state_home, identity, number, previous=last_snapshot)
+                view = project(snapshot)
+                last_view = view
+            else:
+                view = last_view
             page = page if page in view.pages else "Overview"
             from verdict.orchestration.story_pages import Frame, render_story
 
@@ -307,6 +320,12 @@ def watch_story(
                 return 0
             if key == "q":
                 return 0
+            if key == "r" and view.state not in {
+                StoryState.DONE,
+                StoryState.FAILED,
+                StoryState.CANCELLED,
+            }:
+                force_refresh = True
             page = navigate(page, view.pages, key or "")
             if iterations >= max_iterations:
                 break

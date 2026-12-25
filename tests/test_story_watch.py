@@ -7,7 +7,7 @@ from rich.console import Console
 
 from verdict.repository_identity import RepositoryIdentity
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_watch import project, read_story
+from verdict.story_watch import StoryView, project, read_story
 
 
 def _bound(ledger: StageLedger, *, started: float = 1000) -> None:
@@ -127,6 +127,7 @@ def test_render_overview_uses_stage_ladder_literal(tmp_path: Path) -> None:
     assert output.export_text() == (
         "OVERVIEW\n"
         "#story-42-aaaaaaaaaaaa | INTAKE | L2\n"
+        "Wall 00:58:30 left | deadline 1970-01...\n"
         "Stages\n"
         "> INTAKE\n"
         "o RESEARCH\n"
@@ -165,6 +166,7 @@ def test_render_height_compact_title_is_plain_ascii(tmp_path: Path) -> None:
     assert "OVERVIEW" in compact
     assert "#" in compact
     assert "█" not in compact
+    assert "Wall 00:58:30 left | deadlin..." in compact
 
 
 def test_active_stage_animation_is_local_and_static_when_disabled(tmp_path: Path) -> None:
@@ -190,9 +192,71 @@ def test_active_stage_animation_is_local_and_static_when_disabled(tmp_path: Path
         )
         return output.export_text()
 
-    assert draw(0, True) != draw(1, True)
+    assert draw(0, True) != draw(2, True)
     assert draw(0, False) == draw(1, False)
     assert "█" in draw(0, False)
+
+
+def test_ladder_marks_blocked_and_failed_sources() -> None:
+    from dataclasses import replace
+
+    from verdict.orchestration.story_pages import Frame, _ladder
+    from verdict.story_lifecycle.machine import StoryState
+
+    base = project.__wrapped__ if hasattr(project, "__wrapped__") else None
+    del base
+    view = StoryView(
+        "story-42-" + "a" * 12,
+        StoryState.BLOCKED,
+        frozenset({StoryState.INTAKE, StoryState.SPECIFY}),
+        "SPECIFY",
+        "safe",
+        1000,
+        (),
+        (),
+    )
+    blocked = _ladder(view, Frame(0, 0, "Overview"), width=80, plain=True, motion=False).plain
+    failed = _ladder(
+        replace(view, state=StoryState.FAILED),
+        Frame(0, 0, "Overview"),
+        width=80,
+        plain=True,
+        motion=False,
+    ).plain
+    assert "# SPECIFY" in blocked
+    assert "! SPECIFY" in failed
+    assert "# BLOCKED" not in blocked
+
+
+def test_done_ladder_is_static_and_motion_uses_eight_frame_pulse() -> None:
+    from dataclasses import replace
+
+    from verdict.orchestration.story_pages import Frame, _ladder
+    from verdict.story_lifecycle.machine import StoryState
+
+    done = StoryView(
+        "story-42-" + "a" * 12,
+        StoryState.DONE,
+        frozenset({StoryState.INTAKE, StoryState.DONE}),
+        "",
+        "",
+        1000,
+        (),
+        (),
+    )
+    static0 = _ladder(done, Frame(0, 0, "Overview"), width=80, plain=True, motion=True).plain
+    static5 = _ladder(done, Frame(5, 0, "Overview"), width=80, plain=True, motion=True).plain
+    assert static0 == static5
+
+    active = replace(done, state=StoryState.SPECIFY, visited=frozenset({StoryState.INTAKE}))
+    assert (
+        _ladder(active, Frame(0, 0, "Overview"), width=80, plain=False, motion=True).plain
+        != _ladder(active, Frame(2, 0, "Overview"), width=80, plain=False, motion=True).plain
+    )
+    assert (
+        _ladder(active, Frame(0, 0, "Overview"), width=80, plain=True, motion=False).plain
+        == _ladder(active, Frame(1, 0, "Overview"), width=80, plain=True, motion=False).plain
+    )
 
 
 def test_interactive_page_indicator_is_present(tmp_path: Path) -> None:
@@ -210,6 +274,88 @@ def test_interactive_page_indicator_is_present(tmp_path: Path) -> None:
         )
     )
     assert "[1 Overview]  2 Events  | Left/Right  r refresh  q quit" in output.export_text()
+
+
+def test_narrow_render_clips_every_line_to_width() -> None:
+    from verdict.orchestration.story_pages import Frame, render_story
+    from verdict.story_lifecycle.machine import StoryState
+
+    view = StoryView(
+        "story-42-" + "a" * 12,
+        StoryState.BLOCKED,
+        frozenset({StoryState.INTAKE, StoryState.SPECIFY}),
+        "SPECIFY",
+        "a very long safe reason to clip",
+        1000,
+        (),
+        (),
+    )
+    output = Console(width=31, height=13, force_terminal=True, record=True)
+    output.print(
+        render_story(
+            view, Frame(0, 900, "Overview"), width=31, height=13, plain=False, motion=False
+        )
+    )
+    assert all(len(line) <= 31 for line in output.export_text().splitlines())
+
+
+def test_refresh_key_reads_once_and_terminal_story_freezes(tmp_path: Path, monkeypatch) -> None:
+    import io
+
+    from rich.console import Console
+
+    from verdict.story_lifecycle.machine import StoryState
+    from verdict.story_watch import watch_story
+
+    identity = RepositoryIdentity(tmp_path, "owner", "repo")
+    monkeypatch.setattr("verdict.repository_identity.resolve_repository", lambda _root: identity)
+    calls: list[int] = []
+    ledger = StageLedger(tmp_path / "unused", "story-42-" + "a" * 12)
+    _bound(ledger)
+    snapshot = read_story(tmp_path / "missing", identity, 42) if False else None
+    del snapshot
+    base = StoryView(
+        "story-42-" + "a" * 12,
+        StoryState.DONE,
+        frozenset({StoryState.INTAKE, StoryState.DONE}),
+        "",
+        "",
+        1000,
+        (),
+        (),
+    )
+    monkeypatch.setattr(
+        "verdict.story_watch.read_story",
+        lambda *_args, **_kwargs: (
+            calls.append(1)
+            or type("Snap", (), {"story_id": base.story_id, "entries": (), "warning": ""})()
+        ),
+    )
+    monkeypatch.setattr("verdict.story_watch.project", lambda _snapshot: base)
+
+    class Keys:
+        def __init__(self):
+            self.keys = iter(["r", "q"])
+
+        def read(self, timeout=0.05):
+            return next(self.keys)
+
+        def close(self):
+            pass
+
+    console = Console(file=io.StringIO(), force_terminal=True, width=80, height=24)
+    assert (
+        watch_story(
+            42,
+            root=tmp_path,
+            home=tmp_path / "home",
+            console=console,
+            key_reader=Keys(),
+            max_iterations=4,
+        )
+        == 0
+    )
+    assert len(calls) == 1
 
 
 def test_story_watch_parser_accepts_no_motion() -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 from rich.console import Group, RenderableType
 from rich.text import Text
@@ -94,13 +95,21 @@ def _ladder(view: StoryView, frame: Frame, *, width: int, plain: bool, motion: b
     )
     cols = max(1, min(3, max(1, width - 4) // 21))
     rows = [""] * ((len(stages) + cols - 1) // cols)
+    source = next((stage for stage in stages if stage.value == view.blocked_from), None)
+    if view.state in {StoryState.FAILED, StoryState.CANCELLED} and view.blocked_from:
+        source = next((stage for stage in stages if stage.value == view.blocked_from), None)
     for index, state in enumerate(stages):
-        if state == view.state == StoryState.BLOCKED:
+        if state == source and view.state == StoryState.BLOCKED:
             glyph = "#"
-        elif state == view.state and state in {StoryState.FAILED, StoryState.CANCELLED}:
+        elif state == source and view.state in {StoryState.FAILED, StoryState.CANCELLED}:
             glyph = "!"
-        elif state == view.state and motion:
-            glyph = (">", "-", "<", "-")[frame.index % 4]
+        elif (
+            state == view.state
+            and motion
+            and not plain
+            and view.state not in {StoryState.DONE, StoryState.FAILED, StoryState.CANCELLED}
+        ):
+            glyph = ("●", "●", "◉", "◉", "○", "○", "◉", "◉")[frame.index % 8]
         elif state == view.state:
             glyph = ">"
         elif state in view.visited:
@@ -144,18 +153,19 @@ def render_story(
     body.append(Text(_clip(identity.plain, width)))
     if view.state == StoryState.BLOCKED:
         body.append(Text(_clip(f"Reason: {view.reason}", width)))
-    if compact:
-        body.extend(_overview(view, frame, width=width, plain=plain, motion=motion and not plain))
-        return Group(*body)
     remaining = max(0, int(view.deadline - frame.now + 0.999999))
+    deadline = datetime.fromtimestamp(view.deadline, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     body.append(
         Text(
             _clip(
-                f"Wall {remaining // 3600:02d}:{remaining // 60 % 60:02d}:{remaining % 60:02d} left",
+                f"Wall {remaining // 3600:02d}:{remaining // 60 % 60:02d}:{remaining % 60:02d} left | deadline {deadline}",
                 width,
             )
         )
     )
+    if compact:
+        body.extend(_overview(view, frame, width=width, plain=plain, motion=motion and not plain))
+        return Group(*body)
     if frame.page == "Events":
         events = Text("\n".join(row for _, row in reversed(view.ledger_rows)) or "No ledger events")
         body.append(_section("Ledger / newest first", events, plain=plain, width=width))
