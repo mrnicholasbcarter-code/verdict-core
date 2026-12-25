@@ -505,5 +505,9 @@ def test_live_specify_installs_ready_and_ci_repair(
     )
     assert not isinstance(ports.stage(StoryState.READY), NotInstalled)
     assert not isinstance(ports.stage(StoryState.CI_REPAIR), NotInstalled)
+    assert not isinstance(ports.stage(StoryState.WAIT_MERGE), NotInstalled)
+    assert not isinstance(ports.stage(StoryState.CLOSEOUT), NotInstalled)
     assert ports.budget_ceilings["wait_checks"] >= 200
     assert ports.budget_ceilings["ready"] >= 200
+    assert ports.budget_ceilings["wait_merge"] >= 200
+    assert ports.budget_ceilings["closeout"] >= 200
