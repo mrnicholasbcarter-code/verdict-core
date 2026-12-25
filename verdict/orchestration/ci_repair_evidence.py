@@ -18,6 +18,7 @@ from verdict.orchestration.ci_repair_classify import (
     classify_failures,
     load_known_flakes,
 )
+from verdict.orchestration.ci_repair_store import observe_ci_repair
 from verdict.orchestration.deliver_publish import CommandResult, CommandRunner
 from verdict.security import redact_text
 
@@ -125,6 +126,7 @@ def diagnose_red_ci(
         ]
         verdict = classify_failures(jobs, touched=files, flakes=load_known_flakes(cwd))
     _write_evidence(run_dir, evidence, verdict, files)
+    observe_ci_repair(run_dir, head_sha=head_sha)
     return verdict
 
 
