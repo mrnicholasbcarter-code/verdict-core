@@ -122,6 +122,7 @@ ALIAS: dict[str, str] = {
     "run": "route",
     "plan": "setup.plan",
     "story.run": "story-run",
+    "story.clear-block": "story-clear-block",
 }
 
 LAUNCH: dict[str, LaunchSpec] = {
@@ -2990,6 +2991,16 @@ def _register_builtins() -> None:
             ),
             _action_story_run,
         ),
+        (
+            ActionSpec(
+                "story-clear-block",
+                "story",
+                "mutation",
+                "Clear a BLOCKED story back to INTAKE with an operator reason",
+                "Stories",
+            ),
+            _action_story_clear_block,
+        ),
     ]
     for spec, fn in _specs:
         register(spec, fn)
@@ -3060,6 +3071,57 @@ def _action_story_run(**kwargs: Any) -> ActionResult:
         reason = detail or str(getattr(exc, "code", "story_run_failed"))
         return ActionResult(
             data={"state": "blocked", "status": "blocked", "reason": reason}, ok=False, exit_code=2
+        )
+
+
+def _action_story_clear_block(**kwargs: Any) -> ActionResult:
+    from pathlib import Path
+
+    issue = kwargs.get("number")
+    reason = kwargs.get("reason")
+    if isinstance(issue, bool) or not isinstance(issue, int) or issue <= 0:
+        return ActionResult(
+            data={"status": "refused", "reason": "invalid_request", "reasons": ["invalid_request"]},
+            ok=False,
+            exit_code=3,
+        )
+    if not isinstance(reason, str) or not reason.strip():
+        return ActionResult(
+            data={
+                "status": "refused",
+                "reason": "blocked_reason_required",
+                "reasons": ["blocked_reason_required"],
+            },
+            ok=False,
+            exit_code=3,
+        )
+
+    from verdict.paths import verdict_home
+    from verdict.story_lifecycle.controller import clear_block
+    from verdict.story_run import build_ports
+
+    root = Path.cwd()
+    try:
+        ports = build_ports(issue, home=verdict_home(), root=root)
+        result = clear_block(root, issue, reason=reason, ports=ports)
+        return ActionResult(
+            data={"state": result.state.value, "story_id": result.story_id}, ok=True, exit_code=0
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        from verdict.security import redact_text
+
+        detail = " ".join(redact_text(str(exc)).split())[:240]
+        reason_code = detail or str(getattr(exc, "code", "story_clear_block_failed"))
+        refused = reason_code in {"story_not_blocked", "blocked_reason_required"}
+        return ActionResult(
+            data={
+                "status": "refused" if refused else "blocked",
+                "state": "refused" if refused else "blocked",
+                "reason": reason_code,
+                "reasons": [reason_code],
+            },
+            ok=False,
+            exit_code=3 if refused else 2,
         )
 
 
