@@ -178,7 +178,8 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
         return StoryResult(StoryState.FAILED, story_id)
     if state in _STOPPED:
         return StoryResult(state, story_id)
-    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+    run_dir = state_home.parent / "runs" / story_id
+    with StoryLease.acquire(ledger, ttl_seconds=30, run_dir=run_dir) as lease:
         state = _state(ledger.fold())
         if state is StoryState.FAILED or failed_story(ledger):
             return StoryResult(StoryState.FAILED, story_id)
