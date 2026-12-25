@@ -61,6 +61,18 @@ def test_research_basis_refuses_record_after_specify(tmp_path: Path) -> None:
         ResearchBasis(ledger).record(tmp_path, fence=1)
 
 
+def test_research_basis_reentry_reuses_recorded_basis_after_specify(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-research-reentry")
+    original_revision = "a" * 40
+    ledger.append("research_basis", {"base_revision": original_revision}, fence=1)
+    ledger.append("transition", {"from": "RESEARCH", "to": "SPECIFY"}, fence=1)
+
+    revision = ResearchBasis(ledger).record(tmp_path, fence=1)
+
+    assert revision == original_revision
+    assert [entry.kind for entry in ledger.fold()] == ["research_basis", "transition"]
+
+
 def test_research_basis_read_failure_blocks(tmp_path: Path):
     def fail(argv, **kwargs):
         raise OSError("no git")
