@@ -8,4 +8,4 @@
 
 ## 2. Post-install verification
 
-- [ ] 2.1 After install, reproduce the story-1234 demo's cleared re-entry with an existing research basis and a SPECIFY transition; verify re-entry reuses the recorded revision and appends nothing. Record the raw command/output before closing this WIP change. Verify: installed-main evidence is attached to the PR.
+- [ ] (post-merge) 2.1 After install, reproduce the story-1234 demo's cleared re-entry with an existing research basis and a SPECIFY transition; verify re-entry reuses the recorded revision and appends nothing. Record the raw command/output before closing this WIP change. Verify: installed-main evidence is attached to the PR.
