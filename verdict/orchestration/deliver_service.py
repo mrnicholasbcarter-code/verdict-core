@@ -1676,6 +1676,15 @@ def _run_fresh_delivery(
     repo_dir = getattr(request, "repo_dir", None)
     rendered = render_pull_request(plan)
     run_ready_flag = bool(getattr(request, "run_ready_gate", True))
+    if run_ready_flag and plan.review.level != "family" and reviewer is None:
+        return _outcome(
+            plan,
+            DeliverStatus.REFUSED,
+            reason=PrReadyReason.NO_CROSS_FAMILY_REVIEWER.value,
+            message="no cross-family reviewer is available; nothing was published",
+            title=rendered.title,
+            body=rendered.body,
+        )
 
     pub: PublishResult | PublishError | None = None
     worktree_error_out: DeliverOutcome | None = None
