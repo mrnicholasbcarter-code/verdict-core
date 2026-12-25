@@ -36,6 +36,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from verdict.orchestration.ci_repair_evidence import diagnose_red_ci
 from verdict.orchestration.contracts import ReviewResult
 from verdict.orchestration.deliver import (
     DeliverPlan,
@@ -1379,6 +1380,15 @@ def _gate_and_mark_draft(
         )
 
     if not gate.ready:
+        if gate.reason is PrReadyReason.CI_RED:
+            with contextlib.suppress(Exception):
+                diagnose_red_ci(
+                    active_runner,
+                    head_sha=head_sha,
+                    repository=origin_repo,
+                    run_dir=run_dir,
+                    cwd=gate_cwd,
+                )
         gate_reason = gate.reason.value if gate.reason is not None else ""
         rf = _ready_fields_from_pr(plan, gate, ready=False, ready_reason=gate_reason)
         return _write_final_or_outcome(

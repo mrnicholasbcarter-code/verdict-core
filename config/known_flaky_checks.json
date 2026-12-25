@@ -1,0 +1,8 @@
+[
+  {
+    "job": "test",
+    "test": "tests/test_relay_admission.py::test_public_models_are_local_verified_projection_and_readiness_recovers",
+    "issue": 1475,
+    "added": "2026-12-24"
+  }
+]
