@@ -43,7 +43,7 @@ Each task is one PR. Tests live in `tests/` and are named in full.
       `::test_requalifies_only_with_changed_design_fresh_label_and_fresh_signature`,
       `::test_refuses_second_ready_story_d28`, `::test_refuses_unknown_train_membership`,
       `::test_train_case_has_no_manual_standalone_fallback`.
-- [ ] 2.7 [blocked: #1434] `merge_submit.py`: at-most-once claim and reconcile, with an
+- [x] 2.7 [blocked: #1434] `merge_submit.py`: at-most-once claim and reconcile, with an
       injected submitter. The production submitter refuses.
       Tests: `test_merge_submit.py::test_two_controllers_race_one_submission`,
       `::test_interrupt_before_and_after_submission_never_resubmits`,
