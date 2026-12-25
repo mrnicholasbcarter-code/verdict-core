@@ -19,12 +19,17 @@ from verdict.orchestration.spec_draft import (
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.story_lifecycle.budget import DEFAULT_BUDGET_CEILINGS
 from verdict.story_lifecycle.controller import Ports, StagePort
+from verdict.story_lifecycle.deliver_stage import make_deliver_port as make_deliver_port
+from verdict.story_lifecycle.execute_stage import make_execute_port as make_execute_port
 from verdict.story_lifecycle.machine import NotInstalled, StoryState
+from verdict.story_lifecycle.plan_stage import make_plan_port as make_plan_port
 from verdict.story_lifecycle.repository import (
     RepositoryUnresolvedError,
     reserve_run,
     write_state_file,
 )
+from verdict.story_lifecycle.verify_stage import make_verify_port as make_verify_port
+from verdict.story_lifecycle.wait_checks_stage import make_wait_checks_port as make_wait_checks_port
 
 
 @dataclass(frozen=True)
@@ -85,6 +90,11 @@ def build_ports(
     specify_draft: Mapping[str, Any] | None = None,
     live_specify: bool = False,
     live_deps_override: Mapping[str, Any] | None = None,
+    plan_deps_override: Mapping[str, Any] | None = None,
+    execute_deps_override: Mapping[str, Any] | None = None,
+    verify_deps_override: Mapping[str, Any] | None = None,
+    deliver_deps_override: Mapping[str, Any] | None = None,
+    wait_checks_deps_override: Mapping[str, Any] | None = None,
 ) -> Ports:
     """Build the controller ports for one issue without starting a run."""
     try:
@@ -157,6 +167,21 @@ def build_ports(
         specify = _make_specify_draft_port(home=home, deps=deps)
         stages[StoryState.WAIT_APPROVAL] = _make_approval_poll_port(
             root=root, home=home, issue=issue
+        )
+        stages[StoryState.PLAN] = make_plan_port(
+            root=root, home=home, issue=issue, deps=plan_deps_override
+        )
+        stages[StoryState.EXECUTE] = make_execute_port(
+            root=root, home=home, issue=issue, deps=execute_deps_override
+        )
+        stages[StoryState.VERIFY] = make_verify_port(
+            root=root, home=home, issue=issue, deps=verify_deps_override
+        )
+        stages[StoryState.DELIVER] = make_deliver_port(
+            root=root, home=home, issue=issue, deps=deliver_deps_override
+        )
+        stages[StoryState.WAIT_CHECKS] = make_wait_checks_port(
+            root=root, home=home, issue=issue, deps=wait_checks_deps_override
         )
         ceilings["wait_approval"] = 200
     return Ports(

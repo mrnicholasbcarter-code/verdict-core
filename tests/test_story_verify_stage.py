@@ -1,0 +1,299 @@
+"""VERIFY stage wiring: receipt integrity, lineage, and sealed completion."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from verdict.orchestration.contracts import WorkGraph, WorkNode
+from verdict.orchestration.run import GoldenRunResult
+from verdict.repository_identity import resolve_repository
+from verdict.story_lifecycle.controller import Ports, StageResult, advance
+from verdict.story_lifecycle.lease import StoryLease
+from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
+from verdict.story_run import build_ports, make_execute_port, make_plan_port, make_verify_port
+
+DIGEST = "b" * 64
+APPROVAL = SimpleNamespace(
+    change_id="issue-42-widget",
+    issue=42,
+    pr_number=7,
+    pr_url="https://github.com/acme/widgets/pull/7",
+    merge_sha="d" * 40,
+    design_digest="e" * 64,
+    content_digest=DIGEST,
+    tasks_fingerprint=(("1.1", False, "wire VERIFY"),),
+)
+
+
+def _graph() -> WorkGraph:
+    return WorkGraph(
+        goal="implement the approved widget story",
+        nodes=(
+            WorkNode(
+                "widget",
+                "Implement the approved widget change",
+                owned_files=("pkg/widget.py",),
+                verification_command=("python", "-m", "pytest", "tests/test_widget.py"),
+            ),
+        ),
+    )
+
+
+def _init_repo(path: Path) -> None:
+    path.mkdir()
+    for args in (
+        ["init", "-q"],
+        ["remote", "add", "origin", "https://github.com/acme/widgets.git"],
+        [
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ):
+        subprocess.run(["git", *args], cwd=path, check=True)
+
+
+class FakeIntake:
+    def __init__(self, repository: str) -> None:
+        self.repository = repository
+
+    def verify_intake(self, repository: str, issue: int) -> dict[str, Any]:
+        return {
+            "status": "accepted",
+            "seq": 7,
+            "decision_sha256": "a" * 64,
+            "content_digest": DIGEST,
+        }
+
+    def recheck_eligibility(self, expected: object, authorize: Any) -> dict[str, Any]:
+        authorize()
+        return {"status": "accepted"}
+
+
+def _plan_deps() -> dict[str, Any]:
+    return {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "planner": lambda _ctx: _graph(),
+    }
+
+
+def _execute_deps() -> dict[str, Any]:
+    def _runner(**kwargs: Any) -> GoldenRunResult:
+        run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
+        run_dir.mkdir(parents=True, exist_ok=True)
+        events_path = run_dir / "events.jsonl"
+        receipt_path = run_dir / "receipt.json"
+        events_path.write_text('{"type":"run_finished","data":{"outcome":"COMPLETE"}}\n')
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "schema": "verdict.receipt.v1",
+                    "run_id": kwargs["run_id"],
+                    "claimed_outcome": "COMPLETE",
+                    "events_digest": "sha256:" + ("c" * 64),
+                    "integration": {"ok": True, "commit": "f" * 40},
+                    "review": {"status": "PASS"},
+                }
+            )
+        )
+        return GoldenRunResult(run_dir, "COMPLETE", "ok", receipt_path)
+
+    return {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "runner": _runner,
+        "completion_checker": lambda receipt: (
+            ("COMPLETE", "ok")
+            if receipt.get("claimed_outcome") == "COMPLETE"
+            else ("BLOCKED", "incomplete")
+        ),
+    }
+
+
+def _verify_deps(**overrides: Any) -> dict[str, Any]:
+    deps: dict[str, Any] = {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "receipt_verifier": lambda _run_dir: [],
+        "completion_checker": lambda receipt: (
+            ("COMPLETE", "ok")
+            if receipt.get("claimed_outcome") == "COMPLETE"
+            else ("BLOCKED", "incomplete")
+        ),
+    }
+    deps.update(overrides)
+    return deps
+
+
+def _drive(
+    repo: Path,
+    home: Path,
+    *,
+    verify_port: Any | None = None,
+    stop_at: StoryState = StoryState.VERIFY,
+) -> tuple[Any, StageLedger]:
+    identity = resolve_repository(repo)
+    plan_port = make_plan_port(root=repo, home=home, issue=42, deps=_plan_deps())
+    execute_port = make_execute_port(root=repo, home=home, issue=42, deps=_execute_deps())
+
+    def start_run(story_id: str) -> Any:
+        run_dir = home / "repos" / identity.key / "runs" / story_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(outcome="RESERVED", reason="run_directory_reserved")
+
+    def dispatch(ctx: Any) -> StageResult | None:
+        if ctx.state is StoryState.SPECIFY:
+            return StageResult(StoryEvent.DESIGN_STARTED, {})
+        if ctx.state is StoryState.WAIT_APPROVAL:
+            return StageResult(
+                StoryEvent.DESIGN_APPROVED,
+                {"merge_sha": APPROVAL.merge_sha, "design_digest": APPROVAL.design_digest},
+            )
+        if ctx.state is StoryState.PLAN:
+            return plan_port(ctx)
+        if ctx.state is StoryState.EXECUTE:
+            return execute_port(ctx)
+        if ctx.state is StoryState.VERIFY and verify_port is not None:
+            return verify_port(ctx)
+        return None
+
+    stages: dict[StoryState, Any] = {
+        StoryState.WAIT_APPROVAL: dispatch,
+        StoryState.PLAN: dispatch,
+        StoryState.EXECUTE: dispatch,
+    }
+    if verify_port is not None:
+        stages[StoryState.VERIFY] = dispatch
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        start_run,
+        resolver=resolve_repository,
+        specify=dispatch,
+        stages=stages,
+    )
+    result = None
+    for _ in range(10):
+        result = advance(repo, 42, ports=ports)
+        if result.state in {stop_at, StoryState.BLOCKED, StoryState.FAILED, StoryState.DELIVER}:
+            break
+    assert result is not None
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    return result, ledger
+
+
+def test_live_specify_installs_verify_instead_of_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    ports = build_ports(
+        5, home=tmp_path / "verdict-home", root=repo, live_specify=True, live_deps_override={}
+    )
+    verify = ports.stage(StoryState.VERIFY)
+    assert not isinstance(verify, NotInstalled)
+    assert callable(verify)
+
+
+def test_verify_seals_matching_complete_receipt(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=_verify_deps())
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.DELIVER)
+    assert result.state is StoryState.DELIVER
+    sealed = next(entry for entry in ledger.fold() if entry.kind == "run_sealed")
+    assert sealed.fields["integration_commit"] == "f" * 40
+    assert sealed.fields["receipt_digest"].startswith("sha256:")
+    assert sealed.fields["events_digest"].startswith("sha256:")
+
+
+def test_verify_restart_does_not_reseal(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    first, ledger = _drive(repo, home, stop_at=StoryState.VERIFY)
+    identity = resolve_repository(repo)
+    run_dir = home / "repos" / identity.key / "runs" / first.story_id
+    receipt_digest = "sha256:" + hashlib.sha256((run_dir / "receipt.json").read_bytes()).hexdigest()
+    events_digest = "sha256:" + hashlib.sha256((run_dir / "events.jsonl").read_bytes()).hexdigest()
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        lease.append(
+            "run_sealed",
+            {
+                "integration_commit": "f" * 40,
+                "receipt_digest": receipt_digest,
+                "events_digest": events_digest,
+            },
+        )
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=_verify_deps())
+    second, ledger2 = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.DELIVER)
+    assert first.story_id == second.story_id
+    assert second.state is StoryState.DELIVER
+    assert len([entry for entry in ledger2.fold() if entry.kind == "run_sealed"]) == 1
+
+
+def test_verify_rejects_tampered_receipt(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    verify_port = make_verify_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_verify_deps(receipt_verifier=lambda _run_dir: ["events_digest mismatch"]),
+    )
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "receipt_mismatch"
+    assert not any(entry.kind == "run_sealed" for entry in ledger.fold())
+
+
+def test_verify_rejects_incomplete_or_unrelated_receipt(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    verify_port = make_verify_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_verify_deps(
+            completion_checker=lambda _receipt: ("BLOCKED", "cached unrelated result")
+        ),
+    )
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "verification_incomplete"
+
+
+def test_verify_stale_approval_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    stale = SimpleNamespace(**{**APPROVAL.__dict__, "content_digest": "0" * 64})
+    verify_port = make_verify_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_verify_deps(design_checker=lambda **_kwargs: (stale, None)),
+    )
+    result, _ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
