@@ -65,7 +65,7 @@ def ensure_ci_repair_record(
     with CiRepairLock(run_dir):
         path = Path(run_dir) / RECORD_FILE
         if path.exists() or (Path(run_dir) / DIGEST_FILE).exists():
-            record = _load_unlocked(run_dir)
+            record = load_ci_repair_record(run_dir)
             if int(record["attempts_cap"]) > MAX_FIX_ATTEMPTS:
                 raise CiRepairRecordError("attempts_cap")
             return record
@@ -104,7 +104,7 @@ def load_ci_repair_record(run_dir: Path) -> dict[str, Any]:
 def start_ci_repair_attempt(run_dir: Path) -> dict[str, Any]:
     """Count one fix attempt before any repair work is launched."""
     with CiRepairLock(run_dir):
-        record = _load_unlocked(run_dir)
+        record = load_ci_repair_record(run_dir)
         cap = _cap(int(record["attempts_cap"]))
         attempts = int(record["attempts"])
         if attempts >= cap:
