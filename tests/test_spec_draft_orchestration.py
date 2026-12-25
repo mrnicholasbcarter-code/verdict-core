@@ -489,3 +489,32 @@ def test_route_unavailable_preflight_does_not_reserve_draft_attempt(tmp_path: Pa
     assert seen_attempts and set(seen_attempts) == {1}
     state = sd._read_draft_state(state_dir)
     assert state is not None and len(state.attempts) == 1
+
+
+def test_builder_missing_after_real_draft_remains_charged(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    entry = _entry()
+    deps = _base_kwargs(entry)
+    deps["live_factory"] = lambda goal: {"draft_call": lambda *_: (_bundle(), None)}
+    result = sd._make_specify_draft_port(home=home, deps=deps)(_ctx(repo))
+    assert result and result.evidence["reason"] == "route_unavailable:no builder callable"
+    assert result.charge_budget
+    state = sd._read_draft_state(sd._issue_state_dir(home, entry.repository, ISSUE, DIGEST))
+    assert state and len(state.attempts) == 1
+
+
+def test_missing_reviewer_preflight_is_not_charged(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    entry = _entry()
+
+    def unavailable(goal: str) -> None:
+        raise RuntimeError("no_cross_family_reviewer")
+
+    deps = dict(_base_kwargs(entry), live_factory=unavailable)
+    result = sd._make_specify_draft_port(home=home, deps=deps)(_ctx(repo))
+    assert result and result.evidence["draft_status"] == "no_independent_reviewer"
+    assert not result.charge_budget
+    state = sd._read_draft_state(sd._issue_state_dir(home, entry.repository, ISSUE, DIGEST))
+    assert state and not state.attempts

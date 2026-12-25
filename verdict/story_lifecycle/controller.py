@@ -98,6 +98,10 @@ class StageContext:
     node_checkpoint: NodeCheckpoint | None = None
 
 
+class PreDispatchError(RuntimeError):
+    """A stage refused before invoking its model or worker."""
+
+
 @dataclass(frozen=True, slots=True)
 class StageResult:
     """A verified service event. Return None instead when still waiting."""

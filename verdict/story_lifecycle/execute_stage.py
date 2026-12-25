@@ -21,7 +21,12 @@ from verdict.orchestration.run import DEFAULT_GATEWAY, GoldenRunResult, run_gold
 from verdict.orchestration.runtime import RuntimePolicy
 from verdict.story_lifecycle.budget import restore_budget
 from verdict.story_lifecycle.checkpoint import CheckpointUnrestorableError, SupervisorState
-from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
+from verdict.story_lifecycle.controller import (
+    PreDispatchError,
+    StageContext,
+    StagePort,
+    StageResult,
+)
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import (
     _bound_digest,
@@ -40,15 +45,17 @@ def make_execute_port(
     def _port(ctx: StageContext) -> StageResult:
         approval, reason = _fresh_approval(ctx, root=root, home=home, issue=issue, deps=injected)
         if approval is None:
-            return StageResult(StoryEvent.BLOCK, {"reason": reason})
+            return StageResult(StoryEvent.BLOCK, {"reason": reason}, charge_budget=False)
         run_dir = _reserved_run_dir(home, ctx)
         if run_dir is None:
-            return StageResult(StoryEvent.BLOCK, {"reason": "run_missing"})
+            return StageResult(StoryEvent.BLOCK, {"reason": "run_missing"}, charge_budget=False)
         loaded = _load_persisted_graph(run_dir, ctx.story_id)
         if loaded is None:
-            return StageResult(StoryEvent.BLOCK, {"reason": "plan_missing"})
+            return StageResult(StoryEvent.BLOCK, {"reason": "plan_missing"}, charge_budget=False)
         if not isinstance(loaded, WorkGraph):
-            return StageResult(StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"})
+            return StageResult(
+                StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
+            )
         graph = loaded
         completed = _completed_receipt(run_dir, injected)
         if completed is not None:
@@ -69,7 +76,11 @@ def make_execute_port(
                 "plan_missing",
             }:
                 code = detail
-            return StageResult(StoryEvent.BLOCK, {"reason": code})
+            return StageResult(
+                StoryEvent.BLOCK,
+                {"reason": code},
+                charge_budget=not isinstance(exc, PreDispatchError),
+            )
         if result.outcome == "CANCELLED":
             return StageResult(StoryEvent.CANCEL, {"reason": result.reason or "cancelled"})
         if result.outcome != "COMPLETE":
@@ -190,12 +201,12 @@ def _live_run(
     del home, execution_base
     api_key = resolve_api_key()
     if api_key is None:
-        raise RuntimeError("execute_unavailable")
+        raise PreDispatchError("execute_unavailable")
     gateway = os.environ.get("VERDICT_GATEWAY", DEFAULT_GATEWAY)
     try:
         selector = build_selector(gateway, scope="", prefer="claude")
     except GatewayDiscoveryError as exc:
-        raise RuntimeError("execute_unavailable") from exc
+        raise PreDispatchError("execute_unavailable") from exc
     reviewer = OpenCodeReviewer(
         selector, out_dir=run_dir / "review", gateway_url=gateway.rstrip("/") + "/v1"
     )

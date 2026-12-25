@@ -22,7 +22,12 @@ from verdict.orchestration.spec_draft import (
     _load_verified_intake,
     _require_approved_design,
 )
-from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
+from verdict.story_lifecycle.controller import (
+    PreDispatchError,
+    StageContext,
+    StagePort,
+    StageResult,
+)
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.repository import checked_state_path, write_state_file
 
@@ -38,15 +43,17 @@ def make_plan_port(
     def _port(ctx: StageContext) -> StageResult:
         approval, reason = _fresh_approval(ctx, root=root, home=home, issue=issue, deps=injected)
         if approval is None:
-            return StageResult(StoryEvent.BLOCK, {"reason": reason})
+            return StageResult(StoryEvent.BLOCK, {"reason": reason}, charge_budget=False)
         run_dir = _reserved_run_dir(home, ctx)
         if run_dir is None:
-            return StageResult(StoryEvent.BLOCK, {"reason": "run_missing"})
+            return StageResult(StoryEvent.BLOCK, {"reason": "run_missing"}, charge_budget=False)
         existing = _load_persisted_graph(run_dir, ctx.story_id)
         if isinstance(existing, WorkGraph):
             return _planned(ctx, approval, existing, reused=True)
         if existing is False:
-            return StageResult(StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"})
+            return StageResult(
+                StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
+            )
         try:
             graph = _invoke_planner(ctx, root=root, home=home, issue=issue, deps=injected)
         except (RuntimeError, OrchestrationError, OSError, ValueError) as exc:
@@ -54,7 +61,11 @@ def make_plan_port(
             code = "planner_unavailable" if "unavailable" in detail else "plan_failed"
             if detail in {"planner_unavailable", "plan_failed", "plan_invalid"}:
                 code = detail
-            return StageResult(StoryEvent.BLOCK, {"reason": code})
+            return StageResult(
+                StoryEvent.BLOCK,
+                {"reason": code},
+                charge_budget=not isinstance(exc, PreDispatchError),
+            )
         _persist_graph(home, run_dir, ctx, graph, approval)
         return _planned(ctx, approval, graph, reused=False)
 
@@ -154,34 +165,34 @@ def _invoke_planner(
 def _live_plan(ctx: StageContext, *, root: Path, home: Path, issue: int) -> WorkGraph:
     api_key = resolve_api_key()
     if api_key is None:
-        raise RuntimeError("planner_unavailable")
+        raise PreDispatchError("planner_unavailable")
     entry, problem = _load_verified_intake(Path(root), issue, Path(home))
     if problem is not None or entry is None:
-        raise RuntimeError("planner_unavailable")
+        raise PreDispatchError("planner_unavailable")
     data, data_problem = _extract_draft_input(entry)
     if data_problem is not None or data is None or not data.goal.strip():
-        raise RuntimeError("plan_invalid")
+        raise PreDispatchError("plan_invalid")
     gateway = os.environ.get("VERDICT_GATEWAY", DEFAULT_GATEWAY)
     run_dir = _reserved_run_dir(home, ctx)
     if run_dir is None:
-        raise RuntimeError("planner_unavailable")
+        raise PreDispatchError("planner_unavailable")
     try:
         selector = build_selector(gateway, scope="", prefer="claude")
-        events = EventLog(run_dir / "events.jsonl")
-        return asyncio.run(
-            plan_with_failover(
-                data.goal,
-                repo=Path(root),
-                selector=selector,
-                executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
-                classifier=FailureIntelligence(),
-                events=events,
-                planner_executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
-                run_dir=run_dir,
-            )
-        )
     except GatewayDiscoveryError as exc:
-        raise RuntimeError("planner_unavailable") from exc
+        raise PreDispatchError("planner_unavailable") from exc
+    events = EventLog(run_dir / "events.jsonl")
+    return asyncio.run(
+        plan_with_failover(
+            data.goal,
+            repo=Path(root),
+            selector=selector,
+            executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
+            classifier=FailureIntelligence(),
+            events=events,
+            planner_executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
+            run_dir=run_dir,
+        )
+    )
 
 
 def _persist_graph(

@@ -266,3 +266,21 @@ def test_unavailable_planner_is_an_explicit_block(tmp_path: Path) -> None:
     assert block.fields["reason"] == "planner_unavailable"
     run_dir = home / "repos" / resolve_repository(repo).key / "runs" / result.story_id
     assert not (run_dir / "graph.json").exists()
+
+
+def test_missing_plan_key_voids_preflight_debit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    deps = _plan_deps(planner_calls=[])
+    del deps["planner"]
+    monkeypatch.setattr("verdict.story_lifecycle.plan_stage.resolve_api_key", lambda: None)
+    port = make_plan_port(root=repo, home=home, issue=42, deps=deps)
+    result, ledger = _drive_to_plan(repo, home, port)
+    assert result.state is StoryState.BLOCKED
+    assert any(
+        e.kind == "debit_void" and e.fields["reason"] == "planner_unavailable"
+        for e in ledger.fold()
+    )

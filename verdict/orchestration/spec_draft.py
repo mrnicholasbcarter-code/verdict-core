@@ -112,6 +112,7 @@ class _DraftOutcome:
     detail: str = ""
     pr_url: str = ""
     approval: _DraftApproval | None = None
+    charge_budget: bool = True
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "status", _DraftStatus(self.status))
@@ -370,7 +371,7 @@ def _reserve_draft_attempt(
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return _DraftOutcome(_DraftStatus.ALREADY_RUNNING, "lock_held")
+            return _DraftOutcome(_DraftStatus.ALREADY_RUNNING, "lock_held", charge_budget=False)
         state = _read_draft_state(state_dir)
         if state is None:
             state = _DraftState(
@@ -378,7 +379,9 @@ def _reserve_draft_attempt(
             )
         attempts = [a for a in state.attempts if a.get("content_digest") == content_digest.lower()]
         if len(attempts) >= 3:
-            return _DraftOutcome(_DraftStatus.ATTEMPTS_EXHAUSTED, "attempt_limit_3")
+            return _DraftOutcome(
+                _DraftStatus.ATTEMPTS_EXHAUSTED, "attempt_limit_3", charge_budget=False
+            )
         stamp = datetime.fromtimestamp(clock(), tz=timezone.utc).isoformat()
         previous_state = state
         started = {
@@ -394,7 +397,7 @@ def _reserve_draft_attempt(
             raise TypeError("attempt callback must return _DraftOutcome")
         status = _DraftStatus(outcome.status)
         state = replace(
-            previous_state if status in _PRE_MODEL_DRAFT_STATUSES else state,
+            state if outcome.charge_budget else previous_state,
             outcome={"status": status.value, "detail": outcome.detail, "pr_url": outcome.pr_url},
         )
         _write_draft_state(state_dir, state)
@@ -404,21 +407,6 @@ def _reserve_draft_attempt(
             fcntl.flock(fd, fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
             os.close(fd)
-
-
-_PRE_MODEL_DRAFT_STATUSES = frozenset(
-    {
-        _DraftStatus.INTAKE_UNVERIFIED,
-        _DraftStatus.INTAKE_SUPERSEDED,
-        _DraftStatus.REPOSITORY_MISMATCH,
-        _DraftStatus.LABEL_MISSING,
-        _DraftStatus.SIZE_NOT_DRAFTED,
-        _DraftStatus.ALREADY_RUNNING,
-        _DraftStatus.ATTEMPTS_EXHAUSTED,
-        _DraftStatus.ROUTE_UNAVAILABLE,
-        _DraftStatus.CHANGE_EXISTS,
-    }
-)
 
 
 _INTAKE_UNVERIFIED_CODES = frozenset(
@@ -712,12 +700,20 @@ def make_specify_boundary_port(
         if problem is not None:
             p_status = _DraftStatus(problem.status).value
             reason = f"{p_status}:{problem.detail}" if problem.detail else str(p_status)
-            return StageResult(StoryEvent.BLOCK, {"reason": reason, "draft_status": str(p_status)})
+            return StageResult(
+                StoryEvent.BLOCK,
+                {"reason": reason, "draft_status": str(p_status)},
+                charge_budget=False,
+            )
         assert entry is not None
         _data, size_problem = _extract_draft_input(entry)
         if size_problem is not None:
             s_status = str(_DraftStatus(size_problem.status).value)
-            return StageResult(StoryEvent.BLOCK, {"reason": s_status, "draft_status": s_status})
+            return StageResult(
+                StoryEvent.BLOCK,
+                {"reason": s_status, "draft_status": s_status},
+                charge_budget=False,
+            )
         return None
 
     return _port
@@ -1005,11 +1001,15 @@ def _run_drafter_call(
 ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
     """Run one tool-free drafter call on a selected route and parse strict output JSON."""
     if not isinstance(selection, str) or not selection.strip():
-        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "no frontier drafter route")
+        return None, _DraftOutcome(
+            _DraftStatus.ROUTE_UNAVAILABLE, "no frontier drafter route", charge_budget=False
+        )
     try:
         wrapped = AnswerOnlyExecutor(executor)
     except OrchestrationError:
-        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "answer-only executor required")
+        return None, _DraftOutcome(
+            _DraftStatus.ROUTE_UNAVAILABLE, "answer-only executor required", charge_budget=False
+        )
     try:
         terminal = asyncio.run(
             wrapped.run(prompt, route_id=selection, cwd=Path(cwd), timeout_seconds=timeout_seconds)
@@ -1956,19 +1956,35 @@ def _draft_spec(
         verifier=verifier or verify_intake,
     )
     if problem is not None or entry is None:
-        return problem or _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "intake_unverified")
+        return (
+            replace(problem, charge_budget=False)
+            if problem
+            else _DraftOutcome(
+                _DraftStatus.INTAKE_UNVERIFIED, "intake_unverified", charge_budget=False
+            )
+        )
     data, size_problem = _extract_draft_input(entry)
     if size_problem is not None or data is None:
-        return size_problem or _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "intake_malformed")
+        return (
+            replace(size_problem, charge_budget=False)
+            if size_problem
+            else _DraftOutcome(
+                _DraftStatus.INTAKE_UNVERIFIED, "intake_malformed", charge_budget=False
+            )
+        )
     content_digest = str(entry.decision.get("content_digest") or "").lower()
     if not _HEX64_RE.fullmatch(content_digest):
-        return _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "intake_digest_mismatch")
+        return _DraftOutcome(
+            _DraftStatus.INTAKE_UNVERIFIED, "intake_digest_mismatch", charge_budget=False
+        )
 
     change_id = _change_id_for(issue, data.title)
     try:
         base_sha = _git_out(Path(root), "rev-parse", "--verify", f"{base_ref}^{{commit}}")
     except RuntimeError:
-        return _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, "base_ref_unavailable")
+        return _DraftOutcome(
+            _DraftStatus.LIVE_CHECK_FAILED, "base_ref_unavailable", charge_budget=False
+        )
 
     def _local_change_check() -> bool:
         return _has_existing_change(Path(root), base_sha, change_id)
@@ -1983,9 +1999,9 @@ def _draft_spec(
         recheck=recheck or recheck_eligibility,
     )
     if guard_problem is not None:
-        return guard_problem
+        return replace(guard_problem, charge_budget=False)
     if _exists:
-        return _DraftOutcome(_DraftStatus.CHANGE_EXISTS, change_id)
+        return _DraftOutcome(_DraftStatus.CHANGE_EXISTS, change_id, charge_budget=False)
 
     def _attempt() -> _DraftOutcome:
         if live_factory is None:
@@ -1995,18 +2011,26 @@ def _draft_spec(
         try:
             live = live_factory(data.goal)
         except (PlannerBandError, PlannerBandConfigError):
-            return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "planner_band_unavailable")
+            return _DraftOutcome(
+                _DraftStatus.ROUTE_UNAVAILABLE, "planner_band_unavailable", charge_budget=False
+            )
         except (OSError, ValueError, RuntimeError) as exc:
             if str(exc) == "no_cross_family_reviewer":
                 return _DraftOutcome(
-                    _DraftStatus.NO_INDEPENDENT_REVIEWER, "no_cross_family_reviewer"
+                    _DraftStatus.NO_INDEPENDENT_REVIEWER,
+                    "no_cross_family_reviewer",
+                    charge_budget=False,
                 )
             if str(exc) in {
                 "route_unavailable:no_non_metered_frontier",
                 "route_unavailable:no_non_metered_builder",
             }:
-                return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, str(exc).split(":")[1])
-            return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "selector_unavailable")
+                return _DraftOutcome(
+                    _DraftStatus.ROUTE_UNAVAILABLE, str(exc).split(":")[1], charge_budget=False
+                )
+            return _DraftOutcome(
+                _DraftStatus.ROUTE_UNAVAILABLE, "selector_unavailable", charge_budget=False
+            )
         return _run_gates(**live)
 
     def _run_gates(
@@ -2223,7 +2247,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
         return StageResult(
             StoryEvent.BLOCK,
             {"reason": reason, "draft_status": status.value},
-            charge_budget=status not in _PRE_MODEL_DRAFT_STATUSES,
+            charge_budget=outcome.charge_budget,
         )
 
     return _port

@@ -406,3 +406,24 @@ def test_execute_completed_run_is_not_redispatched(tmp_path: Path) -> None:
     assert runner_calls == []
     completed = next(entry for entry in ledger.fold() if entry.kind == "run_completed")
     assert completed.fields["status"] == "COMPLETE"
+
+
+def test_missing_execute_key_voids_preflight_debit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    deps = _execute_deps(runner_calls=[])
+    del deps["runner"]
+    monkeypatch.setattr("verdict.story_lifecycle.execute_stage.resolve_api_key", lambda: None)
+    plan = make_plan_port(root=repo, home=home, issue=42, deps=_plan_deps([]))
+    port = make_execute_port(root=repo, home=home, issue=42, deps=deps)
+    result, ledger = _drive(
+        repo, home, plan_port=plan, execute_port=port, stop_at=StoryState.BLOCKED
+    )
+    assert result.state is StoryState.BLOCKED
+    assert any(
+        e.kind == "debit_void" and e.fields["reason"] == "execute_unavailable"
+        for e in ledger.fold()
+    )
