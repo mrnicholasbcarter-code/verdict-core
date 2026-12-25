@@ -23,18 +23,18 @@ Each task is one PR. Tests live in `tests/` and are named in full.
       Tests: `test_merge_trust.py::test_refuses_shared_login_label_without_operator_proof`,
       `::test_refuses_replayed_confirmation`, `::test_refuses_tampered_policy_file`,
       `::test_refuses_missing_revoked_or_changed_anchor`, `::test_refuses_unreadable_signature_store`.
-- [ ] 2.3 [blocked: #1434] `merge_binding.py`: read the run binding; keep no copy.
+- [x] 2.3 [blocked: #1434] `merge_binding.py`: read the run binding; keep no copy.
       Tests: `test_merge_binding.py::test_refuses_when_ledger_unavailable`,
       `::test_refuses_incomplete_event_history`, `::test_refuses_label_before_design_merge`,
       `::test_refuses_old_signature_after_pr_replaced_or_rebound`,
       `::test_refuses_without_three_consecutive_unscoped_ready_runs`.
-- [ ] 2.4 [independent] `merge_checks.py` and `ready_gate.py`: exact head, exact base,
+- [x] 2.4 [independent] `merge_checks.py` and `ready_gate.py`: exact head, exact base,
       effective required checks.
       Tests: `test_merge_checks.py::test_refuses_changed_head`,
       `::test_refuses_base_advance_or_retarget`, `::test_refuses_stale_reviewed_base`,
       `::test_refuses_ruleset_only_check_missing`, `::test_refuses_wrong_check_source`,
       `::test_refuses_replayed_evidence_after_head_or_base_moved_back`.
-- [ ] 2.5 [blocked: #1434, #1455] `merge_review.py`: independent review of the full diff.
+- [x] 2.5 [blocked: #1434, #1455] `merge_review.py`: independent review of the full diff.
       Tests: `test_merge_review.py::test_refuses_unknown_authorship`,
       `::test_refuses_same_family_reviewer`, `::test_refuses_incomplete_diff_or_impact_coverage`.
 - [ ] 2.6 [blocked: #1434; after 2.2] `merge_scope.py`: risk tier and train membership.
@@ -43,7 +43,7 @@ Each task is one PR. Tests live in `tests/` and are named in full.
       `::test_requalifies_only_with_changed_design_fresh_label_and_fresh_signature`,
       `::test_refuses_second_ready_story_d28`, `::test_refuses_unknown_train_membership`,
       `::test_train_case_has_no_manual_standalone_fallback`.
-- [ ] 2.7 [blocked: #1434] `merge_submit.py`: at-most-once claim and reconcile, with an
+- [x] 2.7 [blocked: #1434] `merge_submit.py`: at-most-once claim and reconcile, with an
       injected submitter. The production submitter refuses.
       Tests: `test_merge_submit.py::test_two_controllers_race_one_submission`,
       `::test_interrupt_before_and_after_submission_never_resubmits`,
