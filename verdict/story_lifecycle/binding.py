@@ -244,7 +244,7 @@ class ReadRunBindingPort:
                 )
                 binding = store.read()
                 entries = StageLedger(self.home, run_id).fold()
-                if binding is None or not entries or entries[0].kind != "story_bound":
+                if binding is None or not any(entry.kind == "story_bound" for entry in entries):
                     return None
                 seal = next((e for e in reversed(entries) if e.kind == "run_sealed"), None)
                 if seal is None or not all(
