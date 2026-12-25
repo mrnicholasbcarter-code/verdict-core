@@ -63,7 +63,8 @@ class _FakeSelector:
                 v
                 for v in self.frontier
                 if v.route_id not in requirements.exclude_routes
-                and v.capacity_class in (CapacityClass.FREE, CapacityClass.SUBSCRIPTION)
+                and v.capacity_class
+                in (CapacityClass.FREE, CapacityClass.SUBSCRIPTION, CapacityClass.UNKNOWN)
             ),
             key=lambda v: v.rank,
         )
