@@ -8,17 +8,25 @@ from typing import Any
 def register(subparsers: Any) -> None:
     parser = subparsers.add_parser(
         "story",
-        help="Advance a durable story lifecycle",
-        description="Run the checked story intake through the deterministic lifecycle controller.",
+        help="Advance or watch a durable story",
+        description="Run or inspect the checked story intake through the durable lifecycle.",
     )
-    run = parser.add_subparsers(dest="story_command", required=True)
-    run_parser = run.add_parser("run", help="Advance one issue through the story lifecycle")
+    commands = parser.add_subparsers(dest="story_command", required=True)
+    run_parser = commands.add_parser("run", help="Advance one issue through the story lifecycle")
     run_parser.add_argument(
         "number", type=int, help="Issue number in the current GitHub repository"
     )
     run_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
-    clear_parser = run.add_parser(
+    watch_parser = commands.add_parser("watch", help="Watch one issue without advancing it")
+    watch_parser.add_argument(
+        "number", type=int, help="Issue number in the current GitHub repository"
+    )
+    watch_parser.add_argument(
+        "--no-motion", action="store_true", help="Disable decorative animation"
+    )
+
+    clear_parser = commands.add_parser(
         "clear-block", help="Clear a BLOCKED story back to INTAKE with an operator reason"
     )
     clear_parser.add_argument(

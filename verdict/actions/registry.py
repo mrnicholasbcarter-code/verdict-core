@@ -319,7 +319,9 @@ LAUNCH: dict[str, LaunchSpec] = {
 # Every leaf that is not in MACHINE_ONLY, ALIAS, or LAUNCH must be a registered
 # action; the exclusion test enforces that invariant across the argparse tree.
 
-GAP: dict[str, str] = {}  # No gaps currently; every leaf is classified.
+GAP: dict[str, str] = {
+    "story.watch": "BOD-1705 CLI-only read-only cockpit inspects durable lifecycle state without invoking an action."
+}
 
 # ---------------------------------------------------------------------------
 # Built-in action implementations (lazy-import to avoid import-time overhead)

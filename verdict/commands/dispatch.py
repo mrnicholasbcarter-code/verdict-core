@@ -1478,6 +1478,12 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     elif args.command == "deliver":
         _cmd_deliver(args)
     elif args.command == "story":
+        if args.story_command == "watch":
+            if args.number <= 0:
+                parser.error("issue must be positive")
+            from verdict.story_watch import watch_story
+
+            raise SystemExit(watch_story(args.number, no_motion=args.no_motion))
         from verdict.actions.registry import run_action
 
         if args.story_command == "run":
