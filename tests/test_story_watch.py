@@ -107,7 +107,109 @@ def test_render_story_uses_height_and_motion(tmp_path: Path) -> None:
     )
     console = Console(width=80, height=24, force_terminal=False, record=True)
     console.print(rendered)
-    assert "OVERVIEW" in console.export_text()
+    assert "### # # ###" in console.export_text()
+
+
+def test_render_overview_uses_stage_ladder_literal(tmp_path: Path) -> None:
+    from verdict.orchestration.story_pages import Frame, render_story
+
+    identity = RepositoryIdentity(tmp_path, "owner", "repo")
+    home = tmp_path / "home"
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", "story-42-" + "a" * 12)
+    _bound(ledger)
+    view = project(read_story(home, identity, 42))
+    output = Console(width=40, force_terminal=False, record=True)
+    output.print(
+        render_story(
+            view, Frame(0, 1090, "Overview"), width=40, height=24, plain=True, motion=False
+        )
+    )
+    assert output.export_text() == (
+        "OVERVIEW\n"
+        "#story-42-aaaaaaaaaaaa | INTAKE | L2\n"
+        "Stages\n"
+        "> INTAKE\n"
+        "o RESEARCH\n"
+        "o SPECIFY\n"
+        "o WAIT_APPROVAL\n"
+        "o PLAN\n"
+        "o EXECUTE\n"
+        "o VERIFY\n"
+        "o DELIVER\n"
+        "o WAIT_CHECKS\n"
+        "o READY\n"
+        "o WAIT_MERGE\n"
+        "o CLOSEOUT\n"
+        "o DONE\n"
+        "\n"
+        "Budgets used/limit\n"
+        "execute 0/10\n"
+        "specify 0/3\n"
+        "\n\n"
+    )
+
+
+def test_render_height_compact_title_is_plain_ascii(tmp_path: Path) -> None:
+    from verdict.orchestration.story_pages import Frame, render_story
+
+    identity = RepositoryIdentity(tmp_path, "owner", "repo")
+    home = tmp_path / "home"
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", "story-42-" + "a" * 12)
+    _bound(ledger)
+    view = project(read_story(home, identity, 42))
+    output = Console(width=31, height=13, force_terminal=False, record=True)
+    output.print(
+        render_story(view, Frame(0, 1090, "Overview"), width=31, height=13, plain=True, motion=True)
+    )
+    compact = output.export_text()
+    assert "OVERVIEW" in compact
+    assert "#" in compact
+    assert "█" not in compact
+
+
+def test_active_stage_animation_is_local_and_static_when_disabled(tmp_path: Path) -> None:
+    from verdict.orchestration.story_pages import Frame, render_story
+
+    identity = RepositoryIdentity(tmp_path, "owner", "repo")
+    home = tmp_path / "home"
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", "story-42-" + "a" * 12)
+    _bound(ledger)
+    view = project(read_story(home, identity, 42))
+
+    def draw(index: int, motion: bool) -> str:
+        output = Console(width=80, force_terminal=True, record=True)
+        output.print(
+            render_story(
+                view,
+                Frame(index, 1090, "Overview"),
+                width=80,
+                height=24,
+                plain=False,
+                motion=motion,
+            )
+        )
+        return output.export_text()
+
+    assert draw(0, True) != draw(1, True)
+    assert draw(0, False) == draw(1, False)
+    assert "█" in draw(0, False)
+
+
+def test_interactive_page_indicator_is_present(tmp_path: Path) -> None:
+    from verdict.orchestration.story_pages import Frame, render_story
+
+    identity = RepositoryIdentity(tmp_path, "owner", "repo")
+    home = tmp_path / "home"
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", "story-42-" + "a" * 12)
+    _bound(ledger)
+    view = project(read_story(home, identity, 42))
+    output = Console(width=80, force_terminal=True, record=True)
+    output.print(
+        render_story(
+            view, Frame(0, 1090, "Overview"), width=80, height=24, plain=False, motion=False
+        )
+    )
+    assert "[1 Overview]  2 Events  | Left/Right  r refresh  q quit" in output.export_text()
 
 
 def test_story_watch_parser_accepts_no_motion() -> None:

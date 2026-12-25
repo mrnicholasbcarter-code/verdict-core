@@ -8,6 +8,7 @@ from rich.console import Group, RenderableType
 from rich.text import Text
 
 from verdict.orchestration.tui import _section
+from verdict.story_lifecycle.machine import StoryState
 from verdict.story_watch import StoryView
 
 
@@ -22,32 +23,164 @@ class Frame:
     previous_move_seq: int = 0
 
 
+_TITLE_MASKS = {
+    "A": (2, 5, 7, 5, 5),
+    "C": (7, 4, 4, 4, 7),
+    "E": (7, 4, 6, 4, 7),
+    "I": (7, 2, 2, 2, 7),
+    "M": (5, 7, 7, 5, 5),
+    "N": (5, 7, 7, 7, 5),
+    "O": (7, 5, 5, 5, 7),
+    "R": (6, 5, 6, 5, 5),
+    "S": (7, 4, 7, 1, 7),
+    "T": (7, 2, 2, 2, 2),
+    "V": (5, 5, 5, 5, 2),
+    "W": (5, 5, 7, 7, 5),
+}
+_STAGES = (
+    StoryState.INTAKE,
+    StoryState.RESEARCH,
+    StoryState.SPECIFY,
+    StoryState.WAIT_APPROVAL,
+    StoryState.PLAN,
+    StoryState.EXECUTE,
+    StoryState.VERIFY,
+    StoryState.DELIVER,
+    StoryState.WAIT_CHECKS,
+    StoryState.READY,
+    StoryState.WAIT_MERGE,
+    StoryState.CLOSEOUT,
+    StoryState.DONE,
+)
+
+
+def _title(page: str, *, plain: bool) -> tuple[Text, ...]:
+    label = page.upper()
+    if any(letter not in _TITLE_MASKS for letter in label):
+        return (Text(label),)
+    return tuple(
+        Text(
+            " ".join(
+                "".join(
+                    ("#" if plain else "█") if _TITLE_MASKS[letter][row] & (1 << (2 - col)) else " "
+                    for col in range(3)
+                )
+                for letter in label
+            )
+        )
+        for row in range(5)
+    )
+
+
+def _clip(value: str, width: int) -> str:
+    if width < 1:
+        return ""
+    return (
+        value if len(value) <= width else value[: max(0, width - 3)] + ("..." if width >= 4 else "")
+    )
+
+
+def _ladder(view: StoryView, frame: Frame, *, width: int, plain: bool, motion: bool) -> Text:
+    stages = list(_STAGES)
+    stages.extend(
+        state
+        for state in (
+            StoryState.CI_REPAIR,
+            StoryState.WAIT_FRESHNESS,
+            StoryState.WAIT_CONFIRMATION,
+            StoryState.RECOVERING,
+        )
+        if state in view.visited
+    )
+    cols = max(1, min(3, max(1, width - 4) // 21))
+    rows = [""] * ((len(stages) + cols - 1) // cols)
+    for index, state in enumerate(stages):
+        if state == view.state == StoryState.BLOCKED:
+            glyph = "#"
+        elif state == view.state and state in {StoryState.FAILED, StoryState.CANCELLED}:
+            glyph = "!"
+        elif state == view.state and motion:
+            glyph = (">", "-", "<", "-")[frame.index % 4]
+        elif state == view.state:
+            glyph = ">"
+        elif state in view.visited:
+            glyph = "+"
+        else:
+            glyph = "o"
+        cell = f"{glyph} {state.value}"
+        row, col = divmod(index, cols)
+        rows[row] += ("   " if col else "") + cell
+    return Text("\n".join(row.rstrip() for row in rows))
+
+
+def _overview(
+    view: StoryView, frame: Frame, *, width: int, plain: bool, motion: bool
+) -> list[RenderableType]:
+    main = _ladder(view, frame, width=width, plain=plain, motion=motion)
+    budgets = Text()
+    for name, used, limit in view.budgets:
+        budgets.append(f"{name} {used}/{limit}\n")
+    return [
+        _section("Stages", main, plain=plain, width=width),
+        _section("Budgets used/limit", budgets, plain=plain, width=width),
+    ]
+
+
 def render_story(
     view: StoryView, frame: Frame, *, width: int, height: int, plain: bool, motion: bool
 ) -> RenderableType:
-    identity = Text(f"#{view.story_id}")
-    identity.append(f" | {view.state.value}")
-    if view.state.value == "BLOCKED" and view.blocked_from:
+    compact = width < 48 or height < 22
+    body: list[RenderableType] = (
+        [Text(frame.page.upper())] if compact else list(_title(frame.page, plain=plain))
+    )
+    identity = Text(f"#{view.story_id} | {view.state.value}")
+    if view.blocked_from and view.state in {
+        StoryState.BLOCKED,
+        StoryState.FAILED,
+        StoryState.CANCELLED,
+    }:
         identity.append(f" from {view.blocked_from}")
     identity.append(f" | L{view.ledger_rows[-1][0] if view.ledger_rows else 0}")
-    if frame.page == "Events":
-        body = Text("\n".join(row for _, row in reversed(view.ledger_rows)) or "No ledger events")
-        sections: list[RenderableType] = [
-            _section("Ledger / newest first", body, plain=plain, width=width)
-        ]
-    else:
-        body = Text()
-        body.append(f"State: {view.state.value}\n")
-        if view.state.value == "BLOCKED":
-            body.append(f"Reason: {view.reason}\n")
-        remaining = max(0, int(view.deadline - frame.now + 0.999999))
-        body.append(
-            f"Wall {remaining // 3600:02d}:{remaining // 60 % 60:02d}:{remaining % 60:02d} left\n"
+    body.append(Text(_clip(identity.plain, width)))
+    if view.state == StoryState.BLOCKED:
+        body.append(Text(_clip(f"Reason: {view.reason}", width)))
+    if compact:
+        body.extend(_overview(view, frame, width=width, plain=plain, motion=motion and not plain))
+        return Group(*body)
+    remaining = max(0, int(view.deadline - frame.now + 0.999999))
+    body.append(
+        Text(
+            _clip(
+                f"Wall {remaining // 3600:02d}:{remaining // 60 % 60:02d}:{remaining % 60:02d} left",
+                width,
+            )
         )
-        for name, used, limit in view.budgets:
-            body.append(f"{name} {used}/{limit}\n")
-        sections = [_section("Stages", body, plain=plain, width=width)]
-    return Group(Text(frame.page.upper()), identity, *sections)
+    )
+    if frame.page == "Events":
+        events = Text("\n".join(row for _, row in reversed(view.ledger_rows)) or "No ledger events")
+        body.append(_section("Ledger / newest first", events, plain=plain, width=width))
+    else:
+        body.extend(_overview(view, frame, width=width, plain=plain, motion=motion and not plain))
+    if not plain:
+        pages = ("Overview", "Events", "Swarm", "Cost")
+        visible = [page for page in pages if page in view.pages]
+        labels = [
+            f"[{index} {page}]" if page == frame.page else f"{index} {page}"
+            for index, page in enumerate(pages, 1)
+            if page in visible
+        ]
+        footer = "  ".join(labels) + "  | Left/Right  r refresh  q quit"
+        if width < 64 or len(footer) > width:
+            footer = (
+                " ".join(
+                    f"[{index}]" if page == frame.page else str(index)
+                    for index, page in enumerate(pages, 1)
+                    if page in visible
+                )
+                + " | < > r q"
+            )
+        body.append(Text(_clip(footer, width)))
+    return Group(*body)
 
 
 __all__ = ["Frame", "render_story"]
