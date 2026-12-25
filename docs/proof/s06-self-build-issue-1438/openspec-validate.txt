@@ -1,0 +1,1 @@
+✓ Valid verdict-change-v1 change: docs/plan/epic-1432-preparation/openspec-drafts/self-build-s6-issue-1438
