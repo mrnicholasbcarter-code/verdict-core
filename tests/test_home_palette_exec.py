@@ -27,6 +27,23 @@ from verdict.home import (
 )
 from verdict.terminal_ui import TerminalUI
 
+
+@pytest.fixture(autouse=True)
+def _reset_command_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rebuild ``verdict.home._COMMAND_INDEX`` around every test.
+
+    Several tests here patch ``verdict.actions.registry.LAUNCH`` while
+    exercising the palette; the lazily built module-level index would
+    otherwise cache that reduced registry and leak into later tests (for
+    example ``test_completion_includes_all_palette_commands`` losing
+    ``supervise``). Same isolation as
+    ``tests/test_eligibility_gateway_contract.py``.
+    """
+    monkeypatch.setattr("verdict.home._COMMAND_INDEX", None)
+    yield
+    monkeypatch.setattr("verdict.home._COMMAND_INDEX", None)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
