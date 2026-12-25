@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shlex
+import shutil
 import subprocess
 import threading
 import time
@@ -629,6 +630,74 @@ async def test_review_error_fails_closed(repo: Path) -> None:
     rt, _ev, _ = make(repo, graph, Executor({}), ["cc/s"], reviewer=Reviewer("ERROR"))
     result = await rt.run()
     assert result.outcome is RunOutcome.BLOCKED
+
+
+async def test_runtime_review_evidence_order_is_stable(repo: Path, tmp_path: Path) -> None:
+    findings = (
+        ReviewFinding("low", "style", "b.py", 9, "nit"),
+        ReviewFinding("critical", "bug", "a.py", 2, "boom"),
+        ReviewFinding("high", "bug", "a.py", 2, "also"),
+    )
+    attempts = (
+        {
+            "route_id": "cx/a",
+            "status": "ERROR",
+            "category": "timeout",
+            "scope": "route",
+            "detail": "timed out",
+            "duration_seconds": 1.0,
+        },
+        {
+            "route_id": "cc/b",
+            "status": "PASS",
+            "category": "",
+            "scope": "none",
+            "detail": "",
+            "duration_seconds": 2.0,
+        },
+        {
+            "route_id": "cx/c",
+            "status": "ERROR",
+            "category": "quota",
+            "scope": "none",
+            "detail": "quota exhausted",
+            "duration_seconds": 3.0,
+        },
+    )
+
+    class _ShuffledReviewer:
+        def __init__(self, order: tuple[int, ...]) -> None:
+            self.order = order
+
+        async def review(self, **kwargs: Any) -> ReviewResult:
+            return ReviewResult(
+                "FAIL",
+                "fake-ocr",
+                "cx/reviewer",
+                findings=tuple(findings[i] for i in self.order),
+                attempts=tuple(attempts[i] for i in self.order),
+            )
+
+    runs = []
+    for label, order in (("one", (0, 1, 2)), ("two", (2, 0, 1))):
+        dest = tmp_path / label / "repo"
+        shutil.copytree(repo, dest)
+        rt, events, _ = make(
+            dest,
+            WorkGraph("g", (node("a"),)),
+            Executor({}),
+            ["cc/s"],
+            reviewer=_ShuffledReviewer(order),  # type: ignore[arg-type]
+        )
+        result = await rt.run()
+        runs.append((result, events))
+    (result1, events1), (result2, events2) = runs
+    assert result1.outcome is result2.outcome is RunOutcome.BLOCKED
+    assert result1.review is not None and result2.review is not None
+    assert result1.review.findings == result2.review.findings
+    assert [f.severity for f in result1.review.findings] == ["critical", "high", "low"]
+    assert events1.of("review_attempt") == events2.of("review_attempt")
+    assert [e["route_id"] for e in events1.of("review_attempt")] == ["cc/b", "cx/c", "cx/a"]
 
 
 async def test_reviewer_excludes_implementer_routes(repo: Path) -> None:

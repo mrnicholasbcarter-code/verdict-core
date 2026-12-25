@@ -3794,7 +3794,27 @@ class DagRuntime:
                 ):
                     break
             assert review is not None
-            for number, attempt in enumerate(review.attempts, 1):
+            attempts = sorted(
+                review.attempts,
+                key=lambda attempt: json.dumps(attempt, sort_keys=True, default=str),
+            )
+            review = replace(
+                review,
+                findings=tuple(
+                    sorted(
+                        review.findings,
+                        key=lambda finding: (
+                            finding.severity,
+                            finding.file,
+                            -1 if finding.line is None else finding.line,
+                            finding.message,
+                            finding.category,
+                        ),
+                    )
+                ),
+                attempts=tuple(attempts),
+            )
+            for number, attempt in enumerate(attempts, 1):
                 # BOD-224: every reviewer attempt is evidence, not only the last.
                 record: dict[str, Any] = dict(attempt)
                 self.events.emit("review_attempt", attempt=number, **record)
