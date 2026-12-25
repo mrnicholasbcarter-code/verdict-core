@@ -288,6 +288,11 @@ class WorkerContext:
     research_pack_id: str | None = None
     research_revision: str | None = None
     research_deltas: tuple[ResearchDelta, ...] = ()
+    pack_digest: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.pack is not None and self.pack_digest is None:
+            object.__setattr__(self, "pack_digest", self.pack.digest)
 
 
 @dataclass(frozen=True)
@@ -302,7 +307,11 @@ class WorkerPrompt:
     def evidence(self) -> dict[str, Any]:
         pack = self.context.pack
         sources = []
+        consumption = None
         if pack is not None:
+            consumption = pack.verify_for_consumption(
+                self.context.pack_digest, consumer_role="worker"
+            )
             decisions = {d.unit_id: d for d in pack.decisions}
             for unit, slot in zip(pack.units, pack.slots, strict=True):
                 sources.append(
@@ -326,6 +335,7 @@ class WorkerPrompt:
                     }
                 )
         return {
+            **(consumption or {}),
             "sources": sources,
             "sources_status": "actual_selected_pack",
             "pack_id": pack.pack_id if pack is not None else None,

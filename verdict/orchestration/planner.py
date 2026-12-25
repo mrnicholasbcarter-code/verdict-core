@@ -816,6 +816,8 @@ def hydrate_node_prompt(
             context_plan=context_plan,
             mandatory_prompt_tokens=mandatory_tokens,
         )
+    if context.pack is not None:
+        context.pack.verify_for_consumption(context.pack_digest, consumer_role="planner")
     if context.text:
         lines.insert(context_index, context.text)
     prompt = "\n".join(lines) + mandatory_suffix

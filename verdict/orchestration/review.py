@@ -76,6 +76,27 @@ REVIEW_BUDGET_FLOOR: int = 400_000
 #: Hard ceiling on the OCR token budget.  Set to comfortably cover real-world
 #: diffs where a reviewer needs ~4 M tokens for 200 KB of changed content.
 REVIEW_BUDGET_CEILING: int = 4_000_000
+_AUTHOR_CONCLUSION_FIELD = re.compile(
+    r"(?i)^\s*(?:author[_ -]?(?:conclusion|summary)|conclusion_by_author)\s*:"
+)
+
+
+def _filter_author_conclusions(background: str) -> str:
+    """Remove author-produced conclusions before they reach the independent reviewer."""
+    if not isinstance(background, str):
+        raise TypeError("review background must be text")
+    kept: list[str] = []
+    skipping_continuation = False
+    for line in background.splitlines():
+        if _AUTHOR_CONCLUSION_FIELD.match(line):
+            skipping_continuation = True
+            continue
+        if skipping_continuation and (not line.strip() or line[:1].isspace()):
+            continue
+        skipping_continuation = False
+        kept.append(line)
+    return "\n".join(kept)
+
 
 # Scaling factor: total_changed_bytes * _BUDGET_BYTES_TO_TOKENS = estimated
 # token budget.  Calibrated from live run 20261120T054320Z: 4 files totalling
@@ -607,6 +628,7 @@ class OpenCodeReviewer:
         exclude_families: frozenset[str],
         timeout_seconds: float | None = None,
     ) -> ReviewResult:
+        background = _filter_author_conclusions(background)
         now = datetime.now(timezone.utc)
         budget = self._timeout_seconds
         if timeout_seconds is not None:

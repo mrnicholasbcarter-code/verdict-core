@@ -85,6 +85,26 @@ class ResearchBasis:
             node, existing, repo_revision=execution_base, source_revisions=revisions, deltas=deltas
         )
 
+    def record_context_consumption(
+        self,
+        pack: Any,
+        *,
+        expected_digest: str | None,
+        consumer_role: str,
+        run_id: str,
+        story_id: str,
+        fence: int,
+    ) -> dict[str, Any]:
+        """Validate a pack and append its consumption receipt to the story ledger."""
+        receipt = pack.verify_for_consumption(expected_digest, consumer_role=consumer_role)
+        if not isinstance(run_id, str) or not run_id.strip():
+            raise ValueError("context_run_id_required")
+        if not isinstance(story_id, str) or not story_id.strip():
+            raise ValueError("context_story_id_required")
+        fields = {**receipt, "run_id": run_id, "story_id": story_id, "produced_at": pack.created_at}
+        self._append("context_consumed", fields, fence=fence)
+        return fields
+
     def _read_head(self, repository: Path) -> str:
         try:
             result = self.runner(
