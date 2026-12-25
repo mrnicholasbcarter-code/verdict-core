@@ -49,7 +49,6 @@ from verdict.prove_at_rest import (
     AdmittedRoute,
     ProbeExchange,
     Prober,
-    _cooled_pools,
     live_agentic_transport,
 )
 from verdict.screen_record import (
@@ -660,16 +659,15 @@ def screen_models(
         row: dict[str, Any],
         pool_round: int,
     ) -> bool:
-        """Give ``row`` its result; False defers it to the next pool round.
+        """Give ``row`` its result; probe unless rate-limited or capped.
 
-        Only a route whose pool already had ``pool_round`` probes is deferred,
-        so every pool gets its Nth probe before any pool gets its N+1th.
-        Without ``max_per_pool`` nothing is ever deferred.
+        Routes are not starved by bucket exhaustion (that was removed from
+        ``screen_route``), but a provider that returns 429 is flagged so later
+        routes in the same provider are skipped.  Per-provider and per-run caps
+        still bound total work.
         """
         nonlocal checked, passed, requests, last_provider
-        now = clock()
         cache.reload()
-        lookup = cache.lookup(route_id, now)
         # The route's own entry and own capacity, through the one helper (D5). A
         # recovering route is re-tested like a rescreen request: it is neither
         # skipped as fresh nor as an alias, and a sibling's proof does not count.
@@ -687,43 +685,12 @@ def screen_models(
             families.setdefault(family, route_id)
         pool = backend_pool(route_id)
         record_provider = _catalog_provider(route_id, evidence)
-        # A fresh alias proof avoids repeating the same underlying model.
-        siblings = [r for r in candidates if evidence.route_identities.get(r) == family]
         if route_id in refused_routes or family in refused_families:
             row["result"] = "skipped_billing_refusal"
-        elif lookup.state == STATE_NEGATIVE:
-            row["result"] = "skipped_negative"
-        elif (
-            not retest
-            and any(
-                # Each route is judged by its own capacity class: a sibling can differ.
-                agentic_capability(
-                    cache.entry(r),
-                    now,
-                    capacity if r == route_id else evidence.route_capacities.get(r, "unknown"),
-                )["qualified"]
-                for r in [route_id, *siblings]
-            )
-            and not _passport_stale_for_screen(route_id, now)
-        ):
-            # Fresh means fresh for the store that actually admits: the health
-            # cache lives 24h but the passport that choose/dispatch reads dies at
-            # 6h. Without the passport check the screen says "fresh, skip" for 18
-            # hours while choose says passport_expired, and the route never gets
-            # re-probed (render half of the admission defect, ADR-055).
-            row["result"] = "skipped_fresh"
-        elif not record.probe_allowed(record_provider, now):
-            # A provider with a week of counted results and no pass: one probe a day.
-            row["result"] = "skipped_backoff"
         elif provider in stopped_providers:
             row["result"] = "skipped_provider_stopped"
         elif pool in refused_pools:
             row["result"] = "skipped_pool_refused"
-        elif (
-            pool_of(route_id) in _cooled_pools(cache, now)
-            or cache.cooldown_for(f"provider:{provider}", now) is not None
-        ):
-            row["result"] = "skipped_cooldown"
         elif checked >= max_routes or counts[provider] >= max_per_provider:
             row["result"] = "skipped_cap"
         elif max_per_pool is not None and pool_counts[pool] >= max_per_pool:
@@ -743,8 +710,7 @@ def screen_models(
                     deadline=deadline,
                 )
             )
-            # Pause between provider chunks so a burst does not trip the
-            # provider's per-minute window (ADR-055; measured 429 storms).
+            # Pause between provider chunks to avoid 429 storms (ADR-055).
             if provider != last_provider:
                 last_provider = provider
                 if provider_pause_seconds > 0 and monotonic() + provider_pause_seconds < deadline:

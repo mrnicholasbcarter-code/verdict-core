@@ -230,7 +230,7 @@ def test_capacity_is_only_an_explicit_filter(tmp_path):
     assert report["model_requests_sent"] == 3
 
 
-def test_fresh_agentic_is_skipped_but_chat_does_not_qualify(tmp_path, monkeypatch):
+def test_fresh_agentic_route_is_reprobed_and_chat_does_not_qualify(tmp_path, monkeypatch):
     _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong"])
     cache = HealthCache(tmp_path / "health.json")
     cache.record(
@@ -249,9 +249,9 @@ def test_fresh_agentic_is_skipped_but_chat_does_not_qualify(tmp_path, monkeypatc
     cache.save()
     calls = []
     report = screen(tmp_path, calls, cache=cache)
-    assert report["routes"][0]["result"] == "skipped_fresh"
-    assert [r[0] for r in calls] == ["q/model"] * 3
-    assert cache.entry("alias/strong").agentic_checked_at == NOW - timedelta(hours=1)
+    assert [r[0] for r in calls] == ["alias/strong"] * 3 + ["q/model"] * 3
+    assert report["routes_checked"] == report["passed"] == 2
+    assert cache.entry("alias/strong").agentic_checked_at == NOW
     assert cache.entry("q/model").agentic_ok
 
 
@@ -299,26 +299,24 @@ def test_chat_only_or_wrong_identity_never_mints_agentic_proof(tmp_path, kind):
     assert entry is not None and not entry.agentic_ok
 
 
-def test_current_negative_and_cooldown_are_skipped(tmp_path):
+def test_current_negative_and_cooldown_routes_are_reprobed(tmp_path):
     cache = HealthCache(tmp_path / "health.json")
     cache.record(
-        "alias/strong", ProbeResult(category="upstream", chat_ok=False, tool_ok=False), NOW
+        "alias/strong",
+        ProbeResult(category="upstream", chat_ok=False, tool_ok=False),
+        NOW - timedelta(hours=1),
     )
     cache.record(
-        "q/other", ProbeResult(category="authentication", chat_ok=False, tool_ok=False), NOW
+        "q/other",
+        ProbeResult(category="authentication", chat_ok=False, tool_ok=False),
+        NOW - timedelta(hours=1),
     )
     cache.save()
     calls = []
     report = screen(tmp_path, calls, cache=cache, capacities=("free", "subscription"))
-    assert [r[0] for r in calls] == ["p/weak"] * 3
-    assert (
-        next(r for r in report["routes"] if r["route_id"] == "alias/strong")["result"]
-        == "skipped_negative"
-    )
-    assert (
-        next(r for r in report["routes"] if r["route_id"] == "q/model")["result"]
-        == "skipped_cooldown"
-    )
+    assert {route for route, _ in calls} == {"alias/strong", "q/model"}
+    assert all(_row(report, route)["turns_sent"] == 3 for route in ("alias/strong", "q/model"))
+    assert all(_row(report, route)["result"] == "pass" for route in ("alias/strong", "q/model"))
 
 
 def test_newer_negative_during_conversation_wins_and_original_clock_is_kept(tmp_path):
@@ -675,13 +673,14 @@ def test_every_screen_route_fails_auth_and_report_matches_cache(tmp_path, status
             assert entry is None
 
 
-def test_empty_bucket_is_not_reported_as_cooldown(tmp_path):
+def test_empty_bucket_does_not_prevent_screen_probe(tmp_path):
     cache = HealthCache(tmp_path / "health.json")
     assert cache.reserve_bucket("q", NOW, amount=10) is not None
     calls = []
     report = screen(tmp_path, calls, cache=cache, providers=("q",))
-    assert calls == []
-    assert report["routes"][0]["result"] == "skipped_bucket"
+    assert [route for route, _ in calls] == ["q/model"] * 3
+    assert report["routes"][0]["result"] == "pass"
+    assert report["routes"][0]["turns_sent"] == 3
 
 
 @pytest.mark.parametrize(
@@ -1349,13 +1348,10 @@ def test_account_refusal_payment_honours_failure_scope(failure_scope, expected):
     assert identify._account_refusal(row, entry) == expected
 
 
-def test_rescreen_requested_bypasses_skipped_fresh_and_probes(
+def test_rescreen_requests_are_consumed_after_probe_without_priority(
     tmp_path: object, monkeypatch
 ) -> None:
-    """Bug 1b: a route with a pending rescreen request is probed despite fresh agentic proof.
-
-    An unrequested fresh route in the same run is still skipped_fresh.
-    """
+    """A pending rescreen request is consumed, while fresh routes are probed normally."""
     _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong", "q/model"])
     cache = HealthCache(tmp_path / "health.json", clock=lambda: NOW)  # type: ignore[operator]
     # Both subscription routes have fresh agentic proof (1 hour old — well within 24-h TTL).
@@ -1388,12 +1384,11 @@ def test_rescreen_requested_bypasses_skipped_fresh_and_probes(
     )
     assert alias_row["turns_sent"] == 3, "full 3-turn agentic probe must run"
 
-    # q/model: fresh proof, no rescreen request → still skipped_fresh.
+    # Fresh proof no longer suppresses any admitted screen candidate.
     q_row = routes_by_id.get("q/model")
-    if q_row is not None:
-        assert q_row["result"] == "skipped_fresh", (
-            f"q/model has no rescreen request and should be skipped_fresh; got {q_row['result']!r}"
-        )
+    assert q_row is not None
+    assert q_row["result"] == "pass"
+    assert q_row["turns_sent"] == 3
 
     # The hint must be consumed after the probe sends its first turn.
     reloaded = HealthCache(tmp_path / "health.json", clock=lambda: NOW)  # type: ignore[operator]
@@ -1773,15 +1768,16 @@ def _agentic_pass(route_cache: HealthCache, route: str) -> None:
     )
 
 
-def test_recovering_subscription_route_is_still_skipped_fresh(tmp_path, monkeypatch):
-    """The screen judges a SUBSCRIPTION route by its own class: recovery does not apply."""
+def test_recovering_subscription_route_is_reprobed_despite_fresh_proof(tmp_path, monkeypatch):
+    """Subscription recovery classification does not suppress a screen probe."""
     _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong"])
     cache = HealthCache(tmp_path / "health.json")
     _agentic_pass(cache, "alias/strong")
     calls = []
     report = screen(tmp_path, calls, cache=HealthCache(cache.path))
     assert report["routes"][0]["route_id"] == "alias/strong"
-    assert report["routes"][0]["result"] == "skipped_fresh"
+    assert report["routes"][0]["result"] == "pass"
+    assert report["routes"][0]["turns_sent"] == 3
 
 
 def test_recovering_free_route_is_not_skipped_fresh(tmp_path, monkeypatch):
@@ -1856,8 +1852,9 @@ def test_a_sibling_pass_does_not_skip_a_recovering_route_as_alias_or_fresh(tmp_p
     _agentic_pass(cache, "p/strong")
     calls = []
     report = _screen_free(tmp_path, calls, cache=HealthCache(cache.path))
-    assert _row(report, "alias/strong")["result"] == "skipped_fresh"
+    assert _row(report, "alias/strong")["result"] == "pass"
     assert _row(report, "alias/strong")["recovering"] is False
+    assert "alias/strong" in {r[0] for r in calls}
     assert _row(report, "p/strong")["result"] == "pass"
     assert _row(report, "p/strong")["recovering"] is True
     assert "p/strong" in {r[0] for r in calls}
@@ -1881,11 +1878,9 @@ def _cover_loss_screen(tmp_path, monkeypatch, *, recovering):
     """FREE ``p/strong`` and SUBSCRIPTION ``alias/strong`` are one backend model.
 
     ``alias/strong`` has a fresh passport and no agentic proof of its own: it is
-    covered only by its sibling's proof. ``alias/strong`` is handled BEFORE
-    ``p/strong`` (the fixture's screen order): it meets the sibling's proof directly,
-    not a ``skipped_alias`` from an earlier probe. The control run shows both
-    outcomes of that order: ``alias/strong`` ``skipped_fresh``, ``p/strong``
-    ``skipped_alias``.
+    covered only by its sibling's proof.     ``alias/strong`` is handled BEFORE
+    ``p/strong`` (the fixture's screen order). The screen probes both admitted
+    routes instead of letting a fresh sibling proof suppress either one.
     """
     _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong", "p/strong"])
     cache = HealthCache(tmp_path / "health.json")
@@ -1919,13 +1914,11 @@ def _cover_loss_screen(tmp_path, monkeypatch, *, recovering):
     return report, calls
 
 
-def test_cover_loss_control_a_sound_free_sibling_covers_its_subscription_alias(
-    tmp_path, monkeypatch
-):
+def test_screen_probes_subscription_alias_even_when_free_sibling_is_sound(tmp_path, monkeypatch):
     report, calls = _cover_loss_screen(tmp_path, monkeypatch, recovering=False)
-    assert _row(report, "alias/strong")["result"] == "skipped_fresh"
+    assert _row(report, "alias/strong")["result"] == "pass"
     assert _row(report, "alias/strong")["recovering"] is False
-    assert "alias/strong" not in {r[0] for r in calls}
+    assert "alias/strong" in {r[0] for r in calls}
 
 
 def test_recovering_free_sibling_no_longer_covers_its_subscription_alias(tmp_path, monkeypatch):
@@ -1940,9 +1933,7 @@ def test_recovering_free_sibling_no_longer_covers_its_subscription_alias(tmp_pat
     assert report["recovering_not_reached"] == 0
 
 
-def test_flagged_subscription_route_is_skipped_fresh_and_reads_not_recovering(
-    tmp_path, monkeypatch
-):
+def test_flagged_subscription_route_is_reprobed_and_reads_not_recovering(tmp_path, monkeypatch):
     _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong"])
     cache = HealthCache(tmp_path / "health.json")
     _agentic_pass(cache, "alias/strong")
@@ -1950,25 +1941,25 @@ def test_flagged_subscription_route_is_skipped_fresh_and_reads_not_recovering(
     calls = []
     report = screen(tmp_path, calls, cache=HealthCache(cache.path))
     row = _row(report, "alias/strong")
-    assert row["result"] == "skipped_fresh"
+    assert row["result"] == "pass"
     assert row["recovering"] is False
-    assert "alias/strong" not in {r[0] for r in calls}
+    assert "alias/strong" in {r[0] for r in calls}
     assert report["recovering_not_reached"] == 0
 
 
-def test_a_fresh_route_that_is_not_recovering_is_still_skipped_fresh(tmp_path, monkeypatch):
+def test_a_fresh_route_that_is_not_recovering_is_reprobed(tmp_path, monkeypatch):
     _seed_fresh_passports(tmp_path, monkeypatch, ["p/weak"])
     cache = HealthCache(tmp_path / "health.json")
     _fresh_pass(cache, "p/weak")
     calls = []
     report = screen(tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",))
     row = _row(report, "p/weak")
-    assert row["result"] == "skipped_fresh"
+    assert row["result"] == "pass"
     assert row["recovering"] is False
-    assert "p/weak" not in {r[0] for r in calls}
+    assert {r[0] for r in calls} == {"p/weak"}
 
 
-def test_recovering_route_in_negative_state_is_skipped_negative_and_counted(tmp_path):
+def test_recovering_route_in_negative_state_is_reprobed_without_losing_recovery(tmp_path):
     cache = HealthCache(tmp_path / "health.json")
     _agentic_pass(cache, "p/weak")
     cache.record("p/weak", ProbeResult(category="upstream", chat_ok=False, tool_ok=False), NOW)
@@ -1976,10 +1967,10 @@ def test_recovering_route_in_negative_state_is_skipped_negative_and_counted(tmp_
     calls = []
     report = screen(tmp_path, calls, cache=HealthCache(cache.path), capacities=("free",))
     row = _row(report, "p/weak")
-    assert row["result"] == "skipped_negative"
+    assert row["result"] == "skipped_newer_evidence"
     assert row["recovering"] is True
-    assert "p/weak" not in {r[0] for r in calls}
-    assert report["recovering_not_reached"] == 1
+    assert {r[0] for r in calls} == {"p/weak"}
+    assert report["recovering_not_reached"] == 0
 
 
 def test_recovering_route_over_the_provider_cap_is_skipped_as_today(tmp_path):
@@ -1999,7 +1990,7 @@ def test_recovering_route_over_the_provider_cap_is_skipped_as_today(tmp_path):
     assert report["recovering_not_reached"] == 1
 
 
-def test_recovering_route_under_provider_backoff_is_skipped_as_today(tmp_path):
+def test_recovering_route_under_provider_backoff_is_still_probed(tmp_path):
     from verdict.screen_record import RECORD_FILE, ScreenRecord
 
     record = ScreenRecord.load(tmp_path / RECORD_FILE)
@@ -2012,9 +2003,9 @@ def test_recovering_route_under_provider_backoff_is_skipped_as_today(tmp_path):
     report = screen_inventory(
         tmp_path, calls, [("bad/m00", 1, 200_000, True)], cache=HealthCache(cache.path)
     )
-    assert calls == []
-    assert results(report) == {"bad/m00": "skipped_backoff"}
-    assert report["recovering_not_reached"] == 1
+    assert [route for route, _ in calls] == ["bad/m00"] * 3
+    assert results(report) == {"bad/m00": "pass"}
+    assert report["recovering_not_reached"] == 0
 
 
 def test_recovering_route_without_declared_tools_is_skipped_no_tools(tmp_path):

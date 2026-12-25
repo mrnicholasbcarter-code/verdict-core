@@ -313,18 +313,17 @@ def test_rescreen_request_still_probes_a_route_without_declared_tools(tmp_path):
 
 
 @pytest.mark.parametrize("kind", ["tool_failure", "catalog_stale", "not_found"])
-def test_provider_with_eight_counted_results_and_no_pass_is_backed_off(tmp_path, kind):
-    """Catches the 2026-11-27 screen, which sent 27 probes to a provider that passed none."""
+def test_provider_backoff_is_reported_but_does_not_suppress_screen_probes(tmp_path, kind):
+    """Backoff is diagnostic; screen mode still probes every admitted route."""
     calls = []
     report = run(
         tmp_path, bad_provider_specs(12), calls=calls, transport=scripted(calls, default=kind)
     )
-    assert len(probed(calls)) == BACKOFF_MIN_COUNTED_RESULTS
-    skipped = [r for r, result in results(report).items() if result == "skipped_backoff"]
-    assert len(skipped) == 12 - BACKOFF_MIN_COUNTED_RESULTS
+    assert len(probed(calls)) == 12
+    assert all(result != "skipped_backoff" for result in results(report).values())
     record = provider(report, "bad")
-    assert (record["passes"], record["counted_results"], record["probes"]) == (0, 8, 8)
-    assert record["by_kind"] == {kind: 8}
+    assert (record["passes"], record["counted_results"], record["probes"]) == (0, 12, 12)
+    assert record["by_kind"] == {kind: 12}
     assert record["backed_off"] is True
     assert record["pass_rate"] == 0.0
 
@@ -385,42 +384,21 @@ def test_rate_limit_is_recorded_as_its_own_kind_not_the_routes_older_failure(tmp
     assert record["counted_results"] == 0
 
 
-def test_a_provider_is_probed_once_a_day_while_backed_off_and_a_pass_ends_it(tmp_path):
-    """Back-off and return over a sequence of runs with a fake clock."""
+def test_backoff_does_not_prevent_screen_probes_across_runs(tmp_path):
+    """Backoff summaries persist, but screening has no one-probe-per-day gate."""
     specs = [*bad_provider_specs(20), ("ok/m", "ok", True)]
     calls = []
     first = run(tmp_path, specs, calls=calls, transport=scripted(calls, {"ok/m": "pass"}))
     assert provider(first, "bad")["backed_off"] is True
-    assert provider(first, "ok")["passes"] == 1
-
-    # An hour later nothing of the backed-off provider is probed.
+    assert len([route for route in probed(calls) if route.startswith("bad/")]) == 20
     calls = []
-    run(tmp_path, specs, calls=calls, at=T0 + timedelta(hours=1))
-    assert not [r for r in probed(calls) if r.startswith("bad/")]
-
-    # Just over a day later exactly one probe goes to it, and the next run, an hour
-    # after that, has none.
+    second = run(tmp_path, specs, calls=calls, at=T0 + timedelta(hours=1))
+    assert len([route for route in probed(calls) if route.startswith("bad/")]) == 20
+    assert provider(second, "bad")["backed_off"] is True
     calls = []
     third = run(tmp_path, specs, calls=calls, at=T0 + timedelta(hours=25))
-    assert len([r for r in probed(calls) if r.startswith("bad/")]) == 1
-    assert "skipped_backoff" in results(third).values()
-    calls = []
-    run(tmp_path, specs, calls=calls, at=T0 + timedelta(hours=26))
-    assert not [r for r in probed(calls) if r.startswith("bad/")]
-
-    # A day after that the one probe passes: the back-off ends in that run and the
-    # provider's other routes are probed again.
-    calls = []
-    fifth = run(
-        tmp_path,
-        specs,
-        calls=calls,
-        transport=scripted(calls, default="pass"),
-        at=T0 + timedelta(hours=50),
-    )
-    assert len([r for r in probed(calls) if r.startswith("bad/")]) > 1
-    assert provider(fifth, "bad")["backed_off"] is False
-    assert provider(fifth, "bad")["passes"] >= 1
+    assert len([route for route in probed(calls) if route.startswith("bad/")]) == 20
+    assert all(result != "skipped_backoff" for result in results(third).values())
 
 
 def test_a_pass_in_the_window_prevents_back_off(tmp_path):
@@ -437,22 +415,31 @@ def test_a_pass_in_the_window_prevents_back_off(tmp_path):
     assert record["backed_off"] is False
 
 
-def test_results_older_than_seven_days_are_not_counted(tmp_path):
+def test_old_failures_expire_from_summary_without_screen_backoff(tmp_path):
     specs = bad_provider_specs(20)
     calls = []
     run(tmp_path, specs, calls=calls)
-    assert len(probed(calls)) == BACKOFF_MIN_COUNTED_RESULTS
-    # Just inside the window the provider is still backed off: its one probe for the day.
+    assert len(probed(calls)) == 20
     calls = []
-    inside = run(tmp_path, specs, calls=calls, at=T0 + RECORD_WINDOW - timedelta(minutes=1))
-    assert len(probed(calls)) == 1
-    assert provider(inside, "bad")["counted_results"] == BACKOFF_MIN_COUNTED_RESULTS + 1
-    # Two days on, the first eight have left the window and only that one probe is
-    # counted, so seven more are sent before the provider is backed off again.
+    inside = run(
+        tmp_path,
+        specs,
+        calls=calls,
+        at=T0 + RECORD_WINDOW - timedelta(minutes=1),
+        transport=scripted(calls, default="pass"),
+    )
+    assert len(probed(calls)) == 20
+    assert provider(inside, "bad")["backed_off"] is False
     calls = []
-    outside = run(tmp_path, specs, calls=calls, at=T0 + RECORD_WINDOW + timedelta(days=2))
-    assert len(probed(calls)) == BACKOFF_MIN_COUNTED_RESULTS - 1
-    assert provider(outside, "bad")["counted_results"] == BACKOFF_MIN_COUNTED_RESULTS
+    outside = run(
+        tmp_path,
+        specs,
+        calls=calls,
+        at=T0 + RECORD_WINDOW + timedelta(days=2),
+        transport=scripted(calls, default="pass"),
+    )
+    assert len(probed(calls)) == 20
+    assert provider(outside, "bad")["by_kind"] == {"pass": 40}
 
 
 def test_the_record_is_kept_per_catalog_provider_not_per_id_prefix(tmp_path):
@@ -463,8 +450,8 @@ def test_the_record_is_kept_per_catalog_provider_not_per_id_prefix(tmp_path):
     calls = []
     report = run(tmp_path, specs, calls=calls)
     assert set(report["provider_record"]["providers"]) == {"realprov"}
-    assert results(report)["other/late"] == "skipped_backoff"
-    assert "other/late" not in probed(calls)
+    assert results(report)["other/late"] == "fail"
+    assert "other/late" in probed(calls)
 
 
 # -- task 1.4: order by the provider's record ------------------------------------
@@ -585,8 +572,8 @@ def test_one_probe_in_eight_goes_to_the_third_group(tmp_path):
     assert order[:7] == admitted[:7]
 
 
-def test_the_third_group_share_counts_probes_not_skipped_candidates(tmp_path):
-    """A third-group candidate that is skipped is not a probe: the next one is taken."""
+def test_third_group_probe_is_not_suppressed_by_negative_evidence(tmp_path):
+    """Negative cache evidence no longer pre-skips a third-group route."""
     cache = make_cache(tmp_path)
     cache.record(
         "zz/n0",
@@ -601,7 +588,9 @@ def test_the_third_group_share_counts_probes_not_skipped_candidates(tmp_path):
     )
     cache.save()
     admitted = [f"adm/r{i:02d}" for i in range(12)]
-    specs = [(r, "adm", True) for r in admitted] + [(f"zz/n{i}", "zz", True) for i in range(3)]
+    specs = [(route, "adm", True) for route in admitted] + [
+        (f"zz/n{i}", "zz", True) for i in range(3)
+    ]
     calls = []
     report = run(
         tmp_path,
@@ -612,8 +601,8 @@ def test_the_third_group_share_counts_probes_not_skipped_candidates(tmp_path):
         max_routes=9,
         transport=scripted(calls, default="pass"),
     )
-    assert results(report)["zz/n0"] == "skipped_negative"
-    assert probed(calls)[7] == "zz/n1"
+    assert results(report)["zz/n0"] == "skipped_newer_evidence"
+    assert probed(calls)[7] == "zz/n0"
     assert report["routes_checked"] == 9
 
 
@@ -676,9 +665,9 @@ def test_report_carries_results_by_kind_for_each_provider_and_whether_it_is_back
     assert block["error"] is None
     assert provider(report, "bad") == {
         "passes": 0,
-        "counted_results": 8,
-        "probes": 8,
-        "by_kind": {"tool_failure": 8},
+        "counted_results": 12,
+        "probes": 12,
+        "by_kind": {"tool_failure": 12},
         "pass_rate": 0.0,
         "backed_off": True,
         "last_probe_at": T0.isoformat(),

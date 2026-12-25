@@ -19,6 +19,7 @@ from verdict.orchestration.contracts import CapacityClass as CapacityClass
 
 if TYPE_CHECKING:
     from verdict.orchestration.health_cache import HealthCache
+from verdict.admission import route_provider_prefix
 from verdict.orchestration.provider_catalog import connection_signals_free, sanitized_plan_label
 
 # D6: prefer the cheapest capacity tier that passed every admission gate.
@@ -115,9 +116,19 @@ def classify_route_capacity(
     ``billing_overlay_metered``, ``billing_catalog_keyless``, or
     ``billing_overlay_keyless``.
     """
+    plan_label = sanitized_plan_label((conn or {}).get("plan_label", ""))
+
+    # BOD-414: even without a connection record, check billing facts.
+    # Keyless providers don't need a connection — the billing fact itself is
+    # the evidence that the provider is valid and free.
+    if conn is None and route_id:
+        provider = route_provider_prefix(route_id)
+        fact = billing_lookup(provider, None)
+        if fact is not None and fact.billing == BILLING_KEYLESS:
+            return CapacityClass.FREE, plan_label, f"billing_none_keyless:{provider}"
+        return CapacityClass.UNKNOWN, plan_label, "no_connection"
     if conn is None:
-        return CapacityClass.UNKNOWN, "", "no_connection"
-    plan_label = sanitized_plan_label(conn.get("plan_label", ""))
+        return CapacityClass.UNKNOWN, plan_label, "no_connection"
 
     # BOD-418: the OpenRouter catalog decides by public 0/0 membership; the
     # id only selects which published catalog to consult.
