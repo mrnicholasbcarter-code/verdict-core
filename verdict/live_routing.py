@@ -291,7 +291,11 @@ DEFAULT_GATEWAY = "http://localhost:20128/v1"
 
 
 def _client(*, timeout: float = 8.0) -> httpx.Client:
-    return httpx.Client(timeout=timeout)
+    from verdict.credentials_store import resolve_api_key
+
+    api_key = resolve_api_key()
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+    return httpx.Client(timeout=timeout, follow_redirects=False, headers=headers)
 
 
 def fetch_pricing_index(base_url: str) -> dict[str, dict[str, float]]:
