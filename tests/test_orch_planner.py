@@ -1429,12 +1429,11 @@ def test_invalid_output_file_is_owner_only_and_never_follows_symlinks(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_plan_with_failover_raises_on_nan_frontier_config(tmp_path, monkeypatch) -> None:
-    """Blocking #3 / verify #11: NaN frontier config fails closed with PlannerBandConfigError."""
+async def test_plan_with_failover_ignores_nan_static_band_config(tmp_path, monkeypatch) -> None:
+    """Planner eligibility, not obsolete band configuration, determines the route."""
     from verdict.orchestration.contracts import CapacityClass, EligibilityStage, RouteVerdict
     from verdict.orchestration.recovery import FailureIntelligence
     from verdict.orchestration.run import plan_with_failover
-    from verdict.planner_band import PlannerBandConfigError
 
     monkeypatch.setenv("VERDICT_PLANNER_FRONTIER_TOP", "nan")
     monkeypatch.setenv("VERDICT_DECISION_SIGNALS", "off")
@@ -1452,40 +1451,33 @@ async def test_plan_with_failover_raises_on_nan_frontier_config(tmp_path, monkey
         def emit(self, kind, **data):
             pass
 
-    with pytest.raises(PlannerBandConfigError, match="invalid_planner_band_config"):
-        await plan_with_failover(
-            "g",
-            repo=tmp_path,
-            selector=Selector(),  # type: ignore[arg-type]
-            executor=None,  # type: ignore[arg-type]
-            classifier=FailureIntelligence(),
-            events=Events(),
-        )
+    executor = _ScriptedExecutor([WorkerTerminal(ok=True, output=_VALID_NODES_JSON)])
+    graph = await plan_with_failover(
+        "g",
+        repo=_init_git_repo(tmp_path),
+        selector=Selector(),  # type: ignore[arg-type]
+        executor=executor,
+        classifier=FailureIntelligence(),
+        events=Events(),
+    )
+    assert isinstance(graph, WorkGraph)
+    assert len(executor.calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_plan_with_failover_empty_band_fails_closed(tmp_path, monkeypatch) -> None:
-    """Blocking #3: when metadata loads but no routes are rated, fail with PlannerBandError."""
-
-    # Import test helpers that share the same time domain
+async def test_plan_with_failover_ignores_empty_rating_band(tmp_path, monkeypatch) -> None:
+    """A route with qualified eligibility can plan without static rating metadata."""
     from tests.test_planner_band import NOW, _record, _snapshot
     from verdict.orchestration.contracts import CapacityClass, EligibilityStage, RouteVerdict
     from verdict.orchestration.recovery import FailureIntelligence
     from verdict.orchestration.run import plan_with_failover
-    from verdict.planner_band import PlannerBandError
 
-    # A snapshot with a record that has aa_coding but NOT aa_intelligence → no rated models
-    snap = _snapshot(_record("p/model", ("cc/model",)))
-    monkeypatch.setattr("verdict.metadata.store.load_store", lambda: snap)
+    monkeypatch.setattr(
+        "verdict.metadata.store.load_store", lambda: _snapshot(_record("p/model", ("cc/model",)))
+    )
     monkeypatch.setenv("VERDICT_DECISION_SIGNALS", "off")
 
     class Selector:
-        def inventory_route_ids(self):
-            return ["cc/model"]
-
-        def set_planner_band(self, band):
-            pass
-
         def select(self, req, *, now):
             return RouteVerdict(
                 "cc/model", "cc", EligibilityStage.SELECTED, None, "ok", CapacityClass.SUBSCRIPTION
@@ -1498,16 +1490,18 @@ async def test_plan_with_failover_empty_band_fails_closed(tmp_path, monkeypatch)
         def emit(self, kind, **data):
             pass
 
-    with pytest.raises(PlannerBandError, match="no_frontier_or_fallback_planner"):
-        await plan_with_failover(
-            "g",
-            repo=tmp_path,
-            selector=Selector(),  # type: ignore[arg-type]
-            executor=None,  # type: ignore[arg-type]
-            classifier=FailureIntelligence(),
-            events=Events(),
-            now=lambda: NOW,
-        )
+    executor = _ScriptedExecutor([WorkerTerminal(ok=True, output=_VALID_NODES_JSON)])
+    graph = await plan_with_failover(
+        "g",
+        repo=_init_git_repo(tmp_path),
+        selector=Selector(),  # type: ignore[arg-type]
+        executor=executor,
+        classifier=FailureIntelligence(),
+        events=Events(),
+        now=lambda: NOW,
+    )
+    assert isinstance(graph, WorkGraph)
+    assert len(executor.calls) == 1
 
 
 def test_planner_rejection_counts_are_safe_and_show_overflow() -> None:
@@ -1564,14 +1558,18 @@ def test_planner_rejection_counts_are_safe_and_show_overflow() -> None:
 
 
 @pytest.mark.asyncio
-async def test_nonempty_planner_band_with_no_eligible_choice_stops_before_attempt(
+async def test_no_qualified_planner_stops_before_attempt_without_static_band(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.test_planner_band import NOW, _record, _score, _snapshot
-    from verdict.orchestration.contracts import CapacityClass, EligibilityStage, RouteVerdict
+    from verdict.orchestration.contracts import (
+        CapacityClass,
+        EligibilityStage,
+        OrchestrationError,
+        RouteVerdict,
+    )
     from verdict.orchestration.recovery import FailureIntelligence
     from verdict.orchestration.run import plan_with_failover
-    from verdict.planner_band import PlannerBandError
 
     snap = _snapshot(
         _record("p/in-band", ("cc/in-band",), aa_intelligence=_score(90.0)),
@@ -1618,7 +1616,7 @@ async def test_nonempty_planner_band_with_no_eligible_choice_stops_before_attemp
     async def executor(*args, **kwargs):
         executor_calls.append((args, kwargs))
 
-    with pytest.raises(PlannerBandError) as exc:
+    with pytest.raises(OrchestrationError) as exc:
         await plan_with_failover(
             "g",
             repo=tmp_path,
@@ -1630,16 +1628,15 @@ async def test_nonempty_planner_band_with_no_eligible_choice_stops_before_attemp
         )
 
     message = str(exc.value)
-    assert "no_frontier_or_fallback_planner" in message
-    assert "no_health_cache=1" in message
-    assert "no_agentic_probe" not in message
+    assert "none eligible" in message
+    assert "no recorded tool-use" in message
     assert len(selector_calls) == 1
     assert executor_calls == []
 
 
 @pytest.mark.asyncio
-async def test_plan_started_event_has_all_band_record_fields(tmp_path, monkeypatch) -> None:
-    """Blocking #6: plan_started planner_band has all 9 PlannerBandResult fields."""
+async def test_plan_started_event_has_dynamic_selection_metadata(tmp_path, monkeypatch) -> None:
+    """The plan event records dynamic eligibility without ADR-051 band metadata."""
     from tests.test_planner_band import NOW, _record, _score, _snapshot
     from verdict.orchestration.contracts import (
         CapacityClass,
@@ -1697,35 +1694,16 @@ async def test_plan_started_event_has_all_band_record_fields(tmp_path, monkeypat
     )
 
     plan_started = next(r for r in rows if r["type"] == "plan_started")
-    band_record = plan_started.get("planner_band")
-    assert band_record is not None, "planner_band should be present in plan_started event"
-    # All 9 keys from PlannerBandResult.to_dict()
-    expected_keys = {
-        "required",
-        "used",
-        "reason",
-        "rank",
-        "rated_models",
-        "cutoff",
-        "rating",
-        "metric",
-        "fetched_at",
-    }
-    assert set(band_record.keys()) == expected_keys, f"wrong keys: {set(band_record.keys())}"
-    assert band_record["used"] in {"frontier", "fallback"}, (
-        f"used={band_record['used']!r} not in frontier/fallback"
-    )
+    assert plan_started["planner_band"] is None
+    assert plan_started["route_id"] == "cc/model"
 
 
 @pytest.mark.asyncio
-async def test_plan_with_failover_fails_closed_when_metadata_store_unavailable(
-    tmp_path, monkeypatch
-) -> None:
-    """Item 1: metadata store OSError → PlannerBandError, run BLOCKED (not silently skipped)."""
+async def test_plan_with_failover_ignores_unavailable_metadata_store(tmp_path, monkeypatch) -> None:
+    """Static rating-store failures do not block a dynamically qualified planner."""
     from verdict.orchestration.contracts import CapacityClass, EligibilityStage, RouteVerdict
     from verdict.orchestration.recovery import FailureIntelligence
     from verdict.orchestration.run import plan_with_failover
-    from verdict.planner_band import PlannerBandError
 
     def _raise_oserror() -> None:
         raise OSError("metadata store not found")
@@ -1752,28 +1730,24 @@ async def test_plan_with_failover_fails_closed_when_metadata_store_unavailable(
         def emit(self, kind: str, **data: object) -> None:
             pass
 
-    with pytest.raises(PlannerBandError, match="no_frontier_or_fallback_planner"):
-        await plan_with_failover(
-            "g",
-            repo=tmp_path,
-            selector=Selector(),  # type: ignore[arg-type]
-            executor=None,  # type: ignore[arg-type]
-            classifier=FailureIntelligence(),
-            events=Events(),
-        )
+    executor = _ScriptedExecutor([WorkerTerminal(ok=True, output=_VALID_NODES_JSON)])
+    graph = await plan_with_failover(
+        "g",
+        repo=_init_git_repo(tmp_path),
+        selector=Selector(),  # type: ignore[arg-type]
+        executor=executor,
+        classifier=FailureIntelligence(),
+        events=Events(),
+    )
+    assert isinstance(graph, WorkGraph)
+    assert len(executor.calls) == 1
 
 
 @pytest.mark.asyncio
-async def test_plan_with_failover_blocks_when_band_has_only_metered_routes(
+async def test_plan_with_failover_refuses_when_only_candidate_is_metered(
     tmp_path, monkeypatch
 ) -> None:
-    """Item 2: EligibilityLadder METERED filter → plan_with_failover raises PlannerBandError.
-
-    When the only admissible frontier route is METERED, the EligibilityLadder's
-    _assess_all band re-sort filter removes it from candidates and returns None.
-    plan_with_failover must fail closed with PlannerBandError rather than dispatching
-    to the METERED route.  The mock simulates what a real fixed ladder returns.
-    """
+    """Dynamic selection refuses rather than dispatching a metered-only candidate."""
     from tests.test_planner_band import NOW, _record, _score, _snapshot
     from verdict.orchestration.contracts import CapacityClass, EligibilityStage, RouteVerdict
     from verdict.orchestration.recovery import FailureIntelligence
@@ -1789,42 +1763,22 @@ async def test_plan_with_failover_blocks_when_band_has_only_metered_routes(
     plan_started_routes: list[str] = []
 
     class Selector:
-        """Simulates EligibilityLadder after the METERED exclusion fix.
-
-        select() returns None for the planner role once the band is set,
-        reflecting that all frontier candidates were METERED and filtered.
-        """
-
-        _band_set: bool = False
+        """Simulates an eligibility selector that excludes metered planner routes."""
 
         def inventory_route_ids(self) -> list[str]:
             return ["cc/metered-model"]
 
-        def set_planner_band(self, band: object) -> None:
-            self._band_set = True
-
         def select(self, req: object, *, now: object) -> object:
-            if self._band_set and getattr(req, "arena_role", None) == "planner":
-                # All METERED candidates were filtered: no admissible planner.
-                return None, (
-                    RouteVerdict(
-                        "cc/metered-model",
-                        "cc",
-                        EligibilityStage.AVAILABLE,
-                        EligibilityStage.AVAILABLE,
-                        "metered_excluded_by_planner_band",
-                        CapacityClass.METERED,
-                    ),
-                )
-            # Should not be reached with arena_role="planner" and band set.
-            return RouteVerdict(
-                "cc/metered-model",
-                "cc",
-                EligibilityStage.SELECTED,
-                None,
-                "ok",
-                CapacityClass.METERED,
-            ), ()
+            return None, (
+                RouteVerdict(
+                    "cc/metered-model",
+                    "cc",
+                    EligibilityStage.AVAILABLE,
+                    EligibilityStage.AVAILABLE,
+                    "metered_excluded_by_planner_role",
+                    CapacityClass.METERED,
+                ),
+            )
 
         def record_failure(self, route: object, failure: object, *, now: object) -> None:
             pass
@@ -1834,9 +1788,9 @@ async def test_plan_with_failover_blocks_when_band_has_only_metered_routes(
             if kind == "plan_started":
                 plan_started_routes.append(str(data.get("route_id", "")))
 
-    from verdict.planner_band import PlannerBandError
+    from verdict.orchestration.contracts import OrchestrationError
 
-    with pytest.raises(PlannerBandError, match="no_frontier_or_fallback_planner"):
+    with pytest.raises(OrchestrationError, match="none eligible"):
         await plan_with_failover(
             "g",
             repo=tmp_path,
@@ -1917,18 +1871,12 @@ def test_eligibility_ladder_band_re_sort_excludes_metered_candidates(tmp_path: P
 
 
 @pytest.mark.asyncio
-async def test_plan_with_failover_fails_closed_when_metadata_store_missing(
+async def test_plan_with_failover_ignores_missing_metadata_store(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """FileNotFoundError from load_store fails closed just like any other OSError.
-
-    ADR-051 D2: a missing store means no ratings → no band → no_frontier_or_fallback_planner.
-    Before the fix, FileNotFoundError was treated as "not configured; skip gracefully",
-    allowing any admitted route to plan.  Now it must fail closed with the named reason.
-    """
+    """A missing static rating store does not block a dynamically eligible route."""
     from verdict.orchestration.recovery import FailureIntelligence
     from verdict.orchestration.run import plan_with_failover
-    from verdict.planner_band import PlannerBandError
 
     def _raise_fnf() -> None:
         raise FileNotFoundError("/verdict/model-metadata.json: No such file or directory")
@@ -1957,15 +1905,17 @@ async def test_plan_with_failover_fails_closed_when_metadata_store_missing(
         def emit(self, kind: str, **data: object) -> None:
             pass
 
-    with pytest.raises(PlannerBandError, match="no_frontier_or_fallback_planner"):
-        await plan_with_failover(
-            "g",
-            repo=tmp_path,
-            selector=Selector(),  # type: ignore[arg-type]
-            executor=None,  # type: ignore[arg-type]
-            classifier=FailureIntelligence(),
-            events=Events(),
-        )
+    executor = _ScriptedExecutor([WorkerTerminal(ok=True, output=_VALID_NODES_JSON)])
+    graph = await plan_with_failover(
+        "g",
+        repo=_init_git_repo(tmp_path),
+        selector=Selector(),  # type: ignore[arg-type]
+        executor=executor,
+        classifier=FailureIntelligence(),
+        events=Events(),
+    )
+    assert isinstance(graph, WorkGraph)
+    assert len(executor.calls) == 1
 
 
 def test_eligibility_ladder_excludes_metered_planner_without_band(tmp_path: Path) -> None:

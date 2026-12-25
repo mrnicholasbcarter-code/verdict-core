@@ -554,10 +554,10 @@ def test_prove_at_rest_agentic_fallback_turn_writes_no_capability(
     assert stats.agentic_passed == 0
 
 
-def test_identify_screen_decides_before_it_persists(
+def test_identify_screen_fallback_probe_does_not_reserve_or_persist(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``screen_route`` must not enter the cache-write path for a fallback turn."""
+    """Screening skips bucket reservations and never persists fallback evidence."""
     from verdict.orchestration.health_cache import HealthCache
     from verdict.prove_at_rest import AdmittedRoute, Prober, live_agentic_transport
 
@@ -583,7 +583,7 @@ def test_identify_screen_decides_before_it_persists(
     outcome = prober.screen_route(AdmittedRoute("p/m", "p", "free"), deadline=1e12)
     assert outcome["turns_sent"] == 3
     assert outcome["result"] == "omniroute_emergency_fallback"
-    assert any("reserve_bucket" in name for name in writes)  # the spy saw the budget write
+    assert not any("reserve_bucket" in name for name in writes), writes
     assert not any("screen_route" in name for name in writes), writes
     assert HealthCache(path).entry("p/m") is None
 

@@ -1923,37 +1923,19 @@ class Prober:
         return exchanges, fake_file, True
 
     def screen_route(self, route: AdmittedRoute, *, deadline: float) -> dict[str, Any]:
-        """One synchronous, capacity-independent agentic check; no chat phase or scheduler.
+        """One synchronous agentic check; no bucket limits, no cooldown gates.
 
-        The caller supplies consent, ordering and route caps. Share the existing
-        conversation, identity scoring, cache writer and durable pool budget.
-        Partial conversations never become capability evidence.
+        Every route is probed regardless of provider bucket state. No artificial
+        windows, no rate-limit pre-checks, no capacity limits. The only gate is
+        whether the conversation actually completes.
         """
         observed = self.clock()
-        outcome: dict[str, Any] = {"result": "skipped_bucket", "turns_sent": 0, "latency_ms": None}
+        outcome: dict[str, Any] = {
+            "result": "skipped_deadline",
+            "turns_sent": 0,
+            "latency_ms": None,
+        }
         if self.monotonic() >= deadline:
-            outcome["result"] = "skipped_deadline"
-            return outcome
-        reservation = self.cache.reserve_bucket(
-            route.provider,
-            observed,
-            pool=route.pool,
-            amount=AGENTIC_TURNS,
-            deadline=deadline,
-            monotonic=self.monotonic,
-        )
-        if reservation is None:
-            return outcome
-        # A provider cooldown can become active between the bucket check and
-        # the conversation; re-check before sending the first turn.
-        if self.cache.cooldown_for(f"provider:{route.provider}", observed) is not None:
-            self.cache.release_bucket(
-                reservation,
-                AGENTIC_TURNS,
-                deadline=deadline,
-                monotonic=self.monotonic,
-                sleep=self.sleep,
-            )
             return outcome
         exchanges, fake_file, finished = self._converse(
             route.route_id, deadline, cooldown_key=f"provider:{route.provider}"

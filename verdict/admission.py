@@ -45,6 +45,7 @@ from typing import Any
 
 from verdict.availability import QuotaEvidence
 from verdict.capacity_models import CapacitySnapshot
+from verdict.connection_billing import BILLING_KEYLESS, lookup
 from verdict.orchestration.provider_catalog import resolve_provider
 from verdict.paths import verdict_home
 from verdict.subscription_headroom import (
@@ -925,6 +926,21 @@ def _judge(
     conns = _connections_for(connections, (resolved, owned, prefix))
     active = [c for c in conns if c.get("isActive") is True]
     if not active:
+        # BOD-413: keyless providers that have a billing fact are entitled
+        # even without an active connection record — they don't need auth.
+        if provider:
+            fact = lookup(provider, None)
+            if fact is not None and fact.billing == BILLING_KEYLESS:
+                return AdmissionRecord(
+                    route_id,
+                    provider,
+                    True,
+                    None,
+                    "admitted_unverified",
+                    connections_source,
+                    stamp,
+                    "unknown",
+                )
         reason = "no_connection_evidence" if not conns else "no_active_account"
         return drop(AdmissionStage.ENTITLED, reason, connections_source)
     statuses = {str(c.get("testStatus", "") or "").strip().lower() for c in active}
