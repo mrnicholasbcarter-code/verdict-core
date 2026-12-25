@@ -1204,7 +1204,12 @@ class _RevisionBudget:
 
 def _evaluate_builder_payload(raw: str) -> _DraftOutcome | None:
     try:
-        parsed = json.loads(raw)
+        fence = (
+            re.fullmatch(r"```json[ \t]*\r?\n(.*?)\r?\n```", raw.strip(), re.DOTALL)
+            if isinstance(raw, str)
+            else None
+        )
+        parsed = json.loads(fence[1] if fence else raw)
     except (TypeError, json.JSONDecodeError):
         return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "builder JSON malformed")
     if not isinstance(parsed, dict) or set(parsed) != {"blocking"}:
