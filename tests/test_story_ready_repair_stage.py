@@ -1,0 +1,95 @@
+"""READY and CI_REPAIR stages: exact-head revalidation without merge or repair writes."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from tests.test_story_wait_checks_stage import HEAD, FakeIntake, _drive, _init_repo, _wait_deps
+from verdict.repository_identity import resolve_repository
+from verdict.story_lifecycle.controller import Ports, advance
+from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.machine import StoryState
+from verdict.story_run import make_ci_repair_port, make_ready_port, make_wait_checks_port
+
+
+def _resume(repo: Path, home: Path, stage: StoryState, port: Any) -> Any:
+    identity = resolve_repository(repo)
+
+    def start_run(_story_id: str) -> Any:
+        raise AssertionError("resume must not start a second run")
+
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        start_run,
+        resolver=resolve_repository,
+        stages={stage: port},
+    )
+    return advance(repo, 42, ports=ports), identity
+
+
+def test_ready_green_checks_do_not_authorize_merge(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=_wait_deps())
+    ready_port = make_ready_port(root=repo, home=home, issue=42, deps=_wait_deps())
+    first, _ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.READY)
+    assert first.state is StoryState.READY
+    result, identity = _resume(repo, home, StoryState.READY, ready_port)
+    assert result.state is StoryState.READY
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    assert not any(
+        entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
+        for entry in ledger.fold()
+    )
+
+
+def test_ready_review_evidence_starts_merge_wait_without_merge_authority(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=_wait_deps())
+    ready_port = make_ready_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_wait_deps(readiness_checker=lambda _record, _checks: {"ready": True}),
+    )
+    first, _ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.READY)
+    assert first.state is StoryState.READY
+    result, identity = _resume(repo, home, StoryState.READY, ready_port)
+    assert result.state is StoryState.WAIT_MERGE
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    started = next(
+        entry
+        for entry in reversed(ledger.fold())
+        if entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
+    )
+    assert started.fields["evidence"]["head"] == HEAD
+    assert started.fields["evidence"]["merge_authorized"] is False
+
+
+def test_ci_repair_blocks_without_mutation(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    red = {
+        "state": "red",
+        "head_sha": HEAD,
+        "checks": [{"name": "lint", "status": "completed", "conclusion": "failure"}],
+    }
+    wait_port = make_wait_checks_port(
+        root=repo, home=home, issue=42, deps=_wait_deps(check_reader=lambda _head: red)
+    )
+    repair_port = make_ci_repair_port(
+        root=repo, home=home, issue=42, deps=_wait_deps(check_reader=lambda _head: red)
+    )
+    first, _ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.CI_REPAIR)
+    assert first.state is StoryState.CI_REPAIR
+    result, identity = _resume(repo, home, StoryState.CI_REPAIR, repair_port)
+    assert result.state is StoryState.BLOCKED
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "repair_mutations_disabled"
