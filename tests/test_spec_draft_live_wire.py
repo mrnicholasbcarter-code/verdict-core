@@ -34,11 +34,42 @@ def _verdict(route_id: str, capacity: CapacityClass) -> RouteVerdict:
     )
 
 
+@pytest.fixture(autouse=True)
+def _ratings(monkeypatch):
+    from tests.test_planner_band import _record, _score, _snapshot
+
+    routes = ["pa/claude-alpha", "pb/gpt-beta", "pc/gemini-gamma", "pa/claude-paid"]
+    snap = _snapshot(*[_record(r, (r,), aa_intelligence=_score(85)) for r in routes])
+    monkeypatch.setattr("verdict.metadata.store.load_store", lambda: snap)
+
+
 class _FakeSelector:
     def __init__(self, frontier: list[RouteVerdict], worker: list[RouteVerdict]) -> None:
         self.frontier = frontier
         self.worker = worker
         self.calls: list[Any] = []
+
+    def inventory_route_ids(self):
+        return [v.route_id for v in self.frontier + self.worker]
+
+    def set_planner_band(self, band):
+        self.band = band
+
+    def select(self, requirements, *, now):
+        from dataclasses import replace
+
+        choices = sorted(
+            (
+                v
+                for v in self.frontier
+                if v.route_id not in requirements.exclude_routes
+                and v.capacity_class in (CapacityClass.FREE, CapacityClass.SUBSCRIPTION)
+            ),
+            key=lambda v: v.rank,
+        )
+        return (replace(choices[0], reached=EligibilityStage.SELECTED) if choices else None), tuple(
+            self.frontier
+        )
 
     def evaluate(self, requirements: Any, *, now: Any) -> tuple[RouteVerdict, ...]:
         self.calls.append((requirements, now))
@@ -342,3 +373,70 @@ def test_cross_family_review_excludes_unapproved_capacity(tmp_path: Path) -> Non
             selector_factory=lambda *a, **k: _FakeSelector(frontier, workers),
             executor=_FakeExecutor([]),
         )
+
+
+def test_poll_does_not_select_drafter(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "verdict.story_run.resolve_repository",
+        lambda path: RepositoryIdentity(Path(path), "acme", "widgets"),
+    )
+    monkeypatch.setattr(
+        "verdict.story_run._build_live_specify_draft_deps",
+        lambda **kw: pytest.fail("selection outside SPECIFY"),
+    )
+    ports = build_ports(5, home=tmp_path / "home", root=tmp_path, live_specify=True)
+    assert callable(ports.stage(StoryState.WAIT_APPROVAL))
+
+
+def test_missing_band_is_bounded_after_reservation(tmp_path: Path) -> None:
+    from tests.test_spec_draft_orchestration import ISSUE, _base_kwargs, _entry, _repo
+    from verdict.planner_band import PlannerBandError
+
+    root = _repo(tmp_path)
+    goals = []
+
+    def unavailable(goal):
+        goals.append(goal)
+        raise PlannerBandError("private metadata path")
+
+    result = sd._draft_spec(
+        root=root,
+        home=tmp_path / "home",
+        issue=ISSUE,
+        live_factory=unavailable,
+        **_base_kwargs(_entry()),
+    )
+    assert result.status is sd._DraftStatus.ROUTE_UNAVAILABLE
+    assert result.detail == "planner_band_unavailable"
+    assert goals == ["Make widgets reusable."]
+
+
+def test_live_factory_runs_only_after_verified_reservation(tmp_path: Path) -> None:
+    import json
+
+    from tests.test_spec_draft_orchestration import ISSUE, _base_kwargs, _entry, _repo
+
+    home = tmp_path / "home"
+    root = _repo(tmp_path)
+    executor = _FakeExecutor([SimpleNamespace(ok=False, error="timeout")])
+
+    def assemble(goal: str) -> dict[str, Any]:
+        (record,) = home.rglob("spec-draft.json")
+        assert json.loads(record.read_text())["attempts"][-1]["status"] == "started"
+        assert goal == "Make widgets reusable."
+        return _deps(tmp_path, executor)
+
+    for entry, expected in [
+        (_entry(status="intake_not_accepted"), sd._DraftStatus.INTAKE_UNVERIFIED),
+        (_entry(), sd._DraftStatus.BUDGET_EXHAUSTED),
+    ]:
+        result = sd._draft_spec(
+            root=root, home=home, issue=ISSUE, live_factory=assemble, **_base_kwargs(entry)
+        )
+        if expected is sd._DraftStatus.INTAKE_UNVERIFIED:
+            assert result.status is expected
+            assert not executor.calls
+        else:
+            assert result.status is expected
+            assert len(executor.calls) == 1
+            assert executor.calls[0]["route_id"] == "pa/claude-alpha:free"

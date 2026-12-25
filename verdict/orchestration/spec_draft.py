@@ -1904,6 +1904,7 @@ def _draft_spec(
     root: Path,
     home: Path,
     issue: int,
+    live_factory: Callable[[str], Mapping[str, Any]] | None = None,
     draft_call: Callable[[str, _RevisionBudget], tuple[_DraftBundle | None, _DraftOutcome | None]]
     | None = None,
     executor: Any = None,
@@ -1974,6 +1975,43 @@ def _draft_spec(
         return _DraftOutcome(_DraftStatus.CHANGE_EXISTS, change_id)
 
     def _attempt() -> _DraftOutcome:
+        if live_factory is None:
+            return _run_gates()
+        from verdict.planner_band import PlannerBandConfigError, PlannerBandError
+
+        try:
+            live = live_factory(data.goal)
+        except (PlannerBandError, PlannerBandConfigError):
+            return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "planner_band_unavailable")
+        except (OSError, ValueError, RuntimeError) as exc:
+            if str(exc) == "no_cross_family_reviewer":
+                return _DraftOutcome(
+                    _DraftStatus.NO_INDEPENDENT_REVIEWER, "no_cross_family_reviewer"
+                )
+            if str(exc) in {
+                "route_unavailable:no_non_metered_frontier",
+                "route_unavailable:no_non_metered_builder",
+            }:
+                return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, str(exc).split(":")[1])
+            return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "selector_unavailable")
+        return _run_gates(**live)
+
+    def _run_gates(
+        *,
+        draft_call: Callable[
+            [str, _RevisionBudget], tuple[_DraftBundle | None, _DraftOutcome | None]
+        ]
+        | None = draft_call,
+        executor: Any = executor,
+        selection: str | None = selection,
+        builder_call: Callable[[_DraftBundle], str] | None = builder_call,
+        reviewer_call: Callable[[str, _DraftBundle], Any] | None = reviewer_call,
+        reviewer_candidates: Sequence[str] = reviewer_candidates,
+        builder_route: str = builder_route,
+        publish: bool = publish,
+        base_plan: Any = base_plan,
+        publish_runner: Callable[[list[str], Path], Any] | None = publish_runner,
+    ) -> _DraftOutcome:
         effective_draft = draft_call
         if effective_draft is None:
 
@@ -2132,7 +2170,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
             )
             if not ok
         ]
-        if missing:
+        if missing and not callable(payload.get("live_factory")):
             return StageResult(
                 StoryEvent.BLOCK,
                 {
@@ -2303,6 +2341,7 @@ def _build_live_specify_draft_deps(
     root: Path,
     home: Path,
     issue: int,
+    goal: str = "",
     gateway: str | None = None,
     selector_factory: Callable[..., Any] | None = None,
     executor: Any = None,
@@ -2324,7 +2363,12 @@ def _build_live_specify_draft_deps(
         from verdict.orchestration.eligibility_report import build_selector
 
         factory = build_selector
-    selector = factory(gw, scope="", prefer="")
+    from verdict.candidate_pool import fingerprint_task
+    from verdict.orchestration.contracts import EligibilityStage
+    from verdict.orchestration.run import _prepare_planner_band, _select_planner_candidate
+    from verdict.planner_band import _strip_suffix
+
+    selector = factory(gw, scope="", prefer="", capacity=("free", "subscription"))
     now = datetime.now(timezone.utc)
 
     frontier_req = TaskRequirements(
@@ -2341,8 +2385,6 @@ def _build_live_specify_draft_deps(
         reasoning=False,
         frontier_worthy=False,
     )
-    frontier_verdicts = tuple(selector.evaluate(frontier_req, now=now))
-    worker_verdicts = tuple(selector.evaluate(worker_req, now=now))
 
     def _eligible(verdict: Any) -> bool:
         route_id = getattr(verdict, "route_id", None)
@@ -2378,11 +2420,30 @@ def _build_live_specify_draft_deps(
         rows.sort(key=lambda pair: (int(getattr(pair[1], "rank", 0) or 0), pair[0]))
         return [v.route_id for _idx, v in rows]
 
-    frontier_free = _ordered_ids(frontier_verdicts)
-    if not frontier_free:
+    band, _, excluded = _prepare_planner_band(selector, now)
+    inventory = frozenset(selector.inventory_route_ids())
+    excluded = excluded.union(r for r in inventory if not _usable_model_route(r))
+    choice, _, _ = _select_planner_candidate(
+        selector,
+        task_family=fingerprint_task(goal).task_family,
+        exclude_routes=excluded,
+        exclude_pools=frozenset(),
+        now=now,
+    )
+    if (
+        choice is None
+        or choice.reached is not EligibilityStage.SELECTED
+        or not _non_metered(choice)
+        or choice.route_id not in inventory
+        or choice.route_id in excluded
+        or _strip_suffix(choice.route_id) not in band.frontier_model_keys | band.fallback_model_keys
+    ):
         raise RuntimeError("route_unavailable:no_non_metered_frontier")
-    selection = frontier_free[0]
+    selection = choice.route_id
 
+    # Planner exclusions are per-request; they must not narrow the other roles.
+    frontier_verdicts = tuple(selector.evaluate(frontier_req, now=now))
+    worker_verdicts = tuple(selector.evaluate(worker_req, now=now))
     builder_pool = _ordered_ids(worker_verdicts)
     if not builder_pool:
         raise RuntimeError("route_unavailable:no_non_metered_builder")

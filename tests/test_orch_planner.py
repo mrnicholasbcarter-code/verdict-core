@@ -2112,3 +2112,61 @@ async def test_frontier_planner_fails_closed_when_the_repair_keeps_the_rule_brok
         )
     assert "must not have owned_files" in str(raised.value)
     assert len(executor.calls) == 2
+
+
+def test_planner_band_excludes_outsider_across_attempts(monkeypatch):
+    from tests.test_planner_band import NOW, _record, _score, _snapshot
+    from verdict.orchestration import run as runtime
+
+    snap = _snapshot(
+        _record("p/high", ("cc/high",), aa_intelligence=_score(90.0)),
+        _record("p/low", ("cc/low",), aa_intelligence=_score(10.0)),
+    )
+    monkeypatch.setattr("verdict.metadata.store.load_store", lambda: snap)
+
+    class Selector:
+        def inventory_route_ids(self):
+            return ["cc/low", "cc/high"]
+
+        def set_planner_band(self, band):
+            self.band = band
+
+        def select(self, requirements, *, now):
+            assert requirements.arena_role == "planner"
+            assert requirements.role_ordering == "strongest_first"
+            assert requirements.coding and requirements.reasoning and requirements.frontier_worthy
+            assert requirements.required_capabilities == {"tools"}
+            assert requirements.min_context_tokens == 100000
+            assert requirements.exclude_pools == {"prior"}
+            return next(
+                (r for r in self.inventory_route_ids() if r not in requirements.exclude_routes),
+                None,
+            ), ()
+
+    selector = Selector()
+    _, _, excluded = runtime._prepare_planner_band(selector, NOW)
+    for tried, expected in [(set(), "cc/high"), ({"cc/high"}, None)]:
+        choice, _, _ = runtime._select_planner_candidate(
+            selector,
+            task_family=None,
+            exclude_routes=excluded | tried,
+            exclude_pools=frozenset({"prior"}),
+            now=NOW,
+        )
+        assert choice == expected
+
+
+def test_stale_planner_metadata_stops_before_selection(monkeypatch):
+    from types import SimpleNamespace
+
+    from tests.test_planner_band import NOW, _record, _score, _snapshot
+    from verdict.orchestration import run as runtime
+    from verdict.planner_band import PlannerBandError
+
+    snap = _snapshot(
+        _record("p/old", ("cc/old",), aa_intelligence=_score(99.0, "2000-01-01T00:00:00Z"))
+    )
+    monkeypatch.setattr("verdict.metadata.store.load_store", lambda: snap)
+    selector = SimpleNamespace(inventory_route_ids=lambda: ["cc/old"])
+    with pytest.raises(PlannerBandError, match="no rated model"):
+        runtime._prepare_planner_band(selector, NOW)
