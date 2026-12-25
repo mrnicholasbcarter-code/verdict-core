@@ -217,6 +217,8 @@ def _wait_deps(**overrides: Any) -> dict[str, Any]:
             "head_sha": HEAD,
             "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
         },
+        "clock": lambda: 1_798_156_800.0,
+        "ci_deadline_s": 3600,
     }
     deps.update(overrides)
     return deps
@@ -424,3 +426,84 @@ def test_wait_checks_missing_delivery_blocks(tmp_path: Path) -> None:
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "evidence_missing"
+
+
+def test_wait_checks_pending_times_out_after_delivery_deadline(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    wait_port = make_wait_checks_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_wait_deps(
+            check_reader=lambda _head: {"state": "pending", "head_sha": HEAD, "checks": []},
+            clock=lambda: 1_798_156_800.0 + 3600,
+        ),
+    )
+    result, ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "checks_timeout"
+
+
+def test_wait_checks_closed_unmerged_pr_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    wait_port = make_wait_checks_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_wait_deps(
+            pr_reader=lambda _pr_url: {
+                "state": "CLOSED",
+                "head_sha": HEAD,
+                "url": PR_URL,
+                "is_draft": True,
+            }
+        ),
+    )
+    result, ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "pr_closed_unmerged"
+
+
+def test_wait_checks_merged_pr_blocks_before_wait_merge(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    wait_port = make_wait_checks_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_wait_deps(
+            pr_reader=lambda _pr_url: {
+                "state": "MERGED",
+                "head_sha": HEAD,
+                "url": PR_URL,
+                "is_draft": False,
+            }
+        ),
+    )
+    result, ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "merge_observed_early"
+
+
+def test_live_specify_installs_ready_and_ci_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    ports = build_ports(
+        5, home=tmp_path / "verdict-home", root=repo, live_specify=True, live_deps_override={}
+    )
+    assert not isinstance(ports.stage(StoryState.READY), NotInstalled)
+    assert not isinstance(ports.stage(StoryState.CI_REPAIR), NotInstalled)
+    assert ports.budget_ceilings["wait_checks"] >= 200
+    assert ports.budget_ceilings["ready"] >= 200
