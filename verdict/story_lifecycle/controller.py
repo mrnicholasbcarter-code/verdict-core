@@ -285,6 +285,35 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
         )
 
 
+def clear_block(repository: Path, issue: int, *, reason: str, ports: Ports) -> StoryResult:
+    """Operator resume: clear BLOCKED to INTAKE with one fenced transition."""
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("blocked_reason_required")
+    identity = ports.resolver(repository)
+    state_home = repository_state_dir(repository, home=ports.home, resolver=ports.resolver)
+    intake = IntakeGate(ports.intake)
+    accepted = intake.accept(identity.repository, issue)
+    digest = str(accepted["content_digest"])
+    story_id = f"story-{issue}-{digest[:12]}"
+    ledger = StageLedger(state_home, story_id)
+    if _state(ledger.fold()) is not StoryState.BLOCKED:
+        raise ValueError("story_not_blocked")
+    run_dir = state_home.parent / "runs" / story_id
+    with StoryLease.acquire(ledger, ttl_seconds=30, run_dir=run_dir) as lease:
+        state = _state(ledger.fold())
+        if state is not StoryState.BLOCKED:
+            raise ValueError("story_not_blocked")
+        state = transition(
+            state,
+            StoryEvent.CLEAR_BLOCK,
+            {"reason": reason},
+            ledger=ledger,
+            fence=lease.fence,
+            lease=lease,
+        )
+        return StoryResult(state, story_id)
+
+
 def _dispatch(
     ctx: StageContext,
     ports: Ports,
