@@ -1241,7 +1241,16 @@ class OpenCodeReviewer:
                     message=str(item.get("content", item.get("message", "")) or ""),
                 )
             )
-        return findings
+        return sorted(
+            findings,
+            key=lambda finding: (
+                finding.severity,
+                finding.file,
+                -1 if finding.line is None else finding.line,
+                finding.message,
+                finding.category,
+            ),
+        )
 
     def _reviewer_label(self, payload: Mapping[str, object]) -> str:
         version = self._resolve_version(payload)
