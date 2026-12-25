@@ -1,208 +1,483 @@
-"""WAIT_MERGE and CLOSEOUT: observe an external merge and hold until evidence."""
+"""WAIT_MERGE stage: observe an external merge of the exact recorded head."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
-from tests.test_story_ready_repair_stage import _resume
-from tests.test_story_wait_checks_stage import HEAD, _drive, _init_repo, _wait_deps
+import pytest
+
+from verdict.orchestration.contracts import WorkGraph, WorkNode
+from verdict.orchestration.deliver_service import (
+    DELIVERY_DIGEST_FILE,
+    DELIVERY_FILE,
+    DELIVERY_SCHEMA,
+    DeliverOutcome,
+    DeliverStatus,
+)
+from verdict.orchestration.run import GoldenRunResult
+from verdict.repository_identity import resolve_repository
+from verdict.story_lifecycle.controller import Ports, StageResult, advance
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.machine import StoryState
+from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
 from verdict.story_run import (
-    make_closeout_port,
-    make_ready_port,
+    build_ports,
+    make_deliver_port,
+    make_execute_port,
+    make_plan_port,
+    make_verify_port,
     make_wait_checks_port,
     make_wait_merge_port,
 )
 
-MERGE = "a" * 40
+DIGEST = "b" * 64
+HEAD = "f" * 40
+MERGE = "c" * 40
+OTHER = "a" * 40
+APPROVAL = SimpleNamespace(
+    change_id="issue-42-widget",
+    issue=42,
+    pr_number=7,
+    pr_url="https://github.com/acme/widgets/pull/7",
+    merge_sha="d" * 40,
+    design_digest="e" * 64,
+    content_digest=DIGEST,
+    tasks_fingerprint=(("1.1", False, "observe merge"),),
+)
 PR_URL = "https://github.com/acme/widgets/pull/99"
+BRANCH = "verdict/issue-42"
 
 
-def _to_wait_merge(repo: Path, home: Path) -> Any:
-    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=_wait_deps())
-    ready_port = make_ready_port(
-        root=repo,
-        home=home,
-        issue=42,
-        deps=_wait_deps(readiness_checker=lambda _record, _checks: {"ready": True}),
+def _graph() -> WorkGraph:
+    return WorkGraph(
+        goal="implement the approved widget story",
+        nodes=(
+            WorkNode(
+                "widget",
+                "Implement the approved widget change",
+                owned_files=("pkg/widget.py",),
+                verification_command=("python", "-m", "pytest", "tests/test_widget.py"),
+            ),
+        ),
     )
-    first, _ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.READY)
-    assert first.state is StoryState.READY
-    result, _identity = _resume(repo, home, StoryState.READY, ready_port)
-    assert result.state is StoryState.WAIT_MERGE
-    return result
 
 
-def _merge_deps(**overrides: Any) -> dict[str, Any]:
-    deps = _wait_deps()
-    deps["merge_reader"] = lambda _pr_url: {
-        "state": "OPEN",
-        "head_sha": HEAD,
-        "base_branch": "main",
-        "repository": "acme/widgets",
-        "pr_number": 99,
-        "merge_commit": "",
+def _init_repo(path: Path) -> None:
+    path.mkdir()
+    for args in (
+        ["init", "-q"],
+        ["remote", "add", "origin", "https://github.com/acme/widgets.git"],
+        [
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ):
+        subprocess.run(["git", *args], cwd=path, check=True)
+
+
+class FakeIntake:
+    def __init__(self, repository: str) -> None:
+        self.repository = repository
+
+    def verify_intake(self, repository: str, issue: int) -> dict[str, Any]:
+        return {
+            "status": "accepted",
+            "seq": 7,
+            "decision_sha256": "a" * 64,
+            "content_digest": DIGEST,
+        }
+
+    def recheck_eligibility(self, expected: object, authorize: Any) -> dict[str, Any]:
+        authorize()
+        return {"status": "accepted"}
+
+
+def _plan_deps() -> dict[str, Any]:
+    return {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "planner": lambda _ctx: _graph(),
     }
-    deps["base_checker"] = lambda _commit, _base: True
+
+
+def _execute_deps() -> dict[str, Any]:
+    def _runner(**kwargs: Any) -> GoldenRunResult:
+        run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
+        run_dir.mkdir(parents=True, exist_ok=True)
+        receipt_path = run_dir / "receipt.json"
+        (run_dir / "events.jsonl").write_text(
+            '{"type":"run_finished","data":{"outcome":"COMPLETE"}}\n'
+        )
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "schema": "verdict.receipt.v1",
+                    "run_id": kwargs["run_id"],
+                    "claimed_outcome": "COMPLETE",
+                    "events_digest": "sha256:" + ("c" * 64),
+                    "integration": {"ok": True, "commit": HEAD},
+                    "review": {"status": "PASS"},
+                }
+            )
+        )
+        return GoldenRunResult(run_dir, "COMPLETE", "ok", receipt_path)
+
+    return {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "runner": _runner,
+        "completion_checker": lambda receipt: (
+            ("COMPLETE", "ok")
+            if receipt.get("claimed_outcome") == "COMPLETE"
+            else ("BLOCKED", "incomplete")
+        ),
+    }
+
+
+def _verify_deps() -> dict[str, Any]:
+    return {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "receipt_verifier": lambda _run_dir: [],
+        "completion_checker": lambda receipt: (
+            ("COMPLETE", "ok")
+            if receipt.get("claimed_outcome") == "COMPLETE"
+            else ("BLOCKED", "incomplete")
+        ),
+    }
+
+
+def _write_delivery(run_dir: Path, *, story_id: str) -> None:
+    payload = {
+        "schema": DELIVERY_SCHEMA,
+        "run_id": story_id,
+        "issue_number": 42,
+        "pr_url": PR_URL,
+        "branch": BRANCH,
+        "base_branch": "main",
+        "integration_commit": HEAD,
+        "receipt_digest": "sha256:" + ("c" * 64),
+        "events_digest": "sha256:" + ("d" * 64),
+        "delivered_at": "2026-12-25T00:00:00Z",
+        "created": True,
+        "ready": False,
+        "binding": "bound",
+        "repository": "acme/widgets",
+    }
+    raw = (json.dumps(payload, sort_keys=True) + "\n").encode()
+    (run_dir / DELIVERY_FILE).write_bytes(raw)
+    (run_dir / DELIVERY_DIGEST_FILE).write_text(
+        "sha256:" + hashlib.sha256(raw).hexdigest() + "\n", encoding="utf-8"
+    )
+
+
+def _deliver_deps() -> dict[str, Any]:
+    def _deliverer(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        binding = read_run_binding(Path(request.run_dir).name)
+        if binding is None:
+            return DeliverOutcome(
+                DeliverStatus.REFUSED, reason="run_binding_missing", message="run_binding_missing"
+            )
+        _write_delivery(Path(request.run_dir), story_id=Path(request.run_dir).name)
+        return DeliverOutcome(
+            DeliverStatus.DELIVERED,
+            pr_url=PR_URL,
+            branch=BRANCH,
+            integration_commit=HEAD,
+            run_id=Path(request.run_dir).name,
+            created=True,
+        )
+
+    return {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "deliverer": _deliverer,
+    }
+
+
+def _observe_deps(**overrides: Any) -> dict[str, Any]:
+    deps: dict[str, Any] = {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "pr_reader": lambda _pr_url: {
+            "state": "OPEN",
+            "head_sha": HEAD,
+            "url": PR_URL,
+            "is_draft": True,
+            "base_branch": "main",
+            "repository": "acme/widgets",
+        },
+        "check_reader": lambda _head: {
+            "state": "green",
+            "head_sha": HEAD,
+            "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
+        },
+        "base_checker": lambda _commit, _base: True,
+    }
     deps.update(overrides)
     return deps
 
 
-def test_wait_merge_open_pull_request_stays_waiting(tmp_path: Path) -> None:
+def _start_merge_wait(ctx: Any) -> StageResult:
+    return StageResult(
+        StoryEvent.MERGE_WAIT_STARTED,
+        {
+            "repository": ctx.identity.repository,
+            "base_branch": "main",
+            "head": HEAD,
+            "consumed_head": HEAD,
+        },
+    )
+
+
+def _drive(
+    repo: Path,
+    home: Path,
+    *,
+    merge_port: Any | None = None,
+    merge_overrides: dict[str, Any] | None = None,
+    stop_at: StoryState = StoryState.WAIT_MERGE,
+) -> tuple[Any, StageLedger]:
+    identity = resolve_repository(repo)
+    plan_port = make_plan_port(root=repo, home=home, issue=42, deps=_plan_deps())
+    execute_port = make_execute_port(root=repo, home=home, issue=42, deps=_execute_deps())
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=_verify_deps())
+    deliver_port = make_deliver_port(root=repo, home=home, issue=42, deps=_deliver_deps())
+    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=_observe_deps())
+    if merge_port is None:
+        merge_port = make_wait_merge_port(
+            root=repo, home=home, issue=42, deps=_observe_deps(**(merge_overrides or {}))
+        )
+
+    def start_run(story_id: str) -> Any:
+        run_dir = home / "repos" / identity.key / "runs" / story_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(outcome="RESERVED", reason="run_directory_reserved")
+
+    def dispatch(ctx: Any) -> StageResult | None:
+        if ctx.state is StoryState.SPECIFY:
+            return StageResult(StoryEvent.DESIGN_STARTED, {})
+        if ctx.state is StoryState.WAIT_APPROVAL:
+            return StageResult(
+                StoryEvent.DESIGN_APPROVED,
+                {"merge_sha": APPROVAL.merge_sha, "design_digest": APPROVAL.design_digest},
+            )
+        if ctx.state is StoryState.PLAN:
+            return plan_port(ctx)
+        if ctx.state is StoryState.EXECUTE:
+            return execute_port(ctx)
+        if ctx.state is StoryState.VERIFY:
+            return verify_port(ctx)
+        if ctx.state is StoryState.DELIVER:
+            return deliver_port(ctx)
+        if ctx.state is StoryState.WAIT_CHECKS:
+            return wait_port(ctx)
+        if ctx.state is StoryState.READY:
+            return _start_merge_wait(ctx)
+        if ctx.state is StoryState.WAIT_MERGE:
+            return merge_port(ctx)
+        return None
+
+    stages: dict[StoryState, Any] = {
+        StoryState.WAIT_APPROVAL: dispatch,
+        StoryState.PLAN: dispatch,
+        StoryState.EXECUTE: dispatch,
+        StoryState.VERIFY: dispatch,
+        StoryState.DELIVER: dispatch,
+        StoryState.WAIT_CHECKS: dispatch,
+        StoryState.READY: dispatch,
+        StoryState.WAIT_MERGE: dispatch,
+    }
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        start_run,
+        resolver=resolve_repository,
+        specify=dispatch,
+        stages=stages,
+    )
+    result = None
+    for _ in range(18):
+        result = advance(repo, 42, ports=ports)
+        if result.state in {stop_at, StoryState.BLOCKED, StoryState.FAILED, StoryState.CLOSEOUT}:
+            break
+    assert result is not None
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    return result, ledger
+
+
+def test_live_specify_installs_wait_merge_instead_of_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    ports = build_ports(
+        5, home=tmp_path / "verdict-home", root=repo, live_specify=True, live_deps_override={}
+    )
+    wait_merge = ports.stage(StoryState.WAIT_MERGE)
+    assert not isinstance(wait_merge, NotInstalled)
+    assert callable(wait_merge)
+    assert ports.budget_ceilings["wait_merge"] >= 8
+
+
+def test_wait_merge_holds_while_pull_request_is_open(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _to_wait_merge(repo, home)
-    port = make_wait_merge_port(root=repo, home=home, issue=42, deps=_merge_deps())
-    result, identity = _resume(repo, home, StoryState.WAIT_MERGE, port)
+    result, ledger = _drive(repo, home, stop_at=StoryState.WAIT_MERGE)
     assert result.state is StoryState.WAIT_MERGE
-    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    assert not any(
+        entry.kind == "transition" and entry.fields.get("event") == "merge_observed"
+        for entry in ledger.fold()
+    )
+    second, ledger = _drive(repo, home, stop_at=StoryState.WAIT_MERGE)
+    assert second.state is StoryState.WAIT_MERGE
     assert not any(entry.kind == "merge_observed" for entry in ledger.fold())
 
 
-def test_wait_merge_closed_unmerged_pull_request_blocks(tmp_path: Path) -> None:
+def test_wait_merge_records_external_merge_of_recorded_head(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _to_wait_merge(repo, home)
-    port = make_wait_merge_port(
-        root=repo,
-        home=home,
-        issue=42,
-        deps=_merge_deps(
-            merge_reader=lambda _pr_url: {
-                "state": "CLOSED",
+    result, ledger = _drive(
+        repo,
+        home,
+        merge_overrides={
+            "merge_reader": lambda _pr_url: {
+                "state": "MERGED",
                 "head_sha": HEAD,
+                "url": PR_URL,
                 "base_branch": "main",
                 "repository": "acme/widgets",
-                "pr_number": 99,
-                "merge_commit": "",
+                "merge_commit": MERGE,
             }
-        ),
+        },
+        stop_at=StoryState.CLOSEOUT,
     )
-    result, identity = _resume(repo, home, StoryState.WAIT_MERGE, port)
+    assert result.state is StoryState.CLOSEOUT
+    observed = next(entry for entry in ledger.fold() if entry.kind == "merge_observed")
+    assert observed.fields["head"] == HEAD
+    assert observed.fields["consumed_head"] == HEAD
+    assert observed.fields["merge_commit"] == MERGE
+    assert observed.fields["merge_commit_on_base"] is True
+    assert observed.fields["base_branch"] == "main"
+
+
+def test_wait_merge_rejects_merge_of_another_head(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    result, ledger = _drive(
+        repo,
+        home,
+        merge_overrides={
+            "merge_reader": lambda _pr_url: {
+                "state": "MERGED",
+                "head_sha": OTHER,
+                "url": PR_URL,
+                "base_branch": "main",
+                "repository": "acme/widgets",
+                "merge_commit": MERGE,
+            }
+        },
+        stop_at=StoryState.BLOCKED,
+    )
     assert result.state is StoryState.BLOCKED
-    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "merged_head_mismatch"
+    assert not any(entry.kind == "merge_observed" for entry in ledger.fold())
+
+
+def test_wait_merge_closed_unmerged_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    result, ledger = _drive(
+        repo,
+        home,
+        merge_overrides={
+            "merge_reader": lambda _pr_url: {
+                "state": "CLOSED",
+                "head_sha": HEAD,
+                "url": PR_URL,
+                "base_branch": "main",
+                "repository": "acme/widgets",
+            }
+        },
+        stop_at=StoryState.BLOCKED,
+    )
+    assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "pr_closed_unmerged"
 
 
-def test_wait_merge_other_head_blocks(tmp_path: Path) -> None:
+def test_wait_merge_missing_delivery_blocks(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    _to_wait_merge(repo, home)
-    port = make_wait_merge_port(
+    first, _ledger = _drive(repo, home, stop_at=StoryState.WAIT_MERGE)
+    assert first.state is StoryState.WAIT_MERGE
+    identity = resolve_repository(repo)
+    run_dir = home / "repos" / identity.key / "runs" / first.story_id
+    (run_dir / DELIVERY_FILE).unlink()
+    (run_dir / DELIVERY_DIGEST_FILE).unlink()
+    merge_port = make_wait_merge_port(root=repo, home=home, issue=42, deps=_observe_deps())
+    result, ledger = _drive(repo, home, merge_port=merge_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "evidence_missing"
+
+
+def test_wait_merge_stale_approval_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    first, _ledger = _drive(repo, home, stop_at=StoryState.WAIT_MERGE)
+    assert first.state is StoryState.WAIT_MERGE
+    merge_port = make_wait_merge_port(
         root=repo,
         home=home,
         issue=42,
-        deps=_merge_deps(
-            merge_reader=lambda _pr_url: {
+        deps=_observe_deps(design_checker=lambda **_kwargs: (None, "design_not_approved")),
+    )
+    result, ledger = _drive(repo, home, merge_port=merge_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "design_not_approved"
+
+
+def test_wait_merge_commit_not_on_base_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    result, ledger = _drive(
+        repo,
+        home,
+        merge_overrides={
+            "merge_reader": lambda _pr_url: {
                 "state": "MERGED",
-                "head_sha": "b" * 40,
+                "head_sha": HEAD,
+                "url": PR_URL,
                 "base_branch": "main",
                 "repository": "acme/widgets",
-                "pr_number": 99,
                 "merge_commit": MERGE,
-            }
-        ),
+            },
+            "base_checker": lambda _commit, _base: False,
+        },
+        stop_at=StoryState.BLOCKED,
     )
-    result, identity = _resume(repo, home, StoryState.WAIT_MERGE, port)
     assert result.state is StoryState.BLOCKED
-    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "merged_head_mismatch"
-
-
-def test_wait_merge_matching_head_reaches_closeout_without_merge_authority(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    home = tmp_path / "home"
-    _to_wait_merge(repo, home)
-    port = make_wait_merge_port(
-        root=repo,
-        home=home,
-        issue=42,
-        deps=_merge_deps(
-            merge_reader=lambda _pr_url: {
-                "state": "MERGED",
-                "head_sha": HEAD,
-                "base_branch": "main",
-                "repository": "acme/widgets",
-                "pr_number": 99,
-                "merge_commit": MERGE,
-            }
-        ),
-    )
-    result, identity = _resume(repo, home, StoryState.WAIT_MERGE, port)
-    assert result.state is StoryState.CLOSEOUT
-    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
-    observed = next(entry for entry in ledger.fold() if entry.kind == "merge_observed")
-    assert observed.fields["head"] == HEAD
-    assert observed.fields["merge_commit"] == MERGE
-    assert observed.fields["merge_commit_on_base"] is True
-
-
-def _to_closeout(repo: Path, home: Path) -> None:
-    _to_wait_merge(repo, home)
-    port = make_wait_merge_port(
-        root=repo,
-        home=home,
-        issue=42,
-        deps=_merge_deps(
-            merge_reader=lambda _pr_url: {
-                "state": "MERGED",
-                "head_sha": HEAD,
-                "base_branch": "main",
-                "repository": "acme/widgets",
-                "pr_number": 99,
-                "merge_commit": MERGE,
-            }
-        ),
-    )
-    result, _identity = _resume(repo, home, StoryState.WAIT_MERGE, port)
-    assert result.state is StoryState.CLOSEOUT
-
-
-def test_closeout_without_evidence_stays_open(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    home = tmp_path / "home"
-    _to_closeout(repo, home)
-    port = make_closeout_port(
-        root=repo,
-        home=home,
-        issue=42,
-        deps=_wait_deps(closeout_reader=lambda _pr_url: {"status": "waiting_install"}),
-    )
-    result, _identity = _resume(repo, home, StoryState.CLOSEOUT, port)
-    assert result.state is StoryState.CLOSEOUT
-
-
-def test_closeout_accepted_evidence_reaches_done(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
-    _init_repo(repo)
-    home = tmp_path / "home"
-    _to_closeout(repo, home)
-    evidence = tmp_path / "dod.json"
-    evidence.write_text("{}\n", encoding="utf-8")
-    port = make_closeout_port(
-        root=repo,
-        home=home,
-        issue=42,
-        deps=_wait_deps(
-            closeout_reader=lambda _pr_url: {
-                "status": "passed",
-                "evidence": str(evidence),
-                "dod_check": True,
-            }
-        ),
-    )
-    result, identity = _resume(repo, home, StoryState.CLOSEOUT, port)
-    assert result.state is StoryState.DONE
-    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
-    done = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
-    assert done.fields["event"] == "closeout_passed"
-    assert done.fields["evidence"]["evidence"] == str(evidence)
