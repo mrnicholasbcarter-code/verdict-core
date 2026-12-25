@@ -63,10 +63,10 @@ def _observe_closeout(
     if pr_number is None:
         return None
     # Imported here so `verdict story run` stays importable when jsonschema is absent.
-    from verdict.closeout import declaration, execute, identity
-    from verdict.closeout.cycle import production_runtime, run_story
+    from verdict.closeout import declaration, draft, execute, identity
 
-    loaded = declaration.load_declarations(Path(root) / "proof" / "closeout")
+    installed_root = Path(root)
+    loaded = declaration.load_declarations(installed_root / "proof" / "closeout")
     match = next(
         (
             item.declaration
@@ -78,13 +78,23 @@ def _observe_closeout(
     if match is None:
         return None
     try:
-        installed = identity.check_installed_main(execute.make_run(Path(root)), root=Path(root))
-    except identity.IdentityRefusalError:
-        return {"status": "waiting_install"}
-    result = run_story(match, production_runtime(installed))
-    if result.state == "needs_person":
-        return {"status": "needs_person", "reason": result.reason}
-    return {"status": result.state, "reason": result.reason}
+        identity.check_installed_main(execute.make_run(installed_root), root=installed_root)
+    except identity.IdentityRefusalError as exc:
+        return {"status": "waiting_install", "reason": exc.reason}
+
+    evidence_path = installed_root / "docs" / "proof" / "dod" / f"{match.story}.json"
+    if not evidence_path.is_file():
+        return {"status": "awaiting_proof", "reason": "evidence_missing"}
+
+    result = execute.spawn(
+        "check_dod",
+        [f"docs/proof/dod/{match.story}.json"],
+        root=installed_root,
+        timeout=draft.CHECK_TIMEOUT_SECONDS,
+    )
+    if result.failure is None and result.exit_code == 0:
+        return {"status": "passed", "evidence": str(evidence_path.resolve()), "dod_check": True}
+    return {"status": "awaiting_proof", "reason": "check_dod_failed"}
 
 
 def _pr_number(pr_url: str) -> int | None:
