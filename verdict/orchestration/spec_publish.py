@@ -12,6 +12,7 @@ import dataclasses
 import json
 import os
 import re
+import subprocess
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -23,6 +24,23 @@ from verdict.orchestration.deliver_publish import CommandRunner
 from verdict.orchestration.spec_draft import _DraftOutcome, _DraftStatus
 
 __all__ = ["publish_spec_draft"]
+
+_WIP_PUSH_TIMEOUT_S = 900
+
+
+def _wip_push_runner(argv: Sequence[str], cwd: Path | None) -> Any:
+    """Run only the design-draft git push with the WIP-aware gate and extended budget."""
+    env = os.environ.copy()
+    env["VGATE_LINT_WIP"] = "1"
+    return subprocess.run(
+        list(argv),
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+        timeout=_WIP_PUSH_TIMEOUT_S,
+        env=env,
+    )
+
 
 _REPO_SLUG_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 _SHA40_RE = re.compile(r"[0-9a-f]{40}")
@@ -160,6 +178,7 @@ def publish_spec_draft(
     pr_files_reader: Callable[[str], Sequence[str]] | None = None,
     existing_pr_reader: Callable[[], Mapping[str, Any] | None] | None = None,
     pr_reader: Callable[[str], Mapping[str, Any] | None] | None = None,
+    push_runner: CommandRunner | None = None,
 ) -> _DraftOutcome:
     """Commit change dir, push create-only and open an unlabelled draft PR via delivery."""
     if not _REPO_SLUG_RE.fullmatch(repository) or not branch.startswith("verdict/spec-issue-"):
@@ -232,7 +251,7 @@ def publish_spec_draft(
         base_plan, head_branch=branch, base_branch="main", integration_commit=commit_sha
     )
     push_err = deliver_publish.push_branch(
-        push_plan, runner, cwd=cwd, push_runner=runner, expected_origin=repository
+        push_plan, runner, cwd=cwd, push_runner=push_runner or runner, expected_origin=repository
     )
     if push_err is not None:
         try:
