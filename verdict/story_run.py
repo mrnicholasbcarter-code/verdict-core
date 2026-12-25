@@ -197,8 +197,8 @@ def build_ports(
             deliver_deps.update(deliver_deps_override)
         base_deliverer = deliver_deps.get("deliverer") or deliver_run
 
-        def _live_deliverer(request: Any, *, read_run_binding: Any) -> Any:
-            outcome = base_deliverer(request, read_run_binding=read_run_binding)
+        def _live_deliverer(request: Any, **kwargs: Any) -> Any:
+            outcome = base_deliverer(request, **kwargs)
             if isinstance(outcome, DeliverOutcome):
                 if (
                     outcome.status is DeliverStatus.DELIVERED

@@ -335,9 +335,14 @@ def test_deliver_stage_supplies_cross_family_reviewer(
     home = tmp_path / "home"
     calls: list[dict[str, Any]] = []
     reviewer = object()
-    deliver_port = make_deliver_port(
-        root=repo, home=home, issue=42, deps=_deliver_deps(calls, reviewer=reviewer)
-    )
+    deliver_port = build_ports(
+        42,
+        root=repo,
+        home=home,
+        live_specify=True,
+        live_deps_override={},
+        deliver_deps_override=_deliver_deps(calls, reviewer=reviewer),
+    ).stage(StoryState.DELIVER)
     result, _ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.WAIT_CHECKS)
     assert result.state is StoryState.WAIT_CHECKS
     assert calls[0]["reviewer"] is reviewer
