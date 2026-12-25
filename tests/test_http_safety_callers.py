@@ -11,6 +11,7 @@ from test_http_safety import server
 from verdict.discovery import fetch_models
 from verdict.doctor_diagnostics import _omniroute_api_request
 from verdict.http_safety import RedirectRefused
+from verdict.live_routing import LiveSurfaceBlocked
 from verdict.models import ProviderConfig
 from verdict.orchestration.run import _get_json
 
@@ -87,6 +88,49 @@ def test_post_callers_refuse_redirect(caller: str) -> None:
     assert key not in str(result) and key not in str(error)
     if caller == "probe":
         assert isinstance(error, RedirectRefused) and error.code == 302
+
+
+@pytest.mark.parametrize("has_key", [False, True])
+def test_live_routing_client_resolves_authorization_header(
+    monkeypatch: pytest.MonkeyPatch, has_key: bool
+) -> None:
+    import verdict.credentials_store
+    import verdict.live_routing
+
+    key = "secret-live-routing-key"
+    monkeypatch.setattr(
+        verdict.credentials_store, "resolve_api_key", lambda: key if has_key else None
+    )
+
+    client = verdict.live_routing._client()
+
+    if has_key:
+        assert client.headers["Authorization"] == f"Bearer {key}"
+    else:
+        assert "Authorization" not in client.headers
+
+
+def test_live_routing_fetch_models_refuses_redirect_without_forwarding_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import verdict.credentials_store
+    import verdict.live_routing
+
+    key = "secret-live-routing-key"
+    source_seen: list[str | None] = []
+    target_seen: list[str | None] = []
+    monkeypatch.setattr(verdict.credentials_store, "resolve_api_key", lambda: key)
+
+    with (
+        server(200, target_seen) as target,
+        server(302, source_seen, location=target) as source,
+        pytest.raises(LiveSurfaceBlocked) as raised,
+    ):
+        verdict.live_routing.fetch_models(source + "/v1")
+
+    assert source_seen == [f"Bearer {key}"]
+    assert target_seen == []
+    assert key not in str(raised.value)
 
 
 @pytest.mark.parametrize("caller", ["patch", "decomposer"])
