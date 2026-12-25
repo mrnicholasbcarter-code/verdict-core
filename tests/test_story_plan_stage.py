@@ -268,6 +268,24 @@ def test_unavailable_planner_is_an_explicit_block(tmp_path: Path) -> None:
     assert not (run_dir / "graph.json").exists()
 
 
+def test_missing_plan_key_voids_preflight_debit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    deps = _plan_deps(planner_calls=[])
+    del deps["planner"]
+    monkeypatch.setattr("verdict.story_lifecycle.plan_stage.resolve_api_key", lambda: None)
+    port = make_plan_port(root=repo, home=home, issue=42, deps=deps)
+    result, ledger = _drive_to_plan(repo, home, port)
+    assert result.state is StoryState.BLOCKED
+    assert any(
+        e.kind == "debit_void" and e.fields["reason"] == "planner_unavailable"
+        for e in ledger.fold()
+    )
+
+
 def test_live_plan_passes_approved_spec_and_acceptance_to_planner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -324,3 +342,31 @@ def test_live_plan_passes_approved_spec_and_acceptance_to_planner(
     assert captured["goal"] == "Ship the approved widget"
     assert captured["spec"] == "Approved spec text for the widget"
     assert captured["acceptance"] == "pytest tests/test_widget.py passes"
+
+
+def test_plan_gateway_discovery_failure_voids_preflight_debit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration.eligibility_report import GatewayDiscoveryError
+    from verdict.story_lifecycle import plan_stage as plan_stage_module
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    deps = _plan_deps(planner_calls=[])
+    del deps["planner"]
+    monkeypatch.setattr(plan_stage_module, "resolve_api_key", lambda: "test-key")
+    monkeypatch.setattr(
+        plan_stage_module,
+        "build_selector",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            GatewayDiscoveryError("http://gateway", None)
+        ),
+    )
+    port = make_plan_port(root=repo, home=home, issue=42, deps=deps)
+    result, ledger = _drive_to_plan(repo, home, port)
+    assert result.state is StoryState.BLOCKED
+    assert any(
+        e.kind == "debit_void" and e.fields["reason"] == "planner_unavailable"
+        for e in ledger.fold()
+    )

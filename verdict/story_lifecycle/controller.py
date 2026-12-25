@@ -26,6 +26,7 @@ from verdict.story_lifecycle.budget import (
     debit,
     failed_story,
     restore_budget,
+    void_debit,
 )
 from verdict.story_lifecycle.checkpoint import (
     CheckpointUnrestorableError,
@@ -97,12 +98,17 @@ class StageContext:
     node_checkpoint: NodeCheckpoint | None = None
 
 
+class PreDispatchError(RuntimeError):
+    """A stage refused before invoking its model or worker."""
+
+
 @dataclass(frozen=True, slots=True)
 class StageResult:
     """A verified service event. Return None instead when still waiting."""
 
     event: StoryEvent
     evidence: Mapping[str, Any] = field(default_factory=dict)
+    charge_budget: bool = True
 
 
 StagePort = Callable[[StageContext], StageResult | None]
@@ -365,7 +371,7 @@ def _dispatch(
     budget_name = "repair_attempts" if state is StoryState.CI_REPAIR else state.value.lower()
     if budget_name not in budget_state.remaining:
         return apply(StoryEvent.FAIL, {"reason": "unknown_budget", "budget": budget_name})
-    next_ordinal = budget_state.spent.get(budget_name, 0) + 1
+    next_ordinal = budget_state.ordinals.get(budget_name, 0) + 1
     dispatch_id = f"{ctx.story_id}:{budget_name}:{next_ordinal}"
     try:
         # Intake-gated fsynced debit lands before any dispatch; a crash never refunds it.
@@ -393,6 +399,9 @@ def _dispatch(
         node_checkpoint=NodeCheckpoint(lease),
     )
     result = lease.perform_effect(lambda: port(port_ctx))
+    if isinstance(result, StageResult) and not result.charge_budget:
+        reason = str(result.evidence.get("reason") or "pre_model_failure")
+        void_debit(lease, dispatch_id=dispatch_id, reason=reason)
 
     # Record that this dispatch returned so its debit is not an unmatched crash debit.
     lease.append(
