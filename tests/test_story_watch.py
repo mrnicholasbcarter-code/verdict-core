@@ -126,8 +126,9 @@ def test_render_overview_uses_stage_ladder_literal(tmp_path: Path) -> None:
     )
     assert output.export_text() == (
         "OVERVIEW\n"
-        "#story-42-aaaaaaaaaaaa | INTAKE | L2\n"
+        "#42 aaaaaaaaaaaa | INTAKE | L2\n"
         "Wall 00:58:30 left | deadline 1970-01...\n"
+        "\n"
         "Stages\n"
         "> INTAKE\n"
         "o RESEARCH\n"
@@ -144,10 +145,34 @@ def test_render_overview_uses_stage_ladder_literal(tmp_path: Path) -> None:
         "o DONE\n"
         "\n"
         "Budgets used/limit\n"
-        "execute 0/10\n"
         "specify 0/3\n"
-        "\n\n"
+        "execute 0/10\n"
     )
+
+
+def test_render_plain_title_uses_height_and_stays_static(tmp_path: Path) -> None:
+    from verdict.orchestration.story_pages import Frame, render_story
+    from verdict.story_lifecycle.machine import StoryState
+
+    view = StoryView("story-42-" + "a" * 12, StoryState.INTAKE, frozenset(), "", "", 2000, (), ())
+
+    def draw(height: int, motion: bool) -> str:
+        output = Console(width=80, height=height, force_terminal=False, record=True)
+        output.print(
+            render_story(
+                view,
+                Frame(0, 1000, "Overview", switch_at=0),
+                width=80,
+                height=height,
+                plain=True,
+                motion=motion,
+            )
+        )
+        return output.export_text()
+
+    assert draw(24, False).startswith("### # # ###")
+    assert draw(14, False).startswith("OVERVIEW\n")
+    assert draw(24, False) == draw(24, True)
 
 
 def test_render_height_compact_title_is_plain_ascii(tmp_path: Path) -> None:

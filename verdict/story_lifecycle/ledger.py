@@ -73,7 +73,7 @@ class StageLedger:
     def fold(self) -> list[StageEntry]:
         """Verify and return entries in append order."""
         try:
-            if self.reject_symlinks and self.path.exists():
+            if self.reject_symlinks and (self.path.exists() or self.path.is_symlink()):
                 self._check_regular(self.path)
             raw = self.path.read_bytes()
         except FileNotFoundError:
@@ -177,7 +177,7 @@ class StageLedger:
             )
         except SchemaVersionUnsupportedError:
             raise
-        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
             raise LedgerCorruptError(seq, str(exc)) from exc
 
     def _write_output(self, rel: str, data: bytes) -> Path:
