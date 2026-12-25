@@ -70,6 +70,9 @@ from verdict.planner_band import PlannerBandConfigError, PlannerBandError
 
 if TYPE_CHECKING:
     from verdict.decision_signals.contracts import DecisionSignalProvider
+    from verdict.metadata.store import MetadataSnapshot
+    from verdict.orchestration.contracts import RouteVerdict
+    from verdict.planner_band import BandComputation
 from verdict.orchestration.receipt import (
     GRAPH_FILE,
     EventLog,
@@ -379,6 +382,56 @@ class GoldenRunResult:
     receipt_path: Path
 
 
+def _prepare_planner_band(
+    selector: ModelSelector, now: datetime
+) -> tuple[BandComputation, MetadataSnapshot, frozenset[str]]:
+    """Install ADR-051 ordering and exclude unrated or out-of-band routes."""
+    from verdict.metadata.store import load_store
+    from verdict.planner_band import _strip_suffix, compute_planner_bands, load_planner_band_config
+
+    config = load_planner_band_config()
+    try:
+        metadata = load_store()
+    except (OSError, ValueError) as exc:
+        raise PlannerBandError(
+            f"no_frontier_or_fallback_planner: metadata store not found ({type(exc).__name__}: {exc})"
+        ) from exc
+    routes = selector.inventory_route_ids()
+    band = compute_planner_bands(routes, metadata, None, config=config, now=now)
+    keys = band.frontier_model_keys | band.fallback_model_keys
+    if not keys:
+        raise PlannerBandError(
+            "no_frontier_or_fallback_planner: no rated model found in inventory for planner selection"
+        )
+    selector.set_planner_band(band)
+    return band, metadata, frozenset(route for route in routes if _strip_suffix(route) not in keys)
+
+
+def _select_planner_candidate(
+    selector: ModelSelector,
+    *,
+    task_family: str | None,
+    exclude_routes: frozenset[str],
+    exclude_pools: frozenset[str],
+    now: datetime,
+) -> tuple[RouteVerdict | None, tuple[RouteVerdict, ...], TaskRequirements]:
+    """Use identical planner capabilities, ordering and confirmation for plans and drafts."""
+    requirements = TaskRequirements(
+        required_capabilities=PLANNER_REQUIRED_CAPABILITIES,
+        coding=True,
+        reasoning=True,
+        frontier_worthy=True,
+        min_context_tokens=PLANNER_MIN_CONTEXT_TOKENS,
+        exclude_routes=exclude_routes,
+        exclude_pools=exclude_pools,
+        task_family=task_family,
+        role_ordering="strongest_first",
+        arena_role="planner",
+    )
+    choice, considered = selector.select(requirements, now=now)
+    return choice, considered, requirements
+
+
 async def plan_with_failover(
     goal: str,
     *,
@@ -443,64 +496,24 @@ async def plan_with_failover(
 
     task_family = fingerprint_task(goal).task_family
 
-    # ADR-051: compute planner band from inventory before the selection loop so
-    # every attempt is band-filtered, not just failover attempts.
-    # PlannerBandConfigError (invalid config) propagates immediately — hard failure.
-    # OSError/ValueError from the metadata store also fails closed: if we cannot
-    # read ratings, we cannot prove any frontier candidate, so the run is BLOCKED
-    # rather than silently skipping band filtering.  When the store loads but no
-    # route is rated, the band is empty and the run fails closed with PlannerBandError.
     from verdict.planner_band import _strip_suffix as _pb_strip
-    from verdict.planner_band import compute_planner_bands, load_planner_band_config
     from verdict.planner_band import select_planner_routes as _pb_select_routes
 
-    _non_band_routes: frozenset[str] = frozenset()
-    _orch_band: Any = None
-    _pb_meta: Any = None
-    _pb_config = load_planner_band_config()  # raises PlannerBandConfigError on invalid config
-    try:
-        from verdict.metadata.store import load_store as _pb_load
-
-        _pb_meta = _pb_load()
-    except (OSError, ValueError) as _pb_store_exc:
-        # Any store error — including FileNotFoundError (store not yet written) —
-        # fails closed.  With no ratings we cannot prove any frontier candidate,
-        # so the run is BLOCKED.  Tests that need planning must supply a rated
-        # metadata store via their load_store fixture.
-        raise PlannerBandError(
-            f"no_frontier_or_fallback_planner: metadata store not found "
-            f"({type(_pb_store_exc).__name__}: {_pb_store_exc})"
-        ) from _pb_store_exc
-    if _pb_meta is not None:
-        _pb_routes = selector.inventory_route_ids()
-        _orch_band = compute_planner_bands(_pb_routes, _pb_meta, None, config=_pb_config, now=now())
-        _pb_keys = _orch_band.frontier_model_keys | _orch_band.fallback_model_keys
-        if not _pb_keys:
-            raise PlannerBandError(
-                "no_frontier_or_fallback_planner: "
-                "no rated model found in inventory for planner selection"
-            )
-        _non_band_routes = frozenset(r for r in _pb_routes if _pb_strip(r) not in _pb_keys)
-        selector.set_planner_band(_orch_band)
+    _orch_band, _pb_meta, _non_band_routes = _prepare_planner_band(selector, now())
+    _pb_keys = _orch_band.frontier_model_keys | _orch_band.fallback_model_keys
 
     tried: set[str] = set()
     tried_pools: set[str] = set()
     last = ""
     hint = ""
     for attempt in range(1, max_attempts + 1):
-        requirements = TaskRequirements(
-            required_capabilities=PLANNER_REQUIRED_CAPABILITIES,
-            coding=True,
-            reasoning=True,
-            frontier_worthy=True,
-            min_context_tokens=PLANNER_MIN_CONTEXT_TOKENS,
+        choice, considered, requirements = _select_planner_candidate(
+            selector,
+            task_family=task_family,
             exclude_routes=frozenset(tried) | _non_band_routes,
             exclude_pools=frozenset(tried_pools),
-            task_family=task_family,
-            role_ordering="strongest_first",
-            arena_role="planner",
+            now=now(),
         )
-        choice, considered = selector.select(requirements, now=now())
         if choice is None:
             in_band = (
                 tuple(
