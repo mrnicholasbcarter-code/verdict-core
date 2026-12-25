@@ -15,11 +15,8 @@ def _origin_refusals(root: Path, bound: str) -> tuple[str, ...]:
         {"head_sha": "a" * 40, "base_sha": "b" * 40, "repo_root": root, "bound_repository": bound},
         {"merge_enable": True},
     )
-    assert not decision.allowed  # Other guards are still unbuilt.
-    assert all(
-        "not built yet" in reason or reason.startswith("merge_origin:")
-        for reason in decision.refusals
-    )
+    assert not decision.allowed  # Other guards fail closed without their evidence.
+    assert all(reason.startswith("merge_") for reason in decision.refusals)
     return tuple(reason for reason in decision.refusals if reason.startswith("merge_origin:"))
 
 
