@@ -6,6 +6,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from verdict.orchestration.deliver import DeliverPlan, plan_delivery
+from verdict.orchestration.deliver_review import DEFAULT_GATEWAY, make_cross_family_reviewer
 from verdict.orchestration.deliver_service import (
     DeliverOutcome,
     DeliverRunRequest,
@@ -13,6 +15,7 @@ from verdict.orchestration.deliver_service import (
     deliver_run,
     read_delivery_record,
 )
+from verdict.orchestration.ready_gate import PrReadyReason
 from verdict.story_lifecycle.binding import ReadRunBindingPort
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.effects import Effect, EffectGate
@@ -70,18 +73,44 @@ def make_deliver_port(
                 return None
             return {"identity": identity, "state": "published", **observed}
 
-        def _dispatch(_identity: dict[str, Any]) -> dict[str, Any]:
-            request = DeliverRunRequest(
-                run_dir=run_dir,
-                issue_number=issue,
-                repository=ctx.identity.repository,
-                repo_root=Path(root),
-                content_digest=str(binding.get("content_digest") or bound or ""),
-                run_ready_gate=True,
-                manual_unbound=False,
+        request = DeliverRunRequest(
+            run_dir=run_dir,
+            issue_number=issue,
+            repository=ctx.identity.repository,
+            repo_root=Path(root),
+            content_digest=str(binding.get("content_digest") or bound or ""),
+            run_ready_gate=True,
+            manual_unbound=False,
+        )
+        plan: DeliverPlan | None = None
+        try:
+            decision = plan_delivery(request)
+            if isinstance(decision, DeliverPlan):
+                plan = decision
+        except Exception:
+            plan = None
+        needs_reviewer = plan is not None and plan.review.level != "family"
+        reviewer: Any = None
+        if "reviewer" in injected:
+            reviewer = injected.get("reviewer")
+        elif needs_reviewer:
+            try:
+                reviewer = make_cross_family_reviewer(
+                    repo=Path(root), out_dir=run_dir / "deliver-review", gateway=DEFAULT_GATEWAY
+                )
+            except Exception:
+                reviewer = None
+        if needs_reviewer and reviewer is None:
+            return StageResult(
+                StoryEvent.BLOCK, {"reason": PrReadyReason.NO_CROSS_FAMILY_REVIEWER.value}
             )
+
+        def _dispatch(_identity: dict[str, Any]) -> dict[str, Any]:
             deliverer = injected.get("deliverer") or deliver_run
-            outcome = deliverer(request, read_run_binding=reader)
+            if reviewer is not None:
+                outcome = deliverer(request, reviewer=reviewer, read_run_binding=reader)
+            else:
+                outcome = deliverer(request, read_run_binding=reader)
             return _outcome_payload(outcome)
 
         published = gate.run(effect, _dispatch, _reconcile)

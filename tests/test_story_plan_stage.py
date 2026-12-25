@@ -284,3 +284,61 @@ def test_missing_plan_key_voids_preflight_debit(
         e.kind == "debit_void" and e.fields["reason"] == "planner_unavailable"
         for e in ledger.fold()
     )
+
+
+def test_live_plan_passes_approved_spec_and_acceptance_to_planner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.intake_record import VerifiedIntake
+    from verdict.story_lifecycle import plan_stage as plan_stage_module
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    entry = VerifiedIntake(
+        seq=7,
+        repository="acme/widgets",
+        issue_number=42,
+        status="accepted",
+        decision_digest="a" * 64,
+        decision={
+            "title": "Widget",
+            "labels": ["size:S"],
+            "sections": {
+                "goal": "Ship the approved widget",
+                "outcome": "Approved spec text for the widget",
+                "acceptance_check": "pytest tests/test_widget.py passes",
+            },
+            "content_digest": DIGEST,
+        },
+    )
+    captured: dict[str, Any] = {}
+
+    async def fake_plan(goal: str, **kwargs: Any) -> WorkGraph:
+        captured["goal"] = goal
+        captured.update(kwargs)
+        return _graph()
+
+    monkeypatch.setattr(
+        plan_stage_module, "_load_verified_intake", lambda *_args, **_kwargs: (entry, None)
+    )
+    monkeypatch.setattr(plan_stage_module, "resolve_api_key", lambda: "test-key")
+    monkeypatch.setattr(plan_stage_module, "build_selector", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(
+        plan_stage_module, "DirectGatewayExecutor", lambda **_kwargs: SimpleNamespace()
+    )
+    monkeypatch.setattr(plan_stage_module, "plan_with_failover", fake_plan)
+    plan_port = make_plan_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps={
+            "design_checker": lambda **_kwargs: (APPROVAL, None),
+            "change_id": APPROVAL.change_id,
+        },
+    )
+    result, _ = _drive_to_plan(repo, home, plan_port)
+    assert result.state is StoryState.EXECUTE
+    assert captured["goal"] == "Ship the approved widget"
+    assert captured["spec"] == "Approved spec text for the widget"
+    assert captured["acceptance"] == "pytest tests/test_widget.py passes"

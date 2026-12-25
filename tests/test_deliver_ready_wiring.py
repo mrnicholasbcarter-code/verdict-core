@@ -34,7 +34,7 @@ from verdict.orchestration.deliver_service import (
     deliver_run,
     read_delivery_record,
 )
-from verdict.orchestration.ready_gate import CrossFamilyReviewRequest
+from verdict.orchestration.ready_gate import CrossFamilyReviewRequest, NoCrossFamilyReviewerError
 
 
 @pytest.fixture(autouse=True)
@@ -345,10 +345,23 @@ def test_same_family_reviewer_with_a_recorded_family_level_still_gets_the_extra_
     assert outcome.ready is True
 
 
-def test_same_family_reviewer_without_an_extra_reviewer_stays_a_draft(tmp_path: Path) -> None:
+def test_missing_extra_reviewer_is_refused_before_publish(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path, review=SAME_FAMILY_REVIEW)
     runner = GhRunner()
     outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+    assert outcome.status is DeliverStatus.REFUSED
+    assert outcome.reason == "no_cross_family_reviewer"
+    assert runner.calls == []
+
+
+def test_same_family_only_reviewer_still_fails_typed(tmp_path: Path) -> None:
+    class SameFamilyOnly:
+        def __call__(self, request: CrossFamilyReviewRequest) -> ReviewResult:
+            raise NoCrossFamilyReviewerError("only claude routes available")
+
+    run_dir = _make_run(tmp_path, review=SAME_FAMILY_REVIEW)
+    runner = GhRunner()
+    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock, reviewer=SameFamilyOnly())
     assert outcome.status is DeliverStatus.DELIVERED
     assert outcome.ready is False
     assert outcome.ready_reason == "no_cross_family_reviewer"

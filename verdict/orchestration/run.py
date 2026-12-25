@@ -453,6 +453,8 @@ async def plan_with_failover(
     max_attempts: int = 6,
     timeout_seconds: float = 600,
     constraints: str = "",
+    spec: str = "",
+    acceptance: str = "",
     max_parallel: int = 3,
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     decision_signal_provider: DecisionSignalProvider | None = None,
@@ -530,6 +532,11 @@ async def plan_with_failover(
             attempt=attempt,
         )
         try:
+            plan_kwargs: dict[str, Any] = {}
+            if spec:
+                plan_kwargs["spec"] = spec
+            if acceptance:
+                plan_kwargs["acceptance"] = acceptance
             graph, terminal = await FrontierPlanner().plan(
                 goal,
                 repo=repo,
@@ -541,6 +548,7 @@ async def plan_with_failover(
                 run_dir=run_dir,
                 attempt=attempt,
                 max_attempts=max_attempts,
+                **plan_kwargs,
             )
         except OrchestrationError as exc:
             last = f"{choice.route_id}: {exc}"

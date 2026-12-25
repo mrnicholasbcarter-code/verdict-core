@@ -178,7 +178,7 @@ def _write_delivery(run_dir: Path, *, story_id: str, issue: int = 42, ready: boo
 
 
 def _deliver_deps(calls: list[dict[str, Any]], **overrides: Any) -> dict[str, Any]:
-    def _deliverer(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+    def _deliverer(request: Any, *, read_run_binding: Any, reviewer: Any = None) -> DeliverOutcome:
         binding = read_run_binding(Path(request.run_dir).name)
         calls.append(
             {
@@ -189,6 +189,7 @@ def _deliver_deps(calls: list[dict[str, Any]], **overrides: Any) -> dict[str, An
                 "run_ready_gate": request.run_ready_gate,
                 "manual_unbound": request.manual_unbound,
                 "binding": binding,
+                "reviewer": reviewer,
             }
         )
         if binding is None:
@@ -319,6 +320,47 @@ def test_deliver_publishes_bound_run_and_records_intent(tmp_path: Path) -> None:
         if entry.kind == "transition" and entry.fields.get("event") == "delivery_published"
     )
     assert published.fields["evidence"]["pr_url"] == PR_URL
+
+
+def test_deliver_stage_supplies_cross_family_reviewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.story_lifecycle import deliver_stage
+
+    plan = SimpleNamespace(review=SimpleNamespace(level="route", implementer_families=("claude",)))
+    monkeypatch.setattr(deliver_stage, "DeliverPlan", SimpleNamespace)
+    monkeypatch.setattr(deliver_stage, "plan_delivery", lambda _request: plan)
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    calls: list[dict[str, Any]] = []
+    reviewer = object()
+    deliver_port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(calls, reviewer=reviewer)
+    )
+    result, _ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.WAIT_CHECKS)
+    assert result.state is StoryState.WAIT_CHECKS
+    assert calls[0]["reviewer"] is reviewer
+
+
+def test_deliver_stage_missing_reviewer_blocks_before_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.story_lifecycle import deliver_stage
+
+    plan = SimpleNamespace(review=SimpleNamespace(level="route", implementer_families=("claude",)))
+    monkeypatch.setattr(deliver_stage, "DeliverPlan", SimpleNamespace)
+    monkeypatch.setattr(deliver_stage, "plan_delivery", lambda _request: plan)
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    calls: list[dict[str, Any]] = []
+    deliver_port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(calls, reviewer=None)
+    )
+    result, _ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    assert calls == []
 
 
 def test_deliver_ready_gate_failure_blocks_fail_closed(tmp_path: Path) -> None:

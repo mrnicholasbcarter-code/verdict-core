@@ -191,6 +191,8 @@ def _live_plan(ctx: StageContext, *, root: Path, home: Path, issue: int) -> Work
             events=events,
             planner_executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
             run_dir=run_dir,
+            spec=data.outcome,
+            acceptance=data.acceptance_check,
         )
     )
 

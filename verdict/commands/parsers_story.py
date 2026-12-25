@@ -17,3 +17,12 @@ def register(subparsers: Any) -> None:
         "number", type=int, help="Issue number in the current GitHub repository"
     )
     run_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    clear_parser = run.add_parser(
+        "clear-block", help="Clear a BLOCKED story back to INTAKE with an operator reason"
+    )
+    clear_parser.add_argument(
+        "number", type=int, help="Issue number in the current GitHub repository"
+    )
+    clear_parser.add_argument("--reason", default=None, help="Operator reason for clearing BLOCKED")
+    clear_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")

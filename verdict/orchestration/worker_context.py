@@ -557,7 +557,7 @@ def _snapshot_held(plane: MemoryPlane) -> bool:
 
 
 def _cited_memory(unit: ContextUnit) -> ContextUnit | None:
-    """A recalled fact is quoted advisory evidence with its record identity.
+    """Recalled or provider text is quoted advisory evidence with its source identity.
 
     Every rendered field comes from a caller-written record, so all of them are
     redacted, and the rendered unit is checked once more before it is used.
@@ -607,6 +607,8 @@ def _cited(
     unit: ContextUnit, repo: Path, filtered_aggregates: dict[int, ContextUnit]
 ) -> ContextUnit | None:
     if unit.slot_type == "memory" and unit.source_uri.startswith("memory:"):
+        return _cited_memory(unit)
+    if unit.source_uri.startswith("provider://"):
         return _cited_memory(unit)
     if unit.slot_type in {"history", "memory"}:
         return None
@@ -665,6 +667,23 @@ def _cited(
             "worker-citation",
         ),
     )
+
+
+def _provide_code_review_graph(
+    _node: WorkNode, _repo: Path, _symbols: tuple[str, ...]
+) -> str | None:
+    """Optional local code-review-graph retrieval; no bundled client, so absent."""
+    return None
+
+
+def _provide_serena(_node: WorkNode, _repo: Path, _symbols: tuple[str, ...]) -> str | None:
+    """Optional local Serena retrieval; no bundled client, so absent."""
+    return None
+
+
+def _provide_hindsight(_node: WorkNode, _repo: Path, _symbols: tuple[str, ...]) -> str | None:
+    """Optional local Hindsight retrieval; no bundled client, so absent."""
+    return None
 
 
 def build_worker_context(
@@ -789,6 +808,31 @@ def build_worker_context(
     if retrieval is not None:
         units.extend(retrieval.units)
         omissions.extend(f"{gap.capability_id}:{gap.reason}" for gap in retrieval.coverage.omitted)
+    for name, probe in (
+        ("code-review-graph", _provide_code_review_graph),
+        ("serena", _provide_serena),
+        ("hindsight", _provide_hindsight),
+    ):
+        try:
+            provider_text = probe(node, repo, symbols)
+            if not isinstance(provider_text, str) or not provider_text.strip():
+                omissions.append(f"{name}:provider_unavailable")
+                continue
+            unit = ContextUnit(
+                unit_id=hashlib.sha256(f"provider:{name}".encode()).hexdigest()[:24],
+                slot_type="evidence",
+                key=f"provider:{name}",
+                content=provider_text,
+                source_uri=f"provider://{name}",
+                source_digest="sha256:" + hashlib.sha256(provider_text.encode()).hexdigest(),
+                authority=f"provider:{name}",
+                trust="external-provider",
+                transform_lineage=("provider", name),
+            )
+        except Exception:
+            omissions.append(f"{name}:provider_error")
+            continue
+        units.append(unit)
     cited = [
         item for unit in units if (item := _cited(unit, repo, filtered_aggregates)) is not None
     ]

@@ -174,6 +174,34 @@ def test_findings_fixture_yields_fail(tmp_path: Path, monkeypatch) -> None:
     assert result.route_id == "cx/gpt-5.5-low"
 
 
+def test_findings_order_is_stable_regardless_of_model_output_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_OCR_KEY", "sk-secret-value")
+    base = json.loads(_load_fixture("sample-findings.json"))
+    comments = [
+        {"path": "b.py", "content": "nit", "start_line": 9, "category": "style", "severity": "low"},
+        {
+            "path": "a.py",
+            "content": "boom",
+            "start_line": 2,
+            "category": "bug",
+            "severity": "critical",
+        },
+        {"path": "a.py", "content": "also", "start_line": 2, "category": "bug", "severity": "high"},
+    ]
+    results = []
+    for order in (comments, list(reversed(comments))):
+        payload = {**base, "comments": order}
+        runner = FakeRunner(OcrRun(exit_code=0), review_payload=json.dumps(payload))
+        results.append(_run(_reviewer(tmp_path, FakeSelector(_verdict()), runner)))
+    first, second = results
+    assert first.findings == second.findings
+    assert first.status == second.status == "FAIL"
+    assert first.findings[0].severity == "critical"
+    assert [f.message for f in first.findings] == ["boom", "also", "nit"]
+
+
 def test_clean_fixture_yields_pass(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("TEST_OCR_KEY", "sk-secret-value")
     runner = FakeRunner(OcrRun(exit_code=0), review_payload=_load_fixture("sample-clean.json"))
