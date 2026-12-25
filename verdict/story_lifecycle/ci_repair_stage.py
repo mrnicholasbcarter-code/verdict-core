@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -12,9 +14,9 @@ from verdict.orchestration.ci_repair_repro import (
     require_repair_admission,
     rerun_checks,
 )
-from verdict.orchestration.ci_repair_store import record_ci_repair_exhausted
+from verdict.orchestration.ci_repair_store import CiRepairRecordError, record_ci_repair_exhausted
 from verdict.orchestration.ci_repair_worktree import create_repair_worktree
-from verdict.orchestration.deliver_service import read_delivery_record
+from verdict.orchestration.deliver_service import read_delivery_record, write_delivery_record
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
@@ -61,7 +63,7 @@ def make_ci_repair_port(
         command = injected.get("repair_command")
         create = injected.get("repair_worktree_create")
         repair_flow = injected.get("repair_flow")
-        check_reader = injected.get("repair_check_reader")
+        check_reader = injected.get("repair_check_reader") or injected.get("check_reader")
         if (
             not callable(command_exec)
             or not isinstance(command, (list, tuple))
@@ -87,7 +89,20 @@ def make_ci_repair_port(
             create=create,
             policy=policy,
         )
-        repair_flow(
+        attempts_spent = injected.get("repair_attempts_spent")
+        attempts_cap = injected.get("repair_attempts_cap")
+        if (
+            isinstance(attempts_spent, int)
+            and not isinstance(attempts_spent, bool)
+            and isinstance(attempts_cap, int)
+            and not isinstance(attempts_cap, bool)
+            and attempts_spent > attempts_cap
+        ):
+            return StageResult(
+                StoryEvent.BLOCK,
+                {"reason": "attempts_exhausted", "attempts_spent": attempts_spent, "passed": False},
+            )
+        flow_result = repair_flow(
             head_sha=expected_head,
             checks=observed,
             run_dir=run_dir,
@@ -101,25 +116,33 @@ def make_ci_repair_port(
             if isinstance(item, Mapping)
         )
         rerun = rerun_checks(check_results, previous_failures=previous_failures, policy=policy)
-        attempts_spent = injected.get("repair_attempts_spent")
-        attempts_cap = injected.get("repair_attempts_cap")
         if (
             not rerun.passed
             and isinstance(attempts_spent, int)
+            and not isinstance(attempts_spent, bool)
             and isinstance(attempts_cap, int)
-            and attempts_spent == attempts_cap
+            and not isinstance(attempts_cap, bool)
+            and attempts_spent >= attempts_cap
         ):
-            exhausted = record_ci_repair_exhausted(
-                run_dir,
-                attempts_spent=attempts_spent,
-                attempts_cap=attempts_cap,
-                last_failure={
-                    "head_sha": expected_head,
-                    "failed_checks": list(rerun.failed_checks),
-                    "classification": rerun.classification,
-                },
-                policy=policy,
-            )
+            failure = {
+                "head_sha": expected_head,
+                "failed_checks": list(rerun.failed_checks),
+                "classification": rerun.classification,
+            }
+            try:
+                exhausted = record_ci_repair_exhausted(
+                    run_dir,
+                    attempts_spent=attempts_cap,
+                    attempts_cap=attempts_cap,
+                    last_failure=failure,
+                    policy=policy,
+                )
+            except (CiRepairRecordError, ValueError, OSError):
+                exhausted = {
+                    "attempts_spent": attempts_cap,
+                    "last_failure": failure,
+                    "passed": False,
+                }
             return StageResult(
                 StoryEvent.BLOCK,
                 {
@@ -129,13 +152,54 @@ def make_ci_repair_port(
                     "passed": False,
                 },
             )
-        # A clean rerun is evidence only; publication remains out of this slice.
+        if not rerun.passed:
+            return StageResult(
+                StoryEvent.BLOCK,
+                {
+                    "reason": rerun.classification,
+                    "rerun_classification": rerun.classification,
+                    "failed_checks": list(rerun.failed_checks),
+                    "reproduction_exit_code": reproduced.exit_code,
+                    "reproduction_output_digest": reproduced.output_digest,
+                    "worktree": str(worktree),
+                },
+            )
+        new_head = _repair_head(
+            flow_result, worktree=worktree, command_exec=command_exec, fallback=expected_head
+        )
+        branch = (record.branch or "").strip()
+        if not branch:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        pushed = _push_repair(
+            injected,
+            branch=branch,
+            expected_head=expected_head,
+            new_head=new_head,
+            worktree=worktree,
+            command_exec=command_exec,
+        )
+        if not pushed:
+            return StageResult(
+                StoryEvent.BLOCK,
+                {
+                    "reason": "push_failed",
+                    "rerun_classification": rerun.classification,
+                    "worktree": str(worktree),
+                },
+            )
+        if new_head != expected_head and _SHA.fullmatch(new_head) and record.branch:
+            with __import__("contextlib").suppress(OSError, ValueError):
+                write_delivery_record(
+                    run_dir, dataclasses.replace(record, integration_commit=new_head)
+                )
         return StageResult(
-            StoryEvent.BLOCK,
+            StoryEvent.REPAIR_COMPLETED,
             {
-                "reason": "rerun_passed" if rerun.passed else rerun.classification,
+                "new_head": new_head,
+                "head_sha": new_head,
+                "pushed": True,
                 "rerun_classification": rerun.classification,
-                "failed_checks": list(rerun.failed_checks),
+                "failed_checks": [],
                 "reproduction_exit_code": reproduced.exit_code,
                 "reproduction_output_digest": reproduced.output_digest,
                 "worktree": str(worktree),
@@ -143,3 +207,77 @@ def make_ci_repair_port(
         )
 
     return _port
+
+
+_SHA = re.compile(r"[0-9a-f]{40}\Z")
+
+
+def _result_parts(result: Any) -> tuple[int, str]:
+    if isinstance(result, tuple) and len(result) == 2:
+        code, output = result
+        return int(code) if isinstance(code, int) and not isinstance(code, bool) else 1, str(output)
+    code = getattr(result, "returncode", 0)
+    if isinstance(code, bool) or not isinstance(code, int):
+        code = 0 if result is None else 1
+    return code, f"{getattr(result, 'stdout', '') or ''}{getattr(result, 'stderr', '') or ''}"
+
+
+def _repair_head(result: Any, *, worktree: Path, command_exec: Any, fallback: str) -> str:
+    if isinstance(result, str) and _SHA.fullmatch(result.strip().lower()):
+        return result.strip().lower()
+    if isinstance(result, Mapping):
+        for key in ("new_head", "head", "head_sha", "commit", "sha"):
+            value = str(result.get(key) or "").strip().lower()
+            if _SHA.fullmatch(value):
+                return value
+    try:
+        code, output = _result_parts(command_exec(("git", "rev-parse", "HEAD"), worktree))
+    except Exception:
+        code, output = 1, ""
+    if code == 0:
+        for line in reversed(output.strip().splitlines()):
+            candidate = line.strip().lower()
+            if _SHA.fullmatch(candidate):
+                return candidate
+    return fallback
+
+
+def _push_repair(
+    injected: Mapping[str, Any],
+    *,
+    branch: str,
+    expected_head: str,
+    new_head: str,
+    worktree: Path,
+    command_exec: Any,
+) -> bool:
+    push = injected.get("repair_push")
+    try:
+        if callable(push):
+            result = push(
+                branch=branch,
+                head=new_head,
+                new_head=new_head,
+                expected=expected_head,
+                expected_head=expected_head,
+                worktree=worktree,
+            )
+        else:
+            result = command_exec(
+                [
+                    "git",
+                    "push",
+                    f"--force-with-lease=refs/heads/{branch}:{expected_head}",
+                    "origin",
+                    f"{new_head}:refs/heads/{branch}",
+                ],
+                worktree,
+            )
+    except Exception:
+        return False
+    if isinstance(result, bool):
+        return result
+    if isinstance(result, Mapping) and result.get("pushed") is False:
+        return False
+    code, _output = _result_parts(result)
+    return code == 0

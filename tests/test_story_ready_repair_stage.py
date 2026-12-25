@@ -209,3 +209,91 @@ def test_ci_repair_enabled_policy_runs_injected_primitives(tmp_path: Path) -> No
     ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "no_progress"
+
+
+def test_ci_repair_success_pushes_and_returns_repair_completed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    red = {
+        "state": "red",
+        "head_sha": HEAD,
+        "checks": [{"name": "lint", "status": "completed", "conclusion": "failure"}],
+    }
+    green = [{"name": "lint", "status": "completed", "conclusion": "success"}]
+    policy = RepairPolicy(ci=CiAdmission(repair=True))
+    new_head = "1" * 40
+    commands: list[tuple[str, ...]] = []
+
+    def command_exec(argv: Any, _cwd: Path) -> tuple[int, str]:
+        commands.append(tuple(argv))
+        return (0, "passed")
+
+    def repair_flow(**_kwargs: Any) -> str:
+        return new_head
+
+    deps = _wait_deps(
+        check_reader=lambda _head: red,
+        repair_policy=policy,
+        repair_command=["pytest", "-q"],
+        repair_command_exec=command_exec,
+        repair_worktree_create=lambda _head, destination: (
+            destination.mkdir(parents=True) or destination
+        ),
+        repair_flow=repair_flow,
+        check_reader_repair=None,
+        repair_check_reader=lambda _worktree: green,
+    )
+    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=deps)
+    repair_port = make_ci_repair_port(root=repo, home=home, issue=42, deps=deps)
+    _first, _ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.CI_REPAIR)
+    result, identity = _resume(repo, home, StoryState.CI_REPAIR, repair_port)
+    assert result.state is StoryState.WAIT_CHECKS
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    done = next(
+        entry
+        for entry in reversed(ledger.fold())
+        if entry.kind == "transition" and entry.fields.get("event") == "repair_completed"
+    )
+    assert done.fields["evidence"]["pushed"] is True
+    assert done.fields["evidence"]["new_head"] == new_head
+    assert any(cmd[:2] == ("git", "push") for cmd in commands)
+
+
+def test_ci_repair_third_attempt_stops_before_running(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    red = {
+        "state": "red",
+        "head_sha": HEAD,
+        "checks": [{"name": "lint", "status": "completed", "conclusion": "failure"}],
+    }
+    policy = RepairPolicy(ci=CiAdmission(repair=True))
+    calls: list[str] = []
+
+    def repair_flow(**_kwargs: Any) -> None:
+        calls.append("repair")
+
+    deps = _wait_deps(
+        check_reader=lambda _head: red,
+        repair_policy=policy,
+        repair_command=["pytest", "-q"],
+        repair_command_exec=lambda _argv, _cwd: (0, "passed"),
+        repair_worktree_create=lambda _head, destination: (
+            destination.mkdir(parents=True) or destination
+        ),
+        repair_flow=repair_flow,
+        repair_check_reader=lambda _worktree: red["checks"],
+        repair_attempts_spent=3,
+        repair_attempts_cap=2,
+    )
+    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=deps)
+    repair_port = make_ci_repair_port(root=repo, home=home, issue=42, deps=deps)
+    _drive(repo, home, wait_port=wait_port, stop_at=StoryState.CI_REPAIR)
+    result, identity = _resume(repo, home, StoryState.CI_REPAIR, repair_port)
+    assert result.state is StoryState.BLOCKED
+    assert calls == []
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "attempts_exhausted"

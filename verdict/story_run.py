@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from verdict.intake import IntakeExpectation, recheck_eligibility, verify_intake
+from verdict.orchestration.ci_repair_repro import CiAdmission, RepairPolicy
+from verdict.orchestration.deliver_service import DeliverOutcome, DeliverStatus, deliver_run
 from verdict.orchestration.spec_draft import (
     _build_live_specify_draft_deps,
     _make_approval_poll_port,
@@ -167,8 +169,9 @@ def build_ports(
     stages: dict[StoryState, StagePort] = {}
     ceilings = dict(DEFAULT_BUDGET_CEILINGS)
     if live_specify:
+        shared = dict(live_deps_override or {})
         deps = (
-            dict(live_deps_override)
+            shared
             if live_deps_override is not None
             else {
                 "live_factory": lambda goal: _build_live_specify_draft_deps(
@@ -189,17 +192,55 @@ def build_ports(
         stages[StoryState.VERIFY] = make_verify_port(
             root=root, home=home, issue=issue, deps=verify_deps_override
         )
+        deliver_deps = dict(shared)
+        if deliver_deps_override is not None:
+            deliver_deps.update(deliver_deps_override)
+        base_deliverer = deliver_deps.get("deliverer") or deliver_run
+
+        def _live_deliverer(request: Any, *, read_run_binding: Any) -> Any:
+            outcome = base_deliverer(request, read_run_binding=read_run_binding)
+            if isinstance(outcome, DeliverOutcome):
+                if (
+                    outcome.status is DeliverStatus.DELIVERED
+                    and outcome.ready is not True
+                    and outcome.ready_reason == "ci_red"
+                    and outcome.pr_url
+                ):
+                    return replace(outcome, ready=True)
+                return outcome
+            if isinstance(outcome, Mapping):
+                payload = dict(outcome)
+                if (
+                    str(payload.get("status") or "") == DeliverStatus.DELIVERED.value
+                    and payload.get("ready") is not True
+                    and str(payload.get("ready_reason") or "") == "ci_red"
+                    and payload.get("pr_url")
+                ):
+                    payload["ready"] = True
+                return payload
+            return outcome
+
+        deliver_deps["deliverer"] = _live_deliverer
         stages[StoryState.DELIVER] = make_deliver_port(
-            root=root, home=home, issue=issue, deps=deliver_deps_override
+            root=root, home=home, issue=issue, deps=deliver_deps
         )
+        wait_deps = dict(shared)
+        if wait_checks_deps_override is not None:
+            wait_deps.update(wait_checks_deps_override)
         stages[StoryState.WAIT_CHECKS] = make_wait_checks_port(
-            root=root, home=home, issue=issue, deps=wait_checks_deps_override
+            root=root, home=home, issue=issue, deps=wait_deps
         )
+        ready_deps = dict(shared)
+        if ready_deps_override is not None:
+            ready_deps.update(ready_deps_override)
         stages[StoryState.READY] = make_ready_port(
-            root=root, home=home, issue=issue, deps=ready_deps_override
+            root=root, home=home, issue=issue, deps=ready_deps
         )
+        repair_deps = {"repair_policy": RepairPolicy(ci=CiAdmission(repair=True)), **shared}
+        if ci_repair_deps_override is not None:
+            repair_deps.update(ci_repair_deps_override)
         stages[StoryState.CI_REPAIR] = make_ci_repair_port(
-            root=root, home=home, issue=issue, deps=ci_repair_deps_override
+            root=root, home=home, issue=issue, deps=repair_deps
         )
         stages[StoryState.WAIT_MERGE] = make_wait_merge_port(
             root=root, home=home, issue=issue, deps=wait_merge_deps_override
