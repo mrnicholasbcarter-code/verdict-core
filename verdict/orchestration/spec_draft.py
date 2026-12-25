@@ -2371,7 +2371,7 @@ def _build_live_specify_draft_deps(
     from verdict.orchestration.run import _prepare_planner_band, _select_planner_candidate
     from verdict.planner_band import _strip_suffix
 
-    selector = factory(gw, scope="", prefer="", capacity=("free", "subscription"))
+    selector = factory(gw, scope="", prefer="", capacity=("free", "subscription", "unknown"))
     now = datetime.now(timezone.utc)
 
     frontier_req = TaskRequirements(
@@ -2406,6 +2406,10 @@ def _build_live_specify_draft_deps(
     def _non_metered(verdict: Any) -> bool:
         return _eligible(verdict) and _capacity(verdict) in ("free", "subscription")
 
+    def _frontier_eligible(verdict: Any) -> bool:
+        # ADR-049 (assume_free): UNKNOWN is admitted on the same evidence as FREE.
+        return _eligible(verdict) and _capacity(verdict) in ("free", "subscription", "unknown")
+
     def _usable_model_route(route_id: str) -> bool:
         low = route_id.lower()
         if any(tag in low for tag in ("auto-review", "embed", "rerank")):
@@ -2436,7 +2440,7 @@ def _build_live_specify_draft_deps(
     if (
         choice is None
         or choice.reached is not EligibilityStage.SELECTED
-        or not _non_metered(choice)
+        or not _frontier_eligible(choice)
         or choice.route_id not in inventory
         or choice.route_id in excluded
         or _strip_suffix(choice.route_id) not in band.frontier_model_keys | band.fallback_model_keys

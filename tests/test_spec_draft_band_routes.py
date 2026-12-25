@@ -74,6 +74,72 @@ def test_selector_rank_orders_non_metered_candidates(tmp_path: Path) -> None:
     assert deps["selection"] == "p/beta-30b:free"
 
 
+def test_unknown_capacity_healthy_frontier_route_eligible(tmp_path: Path) -> None:
+    rows = [
+        _v("pfam/unknown-32b", 10, CapacityClass.UNKNOWN),
+        _v("workerfam/worker-32b:free", 20),
+        _v("revfam/gemini-review-32b:free", 30),
+    ]
+    deps = _deps(tmp_path, rows)
+    assert deps["selection"] == "pfam/unknown-32b"
+
+
+def test_unknown_capacity_stale_rating_still_excluded(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from tests.test_planner_band import FETCHED_NEW, FETCHED_OLD, _record, _score, _snapshot
+    from verdict.planner_band import _strip_suffix
+
+    rows = [
+        _v("pfam/unknown-32b", 0, CapacityClass.UNKNOWN),
+        _v("freefam/free-32b:free", 10),
+        _v("revfam/gemini-review-32b:free", 20),
+    ]
+    snap = _snapshot(
+        _record("pfam/unknown-32b", ("pfam/unknown-32b",), aa_intelligence=_score(85, FETCHED_OLD)),
+        _record(
+            _strip_suffix("freefam/free-32b:free"),
+            ("freefam/free-32b:free",),
+            aa_intelligence=_score(85, FETCHED_NEW),
+        ),
+        _record(
+            _strip_suffix("revfam/gemini-review-32b:free"),
+            ("revfam/gemini-review-32b:free",),
+            aa_intelligence=_score(85, FETCHED_NEW),
+        ),
+    )
+    with patch("verdict.metadata.store.load_store", return_value=snap):
+        deps = sd._build_live_specify_draft_deps(
+            root=tmp_path,
+            home=tmp_path / "h",
+            issue=5,
+            gateway="http://g.invalid",
+            selector_factory=lambda *a, **kw: _Sel(rows),
+            executor=_Ex(),
+            publish=False,
+        )
+    assert deps["selection"] == "freefam/free-32b:free"
+
+
+def test_unknown_capacity_unhealthy_still_excluded(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    rows = [
+        replace(
+            _v("pfam/unknown-32b", 0, CapacityClass.UNKNOWN), failed_stage=EligibilityStage.HEALTHY
+        ),
+        _v("freefam/free-32b:free", 10),
+        _v("revfam/gemini-review-32b:free", 20),
+    ]
+    with pytest.raises(RuntimeError, match="route_unavailable:no_non_metered_frontier"):
+        _deps(tmp_path, rows)
+
+
+def test_metered_only_frontier_raises_typed_reason(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="route_unavailable:no_non_metered_frontier"):
+        _deps(tmp_path, [_v("paid/claude-32b", 1, CapacityClass.METERED)])
+
+
 def test_only_tiny_routes_fail_closed(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="no_non_metered_frontier"):
         _deps(tmp_path, [_v("kilocode/liquid/lfm-3-1.7b:free", 5)])
@@ -90,7 +156,7 @@ def test_draft_uses_confirmed_planner_not_rank_zero(tmp_path, monkeypatch):
     selector = _Sel([_v("p/alpha", 0), _v("p/beta", 1), _v("p/gamma", 2)])
 
     def factory(*args, **kwargs):
-        assert kwargs["capacity"] == ("free", "subscription")
+        assert kwargs["capacity"] == ("free", "subscription", "unknown")
         return selector
 
     deps = sd._build_live_specify_draft_deps(
@@ -102,7 +168,7 @@ def test_draft_uses_confirmed_planner_not_rank_zero(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "failure", ["refused", "metered", "unknown", "outsider", "unconfirmed", "missing", "stale"]
+    "failure", ["refused", "metered", "outsider", "unconfirmed", "missing", "stale"]
 )
 def test_unqualified_draft_never_publishes(tmp_path, monkeypatch, failure):
     from dataclasses import replace
@@ -118,9 +184,7 @@ def test_unqualified_draft_never_publishes(tmp_path, monkeypatch, failure):
 
     def choose(req, *, now):
         assert failure not in ("missing", "stale")
-        cap = {"metered": CapacityClass.METERED, "unknown": CapacityClass.UNKNOWN}.get(
-            failure, CapacityClass.FREE
-        )
+        cap = CapacityClass.METERED if failure == "metered" else CapacityClass.FREE
         chosen = replace(
             _v("p/beta" if failure == "outsider" else "p/alpha", 0, cap),
             reached=EligibilityStage.TASK_ELIGIBLE
