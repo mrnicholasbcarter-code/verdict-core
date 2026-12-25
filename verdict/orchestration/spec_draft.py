@@ -380,6 +380,7 @@ def _reserve_draft_attempt(
         if len(attempts) >= 3:
             return _DraftOutcome(_DraftStatus.ATTEMPTS_EXHAUSTED, "attempt_limit_3")
         stamp = datetime.fromtimestamp(clock(), tz=timezone.utc).isoformat()
+        previous_state = state
         started = {
             "status": "started",
             "attempt": len(attempts) + 1,
@@ -391,13 +392,10 @@ def _reserve_draft_attempt(
         outcome = run()
         if not isinstance(outcome, _DraftOutcome):
             raise TypeError("attempt callback must return _DraftOutcome")
+        status = _DraftStatus(outcome.status)
         state = replace(
-            state,
-            outcome={
-                "status": _DraftStatus(outcome.status).value,
-                "detail": outcome.detail,
-                "pr_url": outcome.pr_url,
-            },
+            previous_state if status in _PRE_MODEL_DRAFT_STATUSES else state,
+            outcome={"status": status.value, "detail": outcome.detail, "pr_url": outcome.pr_url},
         )
         _write_draft_state(state_dir, state)
         return outcome
@@ -406,6 +404,21 @@ def _reserve_draft_attempt(
             fcntl.flock(fd, fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
             os.close(fd)
+
+
+_PRE_MODEL_DRAFT_STATUSES = frozenset(
+    {
+        _DraftStatus.INTAKE_UNVERIFIED,
+        _DraftStatus.INTAKE_SUPERSEDED,
+        _DraftStatus.REPOSITORY_MISMATCH,
+        _DraftStatus.LABEL_MISSING,
+        _DraftStatus.SIZE_NOT_DRAFTED,
+        _DraftStatus.ALREADY_RUNNING,
+        _DraftStatus.ATTEMPTS_EXHAUSTED,
+        _DraftStatus.ROUTE_UNAVAILABLE,
+        _DraftStatus.CHANGE_EXISTS,
+    }
+)
 
 
 _INTAKE_UNVERIFIED_CODES = frozenset(
@@ -2180,6 +2193,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                     "reason": "spec_draft_dependencies_missing:" + ",".join(missing),
                     "draft_status": _DraftStatus.ROUTE_UNAVAILABLE.value,
                 },
+                charge_budget=False,
             )
         try:
             outcome = _draft_spec(
@@ -2206,7 +2220,11 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
         reason = outcome.detail or status.value
         if status is not _DraftStatus.AWAITING_APPROVAL:
             reason = f"{status.value}:{outcome.detail}" if outcome.detail else status.value
-        return StageResult(StoryEvent.BLOCK, {"reason": reason, "draft_status": status.value})
+        return StageResult(
+            StoryEvent.BLOCK,
+            {"reason": reason, "draft_status": status.value},
+            charge_budget=status not in _PRE_MODEL_DRAFT_STATUSES,
+        )
 
     return _port
 

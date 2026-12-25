@@ -435,3 +435,57 @@ def test_build_ports_default_and_boundary_unchanged_and_wired_port(tmp_path: Pat
     assert result is not None and result.event is StoryEvent.DESIGN_STARTED
     assert result.evidence["pr_url"] == "https://github.com/acme/widgets/pull/7"
     assert result.evidence["draft_status"] == "awaiting_approval"
+
+
+def test_route_unavailable_preflight_does_not_reserve_draft_attempt(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    entry = _entry()
+    home = tmp_path / "home"
+
+    def unavailable(_goal: str) -> dict[str, Any]:
+        raise RuntimeError("route_unavailable:no_non_metered_frontier")
+
+    for _ in range(4):
+        out = sd._draft_spec(
+            root=repo,
+            home=home,
+            issue=ISSUE,
+            clock=lambda: 100.0,
+            live_factory=unavailable,
+            **_base_kwargs(entry),
+        )
+        assert out.status is sd._DraftStatus.ROUTE_UNAVAILABLE
+
+    state_dir = sd._issue_state_dir(home, entry.repository, ISSUE, DIGEST)
+    after_route_failures = sd._read_draft_state(state_dir)
+    assert after_route_failures is not None
+    assert after_route_failures.attempts == ()
+
+    seen_attempts: list[int] = []
+
+    def model_failure(_prompt: str, _budget: Any) -> tuple[Any, Any]:
+        state = sd._read_draft_state(state_dir)
+        assert state is not None
+        seen_attempts.append(len(state.attempts))
+        return None, sd._DraftOutcome(sd._DraftStatus.SHAPE_INVALID, "bad draft")
+
+    live = {
+        "draft_call": model_failure,
+        "builder_call": lambda _b: '{"blocking": []}',
+        "reviewer_call": _pass_review,
+        "reviewer_candidates": ["cx/gpt-6-luna"],
+        "selection": "cx/gpt-6.3",
+        "publish": False,
+    }
+    out = sd._draft_spec(
+        root=repo,
+        home=home,
+        issue=ISSUE,
+        clock=lambda: 100.0,
+        live_factory=lambda _goal: live,
+        **_base_kwargs(entry),
+    )
+    assert out.status is sd._DraftStatus.SHAPE_INVALID
+    assert seen_attempts and set(seen_attempts) == {1}
+    state = sd._read_draft_state(state_dir)
+    assert state is not None and len(state.attempts) == 1

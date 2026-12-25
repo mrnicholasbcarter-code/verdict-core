@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from .binding import IntakeGate
@@ -27,6 +27,7 @@ class BudgetState:
     deadline: float
     node_attempts: dict[str, int]
     unmatched: tuple[StageEntry, ...]
+    ordinals: dict[str, int] = field(default_factory=dict, compare=False, repr=False)
 
 
 DEFAULT_BUDGET_CEILINGS: dict[str, int] = {s.value.lower(): 3 for s in StoryState} | {
@@ -91,6 +92,11 @@ def _validate(fields: dict[str, Any]) -> None:
         raise ValueError("invalid_debit")
 
 
+def _validate_void(fields: dict[str, Any]) -> None:
+    if not _name(fields.get("dispatch_id")) or not _name(fields.get("reason")):
+        raise ValueError("invalid_debit_void")
+
+
 def restore_budget(ledger: StageLedger) -> BudgetState:
     return fold_budget(ledger.fold())
 
@@ -108,6 +114,7 @@ def fold_budget(entries: list[StageEntry]) -> BudgetState:
     )
     remaining = policy["ceilings"]
     spent = dict.fromkeys(remaining, 0)
+    ordinals = dict.fromkeys(remaining, 0)
     attempts: dict[str, int] = {}
     outcome_seqs: dict[tuple[str, str], list[int]] = {}
     for entry in entries:
@@ -118,7 +125,26 @@ def fold_budget(entries: list[StageEntry]) -> BudgetState:
                     outcome_seqs.setdefault((name, value), []).append(entry.seq)
     consumed: dict[tuple[str, str], int] = {}
     unmatched = []
+    debits_by_dispatch: dict[str, StageEntry] = {}
+    voided: set[int] = set()
     for entry in entries:
+        if entry.kind == "debit_void":
+            fields = entry.fields
+            _validate_void(fields)
+            dispatch_id = fields["dispatch_id"]
+            target = debits_by_dispatch.get(dispatch_id)
+            if entry.seq < bound.seq or target is None or target.seq in voided:
+                raise ValueError("invalid_debit_void")
+            voided.add(target.seq)
+            budget, amount = target.fields["budget"], target.fields["amount"]
+            spent[budget] -= amount
+            remaining[budget] += amount
+            node = target.fields["node_id"]
+            if node is not None and target.fields["dispatch_id"] is not None:
+                attempts[node] -= amount
+                if attempts[node] == 0:
+                    del attempts[node]
+            continue
         if entry.kind != "debit":
             continue
         fields = entry.fields
@@ -128,11 +154,14 @@ def fold_budget(entries: list[StageEntry]) -> BudgetState:
             entry.seq < bound.seq
             or budget not in remaining
             or amount > remaining[budget]
-            or fields["ordinal"] != spent[budget] + 1
+            or fields["ordinal"] != ordinals[budget] + 1
         ):
             raise ValueError("invalid_debit")
+        ordinals[budget] += 1
         spent[budget] += amount
         remaining[budget] -= amount
+        if fields["dispatch_id"] is not None:
+            debits_by_dispatch[fields["dispatch_id"]] = entry
         node = fields["node_id"]
         if node is not None and fields["dispatch_id"] is not None:
             attempts[node] = attempts.get(node, 0) + amount
@@ -148,9 +177,22 @@ def fold_budget(entries: list[StageEntry]) -> BudgetState:
             consumed[key] = idx + 1
         else:
             unmatched.append(entry)
+    unmatched = [entry for entry in unmatched if entry.seq not in voided]
     return BudgetState(
-        remaining, spent, f["story_started_at"] + f["wall_seconds"], attempts, tuple(unmatched)
+        remaining,
+        spent,
+        f["story_started_at"] + f["wall_seconds"],
+        attempts,
+        tuple(unmatched),
+        ordinals,
     )
+
+
+def void_debit(lease: StoryLease, *, dispatch_id: str, reason: str) -> None:
+    """Void a debit for a failure proven to happen before any model dispatch."""
+    fields = {"dispatch_id": dispatch_id, "reason": reason}
+    _validate_void(fields)
+    lease.append("debit_void", fields)
 
 
 def debit(
@@ -183,7 +225,7 @@ def debit(
         snapshot = fold_budget(entries)
         if budget not in snapshot.remaining:
             raise ValueError("unknown_budget")
-        ordinal = snapshot.spent[budget] + 1
+        ordinal = snapshot.ordinals.get(budget, 0) + 1
         fields = dict(
             budget=budget,
             amount=amount,
