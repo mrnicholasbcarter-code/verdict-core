@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import fcntl
 from pathlib import Path
 
+import pytest
+
 from verdict.story_lifecycle.effects import Effect, EffectGate
-from verdict.story_lifecycle.lease import StoryLease
+from verdict.story_lifecycle.lease import StoryFencedOutError, StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 
 
@@ -129,4 +132,101 @@ def test_pr_reconcile_states_are_read_only_and_keep_effect_marker(tmp_path: Path
         )
         assert identity is not None and identity["state"] == state
         assert calls[0]["effect_id"] == gate.effect_id(effect)
+    lease.release()
+
+
+def test_interrupted_publish_is_adopted_after_fenced_lease_takeover(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-publish-recovery")
+    first = StoryLease.acquire(ledger, ttl_seconds=30)
+    effect = Effect(
+        "DELIVER", "deliver_publish", "story-42", 0, {"run_id": "story-42", "issue": 42}, "none"
+    )
+    first_gate = EffectGate(first, "owner/repo", 42)
+    published: list[str] = []
+    publication_identities: list[dict[str, object]] = []
+    original_append = first.append
+    dispatched = False
+
+    def append(kind: str, fields: dict[str, object]) -> None:
+        if dispatched and kind == "outcome":
+            raise RuntimeError("simulated death before outcome fsync")
+        original_append(kind, fields)
+
+    first.append = append  # type: ignore[method-assign]
+
+    def publish(identity: dict[str, object]) -> str:
+        nonlocal dispatched
+        publication_identities.append(identity)
+        published.append("https://github.example/pr/42")
+        dispatched = True
+        return published[0]
+
+    with pytest.raises(RuntimeError, match="before outcome fsync"):
+        first_gate.run(effect, publish, lambda _identity: None)
+
+    old_fence = first.fence
+    fcntl.flock(first._lock_file.fileno(), fcntl.LOCK_UN)
+    resumed = StoryLease.acquire(ledger, ttl_seconds=30, run_dir=ledger.directory)
+    try:
+        assert resumed.fence > old_fence
+        assert ledger.fold()[-1].fields["action"] == "takeover"
+        dispatched = False
+        with pytest.raises(StoryFencedOutError):
+            first.append("outcome", {"status": "late"})
+
+        resumed_gate = EffectGate(resumed, "owner/repo", 42)
+        observations: list[dict[str, object]] = []
+
+        def read_record(identity: dict[str, object]) -> dict[str, object]:
+            observations.append(identity)
+            return {"identity": publication_identities[0], "pr_url": published[0]}
+
+        duplicate_dispatches: list[dict[str, object]] = []
+        adopted = resumed_gate.run(
+            effect,
+            lambda identity: duplicate_dispatches.append(identity) or "duplicate publication",
+            read_record,
+        )
+        replay = resumed_gate.run(
+            effect,
+            lambda identity: duplicate_dispatches.append(identity) or "duplicate publication",
+            read_record,
+        )
+
+        expected = {"identity": publication_identities[0], "pr_url": published[0]}
+        assert observations == [publication_identities[0]]
+        assert adopted == expected
+        assert replay == expected
+        assert duplicate_dispatches == []
+        assert published == ["https://github.example/pr/42"]
+        outcomes = [
+            entry
+            for entry in ledger.fold()
+            if entry.kind == "outcome"
+            and entry.fields.get("effect_id") == resumed_gate.effect_id(effect)
+        ]
+        assert [entry.fields["status"] for entry in outcomes] == ["adopted"]
+    finally:
+        resumed.release()
+        first._lock_file.close()
+
+
+def test_adopted_effect_replay_returns_recorded_publication(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-adopted-replay")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    gate = EffectGate(lease, "owner/repo", 42)
+    effect = Effect("DELIVER", "deliver_publish", "story-42", 0, {"run_id": "story-42"}, "none")
+    identity = gate.intent(effect)
+    persisted = {"identity": identity, "pr_url": "https://github.example/pr/42"}
+    calls: list[dict[str, object]] = []
+
+    def read(_identity: dict[str, object]) -> dict[str, object]:
+        return persisted
+
+    first = gate.run(effect, lambda value: calls.append(value), read)
+    replay = gate.run(effect, lambda value: calls.append(value), read)
+
+    assert first == persisted
+    assert replay == persisted
+    assert calls == []
     lease.release()

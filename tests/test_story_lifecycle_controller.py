@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -8,6 +9,7 @@ import pytest
 
 from verdict.repository_identity import RepositoryIdentity
 from verdict.story_lifecycle.controller import Ports, StoryResult, advance
+from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryState
 
@@ -279,3 +281,46 @@ def test_installed_stages_and_external_merge(
     else:
         assert result.state is StoryState.BLOCKED and not merges
         assert [e for e in entries if e.kind == "transition"][-1].fields["reason"] == expected
+
+
+def test_advance_takes_over_abandoned_lease_using_reserved_run_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    home = tmp_path / "home"
+    identity = RepositoryIdentity(tmp_path / "repo", "Acme", "Project")
+    story_id = "story-42-" + "b" * 12
+    state_home = home / "repos" / identity.key / "lifecycle"
+    ledger = StageLedger(state_home, story_id)
+    abandoned = StoryLease.acquire(ledger, ttl_seconds=30)
+    old_fence = abandoned.fence
+    fcntl.flock(abandoned._lock_file.fileno(), fcntl.LOCK_UN)
+    abandoned._lock_file.close()
+
+    ports = Ports(
+        intake=FakeIntake(),
+        home=home,
+        start_run=lambda _run_id: SimpleNamespace(outcome="BLOCKED", reason="test_stop"),
+        resolver=lambda root: RepositoryIdentity(root, "Acme", "Project"),
+    )
+
+    from verdict.story_lifecycle import lease as lease_module
+
+    revoked: list[Path] = []
+    original_revoke = lease_module._revoke_workers
+
+    def record_revoke(run_dir: Path) -> None:
+        revoked.append(run_dir)
+        original_revoke(run_dir)
+
+    monkeypatch.setattr(lease_module, "_revoke_workers", record_revoke)
+    result = advance(tmp_path / "repo", 42, ports=ports)
+
+    expected_run_dir = home / "repos" / identity.key / "runs" / story_id
+    assert result.state is StoryState.BLOCKED
+    assert revoked == [expected_run_dir]
+    leases = [entry for entry in ledger.fold() if entry.kind == "lease"]
+    takeover = next(entry for entry in leases if entry.fields.get("action") == "takeover")
+    assert takeover.fence > old_fence
+    assert takeover.fields["owner"]
