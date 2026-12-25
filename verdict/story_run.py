@@ -29,6 +29,7 @@ from verdict.story_lifecycle.repository import (
     write_state_file,
 )
 from verdict.story_lifecycle.verify_stage import make_verify_port as make_verify_port
+from verdict.story_lifecycle.wait_checks_stage import make_wait_checks_port as make_wait_checks_port
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,7 @@ def build_ports(
     execute_deps_override: Mapping[str, Any] | None = None,
     verify_deps_override: Mapping[str, Any] | None = None,
     deliver_deps_override: Mapping[str, Any] | None = None,
+    wait_checks_deps_override: Mapping[str, Any] | None = None,
 ) -> Ports:
     """Build the controller ports for one issue without starting a run."""
     try:
@@ -177,6 +179,9 @@ def build_ports(
         )
         stages[StoryState.DELIVER] = make_deliver_port(
             root=root, home=home, issue=issue, deps=deliver_deps_override
+        )
+        stages[StoryState.WAIT_CHECKS] = make_wait_checks_port(
+            root=root, home=home, issue=issue, deps=wait_checks_deps_override
         )
         ceilings["wait_approval"] = 200
     return Ports(
