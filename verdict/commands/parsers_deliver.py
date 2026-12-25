@@ -33,6 +33,17 @@ def finite_positive_minutes(value: str) -> float:
     return minutes
 
 
+def repair_attempt_cap(value: str) -> int:
+    """argparse type for ``--ci-repair-attempts``: an integer from 0 through 2."""
+    try:
+        attempts = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an attempt count") from None
+    if attempts < 0 or attempts > 2:
+        raise argparse.ArgumentTypeError(f"{value!r} is outside the repair attempt bound of 2")
+    return attempts
+
+
 def register(subparsers: Any) -> None:
     parser = subparsers.add_parser(
         "deliver",
@@ -100,5 +111,12 @@ def register(subparsers: Any) -> None:
         "--no-ready",
         action="store_true",
         help="Skip the ready gate; the pull request stays a draft",
+    )
+    parser.add_argument(
+        "--ci-repair-attempts",
+        type=repair_attempt_cap,
+        default=2,
+        metavar="N",
+        help="Repair attempt cap, from 0 through 2 (default: 2). Does not enable repair writes.",
     )
     parser.add_argument("--json", action="store_true", help="Output the outcome as JSON")

@@ -114,6 +114,7 @@ def diagnose_red_ci(
     run_dir: Path,
     cwd: Path | None = None,
     touched: Sequence[str] | None = None,
+    attempts_cap: int = 2,
 ) -> ClassifyResult:
     """Collect, classify and record red-CI evidence. No rerun, comment, or push."""
     evidence = fetch_failure_logs(runner, head_sha=head_sha, repository=repository, cwd=cwd)
@@ -126,7 +127,7 @@ def diagnose_red_ci(
         ]
         verdict = classify_failures(jobs, touched=files, flakes=load_known_flakes(cwd))
     _write_evidence(run_dir, evidence, verdict, files)
-    observe_ci_repair(run_dir, head_sha=head_sha)
+    observe_ci_repair(run_dir, head_sha=head_sha, attempts_cap=attempts_cap)
     return verdict
 
 

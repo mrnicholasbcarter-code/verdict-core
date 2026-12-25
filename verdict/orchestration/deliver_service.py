@@ -136,6 +136,7 @@ class DeliverRunRequest(DeliverRequest):
     #: Expected intake content digest when known (checked against binding when present).
     content_digest: str | None = None
     ci_deadline_s: float = DEFAULT_CI_DEADLINE_S
+    ci_repair_attempts: int = 2
     run_ready_gate: bool = True
     push_timeout_s: float = DEFAULT_PUSH_TIMEOUT_S
 
@@ -1403,6 +1404,7 @@ def _gate_and_mark_draft(
                     repository=origin_repo,
                     run_dir=run_dir,
                     cwd=gate_cwd,
+                    attempts_cap=int(getattr(request, "ci_repair_attempts", 2)),
                 )
         gate_reason = gate.reason.value if gate.reason is not None else ""
         rf = _ready_fields_from_pr(plan, gate, ready=False, ready_reason=gate_reason)
@@ -1999,6 +2001,19 @@ def deliver_run(
     holder_scan: Callable[[Path], bool] | None = None,
 ) -> DeliverOutcome:
     """Deliver a verified COMPLETE run through binding, publish, gate and final records."""
+    attempts_cap = getattr(request, "ci_repair_attempts", 2)
+    if (
+        isinstance(attempts_cap, bool)
+        or not isinstance(attempts_cap, int)
+        or not 0 <= attempts_cap <= 2
+    ):
+        return _refused(
+            DeliverRefusal(
+                DeliverReason.INVALID_REQUEST,
+                f"the repair attempt cap must be an integer from 0 through 2, got {attempts_cap!r}",
+                Path(request.run_dir),
+            )
+        )
     deadline_s = float(getattr(request, "ci_deadline_s", DEFAULT_CI_DEADLINE_S))
     if not math.isfinite(deadline_s) or deadline_s <= 0:
         return _refused(

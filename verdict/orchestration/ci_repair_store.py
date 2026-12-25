@@ -116,10 +116,10 @@ def start_ci_repair_attempt(run_dir: Path) -> dict[str, Any]:
 
 
 def observe_ci_repair(
-    run_dir: Path, *, head_sha: str, spend_attempt: bool = False
+    run_dir: Path, *, head_sha: str, spend_attempt: bool = False, attempts_cap: int = 2
 ) -> dict[str, Any]:
     """Persist accounting for a red delivery. Diagnosis never spends an attempt."""
-    record = ensure_ci_repair_record(run_dir, head_sha=head_sha)
+    record = ensure_ci_repair_record(run_dir, head_sha=head_sha, attempts_cap=attempts_cap)
     if spend_attempt:
         return start_ci_repair_attempt(run_dir)
     return record
