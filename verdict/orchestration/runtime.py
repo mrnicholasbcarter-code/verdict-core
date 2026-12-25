@@ -2171,6 +2171,12 @@ class DagRuntime:
                         observed = {}
                     for source in evidence["sources"]:
                         source["revision"] = observed.get(source["path"], "unknown")
+                if isinstance(hydrated, WorkerPrompt) and hydrated.context.pack is not None:
+                    evidence.update(
+                        run_id=self.run_dir.name,
+                        story_id=node.story or None,
+                        produced_at=hydrated.context.pack.created_at,
+                    )
                 input_limit = plan.input_token_budget
                 if plan.candidate_context_window is not None:
                     input_limit = max(

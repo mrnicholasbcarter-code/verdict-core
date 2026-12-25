@@ -674,6 +674,50 @@ class ContextPack:
     def canonical_json(self) -> str:
         return _canonical(self.to_dict())
 
+    def verify_for_consumption(
+        self, expected_digest: str | None, *, consumer_role: str
+    ) -> dict[str, Any]:
+        """Fail closed unless this exact pack is intact for the named consumer."""
+        _require_string(consumer_role, "consumer_role")
+        if expected_digest is None:
+            raise ContextContractError("expected digest is required")
+        _require_digest(expected_digest, "expected_digest")
+        if expected_digest != self.digest:
+            raise ContextContractError("context pack digest mismatch")
+        if self.receipt.pack_digest != self.digest or not self.receipt.verify(self):
+            raise ContextContractError("context pack receipt mismatch")
+        if any(unit.status not in {"active", "observed"} for unit in self.units):
+            raise ContextContractError("context pack contains stale or unavailable source")
+        return {
+            "pack_digest": self.digest,
+            "consumer_role": consumer_role,
+            "source_refs": sorted({_safe_source_uri(unit.source_uri) for unit in self.units}),
+            "receipt_id": self.receipt.receipt_id,
+        }
+
+    def for_consumer(self, consumer_role: str) -> ContextPack:
+        """Return a consumer-specific pack; reviewers never inherit author conclusions."""
+        _require_string(consumer_role, "consumer_role")
+        if consumer_role != "reviewer":
+            return self
+        units = tuple(
+            unit
+            for unit in self.units
+            if unit.authority.casefold() != "author"
+            and "author_conclusion" not in unit.key.casefold()
+            and "author-summary" not in unit.source_uri.casefold()
+        )
+        plan = ContextPlan(
+            plan_id=self.plan_id or f"consumer:{self.pack_id}",
+            candidate_id=self.candidate_id or "unknown",
+            tenant_scope=self.tenant_scope,
+            project_scope=self.project_scope,
+            token_budget=max(1, self.token_budget),
+        )
+        return ContextPackCompiler(default_token_budget=plan.token_budget).compile_units(
+            units, plan, pack_id=f"{self.pack_id}:reviewer"
+        )
+
     @property
     def receipt(self) -> ContextReceipt:
         return ContextReceipt.from_pack(self)
