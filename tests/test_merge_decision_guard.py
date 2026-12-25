@@ -8,13 +8,10 @@ from verdict.orchestration import merge_guard
 from verdict.orchestration.merge_guard import evaluate
 
 # ---------------------------------------------------------------------------
-# Minimal SHA evidence for exercising the registry, without origin evidence.
+# Minimal valid SHA evidence for exercising the registry, without guard-specific evidence.
 # ---------------------------------------------------------------------------
 
-_VALID_EVIDENCE: dict[str, str] = {
-    "head_sha": "abc1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
-    "base_sha": "0000000000000000000000000000000000000000000000000000000000000000",
-}
+_VALID_EVIDENCE: dict[str, str] = {"head_sha": "a" * 40, "base_sha": "b" * 40}
 
 
 # ---------------------------------------------------------------------------
@@ -30,17 +27,27 @@ def test_refuses_with_switch_off_and_all_evidence_valid() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Test 2: an unbuilt guard refuses
+# Test 2: every built guard refuses when its evidence is absent
 # ---------------------------------------------------------------------------
 
 
-def test_unbuilt_guard_refuses() -> None:
-    policy = {"merge_enable": True}
-    decision = evaluate(_VALID_EVIDENCE, policy)
+def test_built_guards_refuse_when_guard_evidence_is_missing() -> None:
+    decision = evaluate(_VALID_EVIDENCE, {"merge_enable": True})
+    expected_guards = (
+        "merge_origin",
+        "merge_trust",
+        "merge_binding",
+        "merge_checks",
+        "merge_review",
+        "merge_scope",
+        "merge_submit",
+        "merge_isolation",
+    )
     assert decision.allowed is False
-    assert len(decision.refusals) == 8
-    assert decision.refusals[0] == "merge_origin: missing repository evidence"
-    assert all("not built yet" in r for r in decision.refusals[1:])
+    assert len(decision.refusals) == len(expected_guards)
+    assert tuple(refusal.split(":", 1)[0] for refusal in decision.refusals) == expected_guards
+    assert all("not built yet" not in refusal for refusal in decision.refusals)
+    assert all("missing" in refusal or "repository" in refusal for refusal in decision.refusals)
 
 
 # ---------------------------------------------------------------------------
