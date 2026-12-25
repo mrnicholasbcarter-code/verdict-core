@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from tests.test_story_wait_checks_stage import HEAD, FakeIntake, _drive, _init_repo, _wait_deps
+from verdict.orchestration.ci_repair_repro import CiAdmission, RepairPolicy
 from verdict.repository_identity import resolve_repository
 from verdict.story_lifecycle.controller import Ports, advance
 from verdict.story_lifecycle.ledger import StageLedger
@@ -171,3 +172,40 @@ def test_ci_repair_blocks_without_mutation(tmp_path: Path) -> None:
     ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "repair_mutations_disabled"
+
+
+def test_ci_repair_enabled_policy_runs_injected_primitives(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    red = {
+        "state": "red",
+        "head_sha": HEAD,
+        "checks": [{"name": "lint", "status": "completed", "conclusion": "failure"}],
+    }
+    calls: list[str] = []
+    policy = RepairPolicy(ci=CiAdmission(repair=True))
+
+    def repair_flow(**_kwargs: Any) -> None:
+        calls.append("repair")
+
+    deps = _wait_deps(
+        check_reader=lambda _head: red,
+        repair_policy=policy,
+        repair_command=["pytest", "-q"],
+        repair_command_exec=lambda _argv, _cwd: (0, "passed locally"),
+        repair_worktree_create=lambda _head, destination: (
+            calls.append("worktree") or destination.mkdir(parents=True) or destination
+        ),
+        repair_flow=repair_flow,
+        repair_check_reader=lambda _worktree: calls.append("rerun") or red["checks"],
+    )
+    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=deps)
+    repair_port = make_ci_repair_port(root=repo, home=home, issue=42, deps=deps)
+    _first, _ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.CI_REPAIR)
+    result, identity = _resume(repo, home, StoryState.CI_REPAIR, repair_port)
+    assert result.state is StoryState.BLOCKED
+    assert calls == ["worktree", "repair", "rerun"]
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "no_progress"
