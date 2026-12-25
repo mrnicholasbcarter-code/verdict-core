@@ -37,6 +37,8 @@ def make_ready_port(
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         expected_head = (record.integration_commit or "").lower()
+        if len(expected_head) != 40:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         snapshot = read_pr(record.pr_url, ctx=ctx, root=root, deps=injected)
         if snapshot is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
