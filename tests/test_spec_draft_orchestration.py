@@ -382,7 +382,9 @@ def test_publish_true_delegates_to_publisher_for_draft_pr_only(
         "body",
         "repository",
         "runner",
+        "push_runner",
     }
+    assert callable(kw["push_runner"])
     assert kw["branch"].startswith("verdict/spec-issue-42-")
     assert "Refs #42" in kw["body"] and "closes #" not in kw["body"].lower()
 

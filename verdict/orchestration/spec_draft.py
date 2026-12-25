@@ -2117,6 +2117,8 @@ def _draft_spec(
         pub_box: list[_DraftOutcome] = []
 
         def _do_publish(change_dir: Path, _rels: tuple[Path, ...]) -> _DraftOutcome:
+            from verdict.orchestration.spec_publish import _wip_push_runner
+
             out = pub(
                 base_plan=base_plan,
                 worktree=change_dir.parents[2],
@@ -2126,6 +2128,7 @@ def _draft_spec(
                 body=body,
                 repository=entry.repository,
                 runner=publish_runner or _default_validator_runner,
+                push_runner=_wip_push_runner,
             )
             if not isinstance(out, _DraftOutcome):
                 raise TypeError("publisher must return _DraftOutcome")
