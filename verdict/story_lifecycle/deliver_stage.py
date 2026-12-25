@@ -77,7 +77,7 @@ def make_deliver_port(
                 repository=ctx.identity.repository,
                 repo_root=Path(root),
                 content_digest=str(binding.get("content_digest") or bound or ""),
-                run_ready_gate=False,
+                run_ready_gate=True,
                 manual_unbound=False,
             )
             deliverer = injected.get("deliverer") or deliver_run
@@ -100,6 +100,12 @@ def make_deliver_port(
             "published",
         }:
             return StageResult(StoryEvent.BLOCK, {"reason": reason or status or "delivery_failed"})
+        ready = published.get("ready") is True
+        if not ready:
+            return StageResult(
+                StoryEvent.BLOCK,
+                {"reason": str(published.get("ready_reason") or "ready_gate_failed")},
+            )
         pr_url = str(published.get("pr_url") or "")
         if not pr_url:
             observed = _observed_delivery(run_dir, ctx.story_id, issue)
@@ -121,7 +127,7 @@ def make_deliver_port(
                     or ""
                 ),
                 "content_digest": str(binding.get("content_digest") or bound or ""),
-                "ready": False,
+                "ready": True,
             },
         )
 
@@ -143,6 +149,8 @@ def _observed_delivery(run_dir: Path, story_id: str, issue: int) -> dict[str, An
         "branch": record.branch,
         "integration_commit": record.integration_commit,
         "run_id": record.run_id,
+        "ready": record.ready,
+        "ready_reason": record.ready_reason,
     }
 
 
@@ -156,6 +164,7 @@ def _outcome_payload(outcome: Any) -> dict[str, Any]:
             "integration_commit": outcome.integration_commit,
             "run_id": outcome.run_id,
             "ready": outcome.ready,
+            "ready_reason": outcome.ready_reason,
         }
     if isinstance(outcome, Mapping):
         return dict(outcome)
