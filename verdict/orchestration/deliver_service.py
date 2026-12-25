@@ -846,6 +846,21 @@ def _read_delivery_evidence(run_dir: Path) -> _DeliveryEvidence | None:
     )
 
 
+def read_ready_evidence(run_dir: Path) -> dict[str, Any] | None:
+    """Return persisted exact-head ready evidence, or ``None`` when the file is absent."""
+    evidence = _read_delivery_evidence(run_dir)
+    return None if evidence is None else evidence.to_dict()
+
+
+def ready_evidence_matches(run_dir: Path, *, repository: str, pr_url: str, head_sha: str) -> bool:
+    """True only when persisted evidence binds this repository, pull request and head."""
+    try:
+        evidence = _read_delivery_evidence(run_dir)
+    except ValueError:
+        return False
+    return _evidence_valid_for(evidence, repository=repository, pr_url=pr_url, head_sha=head_sha)
+
+
 def _evidence_valid_for(
     ev: _DeliveryEvidence | None, *, repository: str, pr_url: str, head_sha: str
 ) -> bool:

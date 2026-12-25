@@ -6,7 +6,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.deliver_service import read_delivery_record
+from verdict.orchestration.deliver_service import (
+    read_delivery_record,
+    read_ready_evidence,
+    ready_evidence_matches,
+)
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
@@ -58,18 +62,52 @@ def make_ready_port(
         if callable(readiness):
             verdict = readiness(record, observed)
             if isinstance(verdict, Mapping) and verdict.get("ready") is True:
-                return StageResult(
-                    StoryEvent.MERGE_WAIT_STARTED,
-                    {
-                        "repository": ctx.identity.repository,
-                        "base_branch": record.base_branch or "main",
-                        "head": expected_head,
-                        "consumed_head": expected_head,
-                        "pr_url": record.pr_url,
-                        "merge_authorized": False,
-                    },
-                )
-        # Green checks are not merge authorization and are not independent review.
-        return None
+                return _merge_wait(ctx, record, expected_head)
+            return None
+        sealed = next(
+            (entry for entry in reversed(ctx.ledger.fold()) if entry.kind == "run_sealed"), None
+        )
+        if sealed is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        if (
+            record.integration_commit.lower()
+            != str(sealed.fields.get("integration_commit") or "").lower()
+            or record.receipt_digest != str(sealed.fields.get("receipt_digest") or "")
+            or record.events_digest != str(sealed.fields.get("events_digest") or "")
+        ):
+            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
+        try:
+            evidence = read_ready_evidence(run_dir)
+        except ValueError:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        if evidence is None:
+            # Green checks are not independent review and are not merge authorization.
+            return None
+        if str(evidence.get("head_sha") or "").lower() != expected_head:
+            return StageResult(StoryEvent.BLOCK, {"reason": "checks_stale"})
+        if str(evidence.get("review_status") or "") != "PASS":
+            return StageResult(StoryEvent.BLOCK, {"reason": "review_not_passed"})
+        if not ready_evidence_matches(
+            run_dir,
+            repository=ctx.identity.repository,
+            pr_url=record.pr_url,
+            head_sha=expected_head,
+        ):
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        return _merge_wait(ctx, record, expected_head)
 
     return _port
+
+
+def _merge_wait(ctx: StageContext, record: Any, expected_head: str) -> StageResult:
+    return StageResult(
+        StoryEvent.MERGE_WAIT_STARTED,
+        {
+            "repository": ctx.identity.repository,
+            "base_branch": record.base_branch or "main",
+            "head": expected_head,
+            "consumed_head": expected_head,
+            "pr_url": record.pr_url,
+            "merge_authorized": False,
+        },
+    )

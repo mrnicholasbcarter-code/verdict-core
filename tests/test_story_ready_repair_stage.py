@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,83 @@ def test_ready_green_checks_do_not_authorize_merge(tmp_path: Path) -> None:
         entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
         for entry in ledger.fold()
     )
+
+
+def _write_evidence(
+    run_dir: Path, *, repository: str, head: str = HEAD, review_status: str = "PASS"
+) -> None:
+    payload = {
+        "schema": "verdict.delivery-ready-evidence/v1",
+        "repository": repository,
+        "pr_url": "https://github.com/acme/widgets/pull/99",
+        "head_sha": head,
+        "reviewer_route": "review/other-family",
+        "reviewer_family": "other",
+        "review_status": review_status,
+        "review_digest": "sha256:" + ("a" * 64),
+        "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
+        "collected_at": "2026-12-25T00:00:00Z",
+        "ci_polls": 1,
+    }
+    (run_dir / "delivery-ready-evidence.json").write_text(
+        json.dumps(payload) + "\n", encoding="utf-8"
+    )
+
+
+def test_ready_persisted_review_evidence_starts_merge_wait(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=_wait_deps())
+    ready_port = make_ready_port(root=repo, home=home, issue=42, deps=_wait_deps())
+    first, _ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.READY)
+    identity = resolve_repository(repo)
+    run_dir = home / "repos" / identity.key / "runs" / first.story_id
+    _write_evidence(run_dir, repository=identity.repository)
+    result, _identity = _resume(repo, home, StoryState.READY, ready_port)
+    assert result.state is StoryState.WAIT_MERGE
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    started = next(
+        entry
+        for entry in reversed(ledger.fold())
+        if entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
+    )
+    assert started.fields["evidence"]["merge_authorized"] is False
+    assert started.fields["evidence"]["head"] == HEAD
+
+
+def test_ready_failed_review_evidence_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=_wait_deps())
+    ready_port = make_ready_port(root=repo, home=home, issue=42, deps=_wait_deps())
+    first, _ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.READY)
+    identity = resolve_repository(repo)
+    run_dir = home / "repos" / identity.key / "runs" / first.story_id
+    _write_evidence(run_dir, repository=identity.repository, review_status="FAIL")
+    result, _identity = _resume(repo, home, StoryState.READY, ready_port)
+    assert result.state is StoryState.BLOCKED
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "review_not_passed"
+
+
+def test_ready_stale_review_evidence_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=_wait_deps())
+    ready_port = make_ready_port(root=repo, home=home, issue=42, deps=_wait_deps())
+    first, _ledger = _drive(repo, home, wait_port=wait_port, stop_at=StoryState.READY)
+    identity = resolve_repository(repo)
+    run_dir = home / "repos" / identity.key / "runs" / first.story_id
+    _write_evidence(run_dir, repository=identity.repository, head="e" * 40)
+    result, _identity = _resume(repo, home, StoryState.READY, ready_port)
+    assert result.state is StoryState.BLOCKED
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "checks_stale"
 
 
 def test_ready_review_evidence_starts_merge_wait_without_merge_authority(tmp_path: Path) -> None:
