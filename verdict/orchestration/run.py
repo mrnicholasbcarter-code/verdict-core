@@ -29,7 +29,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from collections.abc import Callable, Coroutine, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -380,6 +380,14 @@ class GoldenRunResult:
     outcome: str
     reason: str
     receipt_path: Path
+
+
+class _CheckpointSupervisor:
+    """Mutable supervisor snapshot restored through the lifecycle checkpoint port."""
+
+    def __init__(self, restart_count: int, deadline: float) -> None:
+        self.restart_count = restart_count
+        self.deadline = deadline
 
 
 def _prepare_planner_band(
@@ -981,6 +989,8 @@ async def run_golden_path(
     mode: str = "",
     dispatch_authority: DispatchAuthority | None = None,
     model_rows: Mapping[str, Mapping[str, Any]] | None = None,
+    checkpoint_restore: Callable[..., Any] | None = None,
+    checkpoint_save: Callable[..., Any] | None = None,
 ) -> GoldenRunResult:
     # TYPESAFE credentials migration: auto-wire factory default when no provider injected
     if decision_signal_provider is None:
@@ -1494,6 +1504,44 @@ async def run_golden_path(
             runtime.nodes[node_id].commit = commit
             runtime.nodes[node_id].route_id = route_id
 
+    supervisor_state: Any = None
+    restored_counts: Mapping[str, int] = {}
+    if checkpoint_restore is not None:
+        supervisor_state = _CheckpointSupervisor(0, 0.0)
+        try:
+            restored = checkpoint_restore(
+                runtime.nodes, runtime._processed_controls, supervisor_state
+            )
+        except Exception as exc:
+            if getattr(exc, "code", "") != "checkpoint_unrestorable" and str(exc) != (
+                "checkpoint_unrestorable"
+            ):
+                raise
+            events.emit(
+                "run_finished", outcome=RunOutcome.BLOCKED.value, reason="checkpoint_unrestorable"
+            )
+            _otel_root.end()
+            return GoldenRunResult(
+                run_dir,
+                RunOutcome.BLOCKED.value,
+                "checkpoint_unrestorable",
+                run_dir / "receipt.json",
+            )
+        if isinstance(restored, Mapping):
+            restored_counts = restored
+        deadline = float(getattr(supervisor_state, "deadline", 0.0) or 0.0)
+        if deadline > 0:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                events.emit(
+                    "run_finished", outcome=RunOutcome.BLOCKED.value, reason="wall_deadline"
+                )
+                _otel_root.end()
+                return GoldenRunResult(
+                    run_dir, RunOutcome.BLOCKED.value, "wall_deadline", run_dir / "receipt.json"
+                )
+            runtime.policy = replace(runtime.policy, run_deadline_seconds=remaining)
+
     # ------------------------------------------------------------------
     # BOD-203 AC3: advisory context budget from OpenJev context_need
     # ------------------------------------------------------------------
@@ -1539,6 +1587,14 @@ async def run_golden_path(
         pass
 
     result = await runtime.run()
+    if checkpoint_save is not None:
+        if supervisor_state is None:
+            supervisor_state = _CheckpointSupervisor(
+                0, time.time() + float(runtime.policy.run_deadline_seconds)
+            )
+        checkpoint_save(
+            runtime.nodes, runtime._processed_controls, supervisor_state, dict(restored_counts)
+        )
     if openspec_block is not None:
         from verdict.openspec_lifecycle import OpenSpecChange, check_conformance
 

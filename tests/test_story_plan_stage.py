@@ -1,0 +1,268 @@
+"""PLAN stage wiring: approved design, reserved run, planner, resume."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from verdict.orchestration.contracts import WorkGraph, WorkNode
+from verdict.repository_identity import RepositoryIdentity, resolve_repository
+from verdict.story_lifecycle.controller import Ports, StageResult, advance
+from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
+from verdict.story_run import build_ports, make_plan_port
+
+DIGEST = "b" * 64
+APPROVAL = SimpleNamespace(
+    change_id="issue-42-widget",
+    issue=42,
+    pr_number=7,
+    pr_url="https://github.com/acme/widgets/pull/7",
+    merge_sha="d" * 40,
+    design_digest="e" * 64,
+    content_digest=DIGEST,
+    tasks_fingerprint=(("1.1", False, "wire PLAN"),),
+)
+
+
+def _graph() -> WorkGraph:
+    return WorkGraph(
+        goal="implement the approved widget story",
+        nodes=(
+            WorkNode(
+                "widget",
+                "Implement the approved widget change",
+                owned_files=("pkg/widget.py",),
+                verification_command=("python", "-m", "pytest", "tests/test_widget.py"),
+            ),
+        ),
+    )
+
+
+def _init_repo(path: Path) -> str:
+    path.mkdir()
+    for args in (
+        ["init", "-q"],
+        ["remote", "add", "origin", "https://github.com/acme/widgets.git"],
+        [
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ):
+        subprocess.run(["git", *args], cwd=path, check=True)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=path, text=True).strip()
+
+
+class FakeIntake:
+    def __init__(self, repository: str) -> None:
+        self.repository = repository
+
+    def verify_intake(self, repository: str, issue: int) -> dict[str, Any]:
+        assert repository == self.repository
+        assert issue == 42
+        return {
+            "status": "accepted",
+            "seq": 7,
+            "decision_sha256": "a" * 64,
+            "content_digest": DIGEST,
+        }
+
+    def recheck_eligibility(self, expected: object, authorize: Any) -> dict[str, Any]:
+        return {"status": "accepted", "authorized": authorize()}
+
+
+def _plan_deps(
+    *,
+    planner_calls: list[str],
+    approval: Any = APPROVAL,
+    problem: Any = None,
+    planner: Any | None = None,
+) -> dict[str, Any]:
+    def _planner(ctx: Any) -> WorkGraph:
+        planner_calls.append(ctx.story_id)
+        if planner is not None:
+            return planner(ctx)
+        return _graph()
+
+    return {
+        "design_checker": lambda **_kwargs: (approval, problem),
+        "change_id": APPROVAL.change_id,
+        "planner": _planner,
+    }
+
+
+def _drive_to_plan(repo: Path, home: Path, plan_port: Any) -> tuple[Any, StageLedger]:
+    starts: list[str] = []
+    identity = resolve_repository(repo)
+
+    def start_run(story_id: str) -> Any:
+        starts.append(story_id)
+        run_dir = home / "repos" / identity.key / "runs" / story_id
+        run_dir.mkdir(parents=True)
+        return SimpleNamespace(outcome="RESERVED", reason="run_directory_reserved")
+
+    def dispatch(ctx: Any) -> StageResult | None:
+        if ctx.state is StoryState.SPECIFY:
+            return StageResult(StoryEvent.DESIGN_STARTED, {})
+        if ctx.state is StoryState.WAIT_APPROVAL:
+            return StageResult(
+                StoryEvent.DESIGN_APPROVED,
+                {"merge_sha": APPROVAL.merge_sha, "design_digest": APPROVAL.design_digest},
+            )
+        if ctx.state is StoryState.PLAN:
+            return plan_port(ctx)
+        return None
+
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        start_run,
+        resolver=resolve_repository,
+        specify=dispatch,
+        stages={StoryState.WAIT_APPROVAL: dispatch, StoryState.PLAN: dispatch},
+    )
+    result = None
+    for _ in range(6):
+        result = advance(repo, 42, ports=ports)
+        if result.state in {StoryState.EXECUTE, StoryState.BLOCKED, StoryState.FAILED}:
+            break
+    assert result is not None
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    return result, ledger
+
+
+def test_live_specify_installs_plan_instead_of_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "verdict.story_run.resolve_repository",
+        lambda path: RepositoryIdentity(Path(path), "acme", "widgets"),
+    )
+    ports = build_ports(
+        5, home=tmp_path / "home", root=tmp_path, live_specify=True, live_deps_override={}
+    )
+    plan = ports.stage(StoryState.PLAN)
+    assert not isinstance(plan, NotInstalled)
+    assert callable(plan)
+
+
+def test_plan_port_invokes_planner_and_persists_graph_in_reserved_run(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    planner_calls: list[str] = []
+    ports = build_ports(
+        42,
+        home=home,
+        root=repo,
+        live_specify=True,
+        live_deps_override={},
+        plan_deps_override=_plan_deps(planner_calls=planner_calls),
+    )
+    # Binding still uses production intake; drive with injected ports instead.
+    plan_port = make_plan_port(
+        root=repo, home=home, issue=42, deps=_plan_deps(planner_calls=planner_calls)
+    )
+    result, ledger = _drive_to_plan(repo, home, plan_port)
+    assert result.state is StoryState.EXECUTE
+    assert planner_calls == [result.story_id]
+    run_dir = home / "repos" / resolve_repository(repo).key / "runs" / result.story_id
+    graph = json.loads((run_dir / "graph.json").read_text())
+    assert graph["run_id"] == result.story_id
+    assert graph["nodes"][0]["node_id"] == "widget"
+    evidence = next(
+        entry.fields["evidence"]
+        for entry in ledger.fold()
+        if entry.kind == "transition" and entry.fields.get("event") == "plan_created"
+    )
+    assert evidence["design_reverified"] is True
+    assert evidence["content_digest"] == DIGEST
+    assert evidence["design_digest"] == APPROVAL.design_digest
+    assert evidence["execution_base"]
+    assert ports.stage(StoryState.PLAN) is not None
+
+
+def test_plan_restart_reuses_persisted_graph_without_replanning(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    planner_calls: list[str] = []
+
+    plan_port = make_plan_port(
+        root=repo, home=home, issue=42, deps=_plan_deps(planner_calls=planner_calls)
+    )
+    first, _ = _drive_to_plan(repo, home, plan_port)
+    assert first.state is StoryState.EXECUTE
+    assert planner_calls == [first.story_id]
+
+    # Simulate interruption after graph persist but before PLAN_CREATED by
+    # rewriting the ledger is out of scope; instead invoke the port again.
+    from verdict.story_lifecycle.controller import StageContext
+    from verdict.story_lifecycle.lease import StoryLease
+
+    identity = resolve_repository(repo)
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", first.story_id)
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        ctx = StageContext(
+            repo, identity, 42, first.story_id, StoryState.PLAN, ledger, lease, "a" * 40, "a" * 40
+        )
+        again = plan_port(ctx)
+    assert again is not None
+    assert again.event is StoryEvent.PLAN_CREATED
+    assert planner_calls == [first.story_id]
+
+
+def test_stale_approval_blocks_without_calling_planner(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    planner_calls: list[str] = []
+    plan_port = make_plan_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_plan_deps(
+            planner_calls=planner_calls,
+            approval=None,
+            problem=SimpleNamespace(status="stale", detail="design digest changed"),
+        ),
+    )
+    result, ledger = _drive_to_plan(repo, home, plan_port)
+    assert result.state is StoryState.BLOCKED
+    assert planner_calls == []
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "design_not_approved"
+
+
+def test_unavailable_planner_is_an_explicit_block(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    planner_calls: list[str] = []
+
+    def _missing(_ctx: Any) -> WorkGraph:
+        raise RuntimeError("planner_unavailable")
+
+    plan_port = make_plan_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_plan_deps(planner_calls=planner_calls, planner=_missing),
+    )
+    result, ledger = _drive_to_plan(repo, home, plan_port)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "planner_unavailable"
+    run_dir = home / "repos" / resolve_repository(repo).key / "runs" / result.story_id
+    assert not (run_dir / "graph.json").exists()

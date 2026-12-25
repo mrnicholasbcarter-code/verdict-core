@@ -1,0 +1,127 @@
+"""VERIFY stage: bind receipt integrity to the reserved story run and seal it."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from verdict.orchestration.receipt import completion_verdict, verify_run_receipt
+from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
+from verdict.story_lifecycle.machine import StoryEvent
+from verdict.story_lifecycle.plan_stage import _bound_digest, _fresh_approval, _reserved_run_dir
+
+
+def make_verify_port(
+    *, root: Path, home: Path, issue: int, deps: Mapping[str, Any] | None = None
+) -> StagePort:
+    """Build the production VERIFY port. Tests inject receipt and design checkers."""
+    injected = dict(deps or {})
+
+    def _port(ctx: StageContext) -> StageResult:
+        approval, reason = _fresh_approval(ctx, root=root, home=home, issue=issue, deps=injected)
+        if approval is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": reason})
+        run_dir = _reserved_run_dir(home, ctx)
+        if run_dir is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "run_missing"})
+        receipt_path = run_dir / "receipt.json"
+        events_path = run_dir / "events.jsonl"
+        receipt = _read_receipt(receipt_path)
+        if not receipt or not events_path.is_file():
+            return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
+        verifier = injected.get("receipt_verifier") or (
+            lambda path: verify_run_receipt(path, repair=False)
+        )
+        problems = verifier(run_dir)
+        if problems:
+            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
+        checker = injected.get("completion_checker") or completion_verdict
+        outcome, _detail = checker(receipt)
+        if outcome != "COMPLETE":
+            return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
+        run_id = str(receipt.get("run_id") or "")
+        if run_id and run_id != ctx.story_id:
+            return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
+        receipt_digest = _file_digest(receipt_path)
+        events_digest = _file_digest(events_path)
+        completed = next(
+            (
+                entry
+                for entry in reversed(ctx.ledger.fold())
+                if entry.kind == "run_completed" and entry.fields.get("status") == "COMPLETE"
+            ),
+            None,
+        )
+        if completed is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
+        if completed.fields.get("run_id") not in {None, ctx.story_id}:
+            return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
+        if completed.fields.get("receipt_digest") not in {None, receipt_digest}:
+            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
+        if completed.fields.get("events_digest") not in {None, events_digest}:
+            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
+        bound = _bound_digest(ctx)
+        recorded = completed.fields.get("content_digest")
+        if bound and recorded not in {None, bound}:
+            return StageResult(StoryEvent.BLOCK, {"reason": "design_not_approved"})
+        commit = _integration_commit(receipt)
+        if not commit:
+            return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
+        sealed = next(
+            (entry for entry in reversed(ctx.ledger.fold()) if entry.kind == "run_sealed"), None
+        )
+        if sealed is None:
+            ctx.lease.append(
+                "run_sealed",
+                {
+                    "integration_commit": commit,
+                    "receipt_digest": receipt_digest,
+                    "events_digest": events_digest,
+                },
+            )
+        elif (
+            sealed.fields.get("integration_commit") != commit
+            or sealed.fields.get("receipt_digest") != receipt_digest
+            or sealed.fields.get("events_digest") != events_digest
+        ):
+            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
+        return StageResult(
+            StoryEvent.VERIFICATION_PASSED,
+            {
+                "status": "COMPLETE",
+                "run_id": ctx.story_id,
+                "integration_commit": commit,
+                "receipt_digest": receipt_digest,
+                "events_digest": events_digest,
+                "content_digest": bound,
+                "design_digest": str(getattr(approval, "design_digest", "") or ""),
+            },
+        )
+
+    return _port
+
+
+def _read_receipt(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _file_digest(path: Path) -> str:
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _integration_commit(receipt: Mapping[str, Any]) -> str:
+    integration = receipt.get("integration")
+    if isinstance(integration, Mapping):
+        commit = str(integration.get("commit") or "")
+        if commit:
+            return commit
+    return str(receipt.get("integration_commit") or "")
