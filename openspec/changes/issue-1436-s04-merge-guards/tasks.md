@@ -28,7 +28,7 @@ Each task is one PR. Tests live in `tests/` and are named in full.
       `::test_refuses_incomplete_event_history`, `::test_refuses_label_before_design_merge`,
       `::test_refuses_old_signature_after_pr_replaced_or_rebound`,
       `::test_refuses_without_three_consecutive_unscoped_ready_runs`.
-- [ ] 2.4 [independent] `merge_checks.py` and `ready_gate.py`: exact head, exact base,
+- [x] 2.4 [independent] `merge_checks.py` and `ready_gate.py`: exact head, exact base,
       effective required checks.
       Tests: `test_merge_checks.py::test_refuses_changed_head`,
       `::test_refuses_base_advance_or_retarget`, `::test_refuses_stale_reviewed_base`,
