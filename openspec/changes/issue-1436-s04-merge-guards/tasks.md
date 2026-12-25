@@ -34,7 +34,7 @@ Each task is one PR. Tests live in `tests/` and are named in full.
       `::test_refuses_base_advance_or_retarget`, `::test_refuses_stale_reviewed_base`,
       `::test_refuses_ruleset_only_check_missing`, `::test_refuses_wrong_check_source`,
       `::test_refuses_replayed_evidence_after_head_or_base_moved_back`.
-- [ ] 2.5 [blocked: #1434, #1455] `merge_review.py`: independent review of the full diff.
+- [x] 2.5 [blocked: #1434, #1455] `merge_review.py`: independent review of the full diff.
       Tests: `test_merge_review.py::test_refuses_unknown_authorship`,
       `::test_refuses_same_family_reviewer`, `::test_refuses_incomplete_diff_or_impact_coverage`.
 - [ ] 2.6 [blocked: #1434; after 2.2] `merge_scope.py`: risk tier and train membership.
