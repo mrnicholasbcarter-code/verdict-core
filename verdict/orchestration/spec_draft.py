@@ -1142,7 +1142,7 @@ def _stage_draft_in_scratch(
     base_sha = _git_out(Path(repo_root), "rev-parse", "--verify", f"{base_ref}^{{commit}}")
     if _has_existing_change(Path(repo_root), base_sha, change_id):
         return _DraftOutcome(_DraftStatus.CHANGE_EXISTS, change_id)
-    scratch_root = Path(home) / "scratch"
+    scratch_root = Path(tempfile.gettempdir()) / "verdict-spec-drafts"
     scratch_root.mkdir(parents=True, exist_ok=True)
     worktree = scratch_root / f"{change_id}-{secrets.token_hex(8)}"
     add = subprocess.run(
