@@ -85,6 +85,7 @@ def test_writes_fixed_table_in_detached_scratch_and_removes_it(tmp_path: Path) -
         check=check,
     )
     assert out.status is sd._DraftStatus.BUILDER_BLOCKED and out.detail == "gate-ran"
+    assert not Path(observed["worktree"]).is_relative_to(home)
     assert observed["content"] == bundle.proposal
     assert observed["branch"] == "HEAD" and observed["registered"] is True
     assert observed["written"] == [
