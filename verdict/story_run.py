@@ -31,6 +31,7 @@ from verdict.story_lifecycle.repository import (
 )
 from verdict.story_lifecycle.verify_stage import make_verify_port as make_verify_port
 from verdict.story_lifecycle.wait_checks_stage import make_wait_checks_port as make_wait_checks_port
+from verdict.story_lifecycle.wait_merge_stage import make_wait_merge_port as make_wait_merge_port
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,7 @@ def build_ports(
     deliver_deps_override: Mapping[str, Any] | None = None,
     wait_checks_deps_override: Mapping[str, Any] | None = None,
     ready_deps_override: Mapping[str, Any] | None = None,
+    wait_merge_deps_override: Mapping[str, Any] | None = None,
 ) -> Ports:
     """Build the controller ports for one issue without starting a run."""
     try:
@@ -188,9 +190,13 @@ def build_ports(
         stages[StoryState.READY] = make_ready_port(
             root=root, home=home, issue=issue, deps=ready_deps_override
         )
+        stages[StoryState.WAIT_MERGE] = make_wait_merge_port(
+            root=root, home=home, issue=issue, deps=wait_merge_deps_override
+        )
         ceilings["wait_approval"] = 200
         ceilings["wait_checks"] = 200
         ceilings["ready"] = 200
+        ceilings["wait_merge"] = 200
     return Ports(
         intake=_IntakePort(repository=identity.repository, issue=issue, home=home, root=root),
         home=home,
