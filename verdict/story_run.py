@@ -23,6 +23,7 @@ from verdict.story_lifecycle.deliver_stage import make_deliver_port as make_deli
 from verdict.story_lifecycle.execute_stage import make_execute_port as make_execute_port
 from verdict.story_lifecycle.machine import NotInstalled, StoryState
 from verdict.story_lifecycle.plan_stage import make_plan_port as make_plan_port
+from verdict.story_lifecycle.ready_stage import make_ready_port as make_ready_port
 from verdict.story_lifecycle.repository import (
     RepositoryUnresolvedError,
     reserve_run,
@@ -95,6 +96,7 @@ def build_ports(
     verify_deps_override: Mapping[str, Any] | None = None,
     deliver_deps_override: Mapping[str, Any] | None = None,
     wait_checks_deps_override: Mapping[str, Any] | None = None,
+    ready_deps_override: Mapping[str, Any] | None = None,
 ) -> Ports:
     """Build the controller ports for one issue without starting a run."""
     try:
@@ -183,7 +185,12 @@ def build_ports(
         stages[StoryState.WAIT_CHECKS] = make_wait_checks_port(
             root=root, home=home, issue=issue, deps=wait_checks_deps_override
         )
+        stages[StoryState.READY] = make_ready_port(
+            root=root, home=home, issue=issue, deps=ready_deps_override
+        )
         ceilings["wait_approval"] = 200
+        ceilings["wait_checks"] = 200
+        ceilings["ready"] = 200
     return Ports(
         intake=_IntakePort(repository=identity.repository, issue=issue, home=home, root=root),
         home=home,
