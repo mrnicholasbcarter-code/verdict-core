@@ -48,15 +48,33 @@ class StageEntry:
 class StageLedger:
     """A small durable hash chain rooted at one story directory."""
 
-    def __init__(self, home: Path, story_id: str) -> None:
+    def __init__(self, home: Path, story_id: str, *, reject_symlinks: bool = False) -> None:
         if not isinstance(story_id, str) or not _NAME.fullmatch(story_id):
             raise ValueError("invalid story id")
         self.directory = Path(home) / "stories" / story_id
         self.path = self.directory / "ledger.jsonl"
+        self.reject_symlinks = reject_symlinks
+
+    def _check_regular(self, path: Path) -> None:
+        if not self.reject_symlinks:
+            return
+        current = self.directory.parent.parent
+        try:
+            parts = path.relative_to(current).parts
+        except ValueError as exc:
+            raise OSError("unsafe state path") from exc
+        for part in parts:
+            current = current / part
+            if current.is_symlink():
+                raise OSError("unsafe state path")
+        if not path.is_file():
+            raise OSError("state file is not regular")
 
     def fold(self) -> list[StageEntry]:
         """Verify and return entries in append order."""
         try:
+            if self.reject_symlinks and (self.path.exists() or self.path.is_symlink()):
+                self._check_regular(self.path)
             raw = self.path.read_bytes()
         except FileNotFoundError:
             return []
@@ -142,7 +160,9 @@ class StageLedger:
                     or ".." in Path(output).parts
                 ):
                     raise ValueError("unsafe output path")
-                actual = hashlib.sha256((self.directory / output).read_bytes()).hexdigest()
+                output_path = self.directory / output
+                self._check_regular(output_path)
+                actual = hashlib.sha256(output_path.read_bytes()).hexdigest()
                 if actual != output_digest:
                     raise ValueError("output digest mismatch")
             elif output_digest is not None:
@@ -157,7 +177,7 @@ class StageLedger:
             )
         except SchemaVersionUnsupportedError:
             raise
-        except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        except (OSError, TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
             raise LedgerCorruptError(seq, str(exc)) from exc
 
     def _write_output(self, rel: str, data: bytes) -> Path:
