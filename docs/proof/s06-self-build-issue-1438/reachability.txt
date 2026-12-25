@@ -1,0 +1,190 @@
+reachability check: 3047 public symbols, 181 finding(s), 0 NEW (not baselined); 8 orphan module(s), 0 NEW
+- [baselined] uncalled: verdict.actions.launch.supervise_run (verdict/actions/launch.py:39) -- no reference found
+- [baselined] test_only_caller: verdict.actions.registry.get_action (verdict/actions/registry.py:35) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.adaptive_ranker.RankerInput (verdict/adaptive_ranker.py:54) -- no reference found
+- [baselined] test_only_caller: verdict.admission.evidence_from_quota_rows (verdict/admission.py:444) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.anthropic_messages_adapter.build_messages_url (verdict/anthropic_messages_adapter.py:25) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.anthropic_messages_adapter.is_messages_qualified (verdict/anthropic_messages_adapter.py:34) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.anthropic_messages_adapter.messages_request_digest (verdict/anthropic_messages_adapter.py:44) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.autodev_routing.OpenAICompatibleEvidenceAdapter (verdict/autodev_routing.py:280) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.autodev_routing.attest_response (verdict/autodev_routing.py:637) -- no reference found
+- [baselined] uncalled: verdict.autodev_routing.discover_concrete_routes (verdict/autodev_routing.py:448) -- no reference found
+- [baselined] uncalled: verdict.autodev_routing.normalize_retry_safety (verdict/autodev_routing.py:773) -- no reference found
+- [baselined] test_only_caller: verdict.autodev_run.compare_execution_topologies (verdict/autodev_run.py:652) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.autodev_run.context_ablation_payload (verdict/autodev_run.py:528) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.autodev_run.net_savings_report (verdict/autodev_run.py:627) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.availability.CallableOmniRouteTransport (verdict/availability.py:365) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.availability.MappingOmniRouteTransport (verdict/availability.py:406) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.availability_cache.build_cache_report (verdict/availability_cache.py:366) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.benchmarking.format_comparison_report (verdict/benchmarking.py:233) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.benchmarking.run_comparison_benchmarks (verdict/benchmarking.py:134) -- only referenced from tests/ or other non-production paths
+- [baselined] stub_default: verdict.capability_registry.make_agentshield_stub (verdict/capability_registry.py:603) -- default health='unavailable'; stub is off unless a caller overrides it
+- [baselined] stub_default: verdict.capability_registry.make_codebase_memory_stub (verdict/capability_registry.py:504) -- default health='unavailable'; stub is off unless a caller overrides it
+- [baselined] stub_default: verdict.capability_registry.make_context7_stub (verdict/capability_registry.py:475) -- default health='unavailable'; stub is off unless a caller overrides it
+- [baselined] stub_default: verdict.capability_registry.make_gitleaks_stub (verdict/capability_registry.py:632) -- default health='unavailable'; stub is off unless a caller overrides it
+- [baselined] stub_default: verdict.capability_registry.make_semgrep_security_stub (verdict/capability_registry.py:659) -- default health='unavailable'; stub is off unless a caller overrides it
+- [baselined] stub_default: verdict.capability_registry.make_serena_lsp_stub (verdict/capability_registry.py:436) -- default health='unavailable'; stub is off unless a caller overrides it
+- [baselined] uncalled: verdict.claims_ledger.evaluate_claim_freshness (verdict/claims_ledger.py:482) -- no reference found
+- [baselined] uncalled: verdict.claims_ledger.hydrate_claims (verdict/claims_ledger.py:490) -- no reference found
+- [baselined] uncalled: verdict.commands.parsers_config.register (verdict/commands/parsers_config.py:8) -- no reference found
+- [baselined] test_only_caller: verdict.commands.parsers_credentials.register (verdict/commands/parsers_credentials.py:8) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.commands.parsers_harness.register (verdict/commands/parsers_harness.py:25) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.commands.parsers_models.register (verdict/commands/parsers_models.py:8) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.commands.parsers_openspec.register (verdict/commands/parsers_openspec.py:18) -- no reference found
+- [baselined] test_only_caller: verdict.commands.parsers_routing.register (verdict/commands/parsers_routing.py:8) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.commands.parsers_runtime.register (verdict/commands/parsers_runtime.py:9) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.commands.parsers_setup.register (verdict/commands/parsers_setup.py:8) -- no reference found
+- [baselined] test_only_caller: verdict.compaction.compact_session_state (verdict/compaction.py:415) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.compaction.emit_semantic_event (verdict/compaction.py:153) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.compaction.may_enter_ready (verdict/compaction.py:633) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.compaction.project_compacted_to_handoff (verdict/compaction.py:678) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.compaction.resume_projection (verdict/compaction.py:649) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.context_envelope.ContextCompiler (verdict/context_envelope.py:317) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.context_inject.extract_envelope (verdict/context_inject.py:254) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.context_lift.refuse_secret_write (verdict/context_lift.py:156) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.context_sources.CapabilityProviderProtocol (verdict/context_sources.py:123) -- no reference found
+- [baselined] test_only_caller: verdict.context_sources.SharedMemoryCapabilityProvider (verdict/context_sources.py:954) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.context_trust.apply_routing_eligibility (verdict/context_trust.py:475) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.context_trust.scan_agent_environment (verdict/context_trust.py:282) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.contracts.contract_from_legacy_dict (verdict/contracts.py:1391) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.contracts.verify_execution_envelope (verdict/contracts.py:498) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.controller_launch.build_prime_argv (verdict/controller_launch.py:297) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.controller_launch.fence_owned_root_plan (verdict/controller_launch.py:819) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.controller_selection.ControllerSelector (verdict/controller_selection.py:88) -- no reference found
+- [baselined] uncalled: verdict.controller_selection.InjectableControllerSelector (verdict/controller_selection.py:971) -- no reference found
+- [baselined] uncalled: verdict.controller_selection.build_production_controller_selection_bundle (verdict/controller_selection.py:2143) -- no reference found
+- [baselined] test_only_caller: verdict.controller_selection.select_controller_launch (verdict/controller_selection.py:515) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.decision_kernel.verify_decision (verdict/decision_kernel.py:695) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.decision_signals.advisory.AdvisoryRanker (verdict/decision_signals/advisory.py:291) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.dependency_ingest.build_memory_record (verdict/dependency_ingest.py:254) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.design.color_capability (verdict/design.py:271) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.dispatcher.SubagentExecutor (verdict/dispatcher.py:20) -- no reference found
+- [baselined] test_only_caller: verdict.enforcement.EnforcementVerificationGate (verdict/enforcement.py:326) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.enforcement.dispatch_with_enforcement (verdict/enforcement.py:444) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.evaluation.EvaluationController (verdict/evaluation.py:1198) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.evaluation.build_evaluation_report (verdict/evaluation.py:1122) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.execution_path.apply_bounded_recovery (verdict/execution_path.py:955) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.failover_engine.is_retryable_status_code (verdict/failover_engine.py:403) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.failover_engine.is_transient_error_class (verdict/failover_engine.py:407) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.free_tier_admit.why_not_model (verdict/free_tier_admit.py:1075) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.gateway_conformance.run_gateway_adapter_conformance (verdict/gateway_conformance.py:131) -- no reference found
+- [baselined] test_only_caller: verdict.handoff.write_handoff (verdict/handoff.py:205) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_claude.certify (verdict/harness_claude.py:327) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_claude.disable (verdict/harness_claude.py:265) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_claude.enable (verdict/harness_claude.py:203) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_claude.format_certify (verdict/harness_claude.py:441) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.harness_claude.format_discover (verdict/harness_claude.py:427) -- no reference found
+- [baselined] test_only_caller: verdict.harness_claude.format_status (verdict/harness_claude.py:408) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cline.certify (verdict/harness_cline.py:406) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cline.disable (verdict/harness_cline.py:312) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cline.enable (verdict/harness_cline.py:215) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cline.format_certify (verdict/harness_cline.py:504) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cline.format_discover (verdict/harness_cline.py:488) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cline.format_status (verdict/harness_cline.py:467) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_codex.certify (verdict/harness_codex.py:499) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_codex.disable (verdict/harness_codex.py:180) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_codex.enable (verdict/harness_codex.py:133) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_codex.format_certify (verdict/harness_codex.py:567) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_codex.format_status (verdict/harness_codex.py:228) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cursor.certify (verdict/harness_cursor.py:363) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cursor.disable (verdict/harness_cursor.py:274) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cursor.enable (verdict/harness_cursor.py:197) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_cursor.format_certify (verdict/harness_cursor.py:451) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.harness_cursor.format_discover (verdict/harness_cursor.py:436) -- no reference found
+- [baselined] test_only_caller: verdict.harness_cursor.format_status (verdict/harness_cursor.py:418) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_hermes.certify (verdict/harness_hermes.py:367) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_hermes.disable (verdict/harness_hermes.py:153) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_hermes.enable (verdict/harness_hermes.py:87) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.harness_hermes.format_certify (verdict/harness_hermes.py:438) -- no reference found
+- [baselined] test_only_caller: verdict.harness_hermes.format_status (verdict/harness_hermes.py:227) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_opencode.certify (verdict/harness_opencode.py:285) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_opencode.disable (verdict/harness_opencode.py:216) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_opencode.enable (verdict/harness_opencode.py:162) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_opencode.format_certify (verdict/harness_opencode.py:375) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.harness_opencode.format_discover (verdict/harness_opencode.py:362) -- no reference found
+- [baselined] test_only_caller: verdict.harness_opencode.format_status (verdict/harness_opencode.py:344) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_prime.certify (verdict/harness_prime.py:311) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_prime.disable (verdict/harness_prime.py:242) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.harness_prime.format_certify (verdict/harness_prime.py:410) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.harness_prime.format_discover (verdict/harness_prime.py:397) -- no reference found
+- [baselined] test_only_caller: verdict.harness_prime.format_status (verdict/harness_prime.py:380) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.headroom.headroom_is_unknown (verdict/headroom.py:64) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.home.main (verdict/home.py:1504) -- no reference found
+- [baselined] test_only_caller: verdict.home.palette_actions (verdict/home.py:432) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.home.palette_launches (verdict/home.py:437) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.memory_adapters.CanonicalManifestAdapter (verdict/memory_adapters.py:227) -- no reference found
+- [baselined] test_only_caller: verdict.memory_adapters.build_default_adapter_registry (verdict/memory_adapters.py:624) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.memory_adapters.load_context_records (verdict/memory_adapters.py:176) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.memory_gate.MemoryGovernor (verdict/memory_gate.py:494) -- no reference found
+- [baselined] uncalled: verdict.memory_gate.MemoryNamespace (verdict/memory_gate.py:57) -- no reference found
+- [baselined] test_only_caller: verdict.memory_migration.archive_legacy_memory (verdict/memory_migration.py:80) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.memory_migration.detect_legacy_memory_artifacts (verdict/memory_migration.py:40) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.memory_migration.ingest_legacy_artifacts (verdict/memory_migration.py:101) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.memory_migration.purge_legacy_artifacts (verdict/memory_migration.py:164) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.memory_mirror.MemoryMirrorWorker (verdict/memory_mirror.py:34) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.memory_session_adapter.discover_sessions (verdict/memory_session_adapter.py:696) -- no reference found
+- [baselined] test_only_caller: verdict.memory_session_adapter.import_discovered_sessions (verdict/memory_session_adapter.py:701) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.memory_session_adapter.import_session (verdict/memory_session_adapter.py:682) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.memory_session_adapter.normalize_session_record (verdict/memory_session_adapter.py:616) -- no reference found
+- [baselined] test_only_caller: verdict.memory_session_adapter.poll_discovered_sessions (verdict/memory_session_adapter.py:719) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.memory_session_adapter.verify_session_manifest (verdict/memory_session_adapter.py:898) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.motion.trace_step (verdict/motion.py:90) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.openspec_lifecycle.can_archive_openspec_change (verdict/openspec_lifecycle.py:552) -- no reference found
+- [baselined] test_only_caller: verdict.orchestration.cockpit_nav.ScriptedKeyReader (verdict/orchestration/cockpit_nav.py:78) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.orchestration.cockpit_nav.run_cockpit (verdict/orchestration/cockpit_nav.py:808) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.orchestration.contracts.ProbeClass (verdict/orchestration/contracts.py:382) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.orchestration.contracts.dedupe (verdict/orchestration/contracts.py:757) -- no reference found
+- [baselined] test_only_caller: verdict.orchestration.prime_settings.assert_one_shot_launch (verdict/orchestration/prime_settings.py:332) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.orchestration.prime_settings.resolved_retry_policy (verdict/orchestration/prime_settings.py:283) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.orchestration.provider_catalog.is_not_free_overridden (verdict/orchestration/provider_catalog.py:375) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.orchestration.provider_catalog.routes_share_pool (verdict/orchestration/provider_catalog.py:126) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.orchestration.supervisor_admission.acquire_integration_lock (verdict/orchestration/supervisor_admission.py:248) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.orchestration.verified_refresh.VerifiedRow (verdict/orchestration/verified_refresh.py:105) -- no reference found
+- [baselined] test_only_caller: verdict.policy.compile_policy (verdict/policy.py:670) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.policy.explain_policy (verdict/policy.py:698) -- no reference found
+- [baselined] uncalled: verdict.policy.migrate_task_policy (verdict/policy.py:705) -- no reference found
+- [baselined] test_only_caller: verdict.present.reset (verdict/present.py:37) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.proof_receipts.build_proof_receipt (verdict/proof_receipts.py:342) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.proof_receipts.build_receipt_manifest (verdict/proof_receipts.py:356) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.protocol_probes.ProtocolProbeRunner (verdict/protocol_probes.py:174) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.prove_at_rest_legacy.build_legacy_daemon (verdict/prove_at_rest_legacy.py:595) -- no reference found
+- [baselined] test_only_caller: verdict.provider_bootstrap.GatewayProbeResult (verdict/provider_bootstrap.py:211) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.provider_bootstrap.verify_gateway_reachable (verdict/provider_bootstrap.py:1004) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.provider_receipts.build_provider_receipt (verdict/provider_receipts.py:110) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.release.evidence.check_result_from_junit_xml (verdict/release/evidence.py:261) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.release.evidence.memory_boundary_results_from_junit_xml (verdict/release/evidence.py:161) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.release.normalize.findings_from_bandit_json (verdict/release/normalize.py:67) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.release.normalize.findings_from_npm_audit_json (verdict/release/normalize.py:85) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.release.normalize.findings_from_pip_audit_json (verdict/release/normalize.py:50) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.release.normalize.sbom_artifact_from_cyclonedx_json (verdict/release/normalize.py:104) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.routing_receipt.link_recovery_attempt (verdict/routing_receipt.py:1348) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.runtime_certification.register_detector (verdict/runtime_certification.py:305) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.runtime_certification.reset_detectors (verdict/runtime_certification.py:314) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.runtime_compatibility.build_runtime_compatibility_report (verdict/runtime_compatibility.py:138) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.runtime_contract.ProcfsInspector (verdict/runtime_contract.py:95) -- no reference found
+- [baselined] test_only_caller: verdict.semantic_capabilities.assert_brand_free_capability_id (verdict/semantic_capabilities.py:91) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.serve_path.free_tier_feed_identities (verdict/serve_path.py:315) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.strength_profiles.aggregate_strength (verdict/strength_profiles.py:196) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.structured_qualification.StructuredOutputRunner (verdict/structured_qualification.py:145) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.subagent_models.select_model_for_role (verdict/subagent_models.py:414) -- no reference found
+- [baselined] test_only_caller: verdict.subagent_selection.execute_with_worker_failover (verdict/subagent_selection.py:497) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.subagent_selection.select_worker_model (verdict/subagent_selection.py:451) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.subscription_headroom.check_headroom_subscription (verdict/subscription_headroom.py:194) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.subscription_headroom.is_subscription_exhausted (verdict/subscription_headroom.py:246) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.subscription_headroom.subscription_headroom_pct (verdict/subscription_headroom.py:251) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.subscription_headroom.subscription_pool_key (verdict/subscription_headroom.py:32) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.tool_qualification.ToolLifecycleRunner (verdict/tool_qualification.py:218) -- only referenced from tests/ or other non-production paths
+- [baselined] test_only_caller: verdict.trusted_change_report.compute_report_digest (verdict/trusted_change_report.py:341) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.trusted_change_report.reproduce_report (verdict/trusted_change_report.py:420) -- no reference found
+- [baselined] uncalled: verdict.trusted_change_report.utc_now_iso (verdict/trusted_change_report.py:64) -- no reference found
+- [baselined] test_only_caller: verdict.trusted_change_report.verify_report (verdict/trusted_change_report.py:369) -- only referenced from tests/ or other non-production paths
+- [baselined] uncalled: verdict.tui_verified_controls.ProgressRecorder (verdict/tui_verified_controls.py:228) -- no reference found
+- [baselined] test_only_caller: verdict.workers.WorkerPool (verdict/workers.py:319) -- only referenced from tests/ or other non-production paths
+- [baselined] orphan_module: verdict.anthropic_messages_adapter (verdict/anthropic_messages_adapter.py:1) -- no production importer, entry point or module-name string reaches this module
+- [baselined] orphan_module: verdict.compaction (verdict/compaction.py:1) -- no production importer, entry point or module-name string reaches this module
+- [baselined] orphan_module: verdict.memory_migration (verdict/memory_migration.py:1) -- no production importer, entry point or module-name string reaches this module
+- [baselined] orphan_module: verdict.memory_mirror (verdict/memory_mirror.py:1) -- no production importer, entry point or module-name string reaches this module
+- [baselined] orphan_module: verdict.release.normalize (verdict/release/normalize.py:1) -- no production importer, entry point or module-name string reaches this module
+- [baselined] orphan_module: verdict.routing_demo (verdict/routing_demo.py:1) -- no production importer, entry point or module-name string reaches this module
+- [baselined] orphan_module: verdict.routing_demo_capture (verdict/routing_demo_capture.py:1) -- no production importer, entry point or module-name string reaches this module
+- [baselined] orphan_module: verdict.routing_demo_mock (verdict/routing_demo_mock.py:1) -- no production importer, entry point or module-name string reaches this module
