@@ -21,7 +21,7 @@ Keep debit-before-dispatch and represent refunds as a validated `debit_void` ent
 
 ### Security / trust implications
 
-Voids require a known, previously unvoided debit and a non-empty reason; duplicate or unknown voids fail validation. Stage ports opt in with `StageResult.charge_budget=False`; default remains charged.
+Voids require a known, previously unvoided debit and a non-empty reason; duplicate or unknown voids fail validation. Stage ports opt in with `StageResult.charge_budget=False`; default remains charged. Draft outcomes carry an explicit origin flag set when the failure is produced, so pre-model rollback is not inferred from a status name.
 
 ### Routing / context / memory implications
 
@@ -37,4 +37,4 @@ None.
 
 ## Risks / Trade-offs
 
-A port could incorrectly mark a real model failure as `charge_budget=False`; pre-model statuses are limited to a named set and draft port uses that set. Crash between debit and void leaves the debit counted, preserving fail-closed budget safety.
+A port could incorrectly mark a real model failure as `charge_budget=False`; pre-model classification therefore happens at failure origin via an explicit flag rather than a final-status allowlist. Crash between debit and void leaves the debit counted, preserving fail-closed budget safety.

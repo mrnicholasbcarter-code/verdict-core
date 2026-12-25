@@ -8,7 +8,7 @@ Pre-model stage failures (missing dependencies, route preflight, planner band un
 
 - Add a validated `debit_void` ledger entry keyed by `dispatch_id` with a reason; `fold_budget` excludes voided debits from spent, remaining, attempts and unmatched accounting while keeping ordinals monotonic.
 - `StageResult.charge_budget=False` marks a pre-dispatch failure; the controller appends `debit_void` before recording the outcome.
-- Spec-draft pre-model outcomes do not consume one of the three draft attempts, and the specify port sets `charge_budget=False` for them.
+- Spec-draft pre-model outcomes do not consume one of the three draft attempts. Pre-model classification is recorded at failure origin (not inferred from final status), so statuses reachable after model work remain charged; the specify, plan, execute, and boundary ports return `charge_budget=False` for pre-model failures.
 
 ## Capabilities
 
@@ -24,8 +24,8 @@ Pre-model stage failures (missing dependencies, route preflight, planner band un
 
 ## Impact
 
-- Affected code: `verdict/story_lifecycle/budget.py`, `verdict/story_lifecycle/controller.py`, `verdict/orchestration/spec_draft.py`.
-- Affected tests: `tests/test_story_lifecycle_budget_integration.py`, `tests/test_spec_draft_orchestration.py`.
+- Affected code: `verdict/story_lifecycle/budget.py`, `verdict/story_lifecycle/controller.py`, `verdict/orchestration/spec_draft.py`, `verdict/story_lifecycle/plan_stage.py`, `verdict/story_lifecycle/execute_stage.py`.
+- Affected tests: `tests/test_story_lifecycle_budget_integration.py`, `tests/test_spec_draft_orchestration.py`, `tests/test_story_plan_stage.py`, `tests/test_story_execute_stage.py`.
 - Ledger gains a typed `debit_void` entry; existing `debit` entries and ordinal validation remain monotonic.
 - Transition table, wire formats, and routing are unchanged.
 
@@ -34,7 +34,7 @@ KNOWN:
 - `_reserve_draft_attempt` consumed one of three draft attempts before `_run_gates`.
 
 INFERRED:
-- A pre-model outcome is identified by `_DraftStatus` membership or explicit `charge_budget=False`; a real model failure stays debited before dispatch for crash safety.
+- A pre-model outcome is identified at failure origin by an explicit flag rather than `_DraftStatus` membership; the same statuses can also arise after model work and stay debited in that path. A real model failure stays debited before dispatch for crash safety.
 
 NOT AVAILABLE:
 - No post-merge operator action is required; the ledger and draft state changes are covered by focused tests.

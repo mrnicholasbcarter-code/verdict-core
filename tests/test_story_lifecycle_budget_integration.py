@@ -710,3 +710,19 @@ def test_pre_dispatch_missing_deps_port_consumes_zero_budget(harness: Harness) -
     folded = restore_budget(harness.ledger)
     assert folded.spent["specify"] == 0
     assert folded.remaining["specify"] == 3
+
+
+def test_boundary_port_pre_model_failure_voids_debit(harness: Harness) -> None:
+    from verdict.orchestration import spec_draft as sd
+
+    seed_state(harness.ledger, StoryState.SPECIFY)
+    port = sd.make_specify_boundary_port(home=harness.home, verifier=lambda *a, **k: None)
+    res = advance(harness.repo, 42, ports=harness.ports(specify=port))
+    assert res.state is StoryState.BLOCKED
+    assert any(
+        e.kind == "debit_void" and "intake_unverified" in str(e.fields["reason"])
+        for e in harness.ledger.fold()
+    )
+    folded = restore_budget(harness.ledger)
+    assert folded.spent["specify"] == 0
+    assert folded.remaining["specify"] == 3

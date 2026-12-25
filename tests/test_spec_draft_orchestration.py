@@ -518,3 +518,84 @@ def test_missing_reviewer_preflight_is_not_charged(tmp_path: Path) -> None:
     assert not result.charge_budget
     state = sd._read_draft_state(sd._issue_state_dir(home, entry.repository, ISSUE, DIGEST))
     assert state and not state.attempts
+
+
+def test_base_ref_unavailable_preflight_is_not_charged(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    entry = _entry()
+    deps = dict(
+        _base_kwargs(entry),
+        base_ref="missing-base-ref",
+        live_factory=lambda _goal: pytest.fail("live factory must not run"),
+    )
+    result = sd._make_specify_draft_port(home=home, deps=deps)(_ctx(repo))
+    assert result and result.evidence["draft_status"] == "live_check_failed"
+    assert "base_ref_unavailable" in result.evidence["reason"]
+    assert not result.charge_budget
+    state = sd._read_draft_state(sd._issue_state_dir(home, entry.repository, ISSUE, DIGEST))
+    assert state is None or not state.attempts
+
+
+def test_no_independent_reviewer_after_model_remains_charged(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    entry = _entry()
+    live = {
+        "draft_call": lambda *_: (_bundle(), None),
+        "builder_call": lambda _b: '{"blocking": []}',
+        "reviewer_call": _pass_review,
+        "reviewer_candidates": [],
+        "selection": "cx/gpt-6.3",
+        "publish": False,
+    }
+    deps = dict(_base_kwargs(entry), live_factory=lambda _goal: live)
+    result = sd._make_specify_draft_port(home=home, deps=deps)(_ctx(repo))
+    assert result and result.evidence["draft_status"] == "no_independent_reviewer"
+    assert result.charge_budget
+    state = sd._read_draft_state(sd._issue_state_dir(home, entry.repository, ISSUE, DIGEST))
+    assert state and len(state.attempts) == 1
+
+
+def test_live_check_failed_after_model_remains_charged(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    entry = _entry()
+
+    def builder_failure(_bundle: sd._DraftBundle) -> str:
+        raise RuntimeError("builder exploded")
+
+    live = {
+        "draft_call": lambda *_: (_bundle(), None),
+        "builder_call": builder_failure,
+        "reviewer_call": _pass_review,
+        "selection": "cx/gpt-6.3",
+        "publish": False,
+    }
+    deps = dict(_base_kwargs(entry), live_factory=lambda _goal: live)
+    result = sd._make_specify_draft_port(home=home, deps=deps)(_ctx(repo))
+    assert result and result.evidence["draft_status"] == "live_check_failed"
+    assert result.charge_budget
+    state = sd._read_draft_state(sd._issue_state_dir(home, entry.repository, ISSUE, DIGEST))
+    assert state and len(state.attempts) == 1
+
+
+def test_boundary_port_intake_failure_is_not_charged(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    port = sd.make_specify_boundary_port(home=home, verifier=lambda *a, **k: None)
+    result = port(_ctx(repo))
+    assert result and result.event is StoryEvent.BLOCK
+    assert result.evidence["draft_status"] == "intake_unverified"
+    assert not result.charge_budget
+
+
+def test_boundary_port_size_failure_is_not_charged(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    entry = _entry(labels=())
+    port = sd.make_specify_boundary_port(home=home, verifier=lambda *a, **k: entry)
+    result = port(_ctx(repo))
+    assert result and result.event is StoryEvent.BLOCK
+    assert result.evidence["draft_status"] == "size_not_drafted"
+    assert not result.charge_budget

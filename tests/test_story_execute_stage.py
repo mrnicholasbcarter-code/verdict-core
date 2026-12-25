@@ -427,3 +427,34 @@ def test_missing_execute_key_voids_preflight_debit(
         e.kind == "debit_void" and e.fields["reason"] == "execute_unavailable"
         for e in ledger.fold()
     )
+
+
+def test_execute_gateway_discovery_failure_voids_preflight_debit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration.eligibility_report import GatewayDiscoveryError
+    from verdict.story_lifecycle import execute_stage as execute_stage_module
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    deps = _execute_deps(runner_calls=[])
+    del deps["runner"]
+    monkeypatch.setattr(execute_stage_module, "resolve_api_key", lambda: "test-key")
+    monkeypatch.setattr(
+        execute_stage_module,
+        "build_selector",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            GatewayDiscoveryError("http://gateway", None)
+        ),
+    )
+    plan = make_plan_port(root=repo, home=home, issue=42, deps=_plan_deps([]))
+    port = make_execute_port(root=repo, home=home, issue=42, deps=deps)
+    result, ledger = _drive(
+        repo, home, plan_port=plan, execute_port=port, stop_at=StoryState.BLOCKED
+    )
+    assert result.state is StoryState.BLOCKED
+    assert any(
+        e.kind == "debit_void" and e.fields["reason"] == "execute_unavailable"
+        for e in ledger.fold()
+    )
