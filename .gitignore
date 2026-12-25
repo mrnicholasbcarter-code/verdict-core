@@ -160,3 +160,6 @@ contracts/*.tgz
 !tests/fixtures/metrics/complete-run/events.jsonl
 !tests/fixtures/metrics/tampered-run/events.jsonl
 !tests/fixtures/metrics/unknown-cost-run/events.jsonl
+
+#worktrees
+.worktrees/
