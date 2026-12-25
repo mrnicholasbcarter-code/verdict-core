@@ -23,7 +23,7 @@ Each task is one PR. Tests live in `tests/` and are named in full.
       Tests: `test_merge_trust.py::test_refuses_shared_login_label_without_operator_proof`,
       `::test_refuses_replayed_confirmation`, `::test_refuses_tampered_policy_file`,
       `::test_refuses_missing_revoked_or_changed_anchor`, `::test_refuses_unreadable_signature_store`.
-- [ ] 2.3 [blocked: #1434] `merge_binding.py`: read the run binding; keep no copy.
+- [x] 2.3 [blocked: #1434] `merge_binding.py`: read the run binding; keep no copy.
       Tests: `test_merge_binding.py::test_refuses_when_ledger_unavailable`,
       `::test_refuses_incomplete_event_history`, `::test_refuses_label_before_design_merge`,
       `::test_refuses_old_signature_after_pr_replaced_or_rebound`,
