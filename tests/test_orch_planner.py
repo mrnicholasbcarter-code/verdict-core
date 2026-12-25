@@ -137,6 +137,20 @@ def test_build_planning_prompt_handles_empty_constraints() -> None:
     assert "(none)" in prompt
 
 
+def test_build_planning_prompt_includes_approved_spec_and_acceptance() -> None:
+    prompt = build_planning_prompt(
+        "goal", "map", "", spec="Approved spec text", acceptance="pytest passes"
+    )
+    assert "APPROVED SPEC:\nApproved spec text" in prompt
+    assert "ACCEPTANCE CRITERIA:\npytest passes" in prompt
+
+
+def test_build_planning_prompt_omits_empty_spec_sections() -> None:
+    prompt = build_planning_prompt("goal", "map", "")
+    assert "APPROVED SPEC:" not in prompt
+    assert "ACCEPTANCE CRITERIA:" not in prompt
+
+
 # ---------------------------------------------------------------- parse_plan
 
 
@@ -314,6 +328,31 @@ def test_repo_map_lists_verdict_before_tests_in_include_order(tmp_path: Path) ->
     assert verdict_pos < tests_pos
 
 
+def test_repo_map_reserves_space_for_tests_docs_and_openspec(tmp_path: Path) -> None:
+    """A verdict-heavy tree cannot crowd tests/, docs/ or openspec/ out of the capped map."""
+    repo = _init_git_repo(tmp_path)
+    (repo / "verdict").mkdir(exist_ok=True)
+    (repo / "docs").mkdir()
+    (repo / "openspec" / "changes" / "x").mkdir(parents=True)
+    for i in range(12):
+        (repo / "verdict" / f"m{i:02d}.py").write_text("x = 1\n")
+    (repo / "docs" / "guide.md").write_text("# guide\n")
+    (repo / "openspec" / "changes" / "x" / "spec.md").write_text("# spec\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "mixed"], cwd=repo, check=True)
+
+    first = repo_map(repo, max_files=6)
+    second = repo_map(repo, max_files=6)
+
+    assert first == second
+    assert "6 tracked files" in first
+    assert "tests/test_mod.py" in first
+    assert "docs/guide.md" in first
+    assert "openspec/changes/x/spec.md" in first
+    assert first.index("verdict/") < first.index("tests/test_mod.py") < first.index("docs/guide.md")
+    assert first.index("docs/guide.md") < first.index("openspec/changes/x/spec.md")
+
+
 def _init_git_repo_with_agents_md(tmp_path: Path) -> Path:
     """Like _init_git_repo but adds AGENTS.md with a 'Where things live' section."""
     _init_git_repo(tmp_path)
@@ -484,6 +523,23 @@ class _ScriptedExecutor:
         if not self._outputs:
             raise AssertionError("no more scripted outputs")
         return self._outputs.pop(0)
+
+
+@pytest.mark.asyncio
+async def test_frontier_planner_sends_spec_and_acceptance_in_prompt(tmp_path: Path) -> None:
+    repo = _init_git_repo(tmp_path)
+    executor = _ScriptedExecutor([WorkerTerminal(ok=True, output=_VALID_NODES_JSON)])
+    await FrontierPlanner().plan(
+        "ship it",
+        repo=repo,
+        executor=executor,
+        route_id="cc/claude-sonnet-5",
+        spec="Approved spec text",
+        acceptance="pytest passes",
+    )
+    sent = executor.calls[0]
+    assert "APPROVED SPEC:\nApproved spec text" in sent
+    assert "ACCEPTANCE CRITERIA:\npytest passes" in sent
 
 
 @pytest.mark.asyncio

@@ -123,9 +123,11 @@ def choose_topology(
 # ---------------------------------------------------------------- planning prompt
 
 
-def build_planning_prompt(goal: str, repo_map: str, constraints: str) -> str:
+def build_planning_prompt(
+    goal: str, repo_map: str, constraints: str, *, spec: str = "", acceptance: str = ""
+) -> str:
     """Instruct a frontier model to emit ONLY ``{"nodes": [...]}`` matching WorkNode."""
-    return textwrap.dedent(f"""\
+    prompt = textwrap.dedent(f"""\
         You are decomposing a goal into a small, bounded DAG of work nodes for
         autonomous coding workers that will each run independently.
 
@@ -195,6 +197,19 @@ def build_planning_prompt(goal: str, repo_map: str, constraints: str) -> str:
 
         Return ONLY the JSON object described above.
         """).strip()
+    sections = []
+    if spec.strip():
+        sections.append(f"APPROVED SPEC:\n{spec.strip()}")
+    if acceptance.strip():
+        sections.append(f"ACCEPTANCE CRITERIA:\n{acceptance.strip()}")
+    if sections:
+        prompt = re.sub(
+            r"\n\n(\s*)REPO MAP:\n",
+            lambda match: "\n\n" + "\n\n".join(sections) + f"\n\n{match.group(1)}REPO MAP:\n",
+            prompt,
+            count=1,
+        )
+    return prompt
 
 
 # ---------------------------------------------------------------- parsing
@@ -491,13 +506,16 @@ def _agents_md_where_things_live(root: Path) -> str:
 
 
 def repo_map(
-    root: Path, *, max_files: int = 400, include: tuple[str, ...] = ("verdict", "tests", "docs")
+    root: Path,
+    *,
+    max_files: int = 400,
+    include: tuple[str, ...] = ("verdict", "tests", "docs", "openspec"),
 ) -> str:
     """Compact listing of tracked python/markdown files with line counts, for minimal hydration.
 
-    Files are ordered by the ``include`` tuple first (so ``verdict/`` appears before
-    ``tests/``), then alphabetically within each group.  This prevents alphabetical
-    ordering from crowding out ``verdict/`` when the file cap is reached.
+    Slots are allocated round-robin across the ``include`` groups so a large
+    ``verdict/`` tree cannot crowd out ``tests/``, ``docs/`` or ``openspec/``.
+    Output stays in include-tuple order and alphabetical within each group.
 
     When ``root/AGENTS.md`` contains a "Where things live" section that section
     is prepended so the planner can assign owned files correctly without an
@@ -525,11 +543,23 @@ def repo_map(
                 by_prefix[p].append(rel)
                 break
 
-    # Yield files in include-tuple order, sorted within each group, then cap.
+    groups = {p: sorted(by_prefix[p]) for p in include}
+    taken = {p: 0 for p in include}
+    remaining = max_files
+    while remaining > 0:
+        progressed = False
+        for p in include:
+            if remaining == 0:
+                break
+            if taken[p] < len(groups[p]):
+                taken[p] += 1
+                remaining -= 1
+                progressed = True
+        if not progressed:
+            break
     tracked: list[str] = []
     for p in include:
-        tracked.extend(sorted(by_prefix[p]))
-    tracked = tracked[:max_files]
+        tracked.extend(groups[p][: taken[p]])
 
     lines = [f"{len(tracked)} tracked files (py/md) under {', '.join(include)}:"]
     for rel in tracked:
@@ -602,6 +632,8 @@ class FrontierPlanner:
         route_id: str,
         timeout_seconds: float = 600,
         constraints: str = "",
+        spec: str = "",
+        acceptance: str = "",
         events: Any | None = None,
         run_dir: Path | None = None,
         attempt: int = 1,
@@ -616,7 +648,9 @@ class FrontierPlanner:
             events.emit(
                 "plan_context", repo_map_sha256=hashlib.sha256(repo_map_text.encode()).hexdigest()
             )
-        prompt = build_planning_prompt(goal, repo_map_text, constraints)
+        prompt = build_planning_prompt(
+            goal, repo_map_text, constraints, spec=spec, acceptance=acceptance
+        )
         terminal = await bounded_executor_call(
             executor,
             prompt,
