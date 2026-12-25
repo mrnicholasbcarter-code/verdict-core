@@ -6,8 +6,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.closeout import declaration, execute, identity
-from verdict.closeout.cycle import production_runtime, run_story
 from verdict.orchestration.deliver_service import read_delivery_record
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
@@ -64,6 +62,10 @@ def _observe_closeout(
     pr_number = _pr_number(pr_url)
     if pr_number is None:
         return None
+    # Imported here so `verdict story run` stays importable when jsonschema is absent.
+    from verdict.closeout import declaration, execute, identity
+    from verdict.closeout.cycle import production_runtime, run_story
+
     loaded = declaration.load_declarations(Path(root) / "proof" / "closeout")
     match = next(
         (
