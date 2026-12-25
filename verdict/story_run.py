@@ -18,6 +18,8 @@ from verdict.orchestration.spec_draft import (
 )
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.story_lifecycle.budget import DEFAULT_BUDGET_CEILINGS
+from verdict.story_lifecycle.ci_repair_stage import make_ci_repair_port as make_ci_repair_port
+from verdict.story_lifecycle.closeout_stage import make_closeout_port as make_closeout_port
 from verdict.story_lifecycle.controller import Ports, StagePort
 from verdict.story_lifecycle.deliver_stage import make_deliver_port as make_deliver_port
 from verdict.story_lifecycle.execute_stage import make_execute_port as make_execute_port
@@ -98,7 +100,9 @@ def build_ports(
     deliver_deps_override: Mapping[str, Any] | None = None,
     wait_checks_deps_override: Mapping[str, Any] | None = None,
     ready_deps_override: Mapping[str, Any] | None = None,
+    ci_repair_deps_override: Mapping[str, Any] | None = None,
     wait_merge_deps_override: Mapping[str, Any] | None = None,
+    closeout_deps_override: Mapping[str, Any] | None = None,
 ) -> Ports:
     """Build the controller ports for one issue without starting a run."""
     try:
@@ -166,7 +170,11 @@ def build_ports(
         deps = (
             dict(live_deps_override)
             if live_deps_override is not None
-            else _build_live_specify_draft_deps(root=root, home=home, issue=issue)
+            else {
+                "live_factory": lambda goal: _build_live_specify_draft_deps(
+                    root=root, home=home, issue=issue, goal=goal
+                )
+            }
         )
         specify = _make_specify_draft_port(home=home, deps=deps)
         stages[StoryState.WAIT_APPROVAL] = _make_approval_poll_port(
@@ -190,13 +198,20 @@ def build_ports(
         stages[StoryState.READY] = make_ready_port(
             root=root, home=home, issue=issue, deps=ready_deps_override
         )
+        stages[StoryState.CI_REPAIR] = make_ci_repair_port(
+            root=root, home=home, issue=issue, deps=ci_repair_deps_override
+        )
         stages[StoryState.WAIT_MERGE] = make_wait_merge_port(
             root=root, home=home, issue=issue, deps=wait_merge_deps_override
+        )
+        stages[StoryState.CLOSEOUT] = make_closeout_port(
+            root=root, home=home, issue=issue, deps=closeout_deps_override
         )
         ceilings["wait_approval"] = 200
         ceilings["wait_checks"] = 200
         ceilings["ready"] = 200
         ceilings["wait_merge"] = 200
+        ceilings["closeout"] = 200
     return Ports(
         intake=_IntakePort(repository=identity.repository, issue=issue, home=home, root=root),
         home=home,

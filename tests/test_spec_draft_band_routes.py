@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_spec_draft_live_wire import _FakeSelector
 from verdict.orchestration import spec_draft as sd
 from verdict.orchestration.contracts import CapacityClass, EligibilityStage, RouteVerdict
 
@@ -20,12 +21,9 @@ def _v(route_id: str, rank: int, cap: CapacityClass = CapacityClass.FREE) -> Rou
     )
 
 
-class _Sel:
+class _Sel(_FakeSelector):
     def __init__(self, rows: list[RouteVerdict]) -> None:
-        self.rows = rows
-
-    def evaluate(self, requirements, *, now):
-        return tuple(self.rows)
+        super().__init__(rows, rows)
 
 
 class _Ex:
@@ -33,16 +31,24 @@ class _Ex:
 
 
 def _deps(tmp_path: Path, rows: list[RouteVerdict]) -> dict:
+    from unittest.mock import patch
+
+    from tests.test_planner_band import _record, _score, _snapshot
+    from verdict.planner_band import _strip_suffix
+
     sel = _Sel(rows)
-    return sd._build_live_specify_draft_deps(
-        root=tmp_path,
-        home=tmp_path / "h",
-        issue=5,
-        gateway="http://g.invalid",
-        selector_factory=lambda *a, **kw: sel,
-        executor=_Ex(),
-        publish=False,
-    )
+    keys = [_strip_suffix(r.route_id) for r in rows]
+    snap = _snapshot(*[_record(k, (k,), aa_intelligence=_score(85)) for k in keys])
+    with patch("verdict.metadata.store.load_store", return_value=snap):
+        return sd._build_live_specify_draft_deps(
+            root=tmp_path,
+            home=tmp_path / "h",
+            issue=5,
+            gateway="http://g.invalid",
+            selector_factory=lambda *a, **kw: sel,
+            executor=_Ex(),
+            publish=False,
+        )
 
 
 def test_tiny_param_and_alias_models_excluded_over_strong(tmp_path: Path) -> None:
@@ -71,3 +77,66 @@ def test_selector_rank_orders_non_metered_candidates(tmp_path: Path) -> None:
 def test_only_tiny_routes_fail_closed(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="no_non_metered_frontier"):
         _deps(tmp_path, [_v("kilocode/liquid/lfm-3-1.7b:free", 5)])
+
+
+def test_draft_uses_confirmed_planner_not_rank_zero(tmp_path, monkeypatch):
+    from tests.test_planner_band import _record, _score, _snapshot
+
+    snap = _snapshot(
+        _record("p/a", ("p/alpha",), aa_intelligence=_score(5)),
+        _record("p/b", ("p/beta",), aa_intelligence=_score(90)),
+    )
+    monkeypatch.setattr("verdict.metadata.store.load_store", lambda: snap)
+    selector = _Sel([_v("p/alpha", 0), _v("p/beta", 1), _v("p/gamma", 2)])
+
+    def factory(*args, **kwargs):
+        assert kwargs["capacity"] == ("free", "subscription")
+        return selector
+
+    deps = sd._build_live_specify_draft_deps(
+        root=tmp_path, home=tmp_path / "h", issue=5, selector_factory=factory, executor=_Ex()
+    )
+    assert deps["selection"] == "p/beta"
+    assert deps["builder_route"] == "p/alpha"
+    assert deps["reviewer_candidates"] == ["p/gamma"]
+
+
+@pytest.mark.parametrize(
+    "failure", ["refused", "metered", "unknown", "outsider", "unconfirmed", "missing", "stale"]
+)
+def test_unqualified_draft_never_publishes(tmp_path, monkeypatch, failure):
+    from dataclasses import replace
+
+    from tests.test_planner_band import FETCHED_NEW, FETCHED_OLD, _record, _score, _snapshot
+
+    score = _score(90, FETCHED_OLD if failure == "stale" else FETCHED_NEW)
+    snap = _snapshot(
+        _record("p/a", ("p/alpha",), aa_intelligence=score if failure != "missing" else None)
+    )
+    monkeypatch.setattr("verdict.metadata.store.load_store", lambda: snap)
+    selector = _Sel([_v("p/alpha", 0), _v("p/beta", 1), _v("p/gamma", 2)])
+
+    def choose(req, *, now):
+        assert failure not in ("missing", "stale")
+        cap = {"metered": CapacityClass.METERED, "unknown": CapacityClass.UNKNOWN}.get(
+            failure, CapacityClass.FREE
+        )
+        chosen = replace(
+            _v("p/beta" if failure == "outsider" else "p/alpha", 0, cap),
+            reached=EligibilityStage.TASK_ELIGIBLE
+            if failure == "unconfirmed"
+            else EligibilityStage.SELECTED,
+        )
+        return (None if failure == "refused" else chosen), ()
+
+    monkeypatch.setattr(selector, "select", choose, raising=False)
+    with pytest.raises(
+        (RuntimeError, ValueError), match=r"no_frontier_or_fallback_planner|route_unavailable"
+    ):
+        sd._build_live_specify_draft_deps(
+            root=tmp_path,
+            home=tmp_path / "h",
+            issue=5,
+            selector_factory=lambda *a, **kw: selector,
+            executor=_Ex(),
+        )

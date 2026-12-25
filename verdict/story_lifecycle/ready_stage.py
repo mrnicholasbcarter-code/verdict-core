@@ -1,4 +1,4 @@
-"""READY stage: revalidate the exact delivered head and never authorize merge."""
+"""READY stage: revalidate exact-head checks without authorizing merge."""
 
 from __future__ import annotations
 
@@ -6,17 +6,21 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.deliver_service import read_delivery_record
+from verdict.orchestration.deliver_service import (
+    read_delivery_record,
+    read_ready_evidence,
+    ready_evidence_matches,
+)
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
-from verdict.story_lifecycle.wait_checks_stage import _read_checks, _read_pr
+from verdict.story_lifecycle.wait_checks_stage import read_checks, read_pr
 
 
 def make_ready_port(
     *, root: Path, home: Path, issue: int, deps: Mapping[str, Any] | None = None
 ) -> StagePort:
-    """Hold READY after green checks. Green checks are not merge authorization."""
+    """Hold READY until independent review evidence exists. Never merge or mark ready."""
     injected = dict(deps or {})
 
     def _port(ctx: StageContext) -> StageResult | None:
@@ -35,7 +39,7 @@ def make_ready_port(
         expected_head = (record.integration_commit or "").lower()
         if len(expected_head) != 40:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        snapshot = _read_pr(record.pr_url, ctx=ctx, root=root, deps=injected)
+        snapshot = read_pr(record.pr_url, ctx=ctx, root=root, deps=injected)
         if snapshot is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
         state = str(snapshot.get("state") or "").upper()
@@ -46,7 +50,7 @@ def make_ready_port(
         live_head = str(snapshot.get("head_sha") or "").lower()
         if live_head != expected_head:
             return StageResult(StoryEvent.BLOCK, {"reason": "head_moved"})
-        observed = _read_checks(live_head, ctx=ctx, root=root, deps=injected)
+        observed = read_checks(live_head, ctx=ctx, root=root, deps=injected)
         if not isinstance(observed, Mapping):
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
         if str(observed.get("head_sha") or "").lower() != expected_head:
@@ -56,8 +60,56 @@ def make_ready_port(
             return None
         if check_state != "green":
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_not_green"})
-        # Independent review coverage and repair lineage are not proven here.
-        # Stay in READY. Do not mark the pull request ready and do not merge.
-        return None
+        readiness = injected.get("readiness_checker")
+        if callable(readiness):
+            verdict = readiness(record, observed)
+            if isinstance(verdict, Mapping) and verdict.get("ready") is True:
+                return _merge_wait(ctx, record, expected_head)
+            return None
+        sealed = next(
+            (entry for entry in reversed(ctx.ledger.fold()) if entry.kind == "run_sealed"), None
+        )
+        if sealed is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        if (
+            record.integration_commit.lower()
+            != str(sealed.fields.get("integration_commit") or "").lower()
+            or record.receipt_digest != str(sealed.fields.get("receipt_digest") or "")
+            or record.events_digest != str(sealed.fields.get("events_digest") or "")
+        ):
+            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
+        try:
+            evidence = read_ready_evidence(run_dir)
+        except ValueError:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        if evidence is None:
+            # Green checks are not independent review and are not merge authorization.
+            return None
+        if str(evidence.get("head_sha") or "").lower() != expected_head:
+            return StageResult(StoryEvent.BLOCK, {"reason": "checks_stale"})
+        if str(evidence.get("review_status") or "") != "PASS":
+            return StageResult(StoryEvent.BLOCK, {"reason": "review_not_passed"})
+        if not ready_evidence_matches(
+            run_dir,
+            repository=ctx.identity.repository,
+            pr_url=record.pr_url,
+            head_sha=expected_head,
+        ):
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        return _merge_wait(ctx, record, expected_head)
 
     return _port
+
+
+def _merge_wait(ctx: StageContext, record: Any, expected_head: str) -> StageResult:
+    return StageResult(
+        StoryEvent.MERGE_WAIT_STARTED,
+        {
+            "repository": ctx.identity.repository,
+            "base_branch": record.base_branch or "main",
+            "head": expected_head,
+            "consumed_head": expected_head,
+            "pr_url": record.pr_url,
+            "merge_authorized": False,
+        },
+    )

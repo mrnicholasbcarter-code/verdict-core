@@ -36,6 +36,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from verdict.orchestration.ci_repair_evidence import diagnose_red_ci
 from verdict.orchestration.contracts import ReviewResult
 from verdict.orchestration.deliver import (
     DeliverPlan,
@@ -135,6 +136,7 @@ class DeliverRunRequest(DeliverRequest):
     #: Expected intake content digest when known (checked against binding when present).
     content_digest: str | None = None
     ci_deadline_s: float = DEFAULT_CI_DEADLINE_S
+    ci_repair_attempts: int = 2
     run_ready_gate: bool = True
     push_timeout_s: float = DEFAULT_PUSH_TIMEOUT_S
 
@@ -845,6 +847,21 @@ def _read_delivery_evidence(run_dir: Path) -> _DeliveryEvidence | None:
     )
 
 
+def read_ready_evidence(run_dir: Path) -> dict[str, Any] | None:
+    """Return persisted exact-head ready evidence, or ``None`` when the file is absent."""
+    evidence = _read_delivery_evidence(run_dir)
+    return None if evidence is None else evidence.to_dict()
+
+
+def ready_evidence_matches(run_dir: Path, *, repository: str, pr_url: str, head_sha: str) -> bool:
+    """True only when persisted evidence binds this repository, pull request and head."""
+    try:
+        evidence = _read_delivery_evidence(run_dir)
+    except ValueError:
+        return False
+    return _evidence_valid_for(evidence, repository=repository, pr_url=pr_url, head_sha=head_sha)
+
+
 def _evidence_valid_for(
     ev: _DeliveryEvidence | None, *, repository: str, pr_url: str, head_sha: str
 ) -> bool:
@@ -1379,6 +1396,16 @@ def _gate_and_mark_draft(
         )
 
     if not gate.ready:
+        if gate.reason is PrReadyReason.CI_RED:
+            with contextlib.suppress(Exception):
+                diagnose_red_ci(
+                    active_runner,
+                    head_sha=head_sha,
+                    repository=origin_repo,
+                    run_dir=run_dir,
+                    cwd=gate_cwd,
+                    attempts_cap=int(getattr(request, "ci_repair_attempts", 2)),
+                )
         gate_reason = gate.reason.value if gate.reason is not None else ""
         rf = _ready_fields_from_pr(plan, gate, ready=False, ready_reason=gate_reason)
         return _write_final_or_outcome(
@@ -1974,6 +2001,19 @@ def deliver_run(
     holder_scan: Callable[[Path], bool] | None = None,
 ) -> DeliverOutcome:
     """Deliver a verified COMPLETE run through binding, publish, gate and final records."""
+    attempts_cap = getattr(request, "ci_repair_attempts", 2)
+    if (
+        isinstance(attempts_cap, bool)
+        or not isinstance(attempts_cap, int)
+        or not 0 <= attempts_cap <= 2
+    ):
+        return _refused(
+            DeliverRefusal(
+                DeliverReason.INVALID_REQUEST,
+                f"the repair attempt cap must be an integer from 0 through 2, got {attempts_cap!r}",
+                Path(request.run_dir),
+            )
+        )
     deadline_s = float(getattr(request, "ci_deadline_s", DEFAULT_CI_DEADLINE_S))
     if not math.isfinite(deadline_s) or deadline_s <= 0:
         return _refused(

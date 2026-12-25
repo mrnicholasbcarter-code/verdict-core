@@ -1,4 +1,4 @@
-"""WAIT_MERGE stage: observe an external merge of the exact recorded head."""
+"""WAIT_MERGE stage: observe an external merge and never perform one."""
 
 from __future__ import annotations
 
@@ -6,21 +6,18 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.deliver_publish import (
-    commit_is_on_base,
-    read_pull_observation,
-    run_command,
-)
+from verdict.orchestration.deliver_publish import read_pr_snapshot, run_command
 from verdict.orchestration.deliver_service import read_delivery_record
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
+from verdict.story_lifecycle.wait_checks_stage import read_pr
 
 
 def make_wait_merge_port(
     *, root: Path, home: Path, issue: int, deps: Mapping[str, Any] | None = None
 ) -> StagePort:
-    """Observe merge state read-only. Never merge, approve, or mark a pull request."""
+    """Observe the delivered pull request. An open pull request stays in WAIT_MERGE."""
     injected = dict(deps or {})
 
     def _port(ctx: StageContext) -> StageResult | None:
@@ -37,71 +34,88 @@ def make_wait_merge_port(
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         expected_head = (record.integration_commit or "").lower()
-        expected_base = (record.base_branch or "").strip()
-        if len(expected_head) != 40 or not expected_base:
+        if len(expected_head) != 40:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        snapshot = _read_pull(record.pr_url, ctx=ctx, root=root, deps=injected)
+        snapshot = _observe(record.pr_url, ctx=ctx, root=root, deps=injected)
         if snapshot is None:
-            return StageResult(StoryEvent.BLOCK, {"reason": "merge_unavailable"})
+            return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
         state = str(snapshot.get("state") or "").upper()
+        live_head = str(snapshot.get("head_sha") or "").lower()
         if state == "CLOSED":
             return StageResult(StoryEvent.BLOCK, {"reason": "pr_closed_unmerged"})
-        live_head = str(snapshot.get("head_sha") or "").lower()
-        live_base = str(snapshot.get("base_branch") or "").strip()
-        live_repo = str(snapshot.get("repository") or "").strip()
         if state == "OPEN":
             if live_head != expected_head:
                 return StageResult(StoryEvent.BLOCK, {"reason": "head_moved"})
             return None
         if state != "MERGED":
-            return StageResult(StoryEvent.BLOCK, {"reason": "merge_unavailable"})
-        merge_commit = str(snapshot.get("merge_commit") or "").lower()
-        on_base = _on_base(merge_commit, expected_base, root=root, deps=injected)
-        if (
-            live_repo.casefold() != ctx.identity.repository.casefold()
-            or live_base != expected_base
-            or live_head != expected_head
-            or len(merge_commit) != 40
-            or on_base is not True
-        ):
+            return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
+        if live_head != expected_head:
             return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
-        return StageResult(
-            StoryEvent.MERGE_OBSERVED,
-            {
-                "state": "MERGED",
-                "repository": ctx.identity.repository,
-                "base_branch": expected_base,
-                "head": expected_head,
-                "consumed_head": expected_head,
-                "merge_commit": merge_commit,
-                "merge_commit_on_base": True,
-                "pr_number": _pr_number(record.pr_url),
-            },
-        )
+        base_branch = str(snapshot.get("base_branch") or record.base_branch or "")
+        if not base_branch or base_branch != (record.base_branch or base_branch):
+            return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
+        repository = str(snapshot.get("repository") or "")
+        if repository and repository.casefold() != ctx.identity.repository.casefold():
+            return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
+        merge_commit = str(snapshot.get("merge_commit") or "").lower()
+        if len(merge_commit) != 40:
+            return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
+        if not _on_base(merge_commit, base_branch, root=root, deps=injected):
+            return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
+        pr_number = snapshot.get("pr_number")
+        evidence: dict[str, Any] = {
+            "state": "MERGED",
+            "repository": ctx.identity.repository,
+            "base_branch": base_branch,
+            "head": expected_head,
+            "consumed_head": live_head,
+            "merge_commit": merge_commit,
+            "merge_commit_on_base": True,
+            "merge_authorized": False,
+        }
+        if isinstance(pr_number, int) and not isinstance(pr_number, bool):
+            evidence["pr_number"] = pr_number
+        return StageResult(StoryEvent.MERGE_OBSERVED, evidence)
 
     return _port
 
 
-def _read_pull(
+def _observe(
     pr_url: str, *, ctx: StageContext, root: Path, deps: Mapping[str, Any]
 ) -> dict[str, Any] | None:
-    reader = deps.get("pr_reader")
+    reader = deps.get("merge_reader")
     if callable(reader):
         observed = reader(pr_url)
         return dict(observed) if isinstance(observed, Mapping) else None
-    return read_pull_observation(
+    snapshot = read_pr_snapshot(
         run_command, pr_url, repository=ctx.identity.repository, cwd=Path(root)
     )
+    if snapshot is None or not snapshot.base_repo:
+        fallback = read_pr(pr_url, ctx=ctx, root=root, deps=deps)
+        return fallback
+    return {
+        "state": snapshot.state,
+        "head_sha": snapshot.head_sha,
+        "base_branch": snapshot.base_branch,
+        "repository": snapshot.base_repo,
+        "pr_number": snapshot.number,
+        "merge_commit": snapshot.merge_commit,
+    }
 
 
-def _on_base(commit: str, base_branch: str, *, root: Path, deps: Mapping[str, Any]) -> bool | None:
-    checker = deps.get("merge_on_base")
+def _on_base(merge_commit: str, base_branch: str, *, root: Path, deps: Mapping[str, Any]) -> bool:
+    checker = deps.get("base_checker")
     if callable(checker):
-        observed = checker(commit, base_branch)
-        return observed if isinstance(observed, bool) else None
-    return commit_is_on_base(run_command, commit, base_branch, cwd=Path(root))
-
-
-def _pr_number(pr_url: str) -> int:
-    tail = pr_url.rstrip("/").rsplit("/", 1)[-1]
-    return int(tail) if tail.isdecimal() else 0
+        return checker(merge_commit, base_branch) is True
+    fetched = run_command(["git", "fetch", "origin", base_branch], Path(root))
+    if fetched.returncode != 0:
+        return False
+    present = run_command(
+        ["git", "rev-parse", "--verify", "--quiet", f"{merge_commit}^{{commit}}"], Path(root)
+    )
+    if present.returncode != 0:
+        return False
+    ancestor = run_command(
+        ["git", "merge-base", "--is-ancestor", merge_commit, f"origin/{base_branch}"], Path(root)
+    )
+    return ancestor.returncode == 0

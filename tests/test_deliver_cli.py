@@ -172,6 +172,26 @@ def test_ci_deadline_rejects_non_finite_zero_negative_and_garbage(
     assert "--ci-deadline" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("value", ["-1", "3", "9", "abc"])
+def test_ci_repair_attempts_rejects_values_outside_the_bound(
+    value: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake(monkeypatch, _delivered())
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, "deliver", str(tmp_path), "--issue", "9", f"--ci-repair-attempts={value}")
+    assert exc.value.code == 2
+    assert calls == []
+
+
+@pytest.mark.parametrize("value", ["0", "1", "2"])
+def test_ci_repair_attempts_accepts_the_bound(
+    value: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _fake(monkeypatch, _delivered())
+    _run(monkeypatch, "deliver", str(tmp_path), "--issue", "9", f"--ci-repair-attempts={value}")
+    assert calls[0].ci_repair_attempts == int(value)
+
+
 @pytest.mark.parametrize(("value", "seconds"), [("0.5", 30.0), ("1", 60.0), ("90", 5400.0)])
 def test_ci_deadline_accepts_finite_positive_minutes(value, seconds, tmp_path, monkeypatch):
     calls = _fake(monkeypatch, _delivered())

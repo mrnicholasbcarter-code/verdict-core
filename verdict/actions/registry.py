@@ -3039,6 +3039,7 @@ def _action_story_run(**kwargs: Any) -> ActionResult:
                 StoryState.WAIT_APPROVAL,
                 StoryState.WAIT_CHECKS,
                 StoryState.WAIT_MERGE,
+                StoryState.CLOSEOUT,
                 StoryState.WAIT_FRESHNESS,
                 StoryState.WAIT_CONFIRMATION,
                 StoryState.RECOVERING,

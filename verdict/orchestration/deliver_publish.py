@@ -549,6 +549,7 @@ class PrSnapshot:
     base_repo: str
     head_repo: str
     body: str | None
+    merge_commit: str = ""
 
 
 def _repo_slug_from_json(value: object, owner_fallback: object = None) -> str:
@@ -644,7 +645,7 @@ def read_pr_snapshot(
             ref,
             "--json",
             "number,url,state,isDraft,headRefOid,baseRefName,headRefName,"
-            "headRepository,headRepositoryOwner,body",
+            "headRepository,headRepositoryOwner,body,mergeCommit",
         ],
         cwd,
     )
@@ -662,6 +663,10 @@ def read_pr_snapshot(
     is_draft = is_draft_raw if isinstance(is_draft_raw, bool) else None
     body_raw = raw.get("body")
     body = body_raw if isinstance(body_raw, str) else None
+    merge_raw = raw.get("mergeCommit")
+    merge_commit = ""
+    if isinstance(merge_raw, dict) and isinstance(merge_raw.get("oid"), str):
+        merge_commit = str(merge_raw["oid"]).strip().lower()
     url_raw = raw.get("url")
     url = url_raw.strip() if isinstance(url_raw, str) else ""
     url_match = _PR_SNAPSHOT_URL_RE.fullmatch(url)
@@ -697,6 +702,7 @@ def read_pr_snapshot(
         base_repo=base_repo,
         head_repo=head_repo,
         body=body,
+        merge_commit=merge_commit,
     )
 
 
@@ -952,68 +958,3 @@ def publish_branch_and_pr(
         return create_error
     assert url is not None
     return PublishResult(pr_url=url, branch=branch, created=True)
-
-
-def read_pull_observation(
-    runner: CommandRunner, pr_ref: str, *, repository: str, cwd: Path | None = None
-) -> dict[str, Any] | None:
-    """Read-only pull identity used by WAIT_MERGE. Argv never names a merge action."""
-    try:
-        repo_slug = _require_repo_slug(repository)
-    except ValueError:
-        return None
-    match = _PR_SNAPSHOT_URL_RE.fullmatch(pr_ref.strip())
-    if match is None or f"{match.group(1)}/{match.group(2)}".casefold() != repo_slug.casefold():
-        return None
-    result = runner(["gh", "api", f"repos/{repo_slug}/pulls/{match.group(3)}"], cwd)
-    if result.returncode != 0:
-        return None
-    try:
-        raw = json.loads(result.stdout or "")
-    except ValueError:
-        return None
-    if not isinstance(raw, dict):
-        return None
-    head = raw.get("head")
-    base = raw.get("base")
-    if not isinstance(head, dict) or not isinstance(base, dict):
-        return None
-    base_repo = base.get("repo")
-    repository_name = ""
-    if isinstance(base_repo, dict) and isinstance(base_repo.get("full_name"), str):
-        repository_name = str(base_repo["full_name"])
-    merged = raw.get("merged") is True
-    state = "MERGED" if merged else str(raw.get("state") or "").upper()
-    commit = raw.get("merge_commit_sha")
-    return {
-        "state": state,
-        "head_sha": str(head.get("sha") or "").strip().lower(),
-        "base_branch": str(base.get("ref") or ""),
-        "repository": repository_name,
-        "merge_commit": str(commit).strip().lower() if isinstance(commit, str) else "",
-        "url": pr_ref.strip(),
-    }
-
-
-def commit_is_on_base(
-    runner: CommandRunner, commit: str, base_branch: str, *, cwd: Path | None = None
-) -> bool | None:
-    """True when ``commit`` is the base tip or an ancestor of ``origin/<base>``."""
-    sha = commit.strip().lower()
-    branch = base_branch.strip()
-    if len(sha) != 40 or any(ch not in "0123456789abcdef" for ch in sha):
-        return None
-    if not branch or branch.startswith("-") or ".." in branch or "/" in branch:
-        return None
-    tip = runner(["git", "rev-parse", f"origin/{branch}"], cwd)
-    if tip.returncode != 0:
-        return None
-    base_sha = tip.stdout.strip().lower()
-    if len(base_sha) != 40:
-        return None
-    if sha == base_sha:
-        return True
-    path = runner(["git", "rev-list", "--ancestry-path", f"{sha}..{base_sha}"], cwd)
-    if path.returncode != 0:
-        return None
-    return bool(path.stdout.strip())

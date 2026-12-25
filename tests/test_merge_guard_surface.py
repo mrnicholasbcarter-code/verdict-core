@@ -631,6 +631,7 @@ _GH_SPAWN_ALLOWLIST = frozenset(
         "verdict/credentials_registry.py",
         "verdict/doctor_diagnostics.py",
         "verdict/intake_reads.py",
+        "verdict/orchestration/ci_repair_evidence.py",
         "verdict/orchestration/deliver_publish.py",
         "verdict/orchestration/ready_gate.py",
         "verdict/pr_watcher_github.py",

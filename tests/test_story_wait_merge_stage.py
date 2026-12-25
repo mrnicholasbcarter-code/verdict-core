@@ -222,7 +222,7 @@ def _observe_deps(**overrides: Any) -> dict[str, Any]:
             "head_sha": HEAD,
             "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
         },
-        "merge_on_base": lambda _commit, _base: True,
+        "base_checker": lambda _commit, _base: True,
     }
     deps.update(overrides)
     return deps
@@ -355,7 +355,7 @@ def test_wait_merge_records_external_merge_of_recorded_head(tmp_path: Path) -> N
         repo,
         home,
         merge_overrides={
-            "pr_reader": lambda _pr_url: {
+            "merge_reader": lambda _pr_url: {
                 "state": "MERGED",
                 "head_sha": HEAD,
                 "url": PR_URL,
@@ -383,7 +383,7 @@ def test_wait_merge_rejects_merge_of_another_head(tmp_path: Path) -> None:
         repo,
         home,
         merge_overrides={
-            "pr_reader": lambda _pr_url: {
+            "merge_reader": lambda _pr_url: {
                 "state": "MERGED",
                 "head_sha": OTHER,
                 "url": PR_URL,
@@ -408,7 +408,7 @@ def test_wait_merge_closed_unmerged_blocks(tmp_path: Path) -> None:
         repo,
         home,
         merge_overrides={
-            "pr_reader": lambda _pr_url: {
+            "merge_reader": lambda _pr_url: {
                 "state": "CLOSED",
                 "head_sha": HEAD,
                 "url": PR_URL,
@@ -466,7 +466,7 @@ def test_wait_merge_commit_not_on_base_blocks(tmp_path: Path) -> None:
         repo,
         home,
         merge_overrides={
-            "pr_reader": lambda _pr_url: {
+            "merge_reader": lambda _pr_url: {
                 "state": "MERGED",
                 "head_sha": HEAD,
                 "url": PR_URL,
@@ -474,7 +474,7 @@ def test_wait_merge_commit_not_on_base_blocks(tmp_path: Path) -> None:
                 "repository": "acme/widgets",
                 "merge_commit": MERGE,
             },
-            "merge_on_base": lambda _commit, _base: False,
+            "base_checker": lambda _commit, _base: False,
         },
         stop_at=StoryState.BLOCKED,
     )

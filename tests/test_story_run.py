@@ -161,7 +161,10 @@ def test_story_run_reservation_is_not_recorded_as_started_execution(
         for e in entries
         if e.kind == "intent" and e.fields.get("effect_kind") == "run_start"
     }
-    outcomes = [e for e in entries if e.kind == "outcome" and e.fields["effect_id"] in run_intents]
+    # Stage dispatch outcomes carry dispatch_id; only effects have effect_id.
+    outcomes = [
+        e for e in entries if e.kind == "outcome" and e.fields.get("effect_id") in run_intents
+    ]
     assert len(outcomes) == 1
     assert outcomes[0].fields["status"] == "reserved"
     assert not any(e.kind == "outcome" and e.fields.get("status") == "succeeded" for e in entries)
