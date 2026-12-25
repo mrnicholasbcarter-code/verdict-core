@@ -170,7 +170,11 @@ def build_ports(
         deps = (
             dict(live_deps_override)
             if live_deps_override is not None
-            else _build_live_specify_draft_deps(root=root, home=home, issue=issue)
+            else {
+                "live_factory": lambda goal: _build_live_specify_draft_deps(
+                    root=root, home=home, issue=issue, goal=goal
+                )
+            }
         )
         specify = _make_specify_draft_port(home=home, deps=deps)
         stages[StoryState.WAIT_APPROVAL] = _make_approval_poll_port(
