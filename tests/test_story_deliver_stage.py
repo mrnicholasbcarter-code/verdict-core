@@ -153,7 +153,7 @@ def _verify_deps(**overrides: Any) -> dict[str, Any]:
     return deps
 
 
-def _write_delivery(run_dir: Path, *, story_id: str, issue: int = 42) -> None:
+def _write_delivery(run_dir: Path, *, story_id: str, issue: int = 42, ready: bool = False) -> None:
     payload = {
         "schema": DELIVERY_SCHEMA,
         "run_id": story_id,
@@ -166,7 +166,7 @@ def _write_delivery(run_dir: Path, *, story_id: str, issue: int = 42) -> None:
         "events_digest": "sha256:" + ("d" * 64),
         "delivered_at": "2026-12-25T00:00:00Z",
         "created": True,
-        "ready": False,
+        "ready": ready,
         "binding": "bound",
         "repository": "acme/widgets",
     }
@@ -195,7 +195,7 @@ def _deliver_deps(calls: list[dict[str, Any]], **overrides: Any) -> dict[str, An
             return DeliverOutcome(
                 DeliverStatus.REFUSED, reason="run_binding_missing", message="run_binding_missing"
             )
-        _write_delivery(Path(request.run_dir), story_id=Path(request.run_dir).name)
+        _write_delivery(Path(request.run_dir), story_id=Path(request.run_dir).name, ready=True)
         return DeliverOutcome(
             DeliverStatus.DELIVERED,
             pr_url=PR_URL,
@@ -203,6 +203,7 @@ def _deliver_deps(calls: list[dict[str, Any]], **overrides: Any) -> dict[str, An
             integration_commit="f" * 40,
             run_id=Path(request.run_dir).name,
             created=True,
+            ready=True,
         )
 
     deps: dict[str, Any] = {
@@ -302,7 +303,7 @@ def test_deliver_publishes_bound_run_and_records_intent(tmp_path: Path) -> None:
     assert calls[0]["binding"] is not None
     assert calls[0]["binding"]["run_id"] == result.story_id
     assert calls[0]["content_digest"] == DIGEST
-    assert calls[0]["run_ready_gate"] is False
+    assert calls[0]["run_ready_gate"] is True
     assert calls[0]["manual_unbound"] is False
     kinds = [entry.kind for entry in ledger.fold()]
     assert "intent" in kinds
@@ -318,6 +319,37 @@ def test_deliver_publishes_bound_run_and_records_intent(tmp_path: Path) -> None:
         if entry.kind == "transition" and entry.fields.get("event") == "delivery_published"
     )
     assert published.fields["evidence"]["pr_url"] == PR_URL
+
+
+def test_deliver_ready_gate_failure_blocks_fail_closed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    calls: list[dict[str, Any]] = []
+
+    def _gate_failure(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        calls.append({"run_ready_gate": request.run_ready_gate})
+        _write_delivery(Path(request.run_dir), story_id=Path(request.run_dir).name)
+        return DeliverOutcome(
+            DeliverStatus.DELIVERED,
+            reason="",
+            ready=False,
+            ready_reason="ci_red",
+            pr_url=PR_URL,
+            branch=BRANCH,
+            integration_commit="f" * 40,
+            run_id=Path(request.run_dir).name,
+        )
+
+    deliver_port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(calls, deliverer=_gate_failure)
+    )
+    result, ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.BLOCKED)
+
+    assert result.state is StoryState.BLOCKED
+    assert calls == [{"run_ready_gate": True}]
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "ci_red"
 
 
 def test_deliver_restart_does_not_republish(tmp_path: Path) -> None:
@@ -437,7 +469,7 @@ def test_deliver_crash_after_publication_adopts_existing_record(tmp_path: Path) 
 
     def _publish_then_crash(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
         calls.append({"run_dir": Path(request.run_dir)})
-        _write_delivery(Path(request.run_dir), story_id=first.story_id)
+        _write_delivery(Path(request.run_dir), story_id=first.story_id, ready=True)
         raise RuntimeError("crash_after_publish")
 
     crashing = make_deliver_port(
@@ -459,6 +491,7 @@ def test_deliver_crash_after_publication_adopts_existing_record(tmp_path: Path) 
         if entry.kind == "transition" and entry.fields.get("event") == "delivery_published"
     )
     assert published.fields["evidence"]["pr_url"] == PR_URL
+    assert published.fields["evidence"]["ready"] is True
 
 
 def test_deliver_refusal_blocks_with_service_reason(tmp_path: Path) -> None:
