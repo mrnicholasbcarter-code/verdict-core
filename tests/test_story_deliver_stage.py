@@ -1,0 +1,499 @@
+"""DELIVER stage wiring: sealed binding, effect intent, and hands-off publication."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from verdict.orchestration.contracts import WorkGraph, WorkNode
+from verdict.orchestration.deliver_service import (
+    DELIVERY_DIGEST_FILE,
+    DELIVERY_FILE,
+    DELIVERY_SCHEMA,
+    DeliverOutcome,
+    DeliverStatus,
+)
+from verdict.orchestration.run import GoldenRunResult
+from verdict.repository_identity import resolve_repository
+from verdict.story_lifecycle.controller import Ports, StageResult, advance
+from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
+from verdict.story_run import (
+    build_ports,
+    make_deliver_port,
+    make_execute_port,
+    make_plan_port,
+    make_verify_port,
+)
+
+DIGEST = "b" * 64
+APPROVAL = SimpleNamespace(
+    change_id="issue-42-widget",
+    issue=42,
+    pr_number=7,
+    pr_url="https://github.com/acme/widgets/pull/7",
+    merge_sha="d" * 40,
+    design_digest="e" * 64,
+    content_digest=DIGEST,
+    tasks_fingerprint=(("1.1", False, "wire DELIVER"),),
+)
+PR_URL = "https://github.com/acme/widgets/pull/99"
+BRANCH = "verdict/issue-42"
+
+
+def _graph() -> WorkGraph:
+    return WorkGraph(
+        goal="implement the approved widget story",
+        nodes=(
+            WorkNode(
+                "widget",
+                "Implement the approved widget change",
+                owned_files=("pkg/widget.py",),
+                verification_command=("python", "-m", "pytest", "tests/test_widget.py"),
+            ),
+        ),
+    )
+
+
+def _init_repo(path: Path) -> None:
+    path.mkdir()
+    for args in (
+        ["init", "-q"],
+        ["remote", "add", "origin", "https://github.com/acme/widgets.git"],
+        [
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            "base",
+        ],
+    ):
+        subprocess.run(["git", *args], cwd=path, check=True)
+
+
+class FakeIntake:
+    def __init__(self, repository: str) -> None:
+        self.repository = repository
+
+    def verify_intake(self, repository: str, issue: int) -> dict[str, Any]:
+        return {
+            "status": "accepted",
+            "seq": 7,
+            "decision_sha256": "a" * 64,
+            "content_digest": DIGEST,
+        }
+
+    def recheck_eligibility(self, expected: object, authorize: Any) -> dict[str, Any]:
+        authorize()
+        return {"status": "accepted"}
+
+
+def _plan_deps() -> dict[str, Any]:
+    return {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "planner": lambda _ctx: _graph(),
+    }
+
+
+def _execute_deps() -> dict[str, Any]:
+    def _runner(**kwargs: Any) -> GoldenRunResult:
+        run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
+        run_dir.mkdir(parents=True, exist_ok=True)
+        events_path = run_dir / "events.jsonl"
+        receipt_path = run_dir / "receipt.json"
+        events_path.write_text('{"type":"run_finished","data":{"outcome":"COMPLETE"}}\n')
+        receipt_path.write_text(
+            json.dumps(
+                {
+                    "schema": "verdict.receipt.v1",
+                    "run_id": kwargs["run_id"],
+                    "claimed_outcome": "COMPLETE",
+                    "events_digest": "sha256:" + ("c" * 64),
+                    "integration": {"ok": True, "commit": "f" * 40},
+                    "review": {"status": "PASS"},
+                }
+            )
+        )
+        return GoldenRunResult(run_dir, "COMPLETE", "ok", receipt_path)
+
+    return {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "runner": _runner,
+        "completion_checker": lambda receipt: (
+            ("COMPLETE", "ok")
+            if receipt.get("claimed_outcome") == "COMPLETE"
+            else ("BLOCKED", "incomplete")
+        ),
+    }
+
+
+def _verify_deps(**overrides: Any) -> dict[str, Any]:
+    deps: dict[str, Any] = {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "receipt_verifier": lambda _run_dir: [],
+        "completion_checker": lambda receipt: (
+            ("COMPLETE", "ok")
+            if receipt.get("claimed_outcome") == "COMPLETE"
+            else ("BLOCKED", "incomplete")
+        ),
+    }
+    deps.update(overrides)
+    return deps
+
+
+def _write_delivery(run_dir: Path, *, story_id: str, issue: int = 42) -> None:
+    payload = {
+        "schema": DELIVERY_SCHEMA,
+        "run_id": story_id,
+        "issue_number": issue,
+        "pr_url": PR_URL,
+        "branch": BRANCH,
+        "base_branch": "main",
+        "integration_commit": "f" * 40,
+        "receipt_digest": "sha256:" + ("c" * 64),
+        "events_digest": "sha256:" + ("d" * 64),
+        "delivered_at": "2026-12-25T00:00:00Z",
+        "created": True,
+        "ready": False,
+        "binding": "bound",
+        "repository": "acme/widgets",
+    }
+    raw = (json.dumps(payload, sort_keys=True) + "\n").encode()
+    (run_dir / DELIVERY_FILE).write_bytes(raw)
+    (run_dir / DELIVERY_DIGEST_FILE).write_text(
+        "sha256:" + hashlib.sha256(raw).hexdigest() + "\n", encoding="utf-8"
+    )
+
+
+def _deliver_deps(calls: list[dict[str, Any]], **overrides: Any) -> dict[str, Any]:
+    def _deliverer(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        binding = read_run_binding(Path(request.run_dir).name)
+        calls.append(
+            {
+                "run_dir": Path(request.run_dir),
+                "issue_number": request.issue_number,
+                "repository": request.repository,
+                "content_digest": request.content_digest,
+                "run_ready_gate": request.run_ready_gate,
+                "manual_unbound": request.manual_unbound,
+                "binding": binding,
+            }
+        )
+        if binding is None:
+            return DeliverOutcome(
+                DeliverStatus.REFUSED, reason="run_binding_missing", message="run_binding_missing"
+            )
+        _write_delivery(Path(request.run_dir), story_id=Path(request.run_dir).name)
+        return DeliverOutcome(
+            DeliverStatus.DELIVERED,
+            pr_url=PR_URL,
+            branch=BRANCH,
+            integration_commit="f" * 40,
+            run_id=Path(request.run_dir).name,
+            created=True,
+        )
+
+    deps: dict[str, Any] = {
+        "design_checker": lambda **_kwargs: (APPROVAL, None),
+        "change_id": APPROVAL.change_id,
+        "deliverer": _deliverer,
+    }
+    deps.update(overrides)
+    return deps
+
+
+def _drive(
+    repo: Path,
+    home: Path,
+    *,
+    deliver_port: Any | None = None,
+    stop_at: StoryState = StoryState.DELIVER,
+) -> tuple[Any, StageLedger]:
+    identity = resolve_repository(repo)
+    plan_port = make_plan_port(root=repo, home=home, issue=42, deps=_plan_deps())
+    execute_port = make_execute_port(root=repo, home=home, issue=42, deps=_execute_deps())
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=_verify_deps())
+
+    def start_run(story_id: str) -> Any:
+        run_dir = home / "repos" / identity.key / "runs" / story_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(outcome="RESERVED", reason="run_directory_reserved")
+
+    def dispatch(ctx: Any) -> StageResult | None:
+        if ctx.state is StoryState.SPECIFY:
+            return StageResult(StoryEvent.DESIGN_STARTED, {})
+        if ctx.state is StoryState.WAIT_APPROVAL:
+            return StageResult(
+                StoryEvent.DESIGN_APPROVED,
+                {"merge_sha": APPROVAL.merge_sha, "design_digest": APPROVAL.design_digest},
+            )
+        if ctx.state is StoryState.PLAN:
+            return plan_port(ctx)
+        if ctx.state is StoryState.EXECUTE:
+            return execute_port(ctx)
+        if ctx.state is StoryState.VERIFY:
+            return verify_port(ctx)
+        if ctx.state is StoryState.DELIVER and deliver_port is not None:
+            return deliver_port(ctx)
+        return None
+
+    stages: dict[StoryState, Any] = {
+        StoryState.WAIT_APPROVAL: dispatch,
+        StoryState.PLAN: dispatch,
+        StoryState.EXECUTE: dispatch,
+        StoryState.VERIFY: dispatch,
+    }
+    if deliver_port is not None:
+        stages[StoryState.DELIVER] = dispatch
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        start_run,
+        resolver=resolve_repository,
+        specify=dispatch,
+        stages=stages,
+    )
+    result = None
+    for _ in range(12):
+        result = advance(repo, 42, ports=ports)
+        if result.state in {stop_at, StoryState.BLOCKED, StoryState.FAILED, StoryState.WAIT_CHECKS}:
+            break
+    assert result is not None
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    return result, ledger
+
+
+def test_live_specify_installs_deliver_instead_of_not_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    ports = build_ports(
+        5, home=tmp_path / "verdict-home", root=repo, live_specify=True, live_deps_override={}
+    )
+    deliver = ports.stage(StoryState.DELIVER)
+    assert not isinstance(deliver, NotInstalled)
+    assert callable(deliver)
+
+
+def test_deliver_publishes_bound_run_and_records_intent(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    calls: list[dict[str, Any]] = []
+    deliver_port = make_deliver_port(root=repo, home=home, issue=42, deps=_deliver_deps(calls))
+    result, ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.WAIT_CHECKS)
+    assert result.state is StoryState.WAIT_CHECKS
+    assert len(calls) == 1
+    assert calls[0]["binding"] is not None
+    assert calls[0]["binding"]["run_id"] == result.story_id
+    assert calls[0]["content_digest"] == DIGEST
+    assert calls[0]["run_ready_gate"] is False
+    assert calls[0]["manual_unbound"] is False
+    kinds = [entry.kind for entry in ledger.fold()]
+    assert "intent" in kinds
+    intent = next(
+        entry
+        for entry in ledger.fold()
+        if entry.kind == "intent" and entry.fields.get("effect_kind") == "deliver_publish"
+    )
+    assert intent.fields["retry_safety"] == "none"
+    published = next(
+        entry
+        for entry in reversed(ledger.fold())
+        if entry.kind == "transition" and entry.fields.get("event") == "delivery_published"
+    )
+    assert published.fields["evidence"]["pr_url"] == PR_URL
+
+
+def test_deliver_restart_does_not_republish(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    calls: list[dict[str, Any]] = []
+    deliver_port = make_deliver_port(root=repo, home=home, issue=42, deps=_deliver_deps(calls))
+    first, _ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.WAIT_CHECKS)
+    identity = resolve_repository(repo)
+
+    def start_run(story_id: str) -> Any:
+        run_dir = home / "repos" / identity.key / "runs" / story_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(outcome="RESERVED", reason="run_directory_reserved")
+
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        start_run,
+        resolver=resolve_repository,
+        specify=lambda _ctx: None,
+        stages={StoryState.DELIVER: deliver_port, StoryState.WAIT_CHECKS: lambda _ctx: None},
+    )
+    second = advance(repo, 42, ports=ports)
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", first.story_id)
+    assert first.story_id == second.story_id
+    assert first.state is StoryState.WAIT_CHECKS
+    assert second.state is StoryState.WAIT_CHECKS
+    assert len(calls) == 1
+    assert (
+        len(
+            [
+                entry
+                for entry in ledger.fold()
+                if entry.kind == "intent" and entry.fields.get("effect_kind") == "deliver_publish"
+            ]
+        )
+        == 1
+    )
+
+
+def test_deliver_missing_binding_blocks_without_publication(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    first, ledger = _drive(repo, home, stop_at=StoryState.DELIVER)
+    calls: list[dict[str, Any]] = []
+    deliver_port = make_deliver_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_deliver_deps(calls, binding_reader=lambda _run_id: None),
+    )
+    result, ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.BLOCKED)
+    assert first.state is StoryState.DELIVER
+    assert result.state is StoryState.BLOCKED
+    assert calls == []
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "run_binding_missing"
+
+
+def test_deliver_stale_approval_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    calls: list[dict[str, Any]] = []
+    stale = SimpleNamespace(**{**APPROVAL.__dict__, "content_digest": "0" * 64})
+    deliver_port = make_deliver_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_deliver_deps(calls, design_checker=lambda **_kwargs: (stale, None)),
+    )
+    result, _ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    assert calls == []
+
+
+def test_deliver_crash_after_intent_without_record_blocks_unconfirmed(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    first, ledger = _drive(repo, home, stop_at=StoryState.DELIVER)
+    assert first.state is StoryState.DELIVER
+    calls: list[dict[str, Any]] = []
+
+    def _crash(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        calls.append({"run_dir": Path(request.run_dir)})
+        raise RuntimeError("crash_after_intent")
+
+    crashing = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(calls, deliverer=_crash)
+    )
+    with pytest.raises(RuntimeError, match="crash_after_intent"):
+        _drive(repo, home, deliver_port=crashing, stop_at=StoryState.WAIT_CHECKS)
+    assert len(calls) == 1
+    recovered_calls: list[dict[str, Any]] = []
+    recovered = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(recovered_calls)
+    )
+    result, ledger = _drive(repo, home, deliver_port=recovered, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    assert recovered_calls == []
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "effect_unconfirmed"
+
+
+def test_deliver_crash_after_publication_adopts_existing_record(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    first, ledger = _drive(repo, home, stop_at=StoryState.DELIVER)
+    identity = resolve_repository(repo)
+    run_dir = home / "repos" / identity.key / "runs" / first.story_id
+    calls: list[dict[str, Any]] = []
+
+    def _publish_then_crash(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        calls.append({"run_dir": Path(request.run_dir)})
+        _write_delivery(Path(request.run_dir), story_id=first.story_id)
+        raise RuntimeError("crash_after_publish")
+
+    crashing = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(calls, deliverer=_publish_then_crash)
+    )
+    with pytest.raises(RuntimeError, match="crash_after_publish"):
+        _drive(repo, home, deliver_port=crashing, stop_at=StoryState.WAIT_CHECKS)
+    assert (run_dir / DELIVERY_FILE).is_file()
+    recovered_calls: list[dict[str, Any]] = []
+    recovered = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(recovered_calls)
+    )
+    result, ledger = _drive(repo, home, deliver_port=recovered, stop_at=StoryState.WAIT_CHECKS)
+    assert result.state is StoryState.WAIT_CHECKS
+    assert recovered_calls == []
+    published = next(
+        entry
+        for entry in reversed(ledger.fold())
+        if entry.kind == "transition" and entry.fields.get("event") == "delivery_published"
+    )
+    assert published.fields["evidence"]["pr_url"] == PR_URL
+
+
+def test_deliver_refusal_blocks_with_service_reason(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    calls: list[dict[str, Any]] = []
+
+    def _refuse(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        calls.append({"run_dir": Path(request.run_dir)})
+        return DeliverOutcome(DeliverStatus.FAILED, reason="head_moved", message="head_moved")
+
+    deliver_port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(calls, deliverer=_refuse)
+    )
+    result, ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    assert len(calls) == 1
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "head_moved"
+
+
+def test_deliver_cancelled_outcome_cancels_story(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    calls: list[dict[str, Any]] = []
+
+    def _cancel(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        calls.append({"run_dir": Path(request.run_dir)})
+        return DeliverOutcome(DeliverStatus.FAILED, reason="cancelled", message="cancelled")
+
+    deliver_port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(calls, deliverer=_cancel)
+    )
+    result, _ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.CANCELLED)
+    assert result.state is StoryState.CANCELLED
+    assert len(calls) == 1

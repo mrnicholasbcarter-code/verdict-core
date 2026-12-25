@@ -108,6 +108,21 @@ def test_run_binding_requires_matching_seal_and_read_is_read_only(tmp_path):
     assert hashlib.sha256(store.path.read_bytes()).hexdigest() == before
 
 
+def test_run_binding_reads_sealed_story_after_lease_entry(tmp_path):
+    store = BindingStore(tmp_path, REPO, 42, "a" * 64)
+    store.publish(binding())
+    ledger = StageLedger(tmp_path, "story-1")
+    ledger.append("lease", {"action": "acquire", "owner": "pid:1"}, fence=1)
+    ledger.append("story_bound", {"self_digest": binding()["self_digest"]}, fence=1)
+    ledger.append("run_completed", {"status": "COMPLETE"}, fence=1)
+    ledger.append(
+        "run_sealed",
+        {"integration_commit": "c" * 40, "receipt_digest": "d" * 64, "events_digest": "e" * 64},
+        fence=1,
+    )
+    assert ReadRunBindingPort(REPO, tmp_path).read_run_binding("story-1")["run_id"] == "story-1"
+
+
 def test_run_binding_rejects_foreign_repo_home_and_corrupt_chain(tmp_path):
     store = BindingStore(tmp_path, REPO, 42, "a" * 64)
     store.publish(binding())

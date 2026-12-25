@@ -19,6 +19,7 @@ from verdict.orchestration.spec_draft import (
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.story_lifecycle.budget import DEFAULT_BUDGET_CEILINGS
 from verdict.story_lifecycle.controller import Ports, StagePort
+from verdict.story_lifecycle.deliver_stage import make_deliver_port as make_deliver_port
 from verdict.story_lifecycle.execute_stage import make_execute_port as make_execute_port
 from verdict.story_lifecycle.machine import NotInstalled, StoryState
 from verdict.story_lifecycle.plan_stage import make_plan_port as make_plan_port
@@ -91,6 +92,7 @@ def build_ports(
     plan_deps_override: Mapping[str, Any] | None = None,
     execute_deps_override: Mapping[str, Any] | None = None,
     verify_deps_override: Mapping[str, Any] | None = None,
+    deliver_deps_override: Mapping[str, Any] | None = None,
 ) -> Ports:
     """Build the controller ports for one issue without starting a run."""
     try:
@@ -172,6 +174,9 @@ def build_ports(
         )
         stages[StoryState.VERIFY] = make_verify_port(
             root=root, home=home, issue=issue, deps=verify_deps_override
+        )
+        stages[StoryState.DELIVER] = make_deliver_port(
+            root=root, home=home, issue=issue, deps=deliver_deps_override
         )
         ceilings["wait_approval"] = 200
     return Ports(
