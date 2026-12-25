@@ -16,6 +16,23 @@ def _bundle() -> sd._DraftBundle:
     return b
 
 
+def test_builder_accepts_one_json_fence_without_discarding_findings() -> None:
+    clean = '```json\n{"blocking": []}\n```'
+    assert sd._evaluate_builder_payload(clean) is None
+    blocked = sd._evaluate_builder_payload('```json\n{"blocking": ["Which queue?"]}\n```')
+    assert blocked is not None and blocked.status is sd._DraftStatus.BUILDER_BLOCKED
+    for raw in (
+        clean + " extra",
+        "preface " + clean,
+        clean + "\n" + clean,
+        clean[:-3],
+        clean.replace("[]", "[1]"),
+        clean.replace("json", "python"),
+    ):
+        result = sd._evaluate_builder_payload(raw)
+        assert result is not None and result.status is sd._DraftStatus.SHAPE_INVALID
+
+
 def test_builder_output_strict_schema_and_questions() -> None:
     out_ok = sd._evaluate_builder_payload('{"blocking": []}')
     assert out_ok is None
