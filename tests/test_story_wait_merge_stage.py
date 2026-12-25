@@ -170,7 +170,7 @@ def _write_delivery(run_dir: Path, *, story_id: str) -> None:
         "events_digest": "sha256:" + ("d" * 64),
         "delivered_at": "2026-12-25T00:00:00Z",
         "created": True,
-        "ready": False,
+        "ready": True,
         "binding": "bound",
         "repository": "acme/widgets",
     }
@@ -196,6 +196,7 @@ def _deliver_deps() -> dict[str, Any]:
             integration_commit=HEAD,
             run_id=Path(request.run_dir).name,
             created=True,
+            ready=True,
         )
 
     return {
