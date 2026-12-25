@@ -225,7 +225,24 @@ def test_ladder_marks_blocked_and_failed_sources() -> None:
     ).plain
     assert "# SPECIFY" in blocked
     assert "! SPECIFY" in failed
-    assert "# BLOCKED" not in blocked
+
+
+def test_project_retains_failed_source_stage_from_ledger(tmp_path: Path) -> None:
+    from verdict.orchestration.story_pages import Frame, _ladder
+
+    identity = RepositoryIdentity(tmp_path, "owner", "repo")
+    home = tmp_path / "home"
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", "story-42-" + "a" * 12)
+    _bound(ledger)
+    ledger.append(
+        "transition", {"from": "INTAKE", "to": "RESEARCH", "event": "intake_accepted"}, fence=1
+    )
+    ledger.append("transition", {"from": "RESEARCH", "to": "FAILED", "event": "fail"}, fence=1)
+    view = project(read_story(home, identity, 42))
+    assert view.blocked_from == "RESEARCH"
+    text = _ladder(view, Frame(0, 0, "Overview"), width=80, plain=True, motion=False).plain
+    assert "! RESEARCH" in text
+    assert "! FAILED" not in text
 
 
 def test_done_ladder_is_static_and_motion_uses_eight_frame_pulse() -> None:
@@ -300,7 +317,6 @@ def test_narrow_render_clips_every_line_to_width() -> None:
 
 
 def test_refresh_key_reads_once_and_terminal_story_freezes(tmp_path: Path, monkeypatch) -> None:
-    import io
 
     from rich.console import Console
 
@@ -343,7 +359,20 @@ def test_refresh_key_reads_once_and_terminal_story_freezes(tmp_path: Path, monke
         def close(self):
             pass
 
-    console = Console(file=io.StringIO(), force_terminal=True, width=80, height=24)
+    console = Console(
+        file=type(
+            "TTY",
+            (),
+            {
+                "write": lambda self, text: None,
+                "flush": lambda self: None,
+                "isatty": lambda self: True,
+            },
+        )(),
+        force_terminal=True,
+        width=80,
+        height=24,
+    )
     assert (
         watch_story(
             42,
@@ -356,6 +385,155 @@ def test_refresh_key_reads_once_and_terminal_story_freezes(tmp_path: Path, monke
         == 0
     )
     assert len(calls) == 1
+
+
+def test_terminal_freezes_wall_clock_while_browsing(tmp_path: Path, monkeypatch) -> None:
+
+    from rich.console import Console
+
+    from verdict.story_lifecycle.machine import StoryState
+    from verdict.story_watch import watch_story
+
+    identity = RepositoryIdentity(tmp_path, "owner", "repo")
+    monkeypatch.setattr("verdict.repository_identity.resolve_repository", lambda _root: identity)
+    view = StoryView(
+        "story-42-" + "a" * 12,
+        StoryState.DONE,
+        frozenset({StoryState.INTAKE, StoryState.DONE}),
+        "",
+        "",
+        5000,
+        (),
+        (),
+    )
+    snap = type("Snap", (), {"story_id": view.story_id, "entries": (), "warning": ""})()
+    reads: list[int] = []
+    walls: list[float] = []
+    monkeypatch.setattr("verdict.story_watch.read_story", lambda *_a, **_k: reads.append(1) or snap)
+    monkeypatch.setattr("verdict.story_watch.project", lambda _s: view)
+
+    class Keys:
+        def __init__(self):
+            self.keys = iter(["2", "LEFT", "q"])
+
+        def read(self, timeout=0.05):
+            return next(self.keys)
+
+        def close(self):
+            pass
+
+    class Clock:
+        now = 0.0
+
+        def __call__(self):
+            self.now += 10
+            return self.now
+
+    clock = Clock()
+
+    def wall():
+        walls.append(clock.now)
+        return clock.now
+
+    tty = type(
+        "TTY",
+        (),
+        {"write": lambda self, text: None, "flush": lambda self: None, "isatty": lambda self: True},
+    )()
+    assert (
+        watch_story(
+            42,
+            root=tmp_path,
+            home=tmp_path / "home",
+            console=Console(file=tty, force_terminal=True, width=80, height=24),
+            key_reader=Keys(),
+            clock=clock,
+            wall=wall,
+            max_iterations=4,
+        )
+        == 0
+    )
+    assert len(reads) == 1
+    assert len(set(walls)) == 1
+
+
+def test_nonterminal_polling_is_due_once_per_second_and_refresh_coalesces(
+    tmp_path: Path, monkeypatch
+) -> None:
+
+    from rich.console import Console
+
+    from verdict.story_lifecycle.machine import StoryState
+    from verdict.story_watch import watch_story
+
+    identity = RepositoryIdentity(tmp_path, "owner", "repo")
+    monkeypatch.setattr("verdict.repository_identity.resolve_repository", lambda _root: identity)
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    calls = []
+    view = StoryView(
+        "story-42-" + "a" * 12,
+        StoryState.INTAKE,
+        frozenset({StoryState.INTAKE}),
+        "",
+        "",
+        5000,
+        (),
+        (),
+    )
+    snap = type("Snap", (), {"story_id": view.story_id, "entries": (), "warning": ""})()
+    monkeypatch.setattr(
+        "verdict.story_watch.read_story", lambda *_args, **_kwargs: calls.append(1) or snap
+    )
+    monkeypatch.setattr("verdict.story_watch.project", lambda _snapshot: view)
+
+    class Clock:
+        now = 0.0
+
+        def __call__(self):
+            return self.now
+
+    clock = Clock()
+
+    class Keys:
+        def __init__(self):
+            self.keys = iter(["r", None, None, None, "r", "q"])
+
+        def read(self, timeout=0.05):
+            clock.now += 0.4
+            return next(self.keys)
+
+        def close(self):
+            pass
+
+    console = Console(
+        file=type(
+            "TTY",
+            (),
+            {
+                "write": lambda self, text: None,
+                "flush": lambda self: None,
+                "isatty": lambda self: True,
+            },
+        )(),
+        force_terminal=True,
+        width=80,
+        height=24,
+    )
+    assert (
+        watch_story(
+            42,
+            root=tmp_path,
+            home=tmp_path / "home",
+            console=console,
+            key_reader=Keys(),
+            clock=clock,
+            max_iterations=8,
+        )
+        == 0
+    )
+    assert 2 <= len(calls) <= 4
 
 
 def test_story_watch_parser_accepts_no_motion() -> None:

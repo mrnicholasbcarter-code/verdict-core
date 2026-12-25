@@ -154,7 +154,12 @@ def project(snapshot: Snapshot) -> StoryView:
             if state == StoryState.BLOCKED:
                 blocked_from = source.value
                 reason = safe_label(fields.get("reason"), 120)
+            elif state in {StoryState.FAILED, StoryState.CANCELLED}:
+                blocked_from = source.value
+                reason = ""
             else:
+                if source == StoryState.BLOCKED:
+                    blocked_from = ""
                 reason = ""
         if entry.kind == "debit":
             rows.append(
@@ -281,20 +286,24 @@ def watch_story(
     force_refresh = False
     last_view = None
     last_snapshot = None
+    next_poll = monotonic()
+    frozen_wall: float | None = None
+    terminal = False
     try:
         live.start(refresh=False)
         while iterations < max_iterations:
             iterations += 1
-            if last_view is None or force_refresh:
+            now = monotonic()
+            if last_view is None:
                 snapshot = read_story(state_home, identity, number, previous=last_snapshot)
                 view = project(snapshot)
                 last_snapshot = snapshot
                 last_view = view
                 force_refresh = False
-            elif last_view.state not in {StoryState.DONE, StoryState.FAILED, StoryState.CANCELLED}:
-                snapshot = read_story(state_home, identity, number, previous=last_snapshot)
-                view = project(snapshot)
-                last_view = view
+                next_poll = now + 1.0
+                if view.state in {StoryState.DONE, StoryState.FAILED, StoryState.CANCELLED}:
+                    terminal = True
+                    frozen_wall = epoch()
             else:
                 view = last_view
             page = page if page in view.pages else "Overview"
@@ -303,7 +312,11 @@ def watch_story(
             live.update(
                 render_story(
                     view,
-                    Frame(int(monotonic() * 10), epoch(), page),
+                    Frame(
+                        int(monotonic() * 10),
+                        frozen_wall if frozen_wall is not None else epoch(),
+                        page,
+                    ),
                     width=mode.width,
                     height=output.height,
                     plain=False,
@@ -311,22 +324,26 @@ def watch_story(
                 ),
                 refresh=True,
             )
-            if view.state in {StoryState.DONE, StoryState.FAILED, StoryState.CANCELLED}:
-                # Terminal stories stay browseable; no lifecycle polling is performed.
-                pass
             try:
                 key = reader.read(timeout=0.05)
             except EOFError:
                 return 0
             if key == "q":
                 return 0
-            if key == "r" and view.state not in {
-                StoryState.DONE,
-                StoryState.FAILED,
-                StoryState.CANCELLED,
-            }:
+            if key == "r" and not terminal:
                 force_refresh = True
             page = navigate(page, view.pages, key or "")
+            now = clock() if clock is not None else monotonic()
+            if not terminal and (force_refresh or now >= next_poll):
+                snapshot = read_story(state_home, identity, number, previous=last_snapshot)
+                view = project(snapshot)
+                last_snapshot = snapshot
+                last_view = view
+                force_refresh = False
+                next_poll = now + 1.0
+                if view.state in {StoryState.DONE, StoryState.FAILED, StoryState.CANCELLED}:
+                    terminal = True
+                    frozen_wall = epoch()
             if iterations >= max_iterations:
                 break
         print("story watch: iteration limit reached", file=sys.stderr)

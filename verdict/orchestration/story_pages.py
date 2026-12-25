@@ -96,8 +96,6 @@ def _ladder(view: StoryView, frame: Frame, *, width: int, plain: bool, motion: b
     cols = max(1, min(3, max(1, width - 4) // 21))
     rows = [""] * ((len(stages) + cols - 1) // cols)
     source = next((stage for stage in stages if stage.value == view.blocked_from), None)
-    if view.state in {StoryState.FAILED, StoryState.CANCELLED} and view.blocked_from:
-        source = next((stage for stage in stages if stage.value == view.blocked_from), None)
     for index, state in enumerate(stages):
         if state == source and view.state == StoryState.BLOCKED:
             glyph = "#"
