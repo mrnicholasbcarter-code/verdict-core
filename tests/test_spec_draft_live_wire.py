@@ -216,6 +216,27 @@ def test_review_accepts_one_json_fence_without_losing_findings(tmp_path: Path) -
     assert all(result.status == "FAIL" and result.findings_lost for result in invalid)
 
 
+def test_review_changes_route_only_on_next_revision_after_length(tmp_path: Path) -> None:
+    rejected = SimpleNamespace(ok=True, output='{"status":"FAIL","findings":["fix it"]}')
+    executor = _FakeExecutor([rejected, SimpleNamespace(ok=False, stop_reason="length"), rejected])
+    frontier, worker = _routes()
+    worker.append(_verdict("pd/mistral-delta:free", CapacityClass.FREE))
+    deps = sd._build_live_specify_draft_deps(
+        root=tmp_path,
+        home=tmp_path / "home",
+        issue=1271,
+        gateway="http://gateway.invalid",
+        selector_factory=lambda *a, **kw: _FakeSelector(frontier, worker),
+        executor=executor,
+    )
+    route, alternate = deps["reviewer_candidates"][:2]
+    bundle = sd._DraftBundle(proposal="p", design="d", tasks="t", specs={})
+    first, truncated, last = [deps["reviewer_call"](route, bundle) for _ in range(3)]
+    assert first.findings == last.findings == ["fix it"]
+    assert truncated.status == "FAIL" and truncated.findings_lost
+    assert [call["route_id"] for call in executor.calls] == [route, route, alternate]
+
+
 def test_publish_runner_uses_extended_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

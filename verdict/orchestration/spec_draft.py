@@ -2551,7 +2551,12 @@ def _build_live_specify_draft_deps(
             pass
         return '{"blocking":["builder call failed"]}'
 
+    truncated_routes: set[str] = set()
+
     def _reviewer_call(route: str, bundle: _DraftBundle) -> Any:
+        # Only change the next scheduled revision, never retry a completed review.
+        if route in truncated_routes:
+            route = next((r for r in reviewer_pool if r not in truncated_routes), route)
         serialized = json.dumps(
             {name: data.decode("utf-8") for name, data in bundle.files().items()},
             ensure_ascii=False,
@@ -2585,7 +2590,14 @@ def _build_live_specify_draft_deps(
                         findings_lost=0,
                         detail=str(parsed.get("detail") or ""),
                     )
-            detail = "terminal_not_ok_or_bad_payload"
+            if (
+                not getattr(terminal, "ok", False)
+                and getattr(terminal, "stop_reason", "") == "length"
+            ):
+                truncated_routes.add(route)
+                detail = "reviewer output truncated at length limit"
+            else:
+                detail = "terminal_not_ok_or_bad_payload"
         except Exception as exc:
             detail = f"{type(exc).__name__}: {exc}"
         return SimpleNamespace(
