@@ -344,10 +344,15 @@ def _dispatch(
             if entry.kind == "merge_observed":
                 return apply(StoryEvent.MERGE_OBSERVED, entry.fields)
 
+    # A pinned base means this story already reached PLAN. Recheck approval
+    # after clear-block, without dispatching or charging another draft.
+    if state is StoryState.SPECIFY and ctx.execution_base:
+        return apply(StoryEvent.DESIGN_STARTED, {"reason": "recheck_merged_design"})
+
     port = ports.stage(state)
     if isinstance(port, NotInstalled):
         return block_not_installed(state, port, ledger=ledger, fence=lease.fence, lease=lease)
-    if state is StoryState.PLAN:
+    if state is StoryState.PLAN and not ctx.execution_base:
         try:
             base = ResearchBasis(ledger, runner=ports.runner, lease=lease).pin_execution_base(
                 ctx.repository, approved=True, fence=lease.fence

@@ -726,3 +726,40 @@ def test_boundary_port_pre_model_failure_voids_debit(harness: Harness) -> None:
     folded = restore_budget(harness.ledger)
     assert folded.spent["specify"] == 0
     assert folded.remaining["specify"] == 3
+
+
+def test_execution_reentry_rechecks_design_without_redrafting(harness: Harness) -> None:
+    from verdict.story_lifecycle.controller import clear_block
+
+    harness.ledger.append("research_basis", {"base_revision": "c" * 40}, fence=1)
+    approved = False
+    seed_state(harness.ledger, StoryState.PLAN)
+    ports = harness.ports(
+        stages={
+            StoryState.PLAN: lambda ctx: StageResult(
+                StoryEvent.PLAN_CREATED, {"design_reverified": True}
+            ),
+            StoryState.EXECUTE: lambda ctx: StageResult(
+                StoryEvent.BLOCK, {"reason": "execute_unavailable"}, charge_budget=False
+            ),
+            StoryState.WAIT_APPROVAL: lambda ctx: (
+                StageResult(StoryEvent.DESIGN_APPROVED, {}) if approved else None
+            ),
+        },
+        specify=lambda ctx: pytest.fail("must not draft again"),
+    )
+    assert advance(harness.repo, 42, ports=ports).state is StoryState.EXECUTE
+    assert advance(harness.repo, 42, ports=ports).state is StoryState.BLOCKED
+    clear_block(harness.repo, 42, reason="selector recovered", ports=ports)
+    for expected in (
+        StoryState.RESEARCH,
+        StoryState.SPECIFY,
+        StoryState.WAIT_APPROVAL,
+        StoryState.WAIT_APPROVAL,
+    ):
+        assert advance(harness.repo, 42, ports=ports).state is expected
+    assert restore_budget(harness.ledger).spent.get("specify", 0) == 0
+    approved = True
+    assert advance(harness.repo, 42, ports=ports).state is StoryState.PLAN
+    assert advance(harness.repo, 42, ports=ports).state is StoryState.EXECUTE
+    assert sum(e.kind == "execution_base" for e in harness.ledger.fold()) == 1
