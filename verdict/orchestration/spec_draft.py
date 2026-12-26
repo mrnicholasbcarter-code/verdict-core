@@ -1307,7 +1307,7 @@ def _run_revision_loop(
     """Run ordered gates with at most two cross-gate revisions and budget ceilings."""
     budget = _RevisionBudget(wall_seconds=wall_seconds, max_calls=max_calls, clock=clock)
     prompt = initial_prompt
-    revisions_used = 0
+    feedback: list[str] = []
     while True:
         if budget.expired() or not budget.charge_call():
             return None, _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "call or wall ceiling")
@@ -1329,12 +1329,10 @@ def _run_revision_loop(
                     break
         if failure is None:
             return bundle, None
-        if revisions_used >= max_revisions:
+        if len(feedback) >= max_revisions:
             return None, failure
-        revisions_used += 1
-        prompt = initial_prompt + _fence_feedback(
-            f"{_DraftStatus(failure.status).value}: {failure.detail}"
-        )
+        feedback.append(f"{_DraftStatus(failure.status).value}: {failure.detail}")
+        prompt = initial_prompt + _fence_feedback("\n".join(feedback))
 
 
 _TASK_CB_RE = re.compile(r"^\s*-\s*\[([ xX])\]\s+(.*)$")

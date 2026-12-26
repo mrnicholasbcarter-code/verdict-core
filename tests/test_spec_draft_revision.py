@@ -136,9 +136,14 @@ def test_gate_order_and_cross_gate_two_revision_cap() -> None:
     ]
     assert len(prompts) == 3  # initial + at most 2 revisions; third revision never requested
     assert "bad shape detail" in prompts[1] and "BASE PROMPT" in prompts[1]
-    assert "validator output text" in prompts[2]
-    # Failure text must be inside a delimited data fence, not bare instructions.
-    assert "<<<GATE-FEEDBACK-" in prompts[1] and "GATE-FEEDBACK-" in prompts[1]
+    # Both failures must remain ordered inside one untrusted-data fence.
+    assert prompts[2].count("<<<GATE-FEEDBACK-") == 1
+    assert (
+        prompts[2].index("<<<GATE-FEEDBACK-")
+        < prompts[2].index("bad shape detail")
+        < prompts[2].index("validator output text")
+        < prompts[2].index("\nGATE-FEEDBACK-")
+    )
 
 
 def test_non_retryable_outcomes_stop_immediately_without_revision() -> None:
