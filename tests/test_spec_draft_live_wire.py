@@ -192,6 +192,7 @@ def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Pa
     review = deps["reviewer_call"]("pc/gemini-gamma:free", bundle)
     assert sd._evaluate_review_result(review) is None
     assert executor.calls[2]["tools"] is False
+    assert "PASS requires an empty findings list" in executor.calls[2]["prompt"]
     for bad in (
         deps["reviewer_call"]("pc/gemini-gamma:free", bundle),
         deps["reviewer_call"]("pc/gemini-gamma:free", bundle),
@@ -199,6 +200,41 @@ def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Pa
         assert bad.status == "FAIL"
         assert bad.findings
         assert bad.findings_lost != 0
+
+
+def test_review_accepts_one_json_fence_without_losing_findings(tmp_path: Path) -> None:
+    passed = '```json\n{"status":"PASS","findings":[],"detail":"clean"}\n```'
+    failed = '```json\n{"status":"FAIL","findings":["missing link"]}\n```'
+    raw = [passed, failed, passed + " extra", passed + "\n" + passed, "```json\n{}\n```"]
+    executor = _FakeExecutor([SimpleNamespace(ok=True, output=text) for text in raw])
+    review = _deps(tmp_path, executor)["reviewer_call"]
+    bundle = sd._DraftBundle(proposal="p", design="d", tasks="t", specs={})
+    ok, blocked, *invalid = [review("pc/gemini-gamma:free", bundle) for _ in raw]
+    assert sd._evaluate_review_result(ok) is None
+    assert blocked.status == "FAIL" and blocked.findings == ["missing link"]
+    assert blocked.findings_lost == 0
+    assert all(result.status == "FAIL" and result.findings_lost for result in invalid)
+
+
+def test_review_changes_route_only_on_next_revision_after_length(tmp_path: Path) -> None:
+    rejected = SimpleNamespace(ok=True, output='{"status":"FAIL","findings":["fix it"]}')
+    executor = _FakeExecutor([rejected, SimpleNamespace(ok=False, stop_reason="length"), rejected])
+    frontier, worker = _routes()
+    worker.append(_verdict("pd/mistral-delta:free", CapacityClass.FREE))
+    deps = sd._build_live_specify_draft_deps(
+        root=tmp_path,
+        home=tmp_path / "home",
+        issue=1271,
+        gateway="http://gateway.invalid",
+        selector_factory=lambda *a, **kw: _FakeSelector(frontier, worker),
+        executor=executor,
+    )
+    route, alternate = deps["reviewer_candidates"][:2]
+    bundle = sd._DraftBundle(proposal="p", design="d", tasks="t", specs={})
+    first, truncated, last = [deps["reviewer_call"](route, bundle) for _ in range(3)]
+    assert first.findings == last.findings == ["fix it"]
+    assert truncated.status == "FAIL" and truncated.findings_lost
+    assert [call["route_id"] for call in executor.calls] == [route, route, alternate]
 
 
 def test_publish_runner_uses_extended_timeout(

@@ -63,6 +63,10 @@ def test_reviewer_family_exclusion_and_none_available() -> None:
 def test_review_result_pass_and_fail_mapping() -> None:
     ok = ReviewResult(status="PASS", reviewer="ocr", route_id="cc/claude", findings=[])
     assert sd._evaluate_review_result(ok) is None
+    conflict = ReviewResult(status="PASS", reviewer="ocr", route_id="cc/claude", findings=["bug"])
+    blocked = sd._evaluate_review_result(conflict)
+    assert blocked is not None and blocked.status is sd._DraftStatus.REVIEW_FAILED
+    assert "PASS with 1 finding" in blocked.detail
     for r in (
         ReviewResult(status="ERROR", reviewer="ocr", route_id="cc/claude", findings=[]),
         ReviewResult(
