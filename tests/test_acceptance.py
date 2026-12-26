@@ -847,6 +847,14 @@ def test_judge_route_refuses_no_eligible_target_and_nulls() -> None:
     assert passed is False
 
 
+def test_judge_route_accepts_cloudflare_namespace_only_in_provider_path() -> None:
+    model = "cloudflare-ai/@cf/google/gemma-4-26b-a4b-it"
+    for output in (model, json.dumps({"model": model})):
+        assert acceptance.judge_route(0, output, "")[0]
+    for invalid in ("someone@example.com", "other/@cf/google/model", "cloudflare-ai/@cf/"):
+        assert not acceptance.judge_route(0, invalid, "")[0]
+
+
 def test_judge_route_refuses_nonzero_exit() -> None:
     passed, reason, detail = acceptance.judge_route(
         1, json.dumps({"model": "no_eligible_target", "reason": "OmniRoute rejected API key"}), ""
