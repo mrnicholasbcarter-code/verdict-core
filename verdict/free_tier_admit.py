@@ -2015,6 +2015,10 @@ def load_omniroute_admit_snapshot(
     headers = {"accept": "application/json"}
     if api_key and api_key.strip():
         headers["authorization"] = f"Bearer {api_key.strip()}"
+    from verdict.credentials_store import resolve_management_token
+
+    management_token = resolve_management_token()
+    use_management_auth = origin == "http://127.0.0.1:20128" and management_token
     pause = sleep or time.sleep
     tries = max(1, attempts)
     store = last_good_path or default_admit_last_good_path()
@@ -2038,13 +2042,16 @@ def load_omniroute_admit_snapshot(
 
     def fetch(item: tuple[str, str]) -> tuple[str, object | LiveAdmitError]:
         name, path = item
+        request_headers = headers
+        if use_management_auth and path in {"/api/providers", "/api/free-tier/summary"}:
+            request_headers = {**headers, "authorization": f"Bearer {management_token}"}
         limit = catalog_timeout if name == "catalog" or name.startswith("model:") else timeout
         if name == "catalog" or name.startswith("model:"):
             return name, _read_catalog_pages(
                 client,
                 origin,
                 path,
-                headers,
+                request_headers,
                 per_request_timeout=limit,
                 tries=tries,
                 pause=pause,
@@ -2061,7 +2068,12 @@ def load_omniroute_admit_snapshot(
                 )
             try:
                 return name, _read_admit_surface(
-                    client, f"{origin}{path}", path, headers, min(limit, remaining), budget=budget
+                    client,
+                    f"{origin}{path}",
+                    path,
+                    request_headers,
+                    min(limit, remaining),
+                    budget=budget,
                 )
             except LiveAdmitError as exc:
                 if exc.code not in _RETRYABLE_ADMIT_ERRORS or attempt + 1 >= tries:

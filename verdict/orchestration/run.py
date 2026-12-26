@@ -260,7 +260,14 @@ def fetch_connections(
         from verdict.orchestration.connections_snapshot import read_connections_snapshot
 
         return read_connections_snapshot(Path(os.environ["VERDICT_CONNECTIONS_SNAPSHOT"]))
-    raw = _get_json(gateway.rstrip("/") + "/api/providers", api_key=api_key, timeout=timeout)
+    from verdict.credentials_store import resolve_management_token
+    from verdict.free_tier_admit import normalize_omniroute_origin
+
+    origin = normalize_omniroute_origin(gateway)
+    providers_key = (
+        resolve_management_token() if origin == "http://127.0.0.1:20128" else None
+    ) or api_key
+    raw = _get_json(origin + "/api/providers", api_key=providers_key, timeout=timeout)
     rows = raw.get("connections") if isinstance(raw, Mapping) else raw
     if include_quota and isinstance(rows, list):
         attach_quota(rows, gateway, api_key=api_key, timeout=min(timeout, 10))
