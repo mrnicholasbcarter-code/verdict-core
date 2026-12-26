@@ -204,7 +204,7 @@ def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Pa
 
 def test_review_accepts_one_json_fence_without_losing_findings(tmp_path: Path) -> None:
     passed = '```json\n{"status":"PASS","findings":[],"detail":"clean"}\n```'
-    failed = '```json\n{"status":"FAIL","findings":["missing link"]}\n```'
+    failed = '```json\n{"status":"FAIL","findings":["missing link"],"detail":"clarify this"}\n```'
     raw = [passed, failed, passed + " extra", passed + "\n" + passed, "```json\n{}\n```"]
     executor = _FakeExecutor([SimpleNamespace(ok=True, output=text) for text in raw])
     review = _deps(tmp_path, executor)["reviewer_call"]
@@ -213,6 +213,9 @@ def test_review_accepts_one_json_fence_without_losing_findings(tmp_path: Path) -
     assert sd._evaluate_review_result(ok) is None
     assert blocked.status == "FAIL" and blocked.findings == ["missing link"]
     assert blocked.findings_lost == 0
+    feedback = sd._evaluate_review_result(blocked)
+    assert feedback is not None and feedback.status is sd._DraftStatus.REVIEW_FAILED
+    assert "missing link" in feedback.detail and "clarify this" in feedback.detail
     assert all(result.status == "FAIL" and result.findings_lost for result in invalid)
 
 

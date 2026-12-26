@@ -1268,8 +1268,11 @@ def _evaluate_review_result(result: Any) -> _DraftOutcome | None:
         else "no review result"
     )
     findings = getattr(result, "findings", None)
-    if getattr(result, "status", "") == "PASS" and isinstance(findings, list) and findings:
-        detail = f"PASS with {len(findings)} finding(s); expected zero. {detail}"
+    if isinstance(findings, list) and findings:
+        if all(isinstance(item, str) for item in findings):
+            detail = f"{'; '.join(findings)}. {detail}"
+        if getattr(result, "status", "") == "PASS":
+            detail = f"PASS with {len(findings)} finding(s); expected zero. {detail}"
     return _DraftOutcome(_DraftStatus.REVIEW_FAILED, detail)
 
 
