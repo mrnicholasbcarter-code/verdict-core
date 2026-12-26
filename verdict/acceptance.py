@@ -453,7 +453,9 @@ _INVALID_ROUTE_NAMES = frozenset(
     }
 )
 
-_ROUTE_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9]([a-zA-Z0-9_.:/-]*[a-zA-Z0-9])?$")
+_ROUTE_NAME_PATTERN = re.compile(
+    r"^(?:cloudflare-ai/@cf/[a-zA-Z0-9_-]+/)?[a-zA-Z0-9]([a-zA-Z0-9_.:/-]*[a-zA-Z0-9])?$"
+)
 
 
 def _is_valid_route_name(name: Any) -> bool:
