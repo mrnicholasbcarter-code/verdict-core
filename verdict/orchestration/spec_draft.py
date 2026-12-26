@@ -636,7 +636,8 @@ _INSTRUCTIONS = (
     "design markdown must have ## Context, ## Goals / Non-Goals, ## Decisions (numbered 1. decisions, at most 12), "
     "## Risks / Trade-offs, plus non-empty sections titled Security / trust implications, Routing / context / memory implications, "
     'Migration / rollback, and ADR impact. tasks markdown must start with "# Tasks" and include "## 1." with "- [ ] 1.1 ..." tasks '
-    'and at least one task containing literal (post-merge); at most 30 tasks. Each spec content must include "# Spec Delta" and "### Requirement:". '
+    'and at least one live task like "- [ ] (post-merge) 1.2 Verify rollout". Always put (post-merge) before the task number. '
+    'Use at most 30 tasks. Each spec content must include "# Spec Delta" and "### Requirement:". '
     "Each capability name must match [a-z][a-z0-9-]{1,40} and be unique (at most 3 specs). "
     "Size limits: proposal <=12288 bytes, design <=30720 bytes, tasks <=16384 bytes, each spec <=20480 bytes, total <=81920 bytes. "
     "Never include HTML comments (<!-- or -->), closing keyword phrases like Closes #N, external URLs/links, hidden/control characters, or secrets."
@@ -732,7 +733,7 @@ _CAPABILITY_RE = re.compile(r"[a-z][a-z0-9-]{1,40}")
 _CLOSING_KEYWORD_RE = re.compile(r"\b(?:closes|fixes|resolves)\s+#\d+\b", re.IGNORECASE)
 _MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 _TASK_LINE_RE = re.compile(r"(?m)^\s*-\s*\[[ xX]\]")
-_POST_MERGE_TASK_RE = re.compile(r"(?m)^\s*-\s*\[[ xX]\][^\n]*\(post-merge\)[^\n]*")
+_POST_MERGE_TASK_RE = re.compile(r"^\s*- \[ \] \(post-merge\) \d+(?:\.\d+)*[ \t]+\S")
 
 
 @dataclass(frozen=True)
@@ -931,10 +932,15 @@ def _check_draft_size_and_shape(
             _DraftStatus.SHAPE_INVALID,
             "missing Risk tier line: proposal.md must contain a line Risk tier: low (or medium or high)",
         )
-    if not _POST_MERGE_TASK_RE.search(bundle.tasks):
+    marked = [
+        line
+        for line in bundle.tasks.splitlines()
+        if "(post-merge)" in line and _TASK_LINE_RE.match(line)
+    ]
+    if not marked or not all(_POST_MERGE_TASK_RE.match(line) for line in marked):
         return _DraftOutcome(
             _DraftStatus.SHAPE_INVALID,
-            "missing (post-merge) task: tasks.md must contain at least one checkbox task with literal (post-merge)",
+            "Include at least one live task; use '- [ ] (post-merge) 1.2 Verify rollout' ordering for each",
         )
     for cap, content in bundle.specs.items():
         if "# Spec Delta" not in content or "### Requirement:" not in content:
@@ -1519,7 +1525,9 @@ def _merge_snapshot_fields(
 # ---------------------------------------------------------------------------
 
 _HEX40_RE = re.compile(r"[0-9a-f]{40}")
-_FINGERPRINT_TASK_RE = re.compile(r"^\s*-\s*\[([ xX])\]\s+(\d+(?:\.\d+)*)\s+(.*?)\s*$")
+_FINGERPRINT_TASK_RE = re.compile(
+    r"^\s*-\s*\[[ xX]\]\s+(?:(\(post-merge\))\s+)?(\d+(?:\.\d+)*)\s+(.*?)\s*$"
+)
 _CREATE_MARKER_RE = re.compile(r"<!--\s*verdict-create:[^\s>]+?\s*-->")
 
 
@@ -1584,7 +1592,8 @@ def _task_item_fingerprints(tasks_text: str) -> tuple[tuple[str, bool, str], ...
         match = _FINGERPRINT_TASK_RE.match(raw_line)
         if match is not None:
             title = re.split(r"\s+Evidence:", match.group(3), maxsplit=1, flags=re.IGNORECASE)[0]
-            title = title.strip()
+            # Preserve the historical number-first digest, including its marker.
+            title = ((match.group(1) or "") + " " + title).strip()
             flag = "(post-merge)" in title
             blocks.append((match.group(2), flag, [title]))
             continue

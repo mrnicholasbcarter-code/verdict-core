@@ -29,7 +29,7 @@ def _valid_texts() -> dict[str, Any]:
     )
     tasks = (
         "# Tasks\n\n## 1. Work\n- [ ] 1.1 Implement unit piece.\n"
-        f"- [ ] 1.2 (post-merge) Run acceptance: {ACCEPT}\n"
+        f"- [ ] (post-merge) 1.2 Run acceptance: {ACCEPT}\n"
     )
     spec = (
         "# Spec Delta: Foo\n\n## ADDED Requirements\n\n"
@@ -245,7 +245,7 @@ def test_total_ceiling_and_count_limits_at_boundaries() -> None:
         t = (
             "# Tasks\n\n## 1. Work\n"
             + "".join(f"- [ ] 1.{i} step\n" for i in range(1, count))
-            + f"- [ ] 2.1 (post-merge) {ACCEPT}\n"
+            + f"- [ ] (post-merge) 2.1 {ACCEPT}\n"
         )
         dd = _valid_texts()
         dd["tasks"] = t
@@ -306,6 +306,15 @@ def test_shape_requires_headings_acceptance_risk_and_post_merge(
     assert b is not None and p is None
     out = sd._check_draft_size_and_shape(b, ACCEPT)
     assert out is not None and out.status is sd._DraftStatus.SHAPE_INVALID, needle
+
+
+def test_shape_rejects_misplaced_marker_even_with_a_valid_one() -> None:
+    d = _valid_texts()
+    d["tasks"] += "- [ ] 4.6 (post-merge) Verify rollout\n"
+    bundle, _ = sd._parse_draft_output(json.dumps(d))
+    assert bundle is not None
+    result = sd._check_draft_size_and_shape(bundle, ACCEPT)
+    assert result is not None and result.status is sd._DraftStatus.SHAPE_INVALID
 
 
 def test_valid_bundle_passes_full_size_and_shape() -> None:
