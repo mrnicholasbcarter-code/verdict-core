@@ -12,6 +12,7 @@ def test_prompt_has_all_validator_template_tokens() -> None:
         "## ADDED Requirements",
         "## Acceptance Criteria",
         "### New Capabilities",
+        "- [ ] (post-merge) 1.2",
         "KNOWN:",
         "INFERRED:",
         "NOT AVAILABLE:",
@@ -32,7 +33,7 @@ def test_documented_template_passes_vendored_validator(tmp_path: Path) -> None:
         "## Security / trust implications\nFail closed.\n\n## Routing / context / memory implications\nRoute.\n\n"
         "## Migration / rollback\nStop.\n\n## ADR impact\nNone.\n"
     )
-    tasks = "# Tasks\n\n## 1. Work\n- [ ] 1.1 Implement unit and test with pytest verify.\n- [ ] 1.2 (post-merge) Run check.\n"
+    tasks = "# Tasks\n\n## 1. Work\n- [ ] 1.1 Implement unit and test with pytest verify.\n- [ ] (post-merge) 1.2 Run check.\n"
     spec = "# Spec Delta: Foo\n\n## ADDED Requirements\n\n### Requirement: Works\nIt works.\n\n#### Scenario: ok\n- **WHEN** run\n- **THEN** pass\n"
     (cd / "proposal.md").write_text(proposal)
     (cd / "design.md").write_text(design)

@@ -15,6 +15,17 @@ BASE_TASKS = """# Tasks
 """
 
 
+def test_live_fingerprint_keeps_canonical_marker_as_a_separate_task() -> None:
+    tasks = "- [ ] 4.5 Document\n- [ ] (post-merge) 4.6 Verify rollout\n"
+    fp = sd._task_item_fingerprints(tasks)
+    assert [(n, post) for n, post, _ in fp] == [("4.5", False), ("4.6", True)]
+    legacy = tasks.replace("(post-merge) 4.6", "4.6 (post-merge)")
+    assert sd._task_item_fingerprints(legacy) == fp
+    ticked = tasks.replace("[ ]", "[x]").rstrip() + " Evidence: run 42\n"
+    assert sd._task_item_fingerprints(ticked) == fp
+    assert sd._task_item_fingerprints(tasks.replace("rollout", "something else")) != fp
+
+
 def test_fingerprint_ignores_checkbox_and_evidence_only() -> None:
     fp0 = sd._tasks_fingerprint(BASE_TASKS)
     assert [n for n, _post, _h in fp0] == ["1.1", "1.2", "1.3"]
