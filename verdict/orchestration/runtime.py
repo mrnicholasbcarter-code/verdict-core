@@ -712,7 +712,9 @@ class DagRuntime:
             home / ".verdict"
         ):
             key = hashlib.sha256(str(resolved_run).encode()).hexdigest()[:16]
-            self._worktrees = home / "worktrees" / "verdict-runs" / key / "worktrees"
+            # A dedicated service account can use its entire HOME as state.
+            parent = state_home.parent if home.is_relative_to(state_home) else home
+            self._worktrees = parent / "worktrees" / "verdict-runs" / key / "worktrees"
             if self._worktrees.resolve() != self._worktrees or self._worktrees.is_relative_to(
                 state_home
             ):
