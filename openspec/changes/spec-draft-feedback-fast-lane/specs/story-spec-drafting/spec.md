@@ -1,3 +1,4 @@
+# Spec Delta: Story spec drafting
 ## ADDED Requirements
 
 ### Requirement: Preserve feedback during a drafting attempt

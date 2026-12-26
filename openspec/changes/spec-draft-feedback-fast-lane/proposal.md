@@ -20,6 +20,12 @@ The spec-draft revision loop resets each retry to the initial prompt plus only t
 
 `verdict/orchestration/spec_draft.py` and `tests/test_spec_draft_revision.py`. No external calls or schema changes.
 
+KNOWN: A synthetic two-failure attempt lost the first finding on the third prompt.
+
+INFERRED: Retaining both may reduce regressions between revisions.
+
+NOT AVAILABLE: Evidence that feedback loss alone caused the #1690 rejection.
+
 ## Acceptance Criteria
 
 - The third prompt in the cross-gate revision test contains both the first and second failures.
