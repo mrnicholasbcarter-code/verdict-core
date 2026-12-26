@@ -933,3 +933,42 @@ async def test_all_non_python_owned_files_emit_no_ruff_calls(
     skipped = evt.get("skipped_non_python", [])
     assert "spec.yaml" in skipped
     assert "README.md" in skipped
+
+
+async def test_state_backed_run_verifies_outside_protected_home(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.helpers.home_guard import unsafe_state_roots
+
+    home = repo.parent / "operator"
+    state = repo.parent / "run1"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("VERDICT_HOME", str(state))
+    runtime, _, calls = make_runtime(repo, "")
+    result = await runtime.run()
+    assert result.outcome is RunOutcome.COMPLETE, result.reason
+    assert runtime.run_dir == state
+    paths = {cwd for _, cwd, _ in calls}
+    assert {path.name for path in paths} >= {"a-a1", "i-a1"}
+    for path in paths:
+        with monkeypatch.context() as check:
+            check.setattr("os.getcwd", lambda path=path: str(path))
+            assert not unsafe_state_roots({"HOME": str(home), "VERDICT_HOME": str(state)})
+        assert not path.exists()
+
+
+def test_state_workspace_is_private_stable_and_rejects_redirects(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = repo.parent / "operator"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("VERDICT_HOME", str(repo.parent / "run1"))
+    (home / "worktrees").symlink_to(repo, target_is_directory=True)
+    with pytest.raises(ValueError, match="unsafe"):
+        make_runtime(repo, "")
+    (home / "worktrees").unlink()
+    first, _, _ = make_runtime(repo, "")
+    resumed, _, _ = make_runtime(repo, "")
+    assert first._integration == resumed._integration
+    assert first._integration.parent.stat().st_mode & 0o077 == 0

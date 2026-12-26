@@ -134,6 +134,7 @@ from verdict.orchestration.worker_context import (
     observe_research_sources,
     reuse_research_pack,
 )
+from verdict.paths import verdict_home
 from verdict.relay import admission_proof, dispatch_scope
 from verdict.security import redact_text
 from verdict.subagent_selection import CONTEXT_LENGTH_CATEGORY
@@ -701,7 +702,25 @@ class DagRuntime:
         self._run_started_monotonic: float | None = None
         self._slots = asyncio.Semaphore(min(policy.max_parallel, graph.max_parallel))
         self._base_sha = ""
-        self._integration = run_dir / "worktrees" / "_integration"
+        # Verification must not run inside protected operator state. Keep the
+        # run ledger in place and derive the same checkout root on resume.
+        resolved_run = run_dir.resolve()
+        self._worktrees = run_dir / "worktrees"
+        state_home = verdict_home().resolve()
+        home = Path.home().resolve()
+        if resolved_run.is_relative_to(state_home) or resolved_run.is_relative_to(
+            home / ".verdict"
+        ):
+            key = hashlib.sha256(str(resolved_run).encode()).hexdigest()[:16]
+            # A dedicated service account can use its entire HOME as state.
+            parent = state_home.parent if home.is_relative_to(state_home) else home
+            self._worktrees = parent / "worktrees" / "verdict-runs" / key / "worktrees"
+            if self._worktrees.resolve() != self._worktrees or self._worktrees.is_relative_to(
+                state_home
+            ):
+                raise ValueError("unsafe runtime worktree root")
+            self._worktrees.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._integration = self._worktrees / "_integration"
         self._capacity: dict[str, str] = {}
         # Session ledger writes are advisory: the first failure latches this
         # guard so a broken ledger fails open once and never fails the run.
@@ -1786,7 +1805,7 @@ class DagRuntime:
         if not self._base_sha:
             return None
         tag = secrets.token_hex(4)
-        scratch = self.run_dir / "worktrees" / f"integration-base-{tag}"
+        scratch = self._worktrees / f"integration-base-{tag}"
         branch = f"verdict/integration-base-{tag}"
         failing = False
         try:
@@ -1846,7 +1865,7 @@ class DagRuntime:
             reported_model="(mechanical merge)",
         )
         self._set(run, NodeState.TERMINAL_SUCCESS)
-        worktree = self.run_dir / "worktrees" / f"{node.node_id}-a{run.attempt}"
+        worktree = self._worktrees / f"{node.node_id}-a{run.attempt}"
         await self.git.add_worktree(
             worktree, f"verdict/run-{self.run_dir.name}/{node.node_id}", base
         )
@@ -2000,7 +2019,7 @@ class DagRuntime:
         """Run one attempt. ``None`` means revoked before dispatch (nothing ran)."""
         node = run.node
         run.permit = None
-        worktree = self.run_dir / "worktrees" / f"{node.node_id}-a{run.attempt}"
+        worktree = self._worktrees / f"{node.node_id}-a{run.attempt}"
         branch = f"verdict/run-{self.run_dir.name}/{node.node_id}-a{run.attempt}"
         async with self._slots:
             # BOD-223: the node may have waited for a slot while a sibling's
@@ -3229,7 +3248,7 @@ class DagRuntime:
         ``worker_committed``. Never raises: a failed checkpoint must not mask
         BLOCKED, so the failure is recorded on the ``checkpoint`` event instead.
         """
-        worktree = self.run_dir / "worktrees" / f"{run.node.node_id}-a{run.attempt}"
+        worktree = self._worktrees / f"{run.node.node_id}-a{run.attempt}"
         if not worktree.is_dir():
             return
         if _quarantined(worktree):
@@ -3341,7 +3360,7 @@ class DagRuntime:
         return await self._merge_commits(deps, label=f"base-{node.node_id}")
 
     async def _merge_commits(self, commits: Sequence[str], *, label: str) -> str:
-        path = self.run_dir / "worktrees" / f"_{label}"
+        path = self._worktrees / f"_{label}"
         await self.git.add_worktree(
             path, f"verdict/run-{self.run_dir.name}/_{label}", self._base_sha
         )
@@ -3497,7 +3516,7 @@ class DagRuntime:
         """Whether the failing gate named in ``gate_reason`` already fails on ``base``."""
         name = gate_reason.removeprefix("repo_gate_failed: ").split(" ", 1)[0]
         tag = secrets.token_hex(4)
-        scratch = self.run_dir / "worktrees" / f"gate-base-{tag}"
+        scratch = self._worktrees / f"gate-base-{tag}"
         await self.git.add_worktree(scratch, f"verdict/gate-base-{tag}", base)
         failing = False
         try:
