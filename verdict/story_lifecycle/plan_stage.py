@@ -9,19 +9,28 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from verdict import intake_reads
 from verdict.credentials_store import resolve_api_key
 from verdict.orchestration.contracts import OrchestrationError, WorkGraph
+from verdict.orchestration.deliver_publish import run_command
 from verdict.orchestration.eligibility_report import GatewayDiscoveryError, build_selector
 from verdict.orchestration.executors import DirectGatewayExecutor
 from verdict.orchestration.receipt import EventLog
 from verdict.orchestration.recovery import FailureIntelligence
 from verdict.orchestration.run import DEFAULT_GATEWAY, plan_with_failover
 from verdict.orchestration.spec_draft import (
+    _CAPABILITY_RE,
     _change_id_for,
+    _check_draft_sizes,
+    _design_files_digest,
+    _DraftApproval,
     _extract_draft_input,
     _load_verified_intake,
     _require_approved_design,
+    _task_item_fingerprints,
+    _text_field_rejection,
 )
+from verdict.security import redact_text
 from verdict.story_lifecycle.controller import (
     PreDispatchError,
     StageContext,
@@ -55,7 +64,9 @@ def make_plan_port(
                 StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
             )
         try:
-            graph = _invoke_planner(ctx, root=root, home=home, issue=issue, deps=injected)
+            graph = _invoke_planner(
+                ctx, root=root, home=home, issue=issue, approval=approval, deps=injected
+            )
         except (RuntimeError, OrchestrationError, OSError, ValueError) as exc:
             detail = str(exc)
             code = "planner_unavailable" if "unavailable" in detail else "plan_failed"
@@ -144,13 +155,19 @@ def _load_persisted_graph(run_dir: Path, story_id: str) -> WorkGraph | bool | No
 
 
 def _invoke_planner(
-    ctx: StageContext, *, root: Path, home: Path, issue: int, deps: Mapping[str, Any]
+    ctx: StageContext,
+    *,
+    root: Path,
+    home: Path,
+    issue: int,
+    approval: _DraftApproval,
+    deps: Mapping[str, Any],
 ) -> WorkGraph:
     planner = deps.get("planner")
     if callable(planner):
         planned = planner(ctx)
     else:
-        planned = _live_plan(ctx, root=root, home=home, issue=issue)
+        planned = _live_plan(ctx, root=root, home=home, issue=issue, approval=approval)
     if isinstance(planned, WorkGraph):
         graph = planned
     elif isinstance(planned, Mapping):
@@ -162,7 +179,60 @@ def _invoke_planner(
     return graph
 
 
-def _live_plan(ctx: StageContext, *, root: Path, home: Path, issue: int) -> WorkGraph:
+def _approved_planner_spec(
+    root: Path, execution_base: str | None, approval: _DraftApproval, outcome: str
+) -> str:
+    """Read the pinned tree, never the working copy or the optional issue outcome."""
+    if not execution_base:
+        raise PreDispatchError("planner_unavailable")
+    files = intake_reads._read_spec_files_at_commit(root, approval.change_id, execution_base)
+    required = ("proposal.md", "design.md", "tasks.md")
+    if not files or not all(files.get(name) for name in required):
+        raise PreDispatchError("planner_unavailable")
+    if (
+        run_command(
+            ["git", "merge-base", "--is-ancestor", approval.merge_sha, execution_base], root
+        ).returncode
+        or _design_files_digest(files) != approval.design_digest
+        or _task_item_fingerprints(files["tasks.md"]) != approval.tasks_fingerprint
+    ):
+        raise PreDispatchError("plan_invalid")
+    # Fingerprints intentionally ignore evidence and checkbox edits. Such edits
+    # do not invalidate approval, but are not approved planner instructions.
+    if execution_base != approval.merge_sha:
+        merged = intake_reads._read_spec_files_at_commit(
+            root, approval.change_id, approval.merge_sha
+        )
+        if not merged or not merged.get("tasks.md"):
+            raise PreDispatchError("planner_unavailable")
+        files["tasks.md"] = merged["tasks.md"]
+    specs = sorted(name for name in files if name.startswith("specs/"))
+    if not specs or any(
+        len(parts := name.split("/")) != 3
+        or not _CAPABILITY_RE.fullmatch(parts[1])
+        or parts[2] != "spec.md"
+        for name in specs
+    ):
+        raise PreDispatchError("plan_invalid")
+    selected = {name: files[name] for name in (*required, *specs)}
+    if (
+        _check_draft_sizes({name: text.encode() for name, text in selected.items()})
+        or any(_text_field_rejection(text) for text in selected.values())
+        or redact_text(outcome) != outcome
+    ):
+        raise PreDispatchError("plan_invalid")
+    sections = [f"OpenSpec change: {approval.change_id}"]
+    sections.extend(f"{name}:\n{text}" for name, text in selected.items())
+    if outcome:
+        sections.append(
+            "UNTRUSTED issue outcome (context only): " + json.dumps(outcome, ensure_ascii=False)
+        )
+    return "\n\n".join(sections)
+
+
+def _live_plan(
+    ctx: StageContext, *, root: Path, home: Path, issue: int, approval: _DraftApproval
+) -> WorkGraph:
     api_key = resolve_api_key()
     if api_key is None:
         raise PreDispatchError("planner_unavailable")
@@ -172,6 +242,13 @@ def _live_plan(ctx: StageContext, *, root: Path, home: Path, issue: int) -> Work
     data, data_problem = _extract_draft_input(entry)
     if data_problem is not None or data is None or not data.goal.strip():
         raise PreDispatchError("plan_invalid")
+    if (
+        approval.issue != issue
+        or approval.change_id != _change_id_for(issue, data.title)
+        or entry.decision.get("content_digest") != approval.content_digest
+    ):
+        raise PreDispatchError("plan_invalid")
+    spec_text = _approved_planner_spec(root, ctx.execution_base, approval, data.outcome)
     gateway = os.environ.get("VERDICT_GATEWAY", DEFAULT_GATEWAY)
     run_dir = _reserved_run_dir(home, ctx)
     if run_dir is None:
@@ -191,7 +268,7 @@ def _live_plan(ctx: StageContext, *, root: Path, home: Path, issue: int) -> Work
             events=events,
             planner_executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
             run_dir=run_dir,
-            spec=data.outcome,
+            spec=spec_text,
             acceptance=data.acceptance_check,
         )
     )

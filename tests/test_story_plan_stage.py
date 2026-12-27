@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from verdict.orchestration import spec_draft as sd
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.story_lifecycle.controller import Ports, StageResult, advance
@@ -286,8 +287,21 @@ def test_missing_plan_key_voids_preflight_debit(
     )
 
 
-def test_live_plan_passes_approved_spec_and_acceptance_to_planner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("change", "outcome"),
+    [
+        ("clean", None),
+        ("clean", "Divergent issue text"),
+        ("evidence", None),
+        ("missing", None),
+        ("design", None),
+        ("task", None),
+        ("oversize", None),
+        ("intake", None),
+    ],
+)
+def test_live_plan_binds_approved_files_before_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str | None, change: str
 ) -> None:
     from verdict.intake_record import VerifiedIntake
     from verdict.story_lifecycle import plan_stage as plan_stage_module
@@ -295,6 +309,57 @@ def test_live_plan_passes_approved_spec_and_acceptance_to_planner(
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
+    files = {
+        "proposal.md": "# Proposed widget",
+        "design.md": "Use a durable widget ledger.",
+        "tasks.md": "- [ ] 1.1 Verify widget recovery.",
+        "specs/widget/spec.md": "The widget SHALL reject stale writes.",
+    }
+    if change == "oversize":
+        files["design.md"] += "x" * sd._DESIGN_LIMIT_BYTES
+    directory = repo / "openspec" / "changes" / APPROVAL.change_id
+    for name, text in files.items():
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def commit() -> str:
+        subprocess.run(["git", "add", "."], cwd=repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qm",
+                "design",
+            ],
+            cwd=repo,
+            check=True,
+        )
+        return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+
+    approval = SimpleNamespace(
+        **{
+            **vars(APPROVAL),
+            "merge_sha": commit(),
+            "design_digest": sd._design_files_digest(files),
+            "tasks_fingerprint": sd._task_item_fingerprints(files["tasks.md"]),
+        }
+    )
+    if change == "missing":
+        (directory / "proposal.md").unlink()
+    elif change == "design":
+        (directory / "design.md").write_text("Unapproved replacement")
+    elif change == "task":
+        (directory / "tasks.md").write_text("- [ ] 1.1 Replace widget.")
+    elif change == "evidence":
+        (directory / "tasks.md").write_text(files["tasks.md"] + "\nEvidence: UNAPPROVED PROSE")
+    if change in {"missing", "design", "task", "evidence"}:
+        commit()
+    (directory / "design.md").write_text("DIRTY WORKTREE")
     entry = VerifiedIntake(
         seq=7,
         repository="acme/widgets",
@@ -306,10 +371,10 @@ def test_live_plan_passes_approved_spec_and_acceptance_to_planner(
             "labels": ["size:S"],
             "sections": {
                 "goal": "Ship the approved widget",
-                "outcome": "Approved spec text for the widget",
+                "outcome": outcome,
                 "acceptance_check": "pytest tests/test_widget.py passes",
             },
-            "content_digest": DIGEST,
+            "content_digest": "c" * 64 if change == "intake" else DIGEST,
         },
     )
     captured: dict[str, Any] = {}
@@ -333,15 +398,26 @@ def test_live_plan_passes_approved_spec_and_acceptance_to_planner(
         home=home,
         issue=42,
         deps={
-            "design_checker": lambda **_kwargs: (APPROVAL, None),
-            "change_id": APPROVAL.change_id,
+            "design_checker": lambda **_kwargs: (approval, None),
+            "change_id": approval.change_id,
         },
     )
-    result, _ = _drive_to_plan(repo, home, plan_port)
+    result, ledger = _drive_to_plan(repo, home, plan_port)
+    if change not in {"clean", "evidence"}:
+        assert result.state is StoryState.BLOCKED
+        assert not captured
+        assert any(e.kind == "debit_void" for e in ledger.fold())
+        return
     assert result.state is StoryState.EXECUTE
     assert captured["goal"] == "Ship the approved widget"
-    assert captured["spec"] == "Approved spec text for the widget"
     assert captured["acceptance"] == "pytest tests/test_widget.py passes"
+    spec = captured["spec"]
+    for text in files.values():
+        assert text in spec
+    assert "DIRTY WORKTREE" not in spec
+    assert "UNAPPROVED PROSE" not in spec
+    if outcome:
+        assert outcome in spec and "UNTRUSTED" in spec
 
 
 def test_plan_gateway_discovery_failure_voids_preflight_debit(
