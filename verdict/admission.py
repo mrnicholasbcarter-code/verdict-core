@@ -904,7 +904,11 @@ def _connection_limit_until(
 
 
 def _quota_blocked_until(
-    connection: Mapping[str, Any], *, route_id: str, now: datetime
+    connection: Mapping[str, Any],
+    *,
+    route_id: str,
+    now: datetime,
+    last_success: datetime | None = None,
 ) -> datetime | None:
     if (
         resolve_provider(str(connection.get("provider") or "")) == "codex"
@@ -926,7 +930,7 @@ def _quota_blocked_until(
         not quota.scope_id or canonical_route_id(quota.scope_id) != canonical_route_id(route_id)
     ):
         return None
-    return quota.blocked_until(now)
+    return quota.blocked_until(now, last_success)
 
 
 RATE_LIMIT_COOLDOWN_CATEGORIES = frozenset({"rate_limited", "rate_limit", "quota_exhausted"})
@@ -1153,7 +1157,12 @@ def _judge(
         if conn.get("isActive") is not True:
             continue
         quota = QuotaEvidence.from_connection(conn)
-        until = _quota_blocked_until(conn, route_id=route_id, now=now)
+        until = _quota_blocked_until(
+            conn,
+            route_id=route_id,
+            now=now,
+            last_success=last_success if provider != "codex" else None,
+        )
         if until is None:
             continue
         if (

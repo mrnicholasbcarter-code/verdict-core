@@ -309,6 +309,27 @@ def test_mixed_and_naive_cooldowns_do_not_disappear():
     assert row["rate_limited_until"]["other"].startswith("9999-")
 
 
+def test_redacted_window_collisions_keep_latest_restriction():
+    rows = run.sanitize_connections(
+        [
+            {
+                "provider": "codex",
+                "authType": "oauth",
+                "isActive": True,
+                "testStatus": "active",
+                "providerSpecificData": {
+                    "codexScopeRateLimitedUntil": {
+                        "bad one": "2099-01-02T00:00:00Z",
+                        "bad two": "2099-01-01T00:00:00Z",
+                        "unknown": "2099-01-03T00:00:00Z",
+                    }
+                },
+            }
+        ]
+    )
+    assert rows[0]["rate_limited_until"]["unknown"] == "2099-01-03T00:00:00Z"
+
+
 @pytest.mark.parametrize(
     "field", ["email", "apiKey", "accessToken", "refreshToken", "name", "providerSpecificData"]
 )

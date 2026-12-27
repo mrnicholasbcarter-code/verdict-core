@@ -700,3 +700,131 @@ def test_non_codex_legacy_pool_without_connection_marker_keeps_subscription() ->
         subscription_snapshots=[_snapshot(CapacityPool("daily", status="available"))],
     )
     assert "openai/gpt-4" in admitted
+
+
+def test_blocked_account_health_does_not_authorize_an_unproven_sibling() -> None:
+    route = "cx/gpt-5.5"
+    connections = sanitize_connections(
+        [{"provider": "codex", "isActive": True, "id": name} for name in ("a", "b")]
+    )
+    runtime = RuntimeEvidence(
+        (
+            RuntimeObservation(
+                "provider:codex", "exhausted", "quota_exhausted", "test", account_id="a"
+            ),
+            RuntimeObservation("provider:codex", "healthy", "credits", "test", account_id="a"),
+        )
+    )
+    result = admit(
+        [{"id": route, "owned_by": "codex"}], connections, runtime, now=NOW, require_runtime=False
+    )
+    assert route in result
+    assert not result.launchable(route)
+
+
+def test_canonical_codex_pool_cooldown_is_wide() -> None:
+    route = "cx/gpt-5.5"
+    connections = sanitize_connections(
+        [{"provider": "codex", "isActive": True, "id": name} for name in ("a", "b")]
+    )
+    until = (NOW + timedelta(minutes=5)).isoformat()
+    runtime = RuntimeEvidence(
+        (RuntimeObservation("pool:codex", "cooldown", "payment", "test", until=until),)
+    )
+    assert route not in admit([{"id": route}], connections, runtime, now=NOW, require_runtime=False)
+
+
+def test_pool_scope_remains_wide_when_observation_names_an_account() -> None:
+    route = "cx/gpt-5.5"
+    connections = sanitize_connections(
+        [
+            {"provider": "codex", "isActive": True, "id": name, "pool_id": "shared"}
+            for name in ("a", "b")
+        ]
+    )
+    until = (NOW + timedelta(minutes=5)).isoformat()
+    runtime = RuntimeEvidence(
+        (
+            RuntimeObservation(
+                "pool:shared", "cooldown", "rate_limit", "test", until=until, account_id="a"
+            ),
+        )
+    )
+    assert route not in admit([{"id": route}], connections, runtime, now=NOW, require_runtime=False)
+
+
+def test_quota_scope_id_overrides_containing_connection_account() -> None:
+    route = "cx/gpt-5.5"
+    until = (NOW + timedelta(minutes=5)).isoformat()
+    connections = sanitize_connections(
+        [
+            {
+                "provider": "codex",
+                "isActive": True,
+                "id": "a",
+                "scope_type": "account",
+                "scope_id": "b",
+                "rateLimitedUntil": until,
+            },
+            {"provider": "codex", "isActive": True, "id": "b"},
+        ]
+    )
+    assert route not in admit(
+        [{"id": route, "account_id": "b"}], connections, None, now=NOW, require_runtime=False
+    )
+
+
+def test_encoded_codex_account_applies_account_runtime_blocker() -> None:
+    route = "codex/a/gpt-5.5"
+    connections = sanitize_connections(
+        [{"provider": "codex", "isActive": True, "id": name} for name in ("a", "b")]
+    )
+    runtime = RuntimeEvidence(
+        (RuntimeObservation("account:a", "unauthorized", "authentication", "test"),)
+    )
+    assert route not in admit(
+        [{"id": route, "owned_by": "codex/a"}], connections, runtime, now=NOW, require_runtime=False
+    )
+
+
+def test_workspace_binding_survives_connection_sanitization() -> None:
+    route = "cx/gpt-5.5"
+    connections = sanitize_connections(
+        [
+            {"provider": "codex", "isActive": True, "id": "a", "workspace_id": "here"},
+            {"provider": "codex", "isActive": True, "id": "b", "workspace_id": "other"},
+        ]
+    )
+    assert route in admit(
+        [{"id": route, "owned_by": "codex", "workspace_id": "here"}],
+        connections,
+        None,
+        now=NOW,
+        require_runtime=False,
+    )
+
+
+def test_other_model_quota_cooldown_does_not_sink_rescue_connection() -> None:
+    route = "codex/x"
+    until = (NOW + timedelta(minutes=5)).isoformat()
+    connections = sanitize_connections(
+        [
+            {
+                "provider": "codex",
+                "isActive": True,
+                "id": "a",
+                "providerSpecificData": {"codexScopeRateLimitedUntil": {"codex": until}},
+            },
+            {
+                "provider": "codex",
+                "isActive": True,
+                "id": "b",
+                "scope_type": "model",
+                "model": "codex/y",
+                "rateLimitedUntil": until,
+            },
+        ]
+    )
+    assert route in admit(
+        [{"id": route, "owned_by": "codex"}], connections, None, now=NOW, require_runtime=False
+    )
