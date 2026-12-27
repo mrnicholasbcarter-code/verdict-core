@@ -1399,17 +1399,7 @@ class OpenCodeExecutor:
                     "tools": [
                         {
                             "type": "function",
-                            "function": {
-                                "name": "edit_file",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {
-                                        "path": {"type": "string"},
-                                        "content": {"type": "string"},
-                                    },
-                                    "required": ["path", "content"],
-                                },
-                            },
+                            "function": {"name": "edit", "parameters": {"type": "object"}},
                         }
                     ],
                     "tool_choice": "required",
@@ -1435,6 +1425,8 @@ class OpenCodeExecutor:
             msg = choice.get("message") or {}
             call = (msg.get("tool_calls") or [{}])[0].get("function") or {}
             args = json.loads(call.get("arguments", "null"))
+            if call.get("name") != "edit" or not isinstance(args, dict):
+                raise ValueError("edit tool call required")
         except (ValueError, TypeError, AttributeError, IndexError):
             return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
         return {

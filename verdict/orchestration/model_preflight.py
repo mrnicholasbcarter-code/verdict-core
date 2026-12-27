@@ -253,15 +253,9 @@ def _tool_pass(contract: PreflightContract, answer: Mapping[str, Any]) -> list[s
             flags.append("text_result_missing")
         return flags
     if contract.mode == "edit-tool":
-        if answer.get("tool_name") != "edit_file":
+        if answer.get("tool_name") != "edit":
             flags.append("required_tool_missing")
-        arguments = answer.get("arguments")
-        if (
-            not isinstance(arguments, Mapping)
-            or not isinstance(arguments.get("path"), str)
-            or not arguments["path"].strip()
-            or not isinstance(arguments.get("content"), str)
-        ):
+        if not isinstance(answer.get("arguments"), Mapping):
             flags.append("tool_arguments_invalid")
         return flags
     if answer.get("tool_name") != "submit":

@@ -598,13 +598,7 @@ async def test_opencode_probe_accepts_only_matching_served_identity(
             return {
                 "model": "cc/test",
                 "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {"function": {"name": "submit", "arguments": '{"answer":"ok"}'}}
-                            ]
-                        }
-                    }
+                    {"message": {"tool_calls": [{"function": {"name": "edit", "arguments": "{}"}}]}}
                 ],
             }
 
@@ -649,18 +643,7 @@ async def test_default_opencode_executor_has_a_real_bounded_probe(monkeypatch):
             return {
                 "model": "cc/test",
                 "choices": [
-                    {
-                        "message": {
-                            "tool_calls": [
-                                {
-                                    "function": {
-                                        "name": "edit_file",
-                                        "arguments": '{"path":"probe.txt","content":"ok"}',
-                                    }
-                                }
-                            ]
-                        }
-                    }
+                    {"message": {"tool_calls": [{"function": {"name": "edit", "arguments": "{}"}}]}}
                 ],
             }
 
@@ -686,7 +669,7 @@ async def test_default_opencode_executor_has_a_real_bounded_probe(monkeypatch):
     assert calls[0][0] == "http://serve.local:80/v1/chat/completions"
     assert calls[0][1]["headers"]["Authorization"] == "Bearer test-serve-token"
     assert calls[0][1]["json"]["tool_choice"] == "required"
-    assert result["tool_name"] == "edit_file"
+    assert result["tool_name"] == "edit"
 
 
 @pytest.mark.asyncio
