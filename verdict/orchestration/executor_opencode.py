@@ -1400,11 +1400,14 @@ class OpenCodeExecutor:
                         {
                             "type": "function",
                             "function": {
-                                "name": "submit",
+                                "name": "edit_file",
                                 "parameters": {
                                     "type": "object",
-                                    "properties": {"answer": {"type": "string"}},
-                                    "required": ["answer"],
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "content": {"type": "string"},
+                                    },
+                                    "required": ["path", "content"],
                                 },
                             },
                         }

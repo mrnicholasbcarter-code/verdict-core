@@ -652,7 +652,12 @@ async def test_default_opencode_executor_has_a_real_bounded_probe(monkeypatch):
                     {
                         "message": {
                             "tool_calls": [
-                                {"function": {"name": "submit", "arguments": '{"answer":"ok"}'}}
+                                {
+                                    "function": {
+                                        "name": "edit_file",
+                                        "arguments": '{"path":"probe.txt","content":"ok"}',
+                                    }
+                                }
                             ]
                         }
                     }
@@ -681,7 +686,7 @@ async def test_default_opencode_executor_has_a_real_bounded_probe(monkeypatch):
     assert calls[0][0] == "http://serve.local:80/v1/chat/completions"
     assert calls[0][1]["headers"]["Authorization"] == "Bearer test-serve-token"
     assert calls[0][1]["json"]["tool_choice"] == "required"
-    assert result["tool_name"] == "submit"
+    assert result["tool_name"] == "edit_file"
 
 
 @pytest.mark.asyncio

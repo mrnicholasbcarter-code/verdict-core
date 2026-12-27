@@ -243,6 +243,18 @@ def _tool_pass(contract: PreflightContract, answer: Mapping[str, Any]) -> list[s
         if not isinstance(text, str) or not text.strip():
             flags.append("text_result_missing")
         return flags
+    if contract.mode == "edit-tool":
+        if answer.get("tool_name") != "edit_file":
+            flags.append("required_tool_missing")
+        arguments = answer.get("arguments")
+        if (
+            not isinstance(arguments, Mapping)
+            or not isinstance(arguments.get("path"), str)
+            or not arguments["path"].strip()
+            or not isinstance(arguments.get("content"), str)
+        ):
+            flags.append("tool_arguments_invalid")
+        return flags
     if answer.get("tool_name") != "submit":
         flags.append("required_tool_missing")
     arguments = answer.get("arguments")
@@ -329,7 +341,7 @@ def _effective_mode(executor: Any, phase: str) -> str:
     if phase != "worker":
         return "structured-tool"
     if hasattr(effective, "_serve_base_url"):
-        return "structured-tool"
+        return "edit-tool"
     if type(effective).__name__ == "DirectGatewayExecutor":
         return "text-file-result"
     return "structured-tool"
