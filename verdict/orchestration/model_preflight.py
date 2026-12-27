@@ -304,26 +304,52 @@ def probe_route(
     return result
 
 
+def _effective_executor(executor: Any) -> Any:
+    """Follow transparent wrappers to the executor that actually sends."""
+    seen: set[int] = set()
+    current = executor
+    while id(current) not in seen:
+        seen.add(id(current))
+        nested = getattr(current, "inner", None)
+        if nested is not None:
+            current = nested
+            continue
+        default = getattr(current, "_default", None)
+        if default is not None and not getattr(current, "_map", None):
+            current = default
+            continue
+        break
+    return current
+
+
+def _effective_mode(executor: Any, phase: str) -> str:
+    effective = _effective_executor(executor)
+    if phase != "worker":
+        return "structured-tool"
+    if hasattr(effective, "_serve_base_url"):
+        return "structured-tool"
+    if type(effective).__name__ == "DirectGatewayExecutor":
+        return "text-file-result"
+    return "structured-tool"
+
+
 def contract_for_executor(
     executor: Any, *, route_id: str, phase: str, prompt: str, tools: bool
 ) -> PreflightContract:
-    """Bind the gate to the actual executor and a tested tool request shape."""
-    executor_name = type(executor).__name__
-    direct = executor_name == "DirectGatewayExecutor"
+    """Bind the gate to the executor that actually performs the worker send."""
+    effective = _effective_executor(executor)
+    mode = _effective_mode(effective, phase)
     request = {
         "phase": phase,
         "prompt_digest": _digest(prompt),
         "tools": bool(tools),
-        "response": "TAIL_FILE_RESULT"
-        if phase == "worker" and direct
-        else "FILE_RESULT"
-        if phase == "worker"
-        else "structured",
+        "mode": mode,
+        "response": "FILE_RESULT" if phase == "worker" else "structured",
     }
     return PreflightContract(
         operation="implement" if phase == "worker" else phase,
-        executor=executor_name,
-        mode="text-file-result" if direct else "structured-tool",
+        executor=type(effective).__name__,
+        mode=mode,
         input_schema_digest=_digest(request),
         route_id=route_id,
         model_id=route_id,
@@ -339,112 +365,56 @@ def contract_for_executor(
     )
 
 
-async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, tools: bool) -> Any:
-    """Qualify the exact route via the executor's own bounded mechanism.
+def _is_test_double(executor: Any, depth: int = 0) -> bool:
+    if depth > 4 or executor is None:
+        return False
+    if getattr(executor, "preflight_test_double", None) is False:
+        return False
+    if getattr(executor, "preflight_test_double", False):
+        return True
+    if getattr(executor, "executor_kind", "") == "scripted":
+        return True
+    module = type(executor).__module__.split(".")[-1]
+    if module.startswith("test_"):
+        return True
+    mapped = list((getattr(executor, "_map", None) or {}).values())
+    if mapped and all(_is_test_double(item, depth + 1) for item in mapped):
+        return True
+    nested = getattr(executor, "inner", None) or getattr(executor, "_default", None)
+    return nested is not None and _is_test_double(nested, depth + 1)
 
-    Production adapters provide a mechanism. Offline test doubles and scripted
-    executors do not route to a provider and are intentionally left untouched.
-    """
+
+async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, tools: bool) -> Any:
+    """Qualify one actual executor route without dispatching or writing files."""
     contract = contract_for_executor(
         executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools
     )
+    if _is_test_double(executor):
+        return PreflightResult(
+            "qualified",
+            True,
+            ("test_double",),
+            route_id,
+            _iso(_clock_now(None)),
+            _iso(_clock_now(None) + PREFLIGHT_TTL),
+        )
     make = getattr(executor, "preflight_mechanism", None)
     mechanism = make() if callable(make) else None
-    module = type(executor).__module__.split(".")[-1]
-    inner = getattr(executor, "inner", None) or getattr(executor, "_default", None)
-    inner_module = type(inner).__module__.split(".")[-1] if inner is not None else ""
-    explicit = getattr(executor, "preflight_test_double", None)
-    inner_explicit = getattr(inner, "preflight_test_double", None)
-
-    def all_wrapped_doubles(value: object, depth: int = 0) -> bool:
-        if depth > 4 or value is None:
-            return False
-        if getattr(value, "preflight_test_double", False):
-            return True
-        mapped = list((getattr(value, "_map", None) or {}).values())
-        if mapped and all(all_wrapped_doubles(item, depth + 1) for item in mapped):
-            return True
-        nested = getattr(value, "inner", None) or getattr(value, "_default", None)
-        return nested is not None and all_wrapped_doubles(nested, depth + 1)
-
-    if all_wrapped_doubles(inner):
-        inner_explicit = True
-    if (
-        (explicit is not True and inner_explicit is not True)
-        or explicit is False
-        or inner_explicit is False
-    ):
-        pass
-    else:
-        return PreflightResult(
-            "qualified",
-            True,
-            ("test_double",),
-            route_id,
-            _iso(_clock_now(None)),
-            _iso(_clock_now(None) + PREFLIGHT_TTL),
-        )
-    if (module.startswith("test_") or inner_module.startswith("test_")) and explicit is not False:
-        return PreflightResult(
-            "qualified",
-            True,
-            ("test_double",),
-            route_id,
-            _iso(_clock_now(None)),
-            _iso(_clock_now(None) + PREFLIGHT_TTL),
-        )
     if mechanism is None:
-        # No adapter is silently presumed to be an offline test double. Only
-        # explicit scripted/double objects may opt out by defining a local
-        # preflight mechanism; every other route fails closed.
-        # Offline scripted adapters are the only intentional non-network
-        # executors. Fault-injected wrappers must delegate their inner live
-        # mechanism rather than being mistaken for a pass.
-        kind = getattr(executor, "executor_kind", "")
-        inner = getattr(executor, "inner", None)
-        inner_kind = getattr(inner, "executor_kind", "")
-        module = type(executor).__module__.split(".")[-1]
-        inner_module = type(inner).__module__.split(".")[-1] if inner is not None else ""
-        explicit = getattr(executor, "preflight_test_double", None)
-        inner_explicit = getattr(inner, "preflight_test_double", None)
-        if explicit is False or inner_explicit is False:
-            return _fail(
-                contract, "probe_contract_refused", _clock_now(None), ["missing_mechanism"]
-            )
-        if (
-            kind == "scripted"
-            or inner_kind == "scripted"
-            or explicit is True
-            or inner_explicit is True
-            or module.startswith("test_")
-            or inner_module.startswith("test_")
-        ):
-            return PreflightResult(
-                "qualified",
-                True,
-                ("test_double",),
-                route_id,
-                _iso(_clock_now(None)),
-                _iso(_clock_now(None) + PREFLIGHT_TTL),
-            )
         return _fail(contract, "probe_contract_refused", _clock_now(None), ["missing_mechanism"])
     probe = getattr(mechanism, "probe", None)
     if probe is None:
         return _fail(contract, "probe_response_invalid", _clock_now(None), ["missing_probe"])
     import asyncio
 
-    if hasattr(probe, "__await__") or asyncio.iscoroutinefunction(probe):
-        try:
+    try:
+        if hasattr(probe, "__await__") or asyncio.iscoroutinefunction(probe):
             answer = await asyncio.wait_for(probe(contract), timeout=30.0)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            return _fail(contract, "probe_exception", _clock_now(None), [type(exc).__name__])
-        mechanism = type("Fixed", (), {"probe": lambda self, _: answer})()
-    else:
-        try:
+        else:
             answer = _call_sync_probe(probe, contract)
-        except Exception as exc:
-            return _fail(contract, "probe_exception", _clock_now(None), [type(exc).__name__])
-        mechanism = type("Fixed", (), {"probe": lambda self, _: answer})()
-    return probe_route(contract, mechanism)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        return _fail(contract, "probe_exception", _clock_now(None), [type(exc).__name__])
+    fixed = type("Fixed", (), {"probe": lambda self, _: answer})()
+    return probe_route(contract, fixed)

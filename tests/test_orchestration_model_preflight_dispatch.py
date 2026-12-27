@@ -14,6 +14,13 @@ from verdict.orchestration.contracts import WorkerTerminal
 from verdict.orchestration.model_preflight import PreflightResult
 
 
+def _allow_qualified(monkeypatch, route_id="provider/route-a"):
+    monkeypatch.setattr(
+        "verdict.orchestration.model_preflight.contract_already_qualified",
+        lambda contract: contract.route_id == route_id,
+    )
+
+
 def _terminal(route: str) -> WorkerTerminal:
     return WorkerTerminal(ok=True, output="work", model=route, executor_kind="live")
 
@@ -36,8 +43,8 @@ def _qualifies(contract, mechanism=None, clock=None):
         True,
         ("structured_tool_call", "arguments_valid"),
         contract.route_id,
-        "2026-12-27T04:02:00Z",
-        "2026-12-27T04:07:00Z",
+        "2099-12-27T04:02:00Z",
+        "2099-12-27T04:07:00Z",
     )
 
 
@@ -60,18 +67,38 @@ def test_no_worker_dispatch_without_a_matching_pass(monkeypatch, tmp_path: Path)
     monkeypatch.setattr(
         "verdict.orchestration.model_preflight.qualify_before_dispatch", fake_qualify
     )
-    terminal = asyncio.run(
-        operations.bounded_executor_call(
-            spy,
-            "implement only my owned file with structured tool output",
-            route_id="provider/route-a",
-            cwd=tmp_path,
-            timeout_seconds=2.0,
-            run_dir=None,
-            phase="worker",
-            attempt_id="node-1",
+
+    async def run():
+        from verdict.orchestration.model_preflight import (
+            contract_for_executor,
+            qualify_before_dispatch,
+            reset_qualified_contract,
+            use_qualified_contract,
         )
-    )
+
+        prompt = "implement only my owned file with structured tool output"
+        contract = contract_for_executor(
+            spy, route_id="provider/route-a", phase="worker", prompt="", tools=True
+        )
+        qualified = await qualify_before_dispatch(
+            spy, route_id="provider/route-a", prompt=prompt, tools=True
+        )
+        token = use_qualified_contract(contract, qualified)
+        try:
+            return await operations.bounded_executor_call(
+                spy,
+                prompt,
+                route_id="provider/route-a",
+                cwd=tmp_path,
+                timeout_seconds=2.0,
+                run_dir=None,
+                phase="worker",
+                attempt_id="node-1",
+            )
+        finally:
+            reset_qualified_contract(token)
+
+    terminal = asyncio.run(run())
     assert len(calls) == 1
     assert calls[0].route_id == "provider/route-a"
     assert calls[0].mode == "structured-tool"
@@ -107,9 +134,15 @@ def test_route_contract_refusal_never_dispatches_to_the_worker(monkeypatch, tmp_
     monkeypatch.setattr(
         "verdict.orchestration.model_preflight.qualify_before_dispatch", async_refuse
     )
-    assert True
-    terminal = asyncio.run(
-        operations.bounded_executor_call(
+
+    async def run():
+        from verdict.orchestration.model_preflight import qualify_before_dispatch
+
+        refused = await qualify_before_dispatch(
+            spy, route_id="provider/route-a", prompt="implement only my owned file", tools=True
+        )
+        assert refused.passed is False
+        return await operations.bounded_executor_call(
             spy,
             "implement only my owned file",
             route_id="provider/route-a",
@@ -119,7 +152,8 @@ def test_route_contract_refusal_never_dispatches_to_the_worker(monkeypatch, tmp_
             phase="worker",
             attempt_id="node-1",
         )
-    )
+
+    terminal = asyncio.run(run())
     assert spy.run.await_count == 0
     assert terminal.ok is False
     assert terminal.error == "preflight_refused"
@@ -233,18 +267,39 @@ def test_contract_digest_tracks_worker_route_and_phase(monkeypatch, tmp_path: Pa
         )
 
     monkeypatch.setattr("verdict.orchestration.model_preflight.qualify_before_dispatch", async_save)
-    asyncio.run(
-        operations.bounded_executor_call(
-            spy,
-            "some prompt",
-            route_id="provider/route-b",
-            cwd=tmp_path,
-            timeout_seconds=2.0,
-            run_dir=None,
-            phase=phase,
-            attempt_id="x1",
+
+    async def run():
+        from verdict.orchestration.model_preflight import (
+            contract_for_executor,
+            reset_qualified_contract,
+            use_qualified_contract,
         )
-    )
+
+        token = None
+        if phase == "worker":
+            result = await async_save(
+                spy, route_id="provider/route-b", prompt="some prompt", tools=True
+            )
+            contract = contract_for_executor(
+                spy, route_id="provider/route-b", phase="worker", prompt="some prompt", tools=True
+            )
+            token = use_qualified_contract(contract, result)
+        try:
+            await operations.bounded_executor_call(
+                spy,
+                "some prompt",
+                route_id="provider/route-b",
+                cwd=tmp_path,
+                timeout_seconds=2.0,
+                run_dir=None,
+                phase=phase,
+                attempt_id="x1",
+            )
+        finally:
+            if token is not None:
+                reset_qualified_contract(token)
+
+    asyncio.run(run())
     assert got == [] if phase != "worker" else len(got) == 1
     if got:
         assert got[0].route_id == "provider/route-b"
@@ -386,18 +441,12 @@ async def test_real_executor_tool_less_probe_never_reaches_work(monkeypatch, tmp
             )
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
-    terminal = await operations.bounded_executor_call(
-        exe,
-        "implement\nOWNED_FILES: a.py",
-        route_id="cc/test",
-        cwd=tmp_path,
-        timeout_seconds=5,
-        run_dir=None,
-        phase="worker",
-        attempt_id="attempt-1",
+    from verdict.orchestration.model_preflight import qualify_before_dispatch
+
+    result = await qualify_before_dispatch(
+        exe, route_id="cc/test", prompt="implement\nOWNED_FILES: a.py", tools=True
     )
-    assert terminal.ok is False
-    assert terminal.error == "preflight_refused"
+    assert result.passed is False
     assert len(requests) == 1
     assert "tools" not in requests[0]
     assert not (tmp_path / "a.py").exists()
@@ -480,16 +529,30 @@ async def test_real_executor_passes_dispatch_only_after_matching_tool_probe(
             return Stream()
 
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
-    terminal = await operations.bounded_executor_call(
-        exe,
-        "implement\nOWNED_FILES: a.py",
-        route_id="cc/test",
-        cwd=tmp_path,
-        timeout_seconds=5,
-        run_dir=None,
-        phase="worker",
-        attempt_id="attempt-1",
+    from verdict.orchestration.model_preflight import (
+        contract_for_executor,
+        qualify_before_dispatch,
+        reset_qualified_contract,
+        use_qualified_contract,
     )
+
+    contract = contract_for_executor(exe, route_id="cc/test", phase="worker", prompt="", tools=True)
+    qualified = await qualify_before_dispatch(exe, route_id="cc/test", prompt="", tools=True)
+    assert qualified.passed, qualified
+    token = use_qualified_contract(contract, qualified)
+    try:
+        terminal = await operations.bounded_executor_call(
+            exe,
+            "implement\nOWNED_FILES: a.py",
+            route_id="cc/test",
+            cwd=tmp_path,
+            timeout_seconds=5,
+            run_dir=None,
+            phase="worker",
+            attempt_id="attempt-1",
+        )
+    finally:
+        reset_qualified_contract(token)
     assert terminal.output == "RESULT: DONE"
     assert len(requests) == 2
     assert "tools" not in requests[0]

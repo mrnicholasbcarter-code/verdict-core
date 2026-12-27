@@ -386,23 +386,16 @@ async def bounded_executor_call(
         from verdict.orchestration.model_preflight import (
             contract_already_qualified,
             contract_for_executor,
-            qualify_before_dispatch,
         )
 
         contract = contract_for_executor(
             executor, route_id=route_id, phase=phase, prompt="", tools=True
         )
-        if contract_already_qualified(contract):
-            result = type(
-                "Qualified",
-                (),
-                {"passed": True, "category": "qualified", "evidence": ("already_qualified",)},
-            )()
-        else:
-            result = await qualify_before_dispatch(
-                executor, route_id=route_id, prompt="", tools=True
-            )
-        if result is None or not result.passed:
+        # Runtime qualification is the only network probe. This final send
+        # boundary must never perform a second paid probe after a worktree or
+        # dispatch permit exists, and must fail closed when no fresh receipt
+        # reached it.
+        if not contract_already_qualified(contract):
             return WorkerTerminal(
                 ok=False,
                 error="preflight_refused",
