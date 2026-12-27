@@ -5,6 +5,12 @@
 ### Requirement: Durable execution context
 The system SHALL persist versioned coordinator checkpoints and worker handoffs containing stable parent and work identities, objective, rationale, execution location, instructions, completion criteria, approved scope, expected HEAD, dependencies and required outcomes, evidence references, ownership, operations, review state, blockers and next safe action. The system SHALL distinguish explicitly empty collections from missing required context.
 
+Each worker handoff SHALL be keyed by repository, story digest, run ID and node ID. It SHALL identify the issue, target SHA, owned paths, non-goals, prior evidence, decisions, changed paths, verification command and results, remaining risks, next command and owner. It SHALL include original limits, spent and remaining budgets, node attempts and deadline, without secrets or private reasoning. Assignment and dispatch SHALL require agreement with the authoritative ledger and sufficient unexpired budget for the action. Recovery SHALL NOT refund or reset a debit.
+
+#### Scenario: Replacement inherits spent attempts
+- **WHEN** an old handoff claims remaining budget but the ledger records exhaustion or expiry
+- **THEN** the replacement cannot dispatch, and the prior debits and deadline are unchanged.
+
 #### Scenario: Fresh worker reconstructs its work
 - **WHEN** a replacement worker starts without access to previous model sessions
 - **THEN** it can determine what to do, where to operate, why the work exists, how to verify it and the next safe action from durable records and validated references.
@@ -12,6 +18,13 @@ The system SHALL persist versioned coordinator checkpoints and worker handoffs c
 #### Scenario: Required context is unavailable
 - **WHEN** a required field is missing or the record schema is unsupported
 - **THEN** the system blocks assignment and dispatch and records the reason for recovery.
+
+### Requirement: Exclusive coordinator authority
+One coordinator SHALL own acceptance, dependency decisions and integration for the story. Each such operation SHALL verify the current story lease and fence at the point of mutation or external effect, across all child nodes.
+
+#### Scenario: A superseded coordinator acts on a different child
+- **WHEN** a new coordinator takes over and its predecessor attempts to accept or integrate a different child
+- **THEN** the stale fence prevents that action and no second coordinator decision is recorded.
 
 ### Requirement: Conditional durable updates
 The system SHALL maintain monotonically increasing integer record revisions and atomically compare and increment the expected revision on successful mutation. A failed conditional update SHALL leave the record unchanged.
@@ -120,6 +133,20 @@ The system SHALL reconstruct the next safe action from compatible durable record
 
 ### Requirement: Independent result verification
 The system SHALL require an authorized reviewer distinct from the result producer to approve the exact result and associated execution context before verified completion. The system SHALL validate the review verdict and supporting proof references and invalidate approval when the reviewed result or required evidence changes.
+
+The system SHALL deduplicate review submissions by stable review ID and bind each ID to the reviewer, verdict, result digest, context fingerprint and evidence versions. It SHALL condition verified completion atomically on the current coordinator fence, review revision, result digest, context fingerprint, evidence versions and absence of unresolved rejections. A conflicting submission or subsequent rejection SHALL block integration and invalidate any affected verification until independently resolved.
+
+#### Scenario: Acknowledgment lost after review commit
+- **WHEN** the same review ID and identical submission are retried after acknowledgment is lost
+- **THEN** the original record is returned without a second verification or parent effect.
+
+#### Scenario: Concurrent conflicting review
+- **WHEN** an ID is reused with a changed submission or an approval races a rejection of the same result
+- **THEN** the conflict is recorded, not overwritten, and the result cannot be integrated while unresolved.
+
+#### Scenario: Evidence changes between check and commit
+- **WHEN** a proof version, result digest or execution context changes after review validation but before verified completion
+- **THEN** the conditional commit fails and the parent cannot show the stale result as verified.
 
 #### Scenario: Producer attempts self-review
 - **WHEN** the reviewer identity matches the result producer

@@ -7,6 +7,8 @@
 - [ ] 1.3 Implement durable conditional writes and compatible record loading with fail-closed handling for incomplete or unsupported records.
 - [ ] 1.4 Test record round trips, revision conflicts, missing fields and unsupported versions using a fresh session without conversation history.
 
+- [ ] 1.5 Test the repository/story-digest/run/node key, complete worker context, missing fields, stale budgets, expiry and absence of secrets or private reasoning after restart.
+
 ## 2. Assignment and dispatch protection
 
 - [ ] 2.1 Implement authoritative HEAD, approved scope, evidence and dependency validation before worker association and again before dispatch authorization.
@@ -15,6 +17,8 @@
 - [ ] 2.4 Enforce current ownership and generation at worker mutation and effect execution boundaries.
 - [ ] 2.5 Test stale HEAD, changed scope, missing evidence and missing, unresolved, failed, superseded or unverifiable dependencies at both assignment and dispatch.
 - [ ] 2.6 Test concurrent claims, replacement races, generation exhaustion and stale-worker attempts to mutate state or perform effects.
+
+- [ ] 2.7 Test that a new coordinator fences its predecessor across different children for acceptance, dependency decisions and integration.
 
 ## 3. Restart recovery and effect safety
 
@@ -31,6 +35,8 @@
 - [ ] 4.3 Implement recovery of interrupted parent updates without losing concurrent changes or duplicating proof entries.
 - [ ] 4.4 Test self-review rejection, changed results, invalid evidence, rejected reviews and successful independent approval.
 - [ ] 4.5 Test interruption and replay of parent updates; verify completed work has valid review proof and unresolved blockers remain visible.
+
+- [ ] 4.6 Test stable review IDs, lost acknowledgments, conflicting verdicts, and changed result, context or evidence between validation and conditional completion.
 
 ## 5. Rollout and operational verification
 
