@@ -9,7 +9,12 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.contracts import NO_ROUTE_CATEGORIES, WorkGraph, canonical_digest
+from verdict.orchestration.contracts import (
+    NO_ROUTE_CATEGORIES,
+    EligibilityStage,
+    WorkGraph,
+    canonical_digest,
+)
 from verdict.orchestration.receipt import _read_bytes_nofollow, verify_run_receipt_from_bytes
 from verdict.orchestration.runtime import NodeRun
 from verdict.outcome_records import build_outcome_records
@@ -38,6 +43,26 @@ def _json(raw: bytes) -> dict[str, Any]:
 
 def _digest(raw: bytes) -> str:
     return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _require_no_selection(data: dict[str, Any]) -> None:
+    candidates = data["candidates"]
+    _require(data["selected"] is None and isinstance(candidates, list))
+    for candidate in candidates:
+        _require(EligibilityStage(candidate["reached"]) is not EligibilityStage.SELECTED)
+
+    omitted, summary = data["candidates_omitted"], data["omitted_summary"]
+    _require(type(omitted) is int and omitted >= 0)
+    if not omitted:
+        _require(summary is None)
+        return
+    _require(isinstance(summary, dict) and summary.keys() <= {"admitted", "cooldown", "rejected"})
+    total = 0
+    for bucket in summary.values():
+        count = bucket["count"]
+        _require(type(count) is int and count > 0 and isinstance(bucket["first_reason"], str))
+        total += count
+    _require(total == omitted)
 
 
 def _preflight(raw: bytes, graph: WorkGraph, run_id: str) -> int:
@@ -98,15 +123,8 @@ def _preflight(raw: bytes, graph: WorkGraph, run_id: str) -> int:
                 == {"state": "BLOCKED", "reason": "dependency blocked: " + ", ".join(deps)}
             )
         else:
-            _require(
-                not nodes[key].depends_on
-                and row["type"] == "eligibility"
-                and row["data"]["selected"] is None
-                and all(
-                    candidate["reached"] != "SELECTED" for candidate in row["data"]["candidates"]
-                )
-                and "selected" not in (row["data"].get("omitted_summary") or {})
-            )
+            _require(not nodes[key].depends_on and row["type"] == "eligibility")
+            _require_no_selection(row["data"])
             state, failure = next(stream), next(stream)
             _require(state["type"] == "node_state" and state["node_id"] == key)
             data = state["data"]
@@ -280,7 +298,13 @@ def _history(
                     "checkpoint",
                 }
             )
-    _require(owner and fence == lease.fence and not pending and state == StoryState.BLOCKED)
+    _require(
+        owner
+        and owner == lease.owner
+        and fence == lease.fence
+        and not pending
+        and state == StoryState.BLOCKED
+    )
     (bound,) = [e for e in entries if e.kind == "story_bound"]
     (intent,) = [e for e in entries if e.kind == "intent"]
     (outcome,) = [e for e in entries if e.kind == "outcome" and "dispatch_id" not in e.fields]

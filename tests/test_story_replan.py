@@ -249,6 +249,15 @@ def test_ambiguous_or_stale_proof_never_clears(
         "false_commit",
         "selected_candidate",
         "omitted_selection",
+        "omitted_missing",
+        "omitted_null",
+        "omitted_malformed",
+        "omitted_wrong_total",
+        "omitted_unknown",
+        "omitted_boolean",
+        "omitted_spurious",
+        "candidate_null",
+        "candidate_unknown",
         "terminal_reason",
         "plan_topology",
         "runtime_layers",
@@ -275,6 +284,24 @@ def test_even_verified_receipts_need_positive_preflight_proof(
     elif case == "omitted_selection":
         rows["eligibility"]["data"].update(
             candidates_omitted=1, omitted_summary={"selected": {"count": 1}}
+        )
+    elif case.startswith("omitted_"):
+        evidence = rows["eligibility"]["data"]
+        evidence["candidates_omitted"] = 0 if case == "omitted_spurious" else 1
+        if case == "omitted_missing":
+            del evidence["omitted_summary"]
+        else:
+            evidence["omitted_summary"] = {
+                "omitted_null": None,
+                "omitted_malformed": {"rejected": {}},
+                "omitted_wrong_total": {"rejected": {"count": 2, "first_reason": "quota"}},
+                "omitted_unknown": {"unknown": {"count": 1, "first_reason": "quota"}},
+                "omitted_boolean": {"rejected": {"count": True, "first_reason": "quota"}},
+                "omitted_spurious": {"rejected": {"count": 1, "first_reason": "quota"}},
+            }[case]
+    elif case in ("candidate_null", "candidate_unknown"):
+        rows["eligibility"]["data"]["candidates"][0]["reached"] = (
+            None if case == "candidate_null" else "UNRECOGNIZED"
         )
     elif case == "terminal_reason":
         rows["run_finished"]["data"]["reason"] = "widget: worker died"
@@ -422,6 +449,37 @@ def test_inconsistent_ledger_never_authorizes(preflight_block: BlockedRun, case:
     with pytest.raises(ValueError):
         run.clear()
     assert not any(e.fields.get("event") == "clear_block" for e in run.ledger.fold())
+
+
+def test_counted_nonselected_omissions_permit_clearance(preflight_block: BlockedRun) -> None:
+    run = preflight_block
+    path = run.run_dir / "events.jsonl"
+    events = [json.loads(line) for line in path.read_bytes().splitlines()]
+    eligibility = next(row["data"] for row in events if row["type"] == "eligibility")
+    eligibility.update(
+        candidates_omitted=1, omitted_summary={"rejected": {"count": 1, "first_reason": "quota"}}
+    )
+    path.write_text("".join(json.dumps(row) + "\n" for row in events))
+    write_run_receipt(run.run_dir)
+    assert run.clear().state is StoryState.INTAKE
+
+
+def test_same_fence_wrong_owner_cannot_authorize(
+    preflight_block: BlockedRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.story_lifecycle.binding import BindingStore
+    from verdict.story_lifecycle.replan import prove_replan
+
+    run = preflight_block
+    repository = resolve_repository(run.repo).repository
+    accepted = run.ports.intake.verify_intake(repository, 42)
+    store = BindingStore(
+        run.ledger.directory.parent.parent, repository, 42, accepted["content_digest"]
+    )
+    with StoryLease.acquire(run.ledger, ttl_seconds=30) as lease, monkeypatch.context() as patch:
+        patch.setattr(lease, "owner", dict(lease.owner, pid=lease.owner["pid"] + 1))
+        with pytest.raises(ValueError, match="replan_not_proven"):
+            prove_replan(lease, store, accepted, run.run_dir, run.ports.clock)
 
 
 def test_concurrent_replans_commit_once(preflight_block: BlockedRun) -> None:
