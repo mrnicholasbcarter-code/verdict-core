@@ -294,6 +294,7 @@ class _CodexPaths:
     accounts: frozenset[str]
     reason: str = ""
     until: str | None = None
+    requires_refresh: bool = False
 
 
 @dataclass
@@ -302,6 +303,7 @@ class _Assessment:
     provider: str
     capacity: CapacityClass
     plan_label: str
+    codex_paths: _CodexPaths | None = None
     failed_stage: EligibilityStage | None = None
     reason: str = ""
     cooldown_until: str | None = None
@@ -510,6 +512,7 @@ class EligibilityLadder:
         self._rows = {str(r.get("id", "")): r for r in inventory_rows if r.get("id")}
         self._connections = list(connections)
         self._refresh_connections = refresh_connections
+        self._selected_codex: dict[str, _CodexPaths] = {}
         self._runtime_evidence = runtime_evidence
         self._current_now = snapshot_time
         self._probe = probe
@@ -751,11 +754,8 @@ class EligibilityLadder:
         from verdict.admission import _BAD_TEST_STATUS, _account, _scoped_connections, admit
 
         row = self._rows[route_id]
-        gateway = [
-            c
-            for c in connections
-            if c.get("isActive") is True and str(c.get("provider", "")).lower() == "codex"
-        ]
+        accounts = [c for c in connections if str(c.get("provider", "")).lower() == "codex"]
+        gateway = [c for c in accounts if c.get("isActive") is True]
         active = _scoped_connections(gateway, route_id=route_id, row=row)
         unknown = ProviderQuota("unknown", None, None)
 
@@ -764,6 +764,11 @@ class EligibilityLadder:
                 CapacityClass.UNKNOWN, "", reason, unknown, frozenset(), reason, until
             )
 
+        owner = resolve_provider(str(row.get("owned_by") or "codex"))
+        if owner != "codex" and not (
+            owner.startswith("codex/") and route_id.lower().startswith(owner + "/")
+        ):
+            return denied("ambiguous_provider")
         if not active:
             return denied("no_active_account")
         if len(gateway) > 1:
@@ -810,7 +815,15 @@ class EligibilityLadder:
                 if other_plan != plan:
                     plan = ""
         quota = provider_quota(viable, "codex", route_id, floor=self._min_quota_percent)
-        return _CodexPaths(capacity, plan, fact, quota, frozenset(_account(c) for c in viable))
+        return _CodexPaths(
+            capacity,
+            plan,
+            fact,
+            quota,
+            frozenset(_account(c) for c in viable),
+            requires_refresh=len(accounts) > 1
+            or any(c.get("rate_limited_until") or c.get("rateLimitedUntil") for c in viable),
+        )
 
     def capacity_class(self, route_id: str) -> CapacityClass:
         """Economic class from the same account evidence used by selection."""
@@ -924,7 +937,9 @@ class EligibilityLadder:
         raw_provider = str(self._rows.get(route_id, {}).get("owned_by", "")).lower()
         provider = resolve_provider(raw_provider) if raw_provider else raw_provider
         provider = provider or route_id.split("/", 1)[0].lower()
-        if route_id.startswith("codex/"):
+        if route_id.startswith("codex/") and provider != "codex":
+            if self._active_cooldown(f"provider:{provider}", now, route_id) is not None:
+                return f"provider:{provider}"
             provider = "codex"
         for key in (f"pool:{pool_of(route_id)}", f"route:{route_id}", f"provider:{provider}"):
             if self._active_cooldown(key, now, route_id) is not None:
@@ -932,16 +947,14 @@ class EligibilityLadder:
         if cache is not None and cache.lookup(route_id, now).state == "negative":
             return f"route:{route_id}"
         if provider == "codex" and route_id in self._rows:
-            previous = self._codex_paths(route_id, self._connections, self._current_now or now)
+            # Pre-selection checks (including reroute confirmation) have no
+            # selection yet. Never reconstruct a selected decision from mutable rows.
+            previous = self._selected_codex.get(route_id)
+            if previous is None:
+                previous = self._codex_paths(route_id, self._connections, self._current_now or now)
             if previous.reason or previous.quota.state == "exhausted":
                 return f"route:{route_id}"
-            if (
-                sum(
-                    str(c.get("provider", "")).lower() == "codex" and c.get("isActive") is True
-                    for c in self._connections
-                )
-                > 1
-            ):
+            if previous.requires_refresh:
                 if self._refresh_connections is None:
                     return f"route:{route_id}"
                 try:
@@ -1038,6 +1051,7 @@ class EligibilityLadder:
             plan_label=plan_label,
             pool=pool,
             capacity_evidence=capacity_evidence,
+            codex_paths=paths,
         )
 
         from verdict.orchestration.health_cache import agentic_capability
@@ -2004,6 +2018,18 @@ class EligibilityLadder:
         )
         for a in assessments:
             if chosen is not None and a.route_id == chosen.route_id:
+                if a.codex_paths is not None:
+                    # Dispatch is keyed only by route. Concurrent selectors must
+                    # not overwrite a different in-flight authorization.
+                    with self._admitted_lock:
+                        original = self._selected_codex.setdefault(a.route_id, a.codex_paths)
+                        if original != a.codex_paths:
+                            a.failed_stage, a.reason = (
+                                EligibilityStage.AVAILABLE,
+                                "codex_evidence_changed",
+                            )
+                            verdicts.append(a.verdict())
+                            continue
                 selected = RouteVerdict(
                     route_id=a.route_id,
                     provider=a.provider,
@@ -2132,6 +2158,7 @@ class EligibilityLadder:
             blocker = self.dispatch_blocker(a.route_id, now=checked_at)
             current = self._assess(a.route_id, requirements, checked_at)
             a.capacity = current.capacity
+            a.codex_paths = current.codex_paths
             a.plan_label = current.plan_label
             a.capacity_evidence = current.capacity_evidence
             a.agentic_capability = current.agentic_capability

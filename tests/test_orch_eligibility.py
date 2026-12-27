@@ -204,6 +204,37 @@ def test_codex_capacity_filter_and_refresh_use_same_gateway_snapshot(
     assert ladder.dispatch_blocker(rid, now=NOW) is not None
 
 
+def test_codex_dispatch_keeps_selected_billing_when_input_mutates(tmp_path: Path) -> None:
+    rid = "codex/gpt-5.5"
+    accounts = [dict(conn("codex"), id=name, quota_percent=60) for name in ("a", "b")]
+    ladder, _ = make_ladder(tmp_path, [row(rid)], accounts, refresh_connections=lambda: accounts)
+    chosen, _ = ladder.select(REQ, now=NOW)
+    assert chosen is not None and chosen.capacity_class is CapacityClass.SUBSCRIPTION
+    for account in accounts:
+        account["authType"] = "apikey"
+    assert ladder.dispatch_blocker(rid, now=NOW) is not None
+
+
+def test_codex_prefix_cannot_hide_owner_cooldown(tmp_path: Path) -> None:
+    import json
+
+    rid = "codex/gpt-5.5"
+    ladder, _ = make_ladder(
+        tmp_path, [row(rid, owned_by="claude")], [conn("codex"), conn("claude")]
+    )
+    until = (NOW + timedelta(minutes=5)).isoformat()
+    (tmp_path / "state.json").write_text(
+        json.dumps(
+            {
+                "health": {},
+                "cooldowns": {"provider:claude": {"until": until, "category": "permission"}},
+            }
+        )
+    )
+    assert ladder.dispatch_blocker(rid, now=NOW) == "provider:claude"
+    assert ladder.select(REQ, now=NOW)[0] is None
+
+
 class TestDiscovered:
     def test_opaque_routers_skipped(self, tmp_path: Path) -> None:
         rows = [

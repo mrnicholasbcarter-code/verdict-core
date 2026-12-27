@@ -1313,6 +1313,8 @@ class RacingSelector(Selector):
         "empty_quota",
         "unknown_quota",
         "replaced",
+        "spark_lost",
+        "inactive_paid",
         "unauthorized",
         "billing",
         "unchanged",
@@ -1337,6 +1339,11 @@ async def test_codex_sibling_lost_before_launch(repo: Path, change: str) -> None
     )
     ready = dict(conn("codex"), id="b", quota_percent=60)
     accounts = [ready, cooled]
+    if change == "spark_lost":
+        ready["rate_limited_until"] = {"spark": "2099-01-01T00:00:00Z"}
+        accounts = [ready]
+    elif change == "inactive_paid":
+        accounts = [ready, dict(conn("codex", auth="apikey", active=False), id="c")]
     reads = 0
 
     def refresh() -> list[dict[str, Any]]:
@@ -1346,6 +1353,10 @@ async def test_codex_sibling_lost_before_launch(repo: Path, change: str) -> None
             return accounts
         if change == "unavailable":
             raise OSError("snapshot unavailable")
+        if change == "spark_lost":
+            return [dict(ready, isActive=False)]
+        if change == "inactive_paid":
+            return [ready, dict(accounts[1], isActive=True)]
         if change == "lost":
             return [cooled]
         if change == "billing":
