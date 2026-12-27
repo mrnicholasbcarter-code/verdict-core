@@ -215,6 +215,63 @@ def test_codex_dispatch_keeps_selected_billing_when_input_mutates(tmp_path: Path
     assert ladder.dispatch_blocker(rid, now=NOW) is not None
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"isActive": False},
+        {"quota_percent": 0},
+        {"authType": "apikey"},
+        {"testStatus": "unauthorized"},
+    ],
+)
+def test_codex_single_account_local_revocation(tmp_path: Path, change: dict[str, Any]) -> None:
+    rid = "codex/gpt-5.5"
+    account = dict(conn("codex"), id="a", quota_percent=60)
+    ladder, _ = make_ladder(tmp_path, [row(rid)], [account])
+    chosen, _ = ladder.select(REQ, now=NOW)
+    assert chosen is not None and chosen.capacity_class is CapacityClass.SUBSCRIPTION
+    assert ladder.dispatch_blocker(rid, now=NOW) is None
+    account.update(change)
+    assert ladder.dispatch_blocker(rid, now=NOW) is not None
+
+
+@pytest.mark.parametrize("terminal", ["success", "failure", "revoked", "session_failure"])
+def test_codex_authorization_lasts_until_last_dispatch_finishes(
+    tmp_path: Path, terminal: str
+) -> None:
+    rid = "codex/gpt-5.5"
+    account = dict(conn("codex"), id="a", quota_percent=60)
+    ladder, _ = make_ladder(tmp_path, [row(rid)], [account])
+    for _ in range(2):
+        chosen, _ = ladder.select(REQ, now=NOW)
+        assert chosen is not None and chosen.capacity_class is CapacityClass.SUBSCRIPTION
+        assert ladder.dispatch_blocker(rid, now=NOW) is None
+    ladder.record_success(rid, now=NOW)
+    account["id"] = "b"
+    assert ladder.select(REQ, now=NOW)[0] is None  # second dispatch is still in flight
+    if terminal == "success":
+        ladder.record_success(rid, now=NOW)
+    elif terminal == "revoked":
+        assert ladder.dispatch_blocker(rid, now=NOW) is not None
+    elif terminal == "session_failure":
+        from verdict.orchestration.contracts import WorkerTerminal
+
+        ladder.record_session_failure(
+            rid,
+            FailureClassification("verification_failed", "REROUTE", 0, "none"),
+            WorkerTerminal(ok=False, model=rid),
+            now=NOW,
+            provenance="fixture",
+        )
+    else:
+        ladder.record_failure(
+            rid, FailureClassification("verification_failed", "REROUTE", 0, "none"), now=NOW
+        )
+    chosen, _ = ladder.select(REQ, now=NOW)
+    assert chosen is not None and chosen.capacity_class is CapacityClass.SUBSCRIPTION
+    assert ladder.dispatch_blocker(rid, now=NOW) is None
+
+
 def test_codex_prefix_cannot_hide_owner_cooldown(tmp_path: Path) -> None:
     import json
 

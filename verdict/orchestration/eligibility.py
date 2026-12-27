@@ -512,7 +512,7 @@ class EligibilityLadder:
         self._rows = {str(r.get("id", "")): r for r in inventory_rows if r.get("id")}
         self._connections = list(connections)
         self._refresh_connections = refresh_connections
-        self._selected_codex: dict[str, _CodexPaths] = {}
+        self._selected_codex: dict[str, tuple[_CodexPaths, int]] = {}
         self._runtime_evidence = runtime_evidence
         self._current_now = snapshot_time
         self._probe = probe
@@ -913,6 +913,18 @@ class EligibilityLadder:
         """Confirmations one select may send; 0 means confirmations are disabled."""
         return self._max_probes
 
+    def _release_codex(self, route_id: str) -> None:
+        """Finish one selection without releasing overlapping dispatches of this route."""
+        with self._admitted_lock:
+            selected = self._selected_codex.get(route_id)
+            if selected is None:
+                return
+            paths, count = selected
+            if count == 1:
+                del self._selected_codex[route_id]
+            else:
+                self._selected_codex[route_id] = (paths, count - 1)
+
     def dispatch_blocker(self, route_id: str, *, now: datetime) -> str | None:
         """Launch-critical re-check immediately before dispatch (BOD-223).
 
@@ -923,6 +935,12 @@ class EligibilityLadder:
         when the route may still launch. A blocked route must not be launched;
         the caller reselects from this refreshed evidence.
         """
+        blocker = self._dispatch_check(route_id, now)
+        if blocker is not None:
+            self._release_codex(route_id)
+        return blocker
+
+    def _dispatch_check(self, route_id: str, now: datetime) -> str | None:
         cache = getattr(self, "_health_cache", None)
         if cache is not None and cache.path.exists():
             cache.reload()
@@ -949,9 +967,12 @@ class EligibilityLadder:
         if provider == "codex" and route_id in self._rows:
             # Pre-selection checks (including reroute confirmation) have no
             # selection yet. Never reconstruct a selected decision from mutable rows.
-            previous = self._selected_codex.get(route_id)
-            if previous is None:
-                previous = self._codex_paths(route_id, self._connections, self._current_now or now)
+            selected = self._selected_codex.get(route_id)
+            previous = (
+                selected[0]
+                if selected
+                else self._codex_paths(route_id, self._connections, self._current_now or now)
+            )
             if previous.reason or previous.quota.state == "exhausted":
                 return f"route:{route_id}"
             if previous.requires_refresh:
@@ -963,15 +984,17 @@ class EligibilityLadder:
                     return f"route:{route_id}"
                 if not fresh_connections:
                     return f"route:{route_id}"
-                refreshed = self._codex_paths(route_id, fresh_connections, now)
-                if (
-                    refreshed.reason
-                    or refreshed.accounts != previous.accounts
-                    or refreshed.capacity != previous.capacity
-                    or refreshed.fact != previous.fact
-                    or refreshed.quota.state != previous.quota.state
-                ):
-                    return f"route:{route_id}"
+            else:
+                fresh_connections = self._connections
+            refreshed = self._codex_paths(route_id, fresh_connections, now)
+            if (
+                refreshed.reason
+                or refreshed.accounts != previous.accounts
+                or refreshed.capacity != previous.capacity
+                or refreshed.fact != previous.fact
+                or refreshed.quota.state != previous.quota.state
+            ):
+                return f"route:{route_id}"
         return None
 
     def _active_cooldown(
@@ -2022,7 +2045,7 @@ class EligibilityLadder:
                     # Dispatch is keyed only by route. Concurrent selectors must
                     # not overwrite a different in-flight authorization.
                     with self._admitted_lock:
-                        original = self._selected_codex.setdefault(a.route_id, a.codex_paths)
+                        original, count = self._selected_codex.get(a.route_id, (a.codex_paths, 0))
                         if original != a.codex_paths:
                             a.failed_stage, a.reason = (
                                 EligibilityStage.AVAILABLE,
@@ -2030,6 +2053,7 @@ class EligibilityLadder:
                             )
                             verdicts.append(a.verdict())
                             continue
+                        self._selected_codex[a.route_id] = (original, count + 1)
                 selected = RouteVerdict(
                     route_id=a.route_id,
                     provider=a.provider,
@@ -2155,7 +2179,9 @@ class EligibilityLadder:
             if a.provider in blocked:
                 continue
             checked_at = max(now, datetime.now(timezone.utc))
-            blocker = self.dispatch_blocker(a.route_id, now=checked_at)
+            # A deferred candidate is not a selected dispatch; its check must
+            # not release another worker's authorization on the same route.
+            blocker = self._dispatch_check(a.route_id, checked_at)
             current = self._assess(a.route_id, requirements, checked_at)
             a.capacity = current.capacity
             a.codex_paths = current.codex_paths
@@ -2376,6 +2402,7 @@ class EligibilityLadder:
     def record_failure(
         self, route_id: str, failure: FailureClassification, *, now: datetime
     ) -> None:
+        self._release_codex(route_id)
         with self._persist_lock:
             retry_after = failure.cooldown_seconds if failure.cooldown_seconds > 0 else None
             seconds = cooldown_seconds_for(failure.category, retry_after)
@@ -2410,6 +2437,10 @@ class EligibilityLadder:
         """Project real session failure into the same cache subsequent runs read."""
         from verdict.orchestration.session_feedback import record_worker_failure
 
+        # DagRuntime calls record_failure next only for scoped cooldowns.
+        if failure.scope == "none" or failure.cooldown_seconds <= 0:
+            self._release_codex(route_id)
+
         cache = getattr(self, "_health_cache", None)
         if cache is None:
             return None
@@ -2429,6 +2460,7 @@ class EligibilityLadder:
     def record_success(self, route_id: str, *, now: datetime) -> None:
         from verdict.admit_prove_confirm import record_dispatch_observation
 
+        self._release_codex(route_id)
         record_dispatch_observation(route_id, healthy=True, observed_at=now)
         with self._persist_lock:
             pool_key = f"pool:{pool_of(route_id)}"
