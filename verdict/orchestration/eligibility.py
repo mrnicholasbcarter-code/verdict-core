@@ -2402,7 +2402,6 @@ class EligibilityLadder:
     def record_failure(
         self, route_id: str, failure: FailureClassification, *, now: datetime
     ) -> None:
-        self._release_codex(route_id)
         with self._persist_lock:
             retry_after = failure.cooldown_seconds if failure.cooldown_seconds > 0 else None
             seconds = cooldown_seconds_for(failure.category, retry_after)
@@ -2424,6 +2423,8 @@ class EligibilityLadder:
                     provider = route_id.split("/", 1)[0].lower()
                 self._state["cooldowns"][f"provider:{provider}"] = dict(entry)
             self._persist()
+        # Publish the veto before allowing a replacement, without nesting locks.
+        self._release_codex(route_id)
 
     def record_session_failure(
         self,

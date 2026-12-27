@@ -272,6 +272,43 @@ def test_codex_authorization_lasts_until_last_dispatch_finishes(
     assert ladder.dispatch_blocker(rid, now=NOW) is None
 
 
+def test_codex_failure_publishes_cooldown_before_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    rid = "codex/gpt-5.5"
+    account = dict(conn("codex"), id="a", quota_percent=60)
+    ladder, _ = make_ladder(tmp_path, [row(rid)], [account])
+    assert ladder.select(REQ, now=NOW)[0] is not None
+    assert ladder.dispatch_blocker(rid, now=NOW) is None
+    account["id"] = "b"
+    released, resume = Event(), Event()
+    release = ladder._release_codex
+
+    def pause_after_release(route_id: str) -> None:
+        release(route_id)
+        released.set()
+        assert resume.wait(timeout=10)
+
+    monkeypatch.setattr(ladder, "_release_codex", pause_after_release)
+    failure = FailureClassification("rate_limited", "REROUTE", 60, "provider")
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(ladder.record_failure, rid, failure, now=NOW)
+        try:
+            assert released.wait(timeout=10)
+            replacement, _ = ladder.select(REQ, now=NOW)
+            assert replacement is None or ladder.dispatch_blocker(rid, now=NOW) is not None
+            # A second reader cannot rely on the original ladder's in-memory veto.
+            fresh, _ = make_ladder(tmp_path, [row(rid)], [account])
+            assert fresh.dispatch_blocker(rid, now=NOW) == "pool:codex"
+        finally:
+            resume.set()
+            pending.result(timeout=10)
+    assert ladder.select(REQ, now=NOW + timedelta(seconds=61))[0] is not None
+
+
 def test_codex_prefix_cannot_hide_owner_cooldown(tmp_path: Path) -> None:
     import json
 
