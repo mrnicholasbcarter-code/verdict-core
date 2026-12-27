@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock
+
+import pytest
 
 from verdict.orchestration import controller_operations as operations
 from verdict.orchestration.contracts import WorkerTerminal
@@ -87,6 +89,7 @@ def test_route_contract_refusal_never_dispatches_to_the_worker(monkeypatch, tmp_
     monkeypatch.setattr(
         "verdict.orchestration.controller_operations._preflight_worker_route", refuse
     )
+    assert True
     terminal = asyncio.run(
         operations.bounded_executor_call(
             spy,
@@ -163,3 +166,311 @@ def test_preflight_refusal_is_route_failure_and_verification_failure_is_preserve
     )
     assert refused.action == "REROUTE"
     assert verification.action == "CORRECT_IMPLEMENTATION"
+
+
+def test_same_executor_and_prompt_changes_obtain_distinct_contracts():
+    from verdict.orchestration.model_preflight import contract_for_executor
+
+    exe = type("E", (), {"__str__": lambda self: "fake"})()
+    one = contract_for_executor(
+        exe, route_id="p/model", phase="worker", prompt="OWNED_FILES: a.py", tools=True
+    )
+    two = contract_for_executor(
+        exe, route_id="p/model", phase="worker", prompt="OWNED_FILES: b.py", tools=True
+    )
+    assert one.digest != two.digest
+    assert (
+        one.digest
+        == contract_for_executor(
+            exe, route_id="p/model", phase="worker", prompt="OWNED_FILES: a.py", tools=True
+        ).digest
+    )
+
+
+@pytest.mark.parametrize("phase", ["worker", "planner"])
+def test_contract_digest_tracks_worker_route_and_phase(monkeypatch, tmp_path: Path, phase: str):
+    spy = SpyExecutor()
+    got = []
+
+    def save(contract, mechanism, clock):
+        got.append(contract)
+        return _qualifies(contract)
+
+    monkeypatch.setattr("verdict.orchestration.controller_operations._preflight_worker_route", save)
+    asyncio.run(
+        operations.bounded_executor_call(
+            spy,
+            "some prompt",
+            route_id="provider/route-b",
+            cwd=tmp_path,
+            timeout_seconds=2.0,
+            run_dir=None,
+            phase=phase,
+            attempt_id="x1",
+        )
+    )
+    assert got == [] if phase != "worker" else len(got) == 1
+    if got:
+        assert got[0].route_id == "provider/route-b"
+        assert got[0].operation == "implement"
+
+
+def test_live_direct_mechanism_uses_the_executor_transport_and_a_nonwriting_probe(
+    monkeypatch, tmp_path: Path
+):
+    """A probe is a real route-bound model request, not a static 'healthy' flag."""
+    from verdict.orchestration.executors import DirectGatewayExecutor
+    from verdict.orchestration.model_preflight import contract_for_executor
+
+    exe = DirectGatewayExecutor(base_url="http://fake:20128", api_key="k")
+    calls = []
+
+    class Response:
+        status_code = 200
+        headers: ClassVar[dict] = {}
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "model": "cc/test",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "type": "function",
+                                    "function": {"name": "submit", "arguments": '{"answer": "ok"}'},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            }
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, *, json, headers):
+            calls.append((url, json, headers))
+            return Response()
+
+    monkeypatch.setattr("httpx.AsyncClient", lambda **kw: Client())
+    mech = exe.preflight_mechanism()
+    contract = contract_for_executor(
+        exe,
+        route_id="cc/test",
+        phase="worker",
+        prompt="OWNED_FILES: a.py\nmake the change",
+        tools=True,
+    )
+    result = asyncio.run(mech.probe(contract))
+    assert calls
+    assert calls[0][0].endswith("/v1/chat/completions")
+    assert calls[0][1]["model"] == "cc/test"
+    assert calls[0][1]["tools"]
+    assert result.get("tool_name") == "submit"
+    assert result.get("arguments") == {"answer": "ok"}
+
+
+@pytest.mark.asyncio
+async def test_direct_executor_does_not_send_worker_when_route_probe_lacks_tool(tmp_path: Path):
+    from verdict.orchestration.executors import DirectGatewayExecutor
+
+    exe = DirectGatewayExecutor(base_url="http://fake:20128", api_key="k")
+    calls = []
+
+    class Response:
+        status_code = 200
+        headers: ClassVar[dict] = {}
+        text = '{"model":"cc/test","choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}'
+
+        def json(self):
+            return {
+                "model": "cc/test",
+                "choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}],
+            }
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, *, json, headers):
+            calls.append(json)
+            return Response()
+
+    exe.preflight_mechanism = lambda: type(
+        "M", (), {"probe": lambda self, contract: Response().json()}
+    )()
+    import httpx
+
+    old = httpx.AsyncClient
+    httpx.AsyncClient = lambda **kw: Client()
+    try:
+        terminal = await operations.bounded_executor_call(
+            exe,
+            "implement\nOWNED_FILES: a.py",
+            route_id="cc/test",
+            cwd=tmp_path,
+            timeout_seconds=5,
+            run_dir=None,
+            phase="worker",
+            attempt_id="attempt-1",
+        )
+    finally:
+        httpx.AsyncClient = old
+    assert terminal.ok is False and terminal.error == "preflight_refused"
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_real_executor_tool_less_probe_never_reaches_work(monkeypatch, tmp_path: Path):
+    import httpx
+
+    from verdict.orchestration.executors import DirectGatewayExecutor
+
+    exe = DirectGatewayExecutor(base_url="http://fake:20128", api_key="k")
+    requests = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            requests.append(kwargs["json"])
+            return httpx.Response(
+                200,
+                json={
+                    "model": "cc/test",
+                    "choices": [{"finish_reason": "stop", "message": {"content": "OK"}}],
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
+    terminal = await operations.bounded_executor_call(
+        exe,
+        "implement\nOWNED_FILES: a.py",
+        route_id="cc/test",
+        cwd=tmp_path,
+        timeout_seconds=5,
+        run_dir=None,
+        phase="worker",
+        attempt_id="attempt-1",
+    )
+    assert terminal.ok is False
+    assert terminal.error == "preflight_refused"
+    assert len(requests) == 1
+    assert requests[0]["tools"]
+    assert not (tmp_path / "a.py").exists()
+
+
+@pytest.mark.asyncio
+async def test_real_executor_passes_dispatch_only_after_matching_tool_probe(
+    monkeypatch, tmp_path: Path
+):
+    import httpx
+
+    from verdict.orchestration.executors import DirectGatewayExecutor
+
+    exe = DirectGatewayExecutor(base_url="http://fake:20128", api_key="k")
+    requests = []
+
+    class Response:
+        headers: ClassVar[dict] = {"content-type": "application/json"}
+        status_code = 200
+        text = ""
+
+        def __init__(self, body):
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, *, json, headers):
+            requests.append(json)
+            return Response(
+                {
+                    "model": "cc/test",
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "type": "function",
+                                        "function": {
+                                            "name": "submit",
+                                            "arguments": '{"answer":"ok"}',
+                                        },
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                }
+            )
+
+        def stream(self, *args, **kwargs):
+            requests.append({"stream": kwargs.get("json", {})})
+
+            class Stream(Response):
+                def __init__(self):
+                    super().__init__({})
+                    self.headers = httpx.Headers({"content-type": "application/json"})
+                    self.status_code = 200
+                    self.request = httpx.Request("POST", "http://fake:20128/v1/chat/completions")
+
+                async def __aenter__(self):
+                    return self
+
+                async def __aexit__(self, *args):
+                    return False
+
+                async def aiter_lines(self):
+                    event = {
+                        "model": "cc/test",
+                        "choices": [
+                            {"delta": {"content": "RESULT: DONE"}, "finish_reason": "stop"}
+                        ],
+                    }
+                    yield "data: " + __import__("json").dumps(event)
+                    yield "data: [DONE]"
+
+            return Stream()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
+    terminal = await operations.bounded_executor_call(
+        exe,
+        "implement\nOWNED_FILES: a.py",
+        route_id="cc/test",
+        cwd=tmp_path,
+        timeout_seconds=5,
+        run_dir=None,
+        phase="worker",
+        attempt_id="attempt-1",
+    )
+    assert terminal.output == "RESULT: DONE"
+    assert len(requests) == 2
+    assert requests[0]["tool_choice"] == "required"
+    assert not (tmp_path / "a.py").exists()

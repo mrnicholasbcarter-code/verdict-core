@@ -1036,6 +1036,10 @@ class DirectGatewayExecutor:
         self.api_key = api_key or resolve_api_key() or os.environ.get("OPENAI_API_KEY", "").strip()
         self.timeout_connect = timeout_connect
 
+    def preflight_mechanism(self) -> Any:
+        """Route-bound real tool probe; returns observations, never edits."""
+        return _DirectPreflightMechanism(self)
+
     def _headers(self) -> dict[str, str]:
         """Per-request headers, with the OmniRoute evidence opt-outs (BOD-219).
 
@@ -1973,3 +1977,68 @@ class MixedExecutor:
             run_id=run_id,
             node_id=node_id,
         )
+
+
+class _DirectPreflightMechanism:
+    """A no-tools-write probe over the executor's own route/credentials/transport."""
+
+    def __init__(self, executor: Any) -> None:
+        self.executor = executor
+
+    async def probe(self, contract: Any) -> dict[str, Any]:
+        import httpx
+
+        base = self.executor.base_url.rstrip("/")
+        payload = {
+            "model": contract.route_id,
+            "messages": [{"role": "user", "content": "Return a tool call with valid arguments."}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "submit",
+                        "description": "Return a structured response",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"answer": {"type": "string"}},
+                            "required": ["answer"],
+                        },
+                    },
+                }
+            ],
+            "tool_choice": "required",
+            "stream": False,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.post(
+                    f"{base}/v1/chat/completions", json=payload, headers=self.executor._headers()
+                )
+        except (httpx.TimeoutException, httpx.TransportError, OSError):
+            return {"status": 0}
+        status = getattr(response, "status_code", 0)
+        if status != 200:
+            retry = getattr(response, "headers", {}).get("retry-after")
+            return {
+                "status": status,
+                "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
+            }
+        body = response.json()
+        choices = body.get("choices") or []
+        message = choices[0].get("message", {}) if choices else {}
+        calls = message.get("tool_calls") or []
+        call = calls[0] if calls else {}
+        fn = call.get("function", {}) if isinstance(call, dict) else {}
+        raw_args = fn.get("arguments", {})
+        try:
+            arguments = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+        except ValueError:
+            arguments = None
+        return {
+            "ok": True,
+            "route_id": contract.route_id,
+            "model_id": body.get("model", ""),
+            "content_type": "application/json" if isinstance(arguments, Mapping) else "text/plain",
+            "tool_name": fn.get("name"),
+            "arguments": arguments,
+        }

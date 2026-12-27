@@ -392,19 +392,28 @@ async def bounded_executor_call(
 
     started = time.monotonic()
     if phase == "worker":
-        from verdict.orchestration.model_preflight import PreflightContract
+        from verdict.orchestration.model_preflight import contract_for_executor
 
-        contract = PreflightContract(
-            operation="implement",
-            executor=type(executor).__name__,
-            mode="structured-tool",
-            input_schema_digest="worker-structured-v1",
-            route_id=route_id,
-            model_id=route_id,
-            input_shape={"dependencies": {}, "attachments": {}, "return_schema": {}},
+        contract = contract_for_executor(
+            executor, route_id=route_id, phase=phase, prompt=prompt, tools=True
         )
-        mechanism = getattr(executor, "_preflight_mechanism", None)
-        result = _preflight_worker_route(contract, mechanism, None)
+        mechanism = (
+            executor.preflight_mechanism()
+            if callable(getattr(executor, "preflight_mechanism", None))
+            else None
+        )
+        result = None
+        if mechanism is not None and asyncio.iscoroutinefunction(getattr(mechanism, "probe", None)):
+            from verdict.orchestration.model_preflight import probe_route
+
+            # A coroutine mechanism must run inside this call's existing loop;
+            # do not start a second loop while the dispatch await is active.
+            probe_answer = await mechanism.probe(contract)
+            result = probe_route(
+                contract, type("Fixed", (), {"probe": lambda self, _: probe_answer})()
+            )
+        else:
+            result = _preflight_worker_route(contract, mechanism, None)
         if result is None or not result.passed:
             return WorkerTerminal(
                 ok=False,

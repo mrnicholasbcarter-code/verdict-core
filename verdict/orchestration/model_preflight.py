@@ -169,6 +169,16 @@ def probe_route(
     at = _clock_now(clock)
     try:
         answer = mechanism.probe(contract)
+        if hasattr(answer, "__await__"):
+            import asyncio
+
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                answer = asyncio.run(answer)
+            else:
+                answer.close()
+                raise RuntimeError("awaitable_mechanism_requires_async_dispatch")
     except Exception as exc:  # Never leak provider response text or credentials.
         return _fail(contract, "probe_exception", at, [type(exc).__name__])
     if not isinstance(answer, Mapping):
@@ -196,3 +206,24 @@ def probe_route(
     # Validate serialization before returning; receipt remains immutable.
     PreflightReceipt(contract, result)
     return result
+
+
+def contract_for_executor(
+    executor: Any, *, route_id: str, phase: str, prompt: str, tools: bool
+) -> PreflightContract:
+    """Bind the gate to the actual executor and a tested tool request shape."""
+    request = {
+        "phase": phase,
+        "prompt_digest": _digest(prompt),
+        "tools": bool(tools),
+        "response": "FILE_RESULT" if phase == "worker" else "structured",
+    }
+    return PreflightContract(
+        operation="implement" if phase == "worker" else phase,
+        executor=type(executor).__name__,
+        mode="structured-tool",
+        input_schema_digest=_digest(request),
+        route_id=route_id,
+        model_id=route_id,
+        input_shape={name: {} for name in _FIELDS},
+    )
