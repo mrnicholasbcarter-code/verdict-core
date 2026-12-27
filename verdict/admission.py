@@ -910,26 +910,16 @@ def _quota_blocked_until(
     now: datetime,
     last_success: datetime | None = None,
 ) -> datetime | None:
-    if (
-        resolve_provider(str(connection.get("provider") or "")) == "codex"
-        and connection.get("rateLimitedUntil") is not None
-        and connection.get("scope_type") not in {"model", "account", "provider", "pool"}
-    ):
-        return _parse_iso(connection.get("rateLimitedUntil")) or datetime.max.replace(
-            tzinfo=timezone.utc
-        )
-    if connection.get("scope_id") and connection.get("scope_type") not in {
-        "model",
-        "account",
-        "provider",
-        "pool",
-    }:
-        return datetime.max.replace(tzinfo=timezone.utc)
     quota = QuotaEvidence.from_connection(connection)
-    if quota.scope == "model" and (
-        not quota.scope_id or canonical_route_id(quota.scope_id) != canonical_route_id(route_id)
+    # Only a positively identified different model can exclude a restriction.
+    if (
+        quota.scope == "model"
+        and quota.scope_id
+        and canonical_route_id(quota.scope_id) != canonical_route_id(route_id)
     ):
         return None
+    if connection.get("rateLimitedUntil") is not None and quota.observed_cooldown_until is None:
+        return datetime.max.replace(tzinfo=timezone.utc)
     return quota.blocked_until(now, last_success)
 
 
@@ -1165,10 +1155,8 @@ def _judge(
         )
         if until is None:
             continue
-        if (
-            provider == "codex"
-            and conn.get("rateLimitedUntil") is not None
-            and conn.get("scope_type") == "unknown"
+        if (quota.scope == "model" and not quota.scope_id) or (
+            provider == "codex" and conn.get("scope_type") == "unknown"
         ):
             quota = replace(quota, scope="provider", scope_id=provider)
         if quota.scope == "model":
@@ -1211,11 +1199,7 @@ def _judge(
         for form in account_forms(str(c.get("pool_id") or c.get("subscription_pool_id") or ""))
     }
     if provider == "codex":
-        pools = pool_markers | {
-            form
-            for c in active
-            for form in account_forms(str(c.get("pool_id") or c.get("subscription_pool_id") or ""))
-        }
+        pools = pool_markers | active_pools
         for observation in runtime.observations:
             scope, _, name = observation.key.partition(":")
             if scope == "account" and account_forms(name) & active_accounts:
@@ -1225,7 +1209,12 @@ def _judge(
     provider_obs = tuple(
         o
         for o in provider_obs_all
-        if (not o.account_id or account_forms(o.account_id) & active_accounts)
+        if (
+            not o.account_id
+            or account_forms(o.account_id) & active_accounts
+            # The account reporting a pool restriction is not its target.
+            or (o.key.startswith("pool:") and o.state in {"cooldown", "exhausted", "unauthorized"})
+        )
         and (
             not o.workspace_id
             or account_forms(o.workspace_id) & active_workspaces

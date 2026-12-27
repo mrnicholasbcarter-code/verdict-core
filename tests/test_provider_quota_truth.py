@@ -101,6 +101,37 @@ def test_codex_limit_recovery(
     assert admitted.first_failure(route).until == stamp(minutes)
 
 
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_missing_model_scope_blocks_live_gateway_restriction(provider: str) -> None:
+    route = f"{provider}/x"
+    until = (NOW + timedelta(minutes=5)).isoformat()
+    base = {"provider": provider, "isActive": True}
+    connections = sanitize_connections(
+        [dict(base, id="a", scope_type="model", rateLimitedUntil=until), dict(base, id="b")]
+    )
+    result = admit(
+        [{"id": route, "account_id": "b"}], connections, None, now=NOW, require_runtime=False
+    )
+    assert route not in result
+    assert result.first_failure(route).until == until
+
+
+@pytest.mark.parametrize("scope", [{}, {"scope_type": "unrecognized"}])
+@pytest.mark.parametrize("expiry", [None, 0, -1])
+def test_codex_scope_metadata_is_not_a_current_restriction(
+    scope: dict[str, str], expiry: int | None
+) -> None:
+    route = "codex/x"
+    raw = {"provider": "codex", "id": "a", "isActive": True, "scope_id": "a", **scope}
+    if expiry is not None:
+        raw["rateLimitedUntil"] = (NOW + timedelta(minutes=expiry)).isoformat()
+    result = admit(
+        [{"id": route}], sanitize_connections([raw]), None, now=NOW, require_runtime=False
+    )
+    assert route in result
+    assert not result.launchable(route)
+
+
 def connection():
     return json.loads(Path("tests/fixtures/provider_quota_truth.json").read_text())
 

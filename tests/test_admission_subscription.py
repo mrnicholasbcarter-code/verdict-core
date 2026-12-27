@@ -594,13 +594,12 @@ def test_codex_scope_and_binding(
                 base,
                 id="a",
                 pool_id="one",
+                workspace_id="here",
                 providerSpecificData={"codexScopeRateLimitedUntil": windows},
             ),
-            {**base, "id": "b", "pool_id": "two", **sibling},
+            {**base, "id": "b", "pool_id": "two", "workspace_id": "other", **sibling},
         ]
     )
-    connections[0]["workspace_id"] = "here"
-    connections[1]["workspace_id"] = "other"
     if reverse:
         connections.reverse()
     admitted = admit([row], connections, None, now=NOW, require_runtime=False)
@@ -702,21 +701,24 @@ def test_non_codex_legacy_pool_without_connection_marker_keeps_subscription() ->
     assert "openai/gpt-4" in admitted
 
 
-def test_blocked_account_health_does_not_authorize_an_unproven_sibling() -> None:
-    route = "cx/gpt-5.5"
+@pytest.mark.parametrize("provider", ["codex", "openai"])
+def test_blocked_account_health_does_not_authorize_an_unproven_sibling(provider: str) -> None:
+    route = f"{provider}/gpt-5.5"
     connections = sanitize_connections(
-        [{"provider": "codex", "isActive": True, "id": name} for name in ("a", "b")]
+        [{"provider": provider, "isActive": True, "id": name} for name in ("a", "b")]
     )
     runtime = RuntimeEvidence(
         (
             RuntimeObservation(
-                "provider:codex", "exhausted", "quota_exhausted", "test", account_id="a"
+                f"provider:{provider}", "exhausted", "quota_exhausted", "test", account_id="a"
             ),
-            RuntimeObservation("provider:codex", "healthy", "credits", "test", account_id="a"),
+            RuntimeObservation(
+                f"provider:{provider}", "healthy", "credits", "test", account_id="a"
+            ),
         )
     )
     result = admit(
-        [{"id": route, "owned_by": "codex"}], connections, runtime, now=NOW, require_runtime=False
+        [{"id": route, "owned_by": provider}], connections, runtime, now=NOW, require_runtime=False
     )
     assert route in result
     assert not result.launchable(route)
@@ -731,10 +733,18 @@ def test_canonical_codex_pool_cooldown_is_wide() -> None:
     runtime = RuntimeEvidence(
         (RuntimeObservation("pool:codex", "cooldown", "payment", "test", until=until),)
     )
-    assert route not in admit([{"id": route}], connections, runtime, now=NOW, require_runtime=False)
+    result = admit(
+        [{"id": route, "owned_by": "codex"}], connections, runtime, now=NOW, require_runtime=False
+    )
+    assert route not in result
+    assert result.first_failure(route).reason == "payment"
 
 
-def test_pool_scope_remains_wide_when_observation_names_an_account() -> None:
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("binding", [{}, {"account_id": "b"}])
+def test_pool_scope_remains_wide_when_observation_names_an_account(
+    reverse: bool, binding: dict[str, str]
+) -> None:
     route = "cx/gpt-5.5"
     connections = sanitize_connections(
         [
@@ -750,7 +760,27 @@ def test_pool_scope_remains_wide_when_observation_names_an_account() -> None:
             ),
         )
     )
-    assert route not in admit([{"id": route}], connections, runtime, now=NOW, require_runtime=False)
+    if reverse:
+        connections.reverse()
+    row = {"id": route, "owned_by": "codex", **binding}
+    result = admit([row], connections, runtime, now=NOW, require_runtime=False)
+    assert route not in result
+    assert result.first_failure(route).until == until
+
+
+def test_pool_scope_does_not_transfer_account_health_to_bound_sibling() -> None:
+    route = "codex/x"
+    connections = sanitize_connections(
+        [{"provider": "codex", "isActive": True, "id": "b", "pool_id": "shared"}]
+    )
+    runtime = RuntimeEvidence(
+        (RuntimeObservation("pool:shared", "healthy", "credits", "test", account_id="a"),)
+    )
+    result = admit(
+        [{"id": route, "account_id": "b"}], connections, runtime, now=NOW, require_runtime=False
+    )
+    assert route in result
+    assert not result.launchable(route)
 
 
 def test_quota_scope_id_overrides_containing_connection_account() -> None:
@@ -769,22 +799,31 @@ def test_quota_scope_id_overrides_containing_connection_account() -> None:
             {"provider": "codex", "isActive": True, "id": "b"},
         ]
     )
-    assert route not in admit(
-        [{"id": route, "account_id": "b"}], connections, None, now=NOW, require_runtime=False
+    result = admit(
+        [{"id": route, "owned_by": "codex", "account_id": "b"}],
+        connections,
+        None,
+        now=NOW,
+        require_runtime=False,
     )
+    assert route not in result
+    assert result.first_failure(route).until == until
 
 
-def test_encoded_codex_account_applies_account_runtime_blocker() -> None:
+@pytest.mark.parametrize("scope", ["account:a", "pool:codex", "provider:codex"])
+def test_encoded_codex_account_applies_account_runtime_blocker(scope: str) -> None:
     route = "codex/a/gpt-5.5"
     connections = sanitize_connections(
         [{"provider": "codex", "isActive": True, "id": name} for name in ("a", "b")]
     )
     runtime = RuntimeEvidence(
-        (RuntimeObservation("account:a", "unauthorized", "authentication", "test"),)
+        (RuntimeObservation(scope, "unauthorized", "authentication", "test"),)
     )
-    assert route not in admit(
+    result = admit(
         [{"id": route, "owned_by": "codex/a"}], connections, runtime, now=NOW, require_runtime=False
     )
+    assert route not in result
+    assert result.first_failure(route).reason == "authentication"
 
 
 def test_workspace_binding_survives_connection_sanitization() -> None:
