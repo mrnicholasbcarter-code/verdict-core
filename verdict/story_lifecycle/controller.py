@@ -321,7 +321,7 @@ def clear_block(
                 from verdict.story_lifecycle.replan import prove_replan
 
                 evidence["replan"] = prove_replan(
-                    ledger,
+                    lease,
                     BindingStore(state_home, identity.repository, issue, digest),
                     accepted,
                     run_dir,

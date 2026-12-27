@@ -16,7 +16,9 @@ from verdict.outcome_records import build_outcome_records
 from verdict.story_lifecycle.binding import BindingStore
 from verdict.story_lifecycle.budget import fold_budget
 from verdict.story_lifecycle.checkpoint import SupervisorState, _snapshot, restore_checkpoint
-from verdict.story_lifecycle.ledger import StageEntry, StageLedger, _reject_constant, _unique_object
+from verdict.story_lifecycle.effects import Effect, EffectGate
+from verdict.story_lifecycle.lease import StoryLease
+from verdict.story_lifecycle.ledger import StageEntry, _reject_constant, _unique_object
 from verdict.story_lifecycle.machine import TRANSITIONS, StoryEvent, StoryState
 
 
@@ -58,21 +60,33 @@ def _preflight(raw: bytes, graph: WorkGraph, run_id: str) -> int:
     _require(
         data["run_id"] == run_id and data["goal"] == graph.goal and data["resumed_nodes"] == []
     )
+    topology = {
+        "topology": graph.topology.value,
+        "layers": [list(layer) for layer in graph.layers()],
+        "rationale": list(graph.rationale),
+    }
     row = next(stream)
     for kind in ("understand", "plan_ready", "decision_signals_context_budget", "topology"):
         if row["type"] == kind:
             _require(not row.get("node_id"))
+            if kind in ("plan_ready", "topology"):
+                _require(all(row["data"][k] == value for k, value in topology.items()))
+            if kind == "topology":
+                _require(
+                    row["data"]["max_parallel"]
+                    == min(graph.max_parallel, data["retry_budget"]["max_parallel"])
+                )
             if kind == "plan_ready":
                 _require(
                     canonical_digest(row["data"]["nodes"])
                     == canonical_digest(graph.to_dict()["nodes"])
                 )
             row = next(stream)
-        elif kind == "plan_ready":
+        elif kind in ("plan_ready", "topology"):
             raise ValueError("replan_not_proven")
 
     nodes = {node.node_id: node for node in graph.nodes}
-    blocked: set[str] = set()
+    blocked: dict[str, str] = {}
     while row["type"] != "run_finished":
         key = row["node_id"]
         _require(key not in blocked)
@@ -88,6 +102,10 @@ def _preflight(raw: bytes, graph: WorkGraph, run_id: str) -> int:
                 not nodes[key].depends_on
                 and row["type"] == "eligibility"
                 and row["data"]["selected"] is None
+                and all(
+                    candidate["reached"] != "SELECTED" for candidate in row["data"]["candidates"]
+                )
+                and "selected" not in (row["data"].get("omitted_summary") or {})
             )
             state, failure = next(stream), next(stream)
             _require(state["type"] == "node_state" and state["node_id"] == key)
@@ -110,11 +128,12 @@ def _preflight(raw: bytes, graph: WorkGraph, run_id: str) -> int:
                     "evidence": data["reason"],
                 }
             )
-        blocked.add(key)
+        blocked[key] = row["data"]["reason"] if deps else data["reason"]
         row = next(stream)
     _require(
         blocked
-        and blocked == nodes.keys()
+        and blocked.keys() == nodes.keys()
+        and row["data"]["reason"] == f"{graph.nodes[0].node_id}: {blocked[graph.nodes[0].node_id]}"
         and not row.get("node_id")
         and row["data"]["outcome"] == "BLOCKED"
         and not row["data"].get("integration_ref")
@@ -152,9 +171,11 @@ def _run_proof(
     payload = _json(graph_raw)
     graph = WorkGraph.from_dict(payload, allow_merge_only_owned_files=True)
     # run_golden_path rewrites the planner file. Approval and base live in the ledger.
-    _require(graph.digest() == plan["graph_digest"])
-    for key in ("run_id", "execution_base", "design_digest", "merge_sha", "content_digest"):
-        _require(payload.get(key, plan[key]) == plan[key])
+    _require(payload["run_id"] == run_id and graph.digest() == plan["graph_digest"])
+    for key, expected in (("repository", store.repository), ("issue", store.issue_number)):
+        _require(key not in payload or payload[key] == expected)
+    for key in ("execution_base", "design_digest", "merge_sha", "content_digest"):
+        _require(key not in payload or payload[key] == plan[key])
     receipt_raw = _read_bytes_nofollow(run_dir / "receipt.json")
     events = _read_bytes_nofollow(run_dir / "events.jsonl")
     receipt = _json(receipt_raw)
@@ -188,16 +209,30 @@ def _run_proof(
 
 
 def _history(
-    entries: list[StageEntry], binding: dict[str, Any]
+    entries: list[StageEntry], binding: dict[str, Any], lease: StoryLease
 ) -> tuple[dict[str, Any], StageEntry, str]:
     """Match all dispatches, including the single PLAN and EXECUTE represented by the files."""
     run_id = binding["run_id"]
     state = StoryState.INTAKE
     pending: dict[str, StageEntry] = {}
     approvals: list[dict[str, Any]] = []
+    fence = 0
+    owner = None
+    approval_fence = None
     for entry in entries:
         f = entry.fields
         _require("replan" not in f)
+        if entry.kind == "lease":
+            if f["action"] == "release":
+                _require(owner and f["owner"] == owner and entry.fence == fence)
+                owner = None
+            else:
+                _require(
+                    f["action"] == ("takeover" if owner else "acquire") and entry.fence == fence + 1
+                )
+                fence, owner = entry.fence, f["owner"]
+            continue
+        _require(owner and entry.fence == fence)
         if entry.kind == "transition":
             event = StoryEvent(f["event"])
             _require(f["from"] == state.value)
@@ -212,6 +247,7 @@ def _history(
                     and f["evidence"]["content_digest"] == binding["content_digest"]
                 )
             if event == StoryEvent.DESIGN_APPROVED:
+                _require(approval_fence == entry.fence)
                 approvals.append(f["evidence"])
         elif entry.kind == "debit":
             _require(f["budget"] == state.value.lower() and f["amount"] == 1)
@@ -228,11 +264,12 @@ def _history(
                 and f["stage"] == debit.fields["budget"].upper() == state.value
                 and debit.fence == entry.fence
             )
+            if state == StoryState.WAIT_APPROVAL:
+                approval_fence = entry.fence
         else:
             _require(
                 entry.kind
                 in {
-                    "lease",
                     "story_bound",
                     "intent",
                     "outcome",
@@ -243,7 +280,7 @@ def _history(
                     "checkpoint",
                 }
             )
-    _require(not pending and state == StoryState.BLOCKED)
+    _require(owner and fence == lease.fence and not pending and state == StoryState.BLOCKED)
     (bound,) = [e for e in entries if e.kind == "story_bound"]
     (intent,) = [e for e in entries if e.kind == "intent"]
     (outcome,) = [e for e in entries if e.kind == "outcome" and "dispatch_id" not in e.fields]
@@ -252,6 +289,8 @@ def _history(
         and bound.seq < intent.seq < outcome.seq
     )
     identity = intent.fields["identity"]
+    gate = EffectGate(lease, binding["repository"], binding["issue_number"])
+    effect_id = gate.effect_id(Effect("INTAKE", "run_start", run_id, 0, identity))
     _require(
         intent.fields["effect_kind"] == "run_start"
         and intent.fields["stage"] == "INTAKE"
@@ -259,7 +298,7 @@ def _history(
         and identity["repository"] == binding["repository"]
         and identity["issue"] == binding["issue_number"]
         and outcome.fields["status"] == "reserved"
-        and re.fullmatch(r"[0-9a-f]{64}", identity["effect_id"])
+        and identity["effect_id"] == effect_id
         and identity["effect_id"] == intent.fields["effect_id"] == outcome.fields["effect_id"]
     )
     (base,) = [e for e in entries if e.kind == "execution_base"]
@@ -310,13 +349,14 @@ def _history(
 
 
 def prove_replan(
-    ledger: StageLedger,
+    lease: StoryLease,
     store: BindingStore,
     accepted: Mapping[str, Any],
     run_dir: Path,
     clock: Callable[[], float],
 ) -> dict[str, Any]:
     """Called under both locks. Return only the identity and evidence for CLEAR_BLOCK."""
+    ledger = lease.ledger
     try:
         _require(store.path.resolve() == store.path and store.path.is_file())
         binding = store.read()
@@ -335,7 +375,7 @@ def prove_replan(
             and budget.spent["execute"] == budget.spent["plan"] == 1
         )
         _require(all(budget.remaining[key] > 0 for key in ("wait_approval", "plan", "execute")))
-        plan, checkpoint, reason = _history(entries, binding)
+        plan, checkpoint, reason = _history(entries, binding, lease)
         graph, proof = _run_proof(run_dir, store, plan, reason)
         nodes = {node.node_id: NodeRun(node) for node in graph.nodes}
         supervisor = SupervisorState(0, 0)

@@ -247,6 +247,14 @@ def test_ambiguous_or_stale_proof_never_clears(
         "no_eligibility",
         "abandoned",
         "false_commit",
+        "selected_candidate",
+        "omitted_selection",
+        "terminal_reason",
+        "plan_topology",
+        "runtime_layers",
+        "foreign_repository",
+        "foreign_issue",
+        "missing_graph_id",
     ],
 )
 def test_even_verified_receipts_need_positive_preflight_proof(
@@ -262,6 +270,28 @@ def test_even_verified_receipts_need_positive_preflight_proof(
         )
     elif case == "selection":
         rows["eligibility"]["data"]["selected"] = "cc/x"
+    elif case == "selected_candidate":
+        rows["eligibility"]["data"]["candidates"][0]["reached"] = "SELECTED"
+    elif case == "omitted_selection":
+        rows["eligibility"]["data"].update(
+            candidates_omitted=1, omitted_summary={"selected": {"count": 1}}
+        )
+    elif case == "terminal_reason":
+        rows["run_finished"]["data"]["reason"] = "widget: worker died"
+    elif case == "plan_topology":
+        rows["plan_ready"]["data"]["topology"] = "SINGLE_AGENT"
+    elif case == "runtime_layers":
+        rows["topology"]["data"]["layers"] = [["client"], ["widget"]]
+    elif case in ("foreign_repository", "foreign_issue", "missing_graph_id"):
+        graph_path = run.run_dir / "graph.json"
+        graph = json.loads(graph_path.read_bytes())
+        if case == "missing_graph_id":
+            del graph["run_id"]
+        elif case == "foreign_repository":
+            graph["repository"] = "other/project"
+        else:
+            graph["issue"] = 99
+        graph_path.write_text(json.dumps(graph))
     elif case == "attempt":
         next(e for e in events if e["type"] == "node_state")["data"]["attempt"] = 1
     elif case == "route":
@@ -315,6 +345,10 @@ def test_even_verified_receipts_need_positive_preflight_proof(
         "stray_outcome",
         "second_execution",
         "missing_effect_id",
+        "wrong_effect_id",
+        "missing_leases",
+        "stale_fence",
+        "missing_wait_approval",
     ],
 )
 def test_inconsistent_ledger_never_authorizes(preflight_block: BlockedRun, case: str) -> None:
@@ -346,10 +380,23 @@ def test_inconsistent_ledger_never_authorizes(preflight_block: BlockedRun, case:
         entries = [e for e in entries if e.fields is not by_kind["outcome"]]
     elif case == "wrong_outcome":
         by_kind["outcome"]["stage"] = "PLAN"
-    elif case == "missing_effect_id":
+    elif case in ("missing_effect_id", "wrong_effect_id"):
         by_kind["intent"]["effect_id"] = by_kind["intent"]["identity"]["effect_id"] = next(
             e.fields for e in entries if e.kind == "outcome"
-        )["effect_id"] = ""
+        )["effect_id"] = "" if case == "missing_effect_id" else "0" * 64
+    elif case == "missing_leases":
+        entries = [e for e in entries if e.kind != "lease"]
+    elif case == "stale_fence":
+        entries = [
+            replace(e, fence=e.fence - 1) if e.kind == "execution_base" else e for e in entries
+        ]
+    elif case == "missing_wait_approval":
+        entries = [
+            e
+            for e in entries
+            if e.fields.get("budget") != "wait_approval"
+            and e.fields.get("stage") != "WAIT_APPROVAL"
+        ]
     elif case == "prior_request":
         transitions["design_started"]["replan"] = {}
     run.ledger.path.unlink()
