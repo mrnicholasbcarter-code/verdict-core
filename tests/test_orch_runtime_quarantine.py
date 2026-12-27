@@ -325,13 +325,20 @@ async def test_cancel_during_executor_touches_nothing_in_a_marked_worktree(
     run.attempt, run.route_id = 1, "cc/s"
     rt._base_sha = await rt.git.head()
     wt = run_dir / "worktrees" / "a-a1"
+    from tests.helpers.preflight import qualified_context
+
+    stream = qualified_context(rt.executor, route_id="cc/s", node_id="a")
+    stream.__enter__()
     task = asyncio.create_task(rt._attempt(run, run.failures))
     await asyncio.wait_for(ex.entered.wait(), 10)
     before = _git_state(repo, wt)
     assert "?? a.txt" in before[3]  # the worker left uncommitted work behind
     task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        stream.__exit__(None, None, None)
     assert wt.exists() and Path(f"{wt}.containment").exists()
     assert (wt / "a.txt").read_text() == "partial"
     assert _git_state(repo, wt) == before
@@ -353,7 +360,12 @@ async def test_cancel_after_the_executor_returns_keeps_only_marked_worktree(
         raise asyncio.CancelledError
 
     monkeypatch.setattr(rt, "_save_attempt", cancelled)
-    with pytest.raises(asyncio.CancelledError):
+    from tests.helpers.preflight import qualified_context
+
+    with (
+        qualified_context(rt.executor, route_id="cc/s", node_id="a"),
+        pytest.raises(asyncio.CancelledError),
+    ):
         await rt._attempt(run, run.failures)
     assert (run_dir / "worktrees" / "a-a1").exists() is marked
 
