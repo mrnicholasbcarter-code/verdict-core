@@ -905,3 +905,11 @@ async def test_opencode_preflight_accepts_production_tuple_serve_token(monkeypat
     result = await exe.preflight_mechanism().probe(contract)
     assert seen["headers"]["Authorization"] == "Bearer production-token"
     assert result["ok"] is True
+
+
+def test_prime_and_acp_executors_expose_preflight_mechanisms() -> None:
+    from verdict.orchestration.acp_executor import ACPExecutor
+    from verdict.orchestration.executors import PrimeHeadlessExecutor
+
+    assert PrimeHeadlessExecutor().preflight_mechanism() is not None
+    assert ACPExecutor(serve_base_url="http://serve.local").preflight_mechanism() is not None

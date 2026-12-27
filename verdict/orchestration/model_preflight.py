@@ -261,7 +261,13 @@ def _tool_pass(contract: PreflightContract, answer: Mapping[str, Any]) -> list[s
     if contract.mode == "edit-tool":
         if answer.get("tool_name") != "edit":
             flags.append("required_tool_missing")
-        if not isinstance(answer.get("arguments"), Mapping):
+        arguments = answer.get("arguments")
+        if (
+            not isinstance(arguments, Mapping)
+            or not isinstance(arguments.get("path"), str)
+            or not arguments["path"].strip()
+            or not isinstance(arguments.get("content"), str)
+        ):
             flags.append("tool_arguments_invalid")
         return flags
     if answer.get("tool_name") != "submit":
@@ -354,7 +360,7 @@ def _effective_mode(executor: Any, phase: str, node_id: str | None = None) -> st
     effective = _effective_executor(executor, node_id)
     if phase != "worker":
         return "structured-tool"
-    if hasattr(effective, "_serve_base_url"):
+    if hasattr(effective, "_serve_base_url") or type(effective).__name__ == "PrimeHeadlessExecutor":
         return "edit-tool"
     if type(effective).__name__ == "DirectGatewayExecutor":
         return "text-file-result"
@@ -414,7 +420,8 @@ def _is_test_double(executor: Any, depth: int = 0) -> bool:
         return True
     mapped = list((getattr(executor, "_map", None) or {}).values())
     if mapped and all(_is_test_double(item, depth + 1) for item in mapped):
-        return True
+        default = getattr(executor, "_default", None)
+        return default is None or _is_test_double(default, depth + 1)
     nested = getattr(executor, "inner", None) or getattr(executor, "_default", None)
     return nested is not None and _is_test_double(nested, depth + 1)
 

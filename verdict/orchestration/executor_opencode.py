@@ -2071,8 +2071,9 @@ class OpenCodeExecutor:
 
 
 class _OpenCodePreflight:
-    def __init__(self, executor: OpenCodeExecutor) -> None:
+    def __init__(self, executor: Any) -> None:
         self.executor = executor
 
     async def probe(self, contract: Any) -> dict[str, Any]:
-        return await self.executor.preflight_probe(contract)
+        result: dict[str, Any] = await self.executor.preflight_probe(contract)
+        return result

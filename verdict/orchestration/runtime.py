@@ -1583,6 +1583,18 @@ class DagRuntime:
                     else "probe_contract_refused",
                     evidence=list(_qualified.evidence) if _qualified is not None else [],
                 )
+                if _qualified is not None and _qualified.category == "probe_quota_refused":
+                    run.reason = "preflight_quota_refused"
+                    self._set(run, NodeState.BLOCKED, reason=run.reason)
+                    self.events.emit(
+                        "failure",
+                        node_id,
+                        category="preflight_quota_refused",
+                        action="FAIL_CLOSED",
+                        route_id=choice.route_id,
+                        evidence=run.reason,
+                    )
+                    return
                 tried.add(choice.route_id)
                 revocations += 1
                 if revocations > self.policy.max_attempts_per_node:

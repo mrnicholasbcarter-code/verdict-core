@@ -308,6 +308,9 @@ class PrimeHeadlessExecutor:
             return None
         return url
 
+    def preflight_mechanism(self) -> Any:
+        return _PrimePreflight(self)
+
     def gateway_origin_for(self, node_id: str, *, route_id: str, cwd: Path) -> str | None:
         """Pin the launch dir for the send on ``route_id`` in ``cwd``; report its origin.
 
@@ -1986,6 +1989,80 @@ class MixedExecutor:
             run_id=run_id,
             node_id=node_id,
         )
+
+
+class _PrimePreflight:
+    """Read-only gateway probe for Prime's structured tool contract."""
+
+    def __init__(self, executor: Any) -> None:
+        self.executor = executor
+
+    async def probe(self, contract: Any) -> dict[str, Any]:
+        import httpx
+
+        from verdict.credentials_store import resolve_api_key
+        from verdict.served_identity import check_served, served_identity_from_headers
+
+        base = os.environ.get("VERDICT_GATEWAY", "http://127.0.0.1:20128").rstrip("/")
+        key = resolve_api_key() or os.environ.get("OPENAI_API_KEY", "").strip()
+        headers = {"content-type": "application/json"}
+        if key:
+            headers["authorization"] = f"Bearer {key}"
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.post(
+                    f"{base}/v1/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": contract.route_id,
+                        "messages": [
+                            {"role": "user", "content": "Call edit with path and content."}
+                        ],
+                        "tools": [
+                            {
+                                "type": "function",
+                                "function": {"name": "edit", "parameters": {"type": "object"}},
+                            }
+                        ],
+                        "tool_choice": "required",
+                        "stream": False,
+                    },
+                )
+        except (httpx.TimeoutException, httpx.TransportError, OSError):
+            return {"status": 0}
+        status = getattr(response, "status_code", 0)
+        if status != 200:
+            retry = getattr(response, "headers", {}).get("retry-after")
+            return {
+                "status": status,
+                "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
+            }
+        resp_headers = getattr(response, "headers", {})
+        if (
+            check_served(contract.route_id, served_identity_from_headers(resp_headers)).status
+            != "verified"
+        ):
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+        if not str(resp_headers.get("content-type", "")).startswith("application/json"):
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+        body = response.json()
+        choice = (body.get("choices") or [{}])[0]
+        msg = choice.get("message") or {}
+        call = (msg.get("tool_calls") or [{}])[0].get("function") or {}
+        try:
+            args = json.loads(call.get("arguments", "null"))
+        except (TypeError, ValueError):
+            args = None
+        if call.get("name") != "edit" or not isinstance(args, dict):
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+        return {
+            "ok": True,
+            "route_id": contract.route_id,
+            "model_id": body.get("model", ""),
+            "content_type": "application/json",
+            "tool_name": "edit",
+            "arguments": args,
+        }
 
 
 class _DirectPreflightMechanism:
