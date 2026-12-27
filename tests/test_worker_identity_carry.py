@@ -133,20 +133,28 @@ def test_a_kwargs_executor_is_offered_the_ids_and_only_when_there_are_some() -> 
 
 def test_bounded_executor_call_carries_the_ids_to_the_executor(tmp_path: Path) -> None:
     taker = Taker()
-    terminal = asyncio.run(
-        operations.bounded_executor_call(
-            taker,
-            "prompt",
-            route_id=ROUTE,
-            cwd=tmp_path,
-            timeout_seconds=100.0,
-            run_dir=None,
-            phase="worker",
-            attempt_id="node-a-a1",
-            run_id="run-1",
-            node_id="node-a",
-        )
-    )
+
+    async def run():
+        from tests.helpers.preflight import qualify_and_allow
+
+        _, token, reset = await qualify_and_allow(taker, route_id=ROUTE)
+        try:
+            return await operations.bounded_executor_call(
+                taker,
+                "prompt",
+                route_id=ROUTE,
+                cwd=tmp_path,
+                timeout_seconds=100.0,
+                run_dir=None,
+                phase="worker",
+                attempt_id="node-a-a1",
+                run_id="run-1",
+                node_id="node-a",
+            )
+        finally:
+            reset(token)
+
+    terminal = asyncio.run(run())
     assert terminal.ok
     assert [(c["run_id"], c["node_id"]) for c in taker.calls] == [("run-1", "node-a")]
 

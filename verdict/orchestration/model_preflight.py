@@ -61,12 +61,19 @@ def _expiry_epoch(value: str) -> float:
 def use_qualified_contract(
     contract: PreflightContract, result: PreflightResult
 ) -> contextvars.Token[tuple[str, str, float] | None]:
-    """Allow one in-flight worker call to consume the current qualification."""
-    if result.passed and result.expires_at:
-        return _qualified_contract.set(
-            (contract.digest, contract.route_id, _expiry_epoch(result.expires_at))
-        )
-    return _qualified_contract.set(None)
+    """Allow one in-flight worker call to consume its verified qualification."""
+    if not result.passed or not result.expires_at:
+        return _qualified_contract.set(None)
+    if result.route_id != contract.route_id:
+        return _qualified_contract.set(None)
+    try:
+        PreflightReceipt(contract, result)
+    except ValueError:
+        return _qualified_contract.set(None)
+    expires = _expiry_epoch(result.expires_at)
+    if expires <= _clock_now(None).timestamp():
+        return _qualified_contract.set(None)
+    return _qualified_contract.set((contract.digest, contract.route_id, expires))
 
 
 def reset_qualified_contract(token: contextvars.Token[tuple[str, str, float] | None]) -> None:
@@ -234,7 +241,9 @@ def _tool_pass(contract: PreflightContract, answer: Mapping[str, Any]) -> list[s
         flags.append("probe_not_ok")
     if answer.get("route_id") != contract.route_id:
         flags.append("route_mismatch")
-    if answer.get("model_id") != contract.model_id:
+    model_id = answer.get("model_id")
+    provider_local = contract.model_id.split("/", 1)[-1]
+    if model_id not in {contract.model_id, provider_local}:
         flags.append("model_mismatch")
     if answer.get("content_type") != "application/json":
         flags.append("response_contract_mismatch")

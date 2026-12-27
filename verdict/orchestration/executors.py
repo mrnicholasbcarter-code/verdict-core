@@ -2037,12 +2037,19 @@ class _DirectPreflightMechanism:
         choices = body.get("choices") or []
         message = choices[0].get("message", {}) if choices else {}
         text = message.get("content") if isinstance(message, Mapping) else None
-        contract_text = (
-            contract.input_shape.get("return_schema", {}).get("expected_file", "")
-            if isinstance(contract.input_shape, Mapping)
-            else ""
-        )
-        if contract_text and (not isinstance(text, str) or contract_text not in text):
+        if not isinstance(text, str) or not text.strip():
+            return {
+                "ok": False,
+                "route_id": contract.route_id,
+                "model_id": body.get("model", ""),
+                "content_type": "text/plain",
+                "text": text,
+            }
+        try:
+            files = DirectGatewayExecutor._extract_files(text)
+        except ValueError:
+            files = None
+        if files is None or "probe.txt" not in files:
             return {
                 "ok": False,
                 "route_id": contract.route_id,
