@@ -96,6 +96,7 @@ class StageContext:
     processed_control_ids: frozenset[str] = frozenset()
     supervisor_restarts: int = 0
     node_checkpoint: NodeCheckpoint | None = None
+    clock: Callable[[], float] = time.time
 
 
 class PreDispatchError(RuntimeError):
@@ -400,9 +401,30 @@ def _dispatch(
         return apply(StoryEvent.FAIL, {"reason": "unknown_budget", "budget": budget_name})
     next_ordinal = budget_state.ordinals.get(budget_name, 0) + 1
     dispatch_id = f"{ctx.story_id}:{budget_name}:{next_ordinal}"
+    replay = None
+    if state is StoryState.PLAN:
+        from verdict.story_lifecycle.replan import replan_dispatch
+
+        try:
+            replay = replan_dispatch(entries, ctx.story_id)
+        except (ValueError, KeyError, TypeError):
+            return block("replan_not_proven")
     try:
-        # Intake-gated fsynced debit lands before any dispatch; a crash never refunds it.
-        debit(lease, intake, expected, budget_name, dispatch_id=dispatch_id, clock=ports.clock)
+        if replay is None:
+            # Intake-gated fsynced debit lands before any dispatch; a crash never refunds it.
+            debit(lease, intake, expected, budget_name, dispatch_id=dispatch_id, clock=ports.clock)
+        else:
+            # A resumed replacement reconciles the original dispatch, even at its cap.
+            dispatch_id, _ = replay
+            confirmed = intake.recheck(
+                expected, lambda: replan_dispatch(ledger.fold(), ctx.story_id)
+            )
+            if confirmed != replay:
+                return block("replan_not_proven")
+            if not 0 <= ports.clock() < budget_state.deadline:
+                return apply(
+                    StoryEvent.FAIL, {"reason": "budget_exhausted", "budget": "wall_deadline"}
+                )
     except BudgetExhaustedError:
         # debit() already appended and flushed the FAILED transition naming the budget.
         return StoryState.FAILED
@@ -420,20 +442,22 @@ def _dispatch(
     }
     port_ctx = replace(
         ctx,
+        clock=ports.clock,
         budget_remaining=dict(after_debit.remaining),
         processed_control_ids=frozenset(unmatched_control_ids),
         supervisor_restarts=after_debit.spent.get("supervisor_restarts", 0),
         node_checkpoint=NodeCheckpoint(lease),
     )
     result = lease.perform_effect(lambda: port(port_ctx))
-    if isinstance(result, StageResult) and not result.charge_budget:
+    if replay is None and isinstance(result, StageResult) and not result.charge_budget:
         reason = str(result.evidence.get("reason") or "pre_model_failure")
         void_debit(lease, dispatch_id=dispatch_id, reason=reason)
 
     # Record that this dispatch returned so its debit is not an unmatched crash debit.
-    lease.append(
-        "outcome", {"dispatch_id": dispatch_id, "status": "returned", "stage": state.value}
-    )
+    if replay is None or not replay[1]:
+        lease.append(
+            "outcome", {"dispatch_id": dispatch_id, "status": "returned", "stage": state.value}
+        )
 
     if result is None:
         return state

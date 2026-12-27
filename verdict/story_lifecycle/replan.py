@@ -7,7 +7,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from verdict.orchestration.contracts import (
     NO_ROUTE_CATEGORIES,
@@ -15,8 +15,10 @@ from verdict.orchestration.contracts import (
     WorkGraph,
     canonical_digest,
 )
+from verdict.orchestration.deliver_publish import run_command
 from verdict.orchestration.receipt import _read_bytes_nofollow, verify_run_receipt_from_bytes
 from verdict.orchestration.runtime import NodeRun
+from verdict.orchestration.spec_draft import _atomic_write_bytes
 from verdict.outcome_records import build_outcome_records
 from verdict.story_lifecycle.binding import BindingStore
 from verdict.story_lifecycle.budget import fold_budget
@@ -25,6 +27,19 @@ from verdict.story_lifecycle.effects import Effect, EffectGate
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageEntry, _reject_constant, _unique_object
 from verdict.story_lifecycle.machine import TRANSITIONS, StoryEvent, StoryState
+from verdict.story_lifecycle.repository import _fsync_dir
+
+if TYPE_CHECKING:
+    from verdict.story_lifecycle.controller import StageContext
+
+_ARCHIVE_FILES = (
+    "graph.json",
+    "receipt.json",
+    "events.jsonl",
+    "progress.json",
+    "run.json",
+    "outcome-records.jsonl",
+)
 
 
 def _require(condition: object) -> None:
@@ -165,17 +180,9 @@ def _run_proof(
 ) -> tuple[WorkGraph, dict[str, Any]]:
     # Reject even in-home symlinks and unknown artifacts (including worker directories).
     _require(run_dir.resolve() == run_dir)
-    names = {
-        "run.json",
-        "graph.json",
-        "receipt.json",
-        "events.jsonl",
-        "progress.json",
-        "outcome-records.jsonl",
-    }
     for path in run_dir.iterdir():
-        _require(path.name in names and not path.is_symlink() and path.is_file())
-    run_id = run_dir.name
+        _require(path.name in _ARCHIVE_FILES and not path.is_symlink() and path.is_file())
+    run_id = plan["run_id"]
     reservation = _json(_read_bytes_nofollow(run_dir / "run.json"))
     _require(
         reservation["run_id"] == run_id
@@ -430,3 +437,217 @@ def prove_replan(
         OverflowError,
     ) as exc:
         raise ValueError("replan_not_proven") from exc
+
+
+def pending_replan(entries: list[StageEntry]) -> StageEntry | None:
+    """A request remains pending through publication until PLAN_CREATED commits."""
+    for entry in reversed(entries):
+        if entry.kind != "transition":
+            continue
+        if entry.fields.get("event") == "plan_created":
+            return None
+        if "replan" in entry.fields:
+            return entry
+    return None
+
+
+def replan_dispatch(entries: list[StageEntry], story_id: str) -> tuple[str, bool] | None:
+    """Identify the in-flight debit, including a crash after its returned outcome."""
+    request = pending_replan(entries)
+    if request is None:
+        return None
+    tail = entries[request.seq :]
+    transitions = [e for e in tail if e.kind == "transition"]
+    _require(
+        [e.fields["event"] for e in transitions]
+        == ["intake_accepted", "research_recorded", "design_started", "design_approved"]
+    )
+    auth = request.fields["replan"]
+    _require(
+        request.fields["event"] == "clear_block"
+        and request.fields["cleared_reason"].strip()
+        and auth["run_id"] == story_id
+        and transitions[-1].fields["evidence"]["merge_sha"] == auth["merge_sha"]
+    )
+    work = [e for e in entries[transitions[-1].seq :] if e.kind != "lease"]
+    if not work:
+        return None
+    order = ["debit", "replan_started", "replan_staged", "plan_replaced", "outcome"]
+    _require([e.kind for e in work] == order[: len(work)])
+    debit = work[0].fields
+    dispatch_id = f"{story_id}:plan:{debit['ordinal']}"
+    _require(
+        debit["budget"] == "plan"
+        and debit["amount"] == 1
+        and debit["dispatch_id"] == dispatch_id
+        and all(debit[k] is None for k in ("effect_id", "node_id", "route", "pool", "control_id"))
+    )
+    returned = work[-1].kind == "outcome"
+    if returned:
+        _require(
+            work[-1].fields == {"dispatch_id": dispatch_id, "stage": "PLAN", "status": "returned"}
+        )
+    return dispatch_id, returned
+
+
+def _pinned_inputs(ctx: StageContext, auth: dict[str, Any], approval: Any) -> BindingStore:
+    store = BindingStore(
+        ctx.ledger.directory.parent.parent,
+        ctx.identity.repository,
+        ctx.issue,
+        auth["content_digest"],
+    )
+    _require(store.path.resolve() == store.path)
+    binding = store.read()
+    _require(
+        binding
+        and binding["self_digest"] == auth["binding_digest"]
+        and all(
+            binding[k] == auth[k]
+            for k in ("run_id", "content_digest", "intake_seq", "intake_decision_sha256")
+        )
+    )
+    _require(
+        approval.issue == ctx.issue
+        and all(
+            getattr(approval, k) == auth[k]
+            for k in ("merge_sha", "design_digest", "content_digest")
+        )
+    )
+    head = run_command(["git", "rev-parse", "HEAD"], ctx.repository)
+    _require(
+        head.returncode == 0 and head.stdout.strip() == ctx.execution_base == auth["execution_base"]
+    )
+    return store
+
+
+def _archive_proof(directory: Path, store: BindingStore, auth: dict[str, Any], reason: str) -> None:
+    _, proof = _run_proof(directory, store, auth, reason)
+    _require(all(auth[key] == value for key, value in proof.items()))
+
+
+def replace_plan(
+    ctx: StageContext,
+    run_dir: Path,
+    request: StageEntry,
+    approval: Any,
+    invoke: Callable[[], WorkGraph],
+    serialize: Callable[[WorkGraph], bytes],
+) -> WorkGraph:
+    """Commit the planner result before replacing graph.json; never retry an uncertain call."""
+    entries = ctx.ledger.fold()
+    dispatch = replan_dispatch(entries, ctx.story_id)
+    if dispatch is None or pending_replan(entries) != request:
+        raise ValueError("replan_not_proven")
+    auth = request.fields["replan"]
+    store = _pinned_inputs(ctx, auth, approval)
+    budget = fold_budget(entries)
+    _require(0 <= ctx.clock() < budget.deadline and budget.remaining["execute"] > 0)
+    (checkpoint,) = [e for e in entries if e.kind == "checkpoint"]
+    _require(checkpoint.sha256 == auth["checkpoint_digest"])
+    block = next(e for e in reversed(entries[: request.seq - 1]) if e.kind == "transition")
+    _require(block.fields["from"] == "EXECUTE" and block.fields["to"] == "BLOCKED")
+    reason = block.fields["reason"]
+    archive = run_dir / "prior-plan"
+    _require(run_dir.resolve() == run_dir and not archive.is_symlink())
+    markers = [
+        e
+        for e in entries[request.seq :]
+        if e.kind in {"replan_started", "replan_staged", "plan_replaced"}
+    ]
+    identity = {
+        "request_digest": request.sha256,
+        "dispatch_id": dispatch[0],
+        "run_id": ctx.story_id,
+        "execution_base": ctx.execution_base,
+        "prior_graph_digest": auth["graph_digest"],
+        "events_bytes": auth["events_bytes"],
+        "events_digest": auth["events_digest"],
+        "checkpoint_digest": checkpoint.sha256,
+    }
+    if not markers:
+        _archive_proof(run_dir, store, auth, reason)
+        archive.mkdir(mode=0o700)
+        _fsync_dir(run_dir)
+        for name in _ARCHIVE_FILES:
+            _atomic_write_bytes(archive / name, _read_bytes_nofollow(run_dir / name))
+    _archive_proof(archive, store, auth, reason)
+    graph_path = run_dir / "graph.json"
+    events_path = run_dir / "events.jsonl"
+    if not markers:
+        _require(
+            _digest(_read_bytes_nofollow(graph_path)) == auth["graph_file_digest"]
+            and _digest(_read_bytes_nofollow(events_path)) == auth["events_digest"]
+        )
+        ctx.lease.append("replan_started", identity)
+        try:
+            graph = cast(WorkGraph, ctx.lease.perform_effect(invoke))
+        except RuntimeError as exc:
+            raise ValueError("replan_failed") from exc
+        _pinned_inputs(ctx, auth, approval)
+        _archive_proof(archive, store, auth, reason)
+        raw = serialize(graph)
+        payload = _json(raw)
+        _require(WorkGraph.from_dict(payload) == graph)
+    else:
+        _require(len(markers) >= 2 and markers[0].fields == identity)
+        payload = markers[1].fields["graph"]
+        graph = WorkGraph.from_dict(payload)
+        raw = serialize(graph)
+        _require(_json(raw) == payload)
+
+    # PLAN may append planner events, never write worker state or alter prior outputs.
+    for path in run_dir.iterdir():
+        _require(
+            not path.is_symlink()
+            and (path == archive or (path.name in _ARCHIVE_FILES and path.is_file()))
+        )
+    for name in ("run.json", "progress.json", "outcome-records.jsonl"):
+        _require(_read_bytes_nofollow(run_dir / name) == _read_bytes_nofollow(archive / name))
+    events = _read_bytes_nofollow(events_path)
+    _require(
+        events.startswith(_read_bytes_nofollow(archive / "events.jsonl")) and events.endswith(b"\n")
+    )
+    suffix = events[auth["events_bytes"] :]
+    for seq, line in enumerate(suffix.splitlines(), auth["event_count"] + 1):
+        row = _json(line)
+        _require(
+            row["seq"] == seq
+            and not row.get("node_id")
+            and row["type"]
+            in {
+                "plan_started",
+                "plan_context",
+                "plan_repair_started",
+                "plan_repair_terminal",
+                "controller",
+                "decision_signals",
+                "cooldown",
+            }
+        )
+    link = {
+        **identity,
+        "graph_digest": graph.digest(),
+        "graph_file_digest": _digest(raw),
+        "planner_events_digest": _digest(events),
+        "planner_events_bytes": len(events),
+    }
+    staged = {**link, "graph": payload}
+    if markers:
+        _require(markers[1].fields == staged)
+    else:
+        ctx.lease.append("replan_staged", staged)
+    _require(
+        ctx.clock() < budget.deadline
+        and _digest(_read_bytes_nofollow(run_dir / "receipt.json")) == auth["receipt_digest"]
+    )
+    current = _read_bytes_nofollow(graph_path)
+    if len(markers) == 3:
+        _require(markers[2].fields == link and current == raw)
+    else:
+        if current != raw:
+            _require(_digest(current) == auth["graph_file_digest"])
+            ctx.lease.perform_effect(lambda: _atomic_write_bytes(graph_path, raw))
+        _require(_read_bytes_nofollow(graph_path) == raw)
+        ctx.lease.append("plan_replaced", link)
+    return graph

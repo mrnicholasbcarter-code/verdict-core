@@ -3,8 +3,10 @@
 import asyncio
 import hashlib
 import json
+import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -90,7 +92,7 @@ def preflight_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BlockedR
     ports = replace(
         build_ports(42, root=repo, home=home),
         intake=FakeIntake(identity.repository),
-        budget_ceilings=DEFAULT_BUDGET_CEILINGS | {"specify": 1},
+        budget_ceilings=DEFAULT_BUDGET_CEILINGS | {"specify": 1, "plan": 2},
         specify=lambda ctx: StageResult(StoryEvent.DESIGN_STARTED, {}),
         stages={
             StoryState.WAIT_APPROVAL: lambda ctx: StageResult(
@@ -500,6 +502,276 @@ def test_concurrent_replans_commit_once(preflight_block: BlockedRun) -> None:
         results = [pool.submit(request) for _ in range(2)]
     assert sum(f.result() for f in results) == 1
     assert sum("replan" in e.fields for e in preflight_block.ledger.fold()) == 1
+
+
+class Interrupted(BaseException):
+    """Simulated process exit; normal stage error handling must not catch this."""
+
+
+def _request_replacement(
+    run: BlockedRun, *, approval: Any = APPROVAL, planner: Any = None
+) -> WorkGraph:
+    assert run.clear().state is StoryState.INTAKE
+    for expected in (
+        StoryState.RESEARCH,
+        StoryState.SPECIFY,
+        StoryState.WAIT_APPROVAL,
+        StoryState.PLAN,
+    ):
+        assert advance(run.repo, 42, ports=run.ports).state is expected
+    graph = replace(run.graph, nodes=(replace(run.graph.nodes[0], node_id="replacement"),))
+
+    def invoke(ctx: Any) -> WorkGraph:
+        run.calls.append("replacement")
+        archive = run.run_dir / "prior-plan"
+        assert not verify_run_receipt(archive, repair=False)
+        assert (archive / "events.jsonl").read_bytes() == (
+            run.run_dir / "events.jsonl"
+        ).read_bytes()
+        EventLog(run.run_dir / "events.jsonl").emit("plan_started", route_id="cc/replan", attempt=1)
+        return graph if planner is None else planner(ctx, graph)
+
+    deps = {
+        "planner": invoke,
+        "change_id": APPROVAL.change_id,
+        "design_checker": lambda **_: (approval, None),
+    }
+    port = make_plan_port(root=run.repo, home=run.ports.home, issue=42, deps=deps)
+    run.ports = replace(run.ports, stages={**run.ports.stages, StoryState.PLAN: port})
+    return graph
+
+
+def test_replan_consumes_authorization_once(preflight_block: BlockedRun) -> None:
+    run = preflight_block
+    original = {
+        name: (run.run_dir / name).read_bytes()
+        for name in ("graph.json", "events.jsonl", "receipt.json")
+    }
+    expected = _request_replacement(run)
+    budget = restore_budget(run.ledger)
+    assert advance(run.repo, 42, ports=run.ports).state is StoryState.EXECUTE
+    assert run.calls == ["plan", "execute", "replacement"]
+    archive = run.run_dir / "prior-plan"
+    assert all((archive / name).read_bytes() == raw for name, raw in original.items())
+    assert not verify_run_receipt(archive, repair=False)
+    assert (run.run_dir / "events.jsonl").read_bytes().startswith(original["events.jsonl"])
+    payload = json.loads((run.run_dir / "graph.json").read_bytes())
+    assert WorkGraph.from_dict(payload) == expected
+    entries = run.ledger.fold()
+    (request,) = [e for e in entries if "replan" in e.fields]
+    (link,) = [e for e in entries if e.kind == "plan_replaced"]
+    assert link.fields["request_digest"] == request.sha256
+    assert link.fields["prior_graph_digest"] == run.graph.digest()
+    assert link.fields["graph_digest"] == expected.digest()
+    assert (
+        link.fields["execution_base"]
+        == payload["execution_base"]
+        == request.fields["replan"]["execution_base"]
+    )
+    assert link.fields["events_bytes"] == len(original["events.jsonl"])
+    assert link.fields["checkpoint_digest"] == next(
+        e.sha256 for e in entries if e.kind == "checkpoint"
+    )
+    after = restore_budget(run.ledger)
+    assert after.spent == budget.spent | {"plan": 2}
+    assert after.deadline == budget.deadline and not after.unmatched
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        "debit",
+        "replan_started",
+        "planner_returned",
+        "replan_staged",
+        "published_file",
+        "plan_replaced",
+        "outcome",
+        "transition",
+    ],
+)
+def test_replan_crash_boundaries(
+    preflight_block: BlockedRun, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    run = preflight_block
+    expected = _request_replacement(run)
+    old = (run.run_dir / "graph.json").read_bytes()
+    append = StoryLease.append
+
+    def stop(self: StoryLease, kind: str, fields: dict[str, Any], **kwargs: Any) -> None:
+        if (boundary, kind) in {
+            ("planner_returned", "replan_staged"),
+            ("published_file", "plan_replaced"),
+        }:
+            raise Interrupted
+        append(self, kind, fields, **kwargs)
+        if kind == boundary:
+            raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StoryLease, "append", stop)
+        with pytest.raises(Interrupted):
+            advance(run.repo, 42, ports=run.ports)
+    if boundary == "transition":
+        assert (
+            next(e for e in reversed(run.ledger.fold()) if e.kind == "transition").fields["to"]
+            == "EXECUTE"
+        )
+    else:
+        result = advance(run.repo, 42, ports=run.ports)
+        if boundary in ("replan_started", "planner_returned"):
+            assert result.state is StoryState.BLOCKED
+            assert (run.run_dir / "graph.json").read_bytes() == old
+        else:
+            assert result.state is StoryState.EXECUTE
+    assert run.calls.count("replacement") == (0 if boundary == "replan_started" else 1)
+    assert restore_budget(run.ledger).spent["plan"] == 2
+    entries = run.ledger.fold()
+    assert len([e for e in entries if e.kind == "debit" and e.fields["budget"] == "plan"]) == 2
+    assert len([e for e in entries if e.kind == "outcome" and e.fields.get("stage") == "PLAN"]) == 2
+    if boundary not in ("replan_started", "planner_returned"):
+        assert (
+            WorkGraph.from_dict(json.loads((run.run_dir / "graph.json").read_bytes())) == expected
+        )
+        assert sum(e.kind == "plan_replaced" for e in entries) == 1
+    assert not verify_run_receipt(run.run_dir / "prior-plan", repair=False)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "design_digest",
+        "merge_sha",
+        "content_digest",
+        "base",
+        "graph",
+        "receipt",
+        "events",
+        "partial_archive",
+    ],
+)
+def test_replan_rechecks_before_invoking(preflight_block: BlockedRun, case: str) -> None:
+    run = preflight_block
+    approval = SimpleNamespace(**vars(APPROVAL))
+    if case in ("design_digest", "merge_sha", "content_digest"):
+        setattr(approval, case, "c" * len(getattr(approval, case)))
+    _request_replacement(run, approval=approval)
+    if case == "base":
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qm",
+                "drift",
+                "--allow-empty",
+            ],
+            cwd=run.repo,
+            check=True,
+        )
+    if case in ("graph", "receipt", "events"):
+        path = run.run_dir / ("events.jsonl" if case == "events" else f"{case}.json")
+        path.write_bytes(path.read_bytes() + b" ")
+    if case == "partial_archive":
+        (run.run_dir / "prior-plan").mkdir()
+    assert advance(run.repo, 42, ports=run.ports).state is StoryState.BLOCKED
+    assert run.calls == ["plan", "execute"]
+    assert not any(e.kind == "replan_started" for e in run.ledger.fold())
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["competing_graph", "archive", "deadline", "intake", "worker", "active_reservation", "suffix"],
+)
+def test_replan_recovery_cannot_adopt_conflicting_evidence(
+    preflight_block: BlockedRun, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    run = preflight_block
+    _request_replacement(run)
+    append = StoryLease.append
+
+    def stop(self: StoryLease, kind: str, fields: dict[str, Any], **kwargs: Any) -> None:
+        append(self, kind, fields, **kwargs)
+        if kind == "replan_staged":
+            raise Interrupted
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StoryLease, "append", stop)
+        with pytest.raises(Interrupted):
+            advance(run.repo, 42, ports=run.ports)
+    if case == "competing_graph":
+        (run.run_dir / "graph.json").write_text("{}")
+    elif case == "archive":
+        (run.run_dir / "prior-plan" / "events.jsonl").write_bytes(b"")
+    elif case == "worker":
+        (run.run_dir / "context_artifacts").mkdir()
+    elif case == "active_reservation":
+        (run.run_dir / "run.json").write_text("{}")
+    elif case == "suffix":
+        EventLog(run.run_dir / "events.jsonl").emit("dispatch", "widget", route_id="cc/worker")
+    elif case == "deadline":
+        run.ports = replace(run.ports, clock=lambda: restore_budget(run.ledger).deadline)
+    else:
+        monkeypatch.setattr(
+            run.ports.intake, "recheck_eligibility", lambda *_: {"status": "newer_acceptance"}
+        )
+    old = (run.run_dir / "graph.json").read_bytes()
+    if case == "intake":
+        with pytest.raises(ValueError, match="superseded"):
+            advance(run.repo, 42, ports=run.ports)
+    else:
+        assert advance(run.repo, 42, ports=run.ports).state in (
+            StoryState.BLOCKED,
+            StoryState.FAILED,
+        )
+    assert (run.run_dir / "graph.json").read_bytes() == old
+    assert run.calls.count("replacement") == 1
+    assert not any(e.kind == "plan_replaced" for e in run.ledger.fold())
+
+
+@pytest.mark.parametrize(
+    "case", ["archive_graph", "planner_base", "planner_error", "invalid_result", "worker_event"]
+)
+def test_replan_never_publishes_uncertain_result(preflight_block: BlockedRun, case: str) -> None:
+    run = preflight_block
+    old = (run.run_dir / "graph.json").read_bytes()
+
+    def planner(ctx: Any, graph: WorkGraph) -> Any:
+        if case == "archive_graph":
+            (run.run_dir / "prior-plan" / "graph.json").write_bytes(b"{}")
+        elif case == "planner_base":
+            subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@example.org",
+                    "commit",
+                    "-qm",
+                    "drift",
+                    "--allow-empty",
+                ],
+                cwd=run.repo,
+                check=True,
+            )
+        elif case == "planner_error":
+            raise RuntimeError("planner failed after dispatch")
+        elif case == "invalid_result":
+            return {"nodes": []}
+        elif case == "worker_event":
+            EventLog(run.run_dir / "events.jsonl").emit("dispatch", "widget", route_id="cc/worker")
+        return graph
+
+    _request_replacement(run, planner=planner)
+    assert advance(run.repo, 42, ports=run.ports).state is StoryState.BLOCKED
+    assert (run.run_dir / "graph.json").read_bytes() == old
+    assert not any(e.kind == "plan_replaced" for e in run.ledger.fold())
+    assert restore_budget(run.ledger).spent["plan"] == 2
+    assert run.calls.count("replacement") == 1
 
 
 def test_plain_clear_reuses_plan_without_authorization(preflight_block: BlockedRun) -> None:
