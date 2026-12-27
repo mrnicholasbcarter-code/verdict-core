@@ -257,6 +257,15 @@ def _tool_pass(contract: PreflightContract, answer: Mapping[str, Any]) -> list[s
         text = answer.get("text")
         if not isinstance(text, str) or not text.strip():
             flags.append("text_result_missing")
+            return flags
+        from verdict.orchestration.executors import DirectGatewayExecutor
+
+        try:
+            files = DirectGatewayExecutor._extract_files(text)
+        except ValueError:
+            files = None
+        if not files or "probe.txt" not in files:
+            flags.append("file_block_contract_mismatch")
         return flags
     if contract.mode == "edit-tool":
         if answer.get("tool_name") != "edit":
@@ -450,7 +459,8 @@ async def qualify_before_dispatch(
     pending: asyncio.Future[PreflightResult] = loop.create_future()
     _preflight_inflight[contract.digest] = pending
     try:
-        make = getattr(executor, "preflight_mechanism", None)
+        effective = _effective_executor(executor, node_id)
+        make = getattr(effective, "preflight_mechanism", None)
         mechanism = make() if callable(make) else None
         if mechanism is None:
             result = _fail(

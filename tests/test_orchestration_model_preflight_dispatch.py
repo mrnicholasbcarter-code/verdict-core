@@ -690,7 +690,7 @@ async def test_runtime_qualifies_once_and_reuses_for_bounded_dispatch(monkeypatc
                 "route_id": contract.route_id,
                 "model_id": contract.model_id,
                 "content_type": "application/json",
-                "text": "RESULT: DONE",
+                "text": "FILE: probe.txt\n```text\nok\n```",
             }
 
     exe.preflight_mechanism = lambda: Mech()

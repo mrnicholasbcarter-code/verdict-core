@@ -2003,7 +2003,17 @@ class _PrimePreflight:
         from verdict.credentials_store import resolve_api_key
         from verdict.served_identity import check_served, served_identity_from_headers
 
-        base = os.environ.get("VERDICT_GATEWAY", "http://127.0.0.1:20128").rstrip("/")
+        launch = None
+        base = ""
+        try:
+            launch = self.executor._prepare_launch()
+            base = self.executor._launch_origin(Path(launch.name)) or ""
+        except Exception:
+            base = ""
+        finally:
+            if launch is not None:
+                launch.cleanup()
+        base = (base or os.environ.get("VERDICT_GATEWAY", "http://127.0.0.1:20128")).rstrip("/")
         key = resolve_api_key() or os.environ.get("OPENAI_API_KEY", "").strip()
         headers = {"content-type": "application/json"}
         if key:
@@ -2021,7 +2031,17 @@ class _PrimePreflight:
                         "tools": [
                             {
                                 "type": "function",
-                                "function": {"name": "edit", "parameters": {"type": "object"}},
+                                "function": {
+                                    "name": "edit",
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {
+                                            "path": {"type": "string"},
+                                            "content": {"type": "string"},
+                                        },
+                                        "required": ["path", "content"],
+                                    },
+                                },
                             }
                         ],
                         "tool_choice": "required",

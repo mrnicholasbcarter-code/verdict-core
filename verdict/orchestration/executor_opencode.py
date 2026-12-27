@@ -1397,7 +1397,17 @@ class OpenCodeExecutor:
                     "tools": [
                         {
                             "type": "function",
-                            "function": {"name": "edit", "parameters": {"type": "object"}},
+                            "function": {
+                                "name": "edit",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {
+                                        "path": {"type": "string"},
+                                        "content": {"type": "string"},
+                                    },
+                                    "required": ["path", "content"],
+                                },
+                            },
                         }
                     ],
                     "tool_choice": "required",
