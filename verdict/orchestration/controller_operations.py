@@ -397,11 +397,8 @@ async def bounded_executor_call(
         contract = contract_for_executor(
             executor, route_id=route_id, phase=phase, prompt=prompt, tools=True
         )
-        mechanism = (
-            executor.preflight_mechanism()
-            if callable(getattr(executor, "preflight_mechanism", None))
-            else None
-        )
+        make_mechanism = getattr(executor, "preflight_mechanism", None)
+        mechanism = make_mechanism() if callable(make_mechanism) else None
         result = None
         if mechanism is not None and asyncio.iscoroutinefunction(getattr(mechanism, "probe", None)):
             from verdict.orchestration.model_preflight import probe_route
