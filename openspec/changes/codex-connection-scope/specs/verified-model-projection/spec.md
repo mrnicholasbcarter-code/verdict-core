@@ -1,3 +1,4 @@
+# Spec Delta: Verified model projection
 ## ADDED Requirements
 
 ### Requirement: Codex limits follow the selectable account and quota bucket

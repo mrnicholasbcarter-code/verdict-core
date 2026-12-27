@@ -124,6 +124,86 @@ def by_route(verdicts: tuple[Any, ...]) -> dict[str, Any]:
 REQ = TaskRequirements()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_codex_bound_account_cannot_borrow_quota(tmp_path: Path, reverse: bool) -> None:
+    rid = "cx/gpt-5.5"
+    accounts = [
+        dict(conn("codex"), id="a", quota_percent=90),
+        dict(conn("codex"), id="b", quota_percent=0),
+    ]
+    if reverse:
+        accounts.reverse()
+    ladder, _ = make_ladder(tmp_path, [dict(row(rid, owned_by="codex"), account_id="b")], accounts)
+    (verdict,) = ladder.evaluate(REQ, now=NOW)
+    assert verdict.reason == "quota_low"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_codex_other_bucket_does_not_block_selection(tmp_path: Path, reverse: bool) -> None:
+    rid = "codex/gpt-5.5"
+    until = (NOW + timedelta(minutes=4)).isoformat()
+    accounts = [
+        dict(conn("codex", rate_limited_until={"spark": until}), id=name) for name in ("a", "b")
+    ]
+    if reverse:
+        accounts.reverse()
+    ladder, _ = make_ladder(tmp_path, [row(rid)], accounts)
+    assert ladder.select(REQ, now=NOW)[0] is not None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_codex_route_binding_is_not_a_gateway_billing_pin(tmp_path: Path, reverse: bool) -> None:
+    rid = "cx/gpt-5.5"
+    accounts = [dict(conn("codex"), id="a"), dict(conn("codex", auth="apikey"), id="b")]
+    if reverse:
+        accounts.reverse()
+    ladder, probe = make_ladder(
+        tmp_path, [dict(row(rid, owned_by="codex"), account_id="a")], accounts
+    )
+    assert ladder.capacity_fact(rid)[0] is CapacityClass.UNKNOWN
+    assert ladder.select(REQ, now=NOW)[0] is None
+    assert not probe.calls
+
+
+def test_codex_capacity_filter_and_refresh_use_same_gateway_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict import omniroute_health
+    from verdict.admission import RuntimeEvidence
+    from verdict.orchestration import eligibility_report, run
+
+    rid = "cx/gpt-5.5"
+    cooled = dict(
+        conn("codex", rate_limited_until={"codex": "2099-01-01T00:00:00Z"}),
+        id="a",
+        quota_percent=90,
+    )
+    ready = dict(conn("codex"), id="b", quota_percent=60)
+    accounts = [cooled, ready]
+    monkeypatch.setattr(run, "resolve_api_key", lambda: None)
+    monkeypatch.setattr(run, "fetch_inventory", lambda *a, **kw: [row(rid, owned_by="codex")])
+    monkeypatch.setattr(
+        run, "fetch_connections", lambda *a, **kw: list(accounts) if kw.get("include_quota") else []
+    )
+    monkeypatch.setattr(
+        omniroute_health, "load_omniroute_health", lambda *a, **kw: RuntimeEvidence()
+    )
+    ladder = eligibility_report.build_selector(
+        "http://127.0.0.1:1",
+        scope="",
+        prefer="",
+        capacity=("subscription",),
+        state_file=tmp_path / "state.json",
+        now=NOW,
+        no_confirm=True,
+        openrouter_free_set=None,
+    )
+    assert rid in ladder.admitted
+    assert ladder.dispatch_blocker(rid, now=NOW) is None
+    accounts.pop()
+    assert ladder.dispatch_blocker(rid, now=NOW) is not None
+
+
 class TestDiscovered:
     def test_opaque_routers_skipped(self, tmp_path: Path) -> None:
         rows = [

@@ -1305,6 +1305,76 @@ class RacingSelector(Selector):
         return None
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "lost",
+        "unavailable",
+        "empty_quota",
+        "unknown_quota",
+        "replaced",
+        "unauthorized",
+        "billing",
+        "unchanged",
+    ],
+)
+async def test_codex_sibling_lost_before_launch(repo: Path, change: str) -> None:
+    from tests.test_dagruntime_dispatch_permits import (
+        PermitSpy,
+        _authority,
+        _cache,
+        _id,
+        _make,
+        _passport,
+    )
+    from tests.test_orch_eligibility import conn, make_ladder, row
+
+    route = "codex/gpt-5.5"
+    cooled = dict(
+        conn("codex", rate_limited_until={"codex": "2099-01-01T00:00:00Z"}),
+        id="a",
+        quota_percent=90,
+    )
+    ready = dict(conn("codex"), id="b", quota_percent=60)
+    accounts = [ready, cooled]
+    reads = 0
+
+    def refresh() -> list[dict[str, Any]]:
+        nonlocal reads
+        reads += 1
+        if reads == 1 or change == "unchanged":
+            return accounts
+        if change == "unavailable":
+            raise OSError("snapshot unavailable")
+        if change == "lost":
+            return [cooled]
+        if change == "billing":
+            return [cooled, dict(ready, authType="apikey")]
+        if change == "unknown_quota":
+            return [cooled, dict(ready, quota_percent=None)]
+        if change == "replaced":
+            return [cooled, dict(ready, id="c")]
+        if change == "unauthorized":
+            return [cooled, ready, dict(ready, id="c", testStatus="unauthorized")]
+        return [cooled, dict(ready, quota_percent=0)]
+
+    ladder, _ = make_ladder(repo.parent, [row(route)], accounts, refresh_connections=refresh)
+    executor = PermitSpy()
+    runtime, events = _make(repo, executor, [route], _authority({route: _passport(route)}))
+    runtime.selector = ladder
+    result = await runtime.run()
+    permit = _cache().permit_for_attempt(_id(repo.parent / "run1"))
+    if change == "unchanged":
+        assert result.outcome is RunOutcome.COMPLETE
+        assert executor.calls == [("a", route)]
+        assert permit is not None
+    else:
+        assert result.outcome is RunOutcome.BLOCKED
+        assert executor.calls == []
+        assert permit is None
+        assert any(event.get("revoked") == route for event in events.of("eligibility"))
+
+
 async def test_route_cooled_after_selection_is_never_dispatched(repo: Path) -> None:
     graph = WorkGraph("g", (node("a"),))
     ex = Executor({})

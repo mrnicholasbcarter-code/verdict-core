@@ -59,7 +59,7 @@ from verdict.orchestration.success_rank import (
 from verdict.subagent_selection import HealthResult
 
 if TYPE_CHECKING:
-    from verdict.admission import AdmittedSet
+    from verdict.admission import AdmittedSet, RuntimeEvidence
     from verdict.metadata.mapping import IdentityMap
     from verdict.metadata.store import MetadataSnapshot
     from verdict.orchestration.reroute_confirmation import (
@@ -285,6 +285,17 @@ def quota_rank(percent: float | None) -> int:
     return 4 - min(4, int(percent // _QUOTA_BUCKET))
 
 
+@dataclass(frozen=True)
+class _CodexPaths:
+    capacity: CapacityClass
+    plan: str
+    fact: str
+    quota: ProviderQuota
+    accounts: frozenset[str]
+    reason: str = ""
+    until: str | None = None
+
+
 @dataclass
 class _Assessment:
     route_id: str
@@ -488,6 +499,9 @@ class EligibilityLadder:
         read_only: bool = False,
         arena_snapshot: Any = _DEFAULT_ARENA,
         discovered_count: int | None = None,
+        refresh_connections: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
+        runtime_evidence: RuntimeEvidence | None = None,
+        snapshot_time: datetime | None = None,
     ) -> None:
         self.discovered_count = (
             len(inventory_rows) if discovered_count is None else discovered_count
@@ -495,6 +509,9 @@ class EligibilityLadder:
         self.reroute_probe: Any | None = None
         self._rows = {str(r.get("id", "")): r for r in inventory_rows if r.get("id")}
         self._connections = list(connections)
+        self._refresh_connections = refresh_connections
+        self._runtime_evidence = runtime_evidence
+        self._current_now = snapshot_time
         self._probe = probe
         self._state_path = Path(state_path)
         self._ttl = timedelta(seconds=healthy_ttl_seconds)
@@ -727,6 +744,74 @@ class EligibilityLadder:
             self.__dict__["_connection_index"] = index
         return index[1].get(key)
 
+    def _codex_paths(
+        self, route_id: str, connections: Sequence[Mapping[str, Any]], now: datetime
+    ) -> _CodexPaths:
+        """Resolve a single set of authorized connections for price, quota and launch."""
+        from verdict.admission import _BAD_TEST_STATUS, _account, _scoped_connections, admit
+
+        row = self._rows[route_id]
+        gateway = [
+            c
+            for c in connections
+            if c.get("isActive") is True and str(c.get("provider", "")).lower() == "codex"
+        ]
+        active = _scoped_connections(gateway, route_id=route_id, row=row)
+        unknown = ProviderQuota("unknown", None, None)
+
+        def denied(reason: str, until: str | None = None) -> _CodexPaths:
+            return _CodexPaths(
+                CapacityClass.UNKNOWN, "", reason, unknown, frozenset(), reason, until
+            )
+
+        if not active:
+            return denied("no_active_account")
+        if len(gateway) > 1:
+            identities = {_account(c) for c in gateway}
+            if "" in identities or len(identities) != len(gateway):
+                return denied("ambiguous_account")
+            if any(
+                str(c.get("testStatus") or "").strip().lower() == "unauthorized" for c in gateway
+            ):
+                return denied("unauthorized")
+        # Check wide restrictions and hard denials before considering any sibling.
+        result = admit([row], gateway, self._runtime_evidence, now=now, require_runtime=False)
+        if route_id not in result:
+            record = result.first_failure(route_id)
+            return denied(record.reason, record.until)
+        viable = []
+        for conn in active:
+            if str(conn.get("testStatus") or "").strip().lower() in _BAD_TEST_STATUS:
+                continue
+            if len(active) > 1:
+                # Account observations can be reported on a different gateway row.
+                bound = dict(row, account_id=_account(conn))
+                if route_id not in admit(
+                    [bound], gateway, self._runtime_evidence, now=now, require_runtime=False
+                ):
+                    continue
+            viable.append(conn)
+        if not viable:
+            return denied("no_usable_account")
+        # Route proof cannot constrain the gateway's choice of credential. An
+        # alternate billing class or unknown authorization is not a cheap fallback.
+        capacity, plan, fact = self._capacity_class(viable[0], row, route_id, now=now)
+        if len(gateway) > 1:
+            if capacity is CapacityClass.UNKNOWN:
+                return denied("ambiguous_billing")
+            for conn in gateway:
+                if conn is viable[0]:
+                    continue
+                other, other_plan, evidence = self._capacity_class(conn, row, route_id, now=now)
+                if (other, evidence) != (capacity, fact) or conn.get("authType") != viable[0].get(
+                    "authType"
+                ):
+                    return denied("ambiguous_billing")
+                if other_plan != plan:
+                    plan = ""
+        quota = provider_quota(viable, "codex", route_id, floor=self._min_quota_percent)
+        return _CodexPaths(capacity, plan, fact, quota, frozenset(_account(c) for c in viable))
+
     def capacity_class(self, route_id: str) -> CapacityClass:
         """Economic class from the same account evidence used by selection."""
         return self.capacity_fact(route_id)[0]
@@ -736,6 +821,11 @@ class EligibilityLadder:
         row = self._rows.get(route_id, {})
         raw_provider = str(row.get("owned_by", "")).lower()
         provider = resolve_provider(raw_provider) if raw_provider else route_id.split("/", 1)[0]
+        if route_id in self._rows and (provider == "codex" or route_id.startswith("codex/")):
+            paths = self._codex_paths(
+                route_id, self._connections, self._current_now or datetime.now(timezone.utc)
+            )
+            return paths.capacity, paths.fact
         conn = self._connection_for(provider)
         if conn is None and raw_provider and raw_provider != provider:
             conn = self._connection_for(raw_provider)
@@ -834,11 +924,41 @@ class EligibilityLadder:
         raw_provider = str(self._rows.get(route_id, {}).get("owned_by", "")).lower()
         provider = resolve_provider(raw_provider) if raw_provider else raw_provider
         provider = provider or route_id.split("/", 1)[0].lower()
+        if route_id.startswith("codex/"):
+            provider = "codex"
         for key in (f"pool:{pool_of(route_id)}", f"route:{route_id}", f"provider:{provider}"):
             if self._active_cooldown(key, now, route_id) is not None:
                 return key
         if cache is not None and cache.lookup(route_id, now).state == "negative":
             return f"route:{route_id}"
+        if provider == "codex" and route_id in self._rows:
+            previous = self._codex_paths(route_id, self._connections, self._current_now or now)
+            if previous.reason or previous.quota.state == "exhausted":
+                return f"route:{route_id}"
+            if (
+                sum(
+                    str(c.get("provider", "")).lower() == "codex" and c.get("isActive") is True
+                    for c in self._connections
+                )
+                > 1
+            ):
+                if self._refresh_connections is None:
+                    return f"route:{route_id}"
+                try:
+                    fresh_connections = self._refresh_connections()
+                except (OSError, ValueError):
+                    return f"route:{route_id}"
+                if not fresh_connections:
+                    return f"route:{route_id}"
+                refreshed = self._codex_paths(route_id, fresh_connections, now)
+                if (
+                    refreshed.reason
+                    or refreshed.accounts != previous.accounts
+                    or refreshed.capacity != previous.capacity
+                    or refreshed.fact != previous.fact
+                    or refreshed.quota.state != previous.quota.state
+                ):
+                    return f"route:{route_id}"
         return None
 
     def _active_cooldown(
@@ -894,13 +1014,22 @@ class EligibilityLadder:
         provider = resolve_provider(raw_provider) if raw_provider else raw_provider
         if not provider:
             provider = route_id.split("/", 1)[0].lower()
-        conn = self._connection_for(provider)
-        # Fall back to raw owned_by if alias resolution found no connection.
-        if conn is None and raw_provider and raw_provider != provider:
-            conn = self._connection_for(raw_provider)
-            if conn is not None:
-                provider = raw_provider
-        capacity, plan_label, capacity_evidence = self._capacity_class(conn, row, route_id, now=now)
+        paths = None
+        conn = None
+        if provider == "codex" or route_id.startswith("codex/"):
+            provider = "codex"
+            paths = self._codex_paths(route_id, self._connections, now)
+            capacity, plan_label, capacity_evidence = paths.capacity, paths.plan, paths.fact
+        else:
+            conn = self._connection_for(provider)
+            # Fall back to raw owned_by if alias resolution found no connection.
+            if conn is None and raw_provider and raw_provider != provider:
+                conn = self._connection_for(raw_provider)
+                if conn is not None:
+                    provider = raw_provider
+            capacity, plan_label, capacity_evidence = self._capacity_class(
+                conn, row, route_id, now=now
+            )
         pool = pool_of(route_id)
         a = _Assessment(
             route_id=route_id,
@@ -932,7 +1061,13 @@ class EligibilityLadder:
             a.reason = f"admission:{record.reason}"
             a.cooldown_until = record.until
             return a
-        if conn is None or not conn.get("isActive"):
+        if paths is not None and paths.reason:
+            a.failed_stage = (
+                EligibilityStage.AVAILABLE if paths.until else EligibilityStage.ENTITLED
+            )
+            a.reason, a.cooldown_until = paths.reason, paths.until
+            return a
+        if paths is None and (conn is None or not conn.get("isActive")):
             a.failed_stage, a.reason = EligibilityStage.ENTITLED, "no_active_account"
             return a
         if self._harness_visible is not None and not self._harness_visible(route_id):
@@ -975,7 +1110,11 @@ class EligibilityLadder:
             a.cooldown_until = _iso(limited)
             return a
         floor = getattr(self, "_min_quota_percent", DEFAULT_MIN_QUOTA_PERCENT)
-        quota = provider_quota(self._connections, provider, route_id, floor=floor)
+        quota = (
+            paths.quota
+            if paths is not None
+            else provider_quota(self._connections, provider, route_id, floor=floor)
+        )
         a.quota_percent = quota.percent
         if quota.state == "exhausted":
             # Every usable connection measures near-exhaustion: dispatching here

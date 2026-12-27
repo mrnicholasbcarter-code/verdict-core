@@ -279,6 +279,8 @@ def build_selector(
             state_path,
             health_cache=cache,
             openrouter_free_set=openrouter_free_set,
+            runtime_evidence=runtime,
+            snapshot_time=now,
         )
         admitted = admitted.narrow(
             AdmissionStage.POLICY,
@@ -383,6 +385,9 @@ def build_selector(
         rankings_provenance=rankings_provenance,
         rankings_received_at=rankings_received_at,
         discovered_count=discovered_count,
+        refresh_connections=lambda: fetch_connections(gateway, api_key=key, include_quota=True),
+        runtime_evidence=runtime,
+        snapshot_time=now,
     )
     if not no_confirm:
         from verdict.orchestration.reroute_confirmation import openai_reroute_probe
