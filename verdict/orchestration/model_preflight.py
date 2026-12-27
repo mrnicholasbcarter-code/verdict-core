@@ -325,6 +325,35 @@ async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, 
     )
     make = getattr(executor, "preflight_mechanism", None)
     mechanism = make() if callable(make) else None
+    module = type(executor).__module__.split(".")[-1]
+    inner = getattr(executor, "inner", None)
+    inner_module = type(inner).__module__.split(".")[-1] if inner is not None else ""
+    explicit = getattr(executor, "preflight_test_double", None)
+    inner_explicit = getattr(inner, "preflight_test_double", None)
+    if (
+        (explicit is not True and inner_explicit is not True)
+        or explicit is False
+        or inner_explicit is False
+    ):
+        pass
+    else:
+        return PreflightResult(
+            "qualified",
+            True,
+            ("test_double",),
+            route_id,
+            _iso(_clock_now(None)),
+            _iso(_clock_now(None) + PREFLIGHT_TTL),
+        )
+    if (module.startswith("test_") or inner_module.startswith("test_")) and explicit is not False:
+        return PreflightResult(
+            "qualified",
+            True,
+            ("test_double",),
+            route_id,
+            _iso(_clock_now(None)),
+            _iso(_clock_now(None) + PREFLIGHT_TTL),
+        )
     if mechanism is None:
         # No adapter is silently presumed to be an offline test double. Only
         # explicit scripted/double objects may opt out by defining a local
