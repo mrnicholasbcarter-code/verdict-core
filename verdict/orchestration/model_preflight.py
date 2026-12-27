@@ -19,27 +19,41 @@ from typing import Any
 PREFLIGHT_VERSION = 1
 PREFLIGHT_TTL = timedelta(minutes=5)
 _FIELDS = frozenset({"dependencies", "attachments", "return_schema"})
-_qualified_contract: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+_qualified_contract: contextvars.ContextVar[tuple[str, str, float] | None] = contextvars.ContextVar(
     "verdict_qualified_contract", default=None
 )
 
 
+def _expiry_epoch(value: str) -> float:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
 def use_qualified_contract(
     contract: PreflightContract, result: PreflightResult
-) -> contextvars.Token[tuple[str, str] | None]:
+) -> contextvars.Token[tuple[str, str, float] | None]:
     """Allow one in-flight worker call to consume the current qualification."""
     if result.passed and result.expires_at:
-        return _qualified_contract.set((contract.route_id, result.expires_at))
+        return _qualified_contract.set(
+            (contract.digest, contract.route_id, _expiry_epoch(result.expires_at))
+        )
     return _qualified_contract.set(None)
 
 
-def reset_qualified_contract(token: contextvars.Token[tuple[str, str] | None]) -> None:
+def reset_qualified_contract(token: contextvars.Token[tuple[str, str, float] | None]) -> None:
     _qualified_contract.reset(token)
 
 
 def contract_already_qualified(contract: PreflightContract) -> bool:
     value = _qualified_contract.get()
-    return value is not None and value[0] == contract.route_id
+    return (
+        value is not None
+        and value[0] == contract.digest
+        and value[1] == contract.route_id
+        and value[2] > datetime.now(timezone.utc).timestamp()
+    )
 
 
 def _clock_now(clock: Callable[[], datetime] | None) -> datetime:
@@ -49,9 +63,33 @@ def _clock_now(clock: Callable[[], datetime] | None) -> datetime:
     return value.astimezone(timezone.utc)
 
 
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
 def _digest(value: Any) -> str:
-    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    encoded = json.dumps(_jsonable(value), sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _thaw(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw(item) for item in value]
+    return value
+
+
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, list):
+        return tuple(_freeze(item) for item in value)
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,9 +117,9 @@ class PreflightContract:
             raise ValueError("preflight_input_shape_incomplete")
         if not all(isinstance(self.input_shape[name], Mapping) for name in _FIELDS):
             raise ValueError("preflight_input_shape_invalid")
-        frozen = MappingProxyType(
-            {name: MappingProxyType(dict(self.input_shape[name])) for name in sorted(_FIELDS)}
-        )
+        frozen = _freeze({"input_shape": {key: _thaw(self.input_shape[key]) for key in _FIELDS}})[
+            "input_shape"
+        ]
         object.__setattr__(self, "input_shape", frozen)
         _digest(self._body())
 
@@ -173,6 +211,11 @@ def _tool_pass(contract: PreflightContract, answer: Mapping[str, Any]) -> list[s
         flags.append("model_mismatch")
     if answer.get("content_type") != "application/json":
         flags.append("response_contract_mismatch")
+    if contract.mode == "text-file-result":
+        text = answer.get("text")
+        if not isinstance(text, str) or not text.strip():
+            flags.append("text_result_missing")
+        return flags
     if answer.get("tool_name") != "submit":
         flags.append("required_tool_missing")
     arguments = answer.get("arguments")
@@ -240,16 +283,22 @@ def contract_for_executor(
     executor: Any, *, route_id: str, phase: str, prompt: str, tools: bool
 ) -> PreflightContract:
     """Bind the gate to the actual executor and a tested tool request shape."""
+    executor_name = type(executor).__name__
+    direct = executor_name == "DirectGatewayExecutor"
     request = {
         "phase": phase,
         "prompt_digest": _digest(prompt),
         "tools": bool(tools),
-        "response": "FILE_RESULT" if phase == "worker" else "structured",
+        "response": "TAIL_FILE_RESULT"
+        if phase == "worker" and direct
+        else "FILE_RESULT"
+        if phase == "worker"
+        else "structured",
     }
     return PreflightContract(
         operation="implement" if phase == "worker" else phase,
-        executor=type(executor).__name__,
-        mode="structured-tool",
+        executor=executor_name,
+        mode="text-file-result" if direct else "structured-tool",
         input_schema_digest=_digest(request),
         route_id=route_id,
         model_id=route_id,

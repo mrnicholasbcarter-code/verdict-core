@@ -239,20 +239,7 @@ def test_live_direct_mechanism_uses_the_executor_transport_and_a_nonwriting_prob
         def json(self):
             return {
                 "model": "cc/test",
-                "choices": [
-                    {
-                        "finish_reason": "stop",
-                        "message": {
-                            "content": "",
-                            "tool_calls": [
-                                {
-                                    "type": "function",
-                                    "function": {"name": "submit", "arguments": '{"answer": "ok"}'},
-                                }
-                            ],
-                        },
-                    }
-                ],
+                "choices": [{"finish_reason": "stop", "message": {"content": "RESULT: DONE"}}],
             }
 
     class Client:
@@ -279,9 +266,8 @@ def test_live_direct_mechanism_uses_the_executor_transport_and_a_nonwriting_prob
     assert calls
     assert calls[0][0].endswith("/v1/chat/completions")
     assert calls[0][1]["model"] == "cc/test"
-    assert calls[0][1]["tools"]
-    assert result.get("tool_name") == "submit"
-    assert result.get("arguments") == {"answer": "ok"}
+    assert "tools" not in calls[0][1]
+    assert result.get("text") == "RESULT: DONE"
 
 
 @pytest.mark.asyncio
@@ -359,7 +345,7 @@ async def test_real_executor_tool_less_probe_never_reaches_work(monkeypatch, tmp
                 200,
                 json={
                     "model": "cc/test",
-                    "choices": [{"finish_reason": "stop", "message": {"content": "OK"}}],
+                    "choices": [{"finish_reason": "stop", "message": {"content": ""}}],
                 },
             )
 
@@ -377,7 +363,7 @@ async def test_real_executor_tool_less_probe_never_reaches_work(monkeypatch, tmp
     assert terminal.ok is False
     assert terminal.error == "preflight_refused"
     assert len(requests) == 1
-    assert requests[0]["tools"]
+    assert "tools" not in requests[0]
     assert not (tmp_path / "a.py").exists()
 
 
@@ -419,23 +405,7 @@ async def test_real_executor_passes_dispatch_only_after_matching_tool_probe(
             return Response(
                 {
                     "model": "cc/test",
-                    "choices": [
-                        {
-                            "finish_reason": "stop",
-                            "message": {
-                                "content": "",
-                                "tool_calls": [
-                                    {
-                                        "type": "function",
-                                        "function": {
-                                            "name": "submit",
-                                            "arguments": '{"answer":"ok"}',
-                                        },
-                                    }
-                                ],
-                            },
-                        }
-                    ],
+                    "choices": [{"finish_reason": "stop", "message": {"content": "RESULT: DONE"}}],
                 }
             )
 
@@ -486,7 +456,7 @@ async def test_real_executor_passes_dispatch_only_after_matching_tool_probe(
     )
     assert terminal.output == "RESULT: DONE"
     assert len(requests) == 2
-    assert requests[0]["tool_choice"] == "required"
+    assert "tools" not in requests[0]
     assert not (tmp_path / "a.py").exists()
 
 
@@ -565,8 +535,7 @@ async def test_runtime_qualifies_once_and_reuses_for_bounded_dispatch(monkeypatc
                 "route_id": contract.route_id,
                 "model_id": contract.model_id,
                 "content_type": "application/json",
-                "tool_name": "submit",
-                "arguments": {"answer": "ok"},
+                "text": "RESULT: DONE",
             }
 
     exe.preflight_mechanism = lambda: Mech()
@@ -582,3 +551,87 @@ async def test_runtime_qualifies_once_and_reuses_for_bounded_dispatch(monkeypatc
     finally:
         model_preflight.reset_qualified_contract(token)
     assert calls == ["cc/test"]
+
+
+@pytest.mark.asyncio
+async def test_direct_probe_rejects_mismatched_served_identity(monkeypatch):
+    import httpx
+
+    from verdict.orchestration.executors import DirectGatewayExecutor
+    from verdict.orchestration.model_preflight import contract_for_executor
+
+    exe = DirectGatewayExecutor(base_url="http://fake:20128", api_key="k")
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/json",
+                    "x-omniroute-provider": "other",
+                    "x-omniroute-model": "test",
+                },
+                json={
+                    "model": "cc/test",
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "type": "function",
+                                        "function": {
+                                            "name": "submit",
+                                            "arguments": '{"answer":"ok"}',
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
+    contract = contract_for_executor(exe, route_id="cc/test", phase="worker", prompt="", tools=True)
+    result = await exe.preflight_mechanism().probe(contract)
+    assert result.get("ok") is not True
+
+
+@pytest.mark.asyncio
+async def test_async_probe_timeout_is_a_refusal(monkeypatch):
+    from verdict.orchestration import model_preflight
+
+    class SlowMechanism:
+        async def probe(self, contract):
+            import asyncio
+
+            await asyncio.sleep(10)
+
+    class Live:
+        preflight_test_double = False
+
+        def preflight_mechanism(self):
+            return SlowMechanism()
+
+    import asyncio
+
+    real_wait_for = asyncio.wait_for
+
+    async def immediate_timeout(awaitable, timeout):
+        if timeout == 30.0:
+            awaitable.close()
+            raise asyncio.TimeoutError
+        return await real_wait_for(awaitable, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", immediate_timeout)
+    result = await model_preflight.qualify_before_dispatch(
+        Live(), route_id="cc/test", prompt="", tools=True
+    )
+    assert result.passed is False
+    assert result.category == "probe_exception"

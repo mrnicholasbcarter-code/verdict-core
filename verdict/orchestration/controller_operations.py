@@ -417,7 +417,7 @@ async def bounded_executor_call(
             )
 
             contract = contract_for_executor(
-                executor, route_id=route_id, phase=phase, prompt=prompt, tools=True
+                executor, route_id=route_id, phase=phase, prompt="", tools=True
             )
             if contract_already_qualified(contract):
                 result = type(

@@ -5,7 +5,12 @@ from datetime import datetime, timezone
 
 import pytest
 
-from verdict.orchestration.model_preflight import PreflightContract, PreflightReceipt, probe_route
+from verdict.orchestration.model_preflight import (
+    PreflightContract,
+    PreflightReceipt,
+    PreflightResult,
+    probe_route,
+)
 
 
 def contract() -> PreflightContract:
@@ -157,3 +162,53 @@ def test_contract_freezes_caller_input_shape_mapping() -> None:
     assert value.digest == digest
     with pytest.raises(TypeError):
         value.input_shape["attachments"]["type"] = "changed"
+
+
+def test_contract_deep_freezes_nested_schema() -> None:
+    nested = {"type": "object", "properties": {"answer": {"type": "string"}}}
+    shape = {
+        "dependencies": {"type": "array"},
+        "attachments": {"type": "array"},
+        "return_schema": nested,
+    }
+    value = PreflightContract(
+        operation="implement",
+        executor="direct",
+        mode="structured-tool",
+        input_schema_digest="schema-v1",
+        route_id="provider/route-a",
+        model_id="model-a",
+        input_shape=shape,
+    )
+    digest = value.digest
+    nested["properties"]["answer"]["type"] = "number"
+    assert value.digest == digest
+    with pytest.raises(TypeError):
+        value.input_shape["return_schema"]["properties"]["answer"]["type"] = "number"
+
+
+def test_qualified_contract_requires_matching_digest_and_fresh_expiry() -> None:
+    from verdict.orchestration.model_preflight import (
+        contract_already_qualified,
+        reset_qualified_contract,
+        use_qualified_contract,
+    )
+
+    one = contract()
+    other = replace(one, route_id="provider/route-b")
+    result = PreflightResult(
+        "qualified", True, ("ok",), one.route_id, "2020-01-01T00:00:00Z", "2020-01-01T00:05:00Z"
+    )
+    token = use_qualified_contract(one, result)
+    try:
+        assert contract_already_qualified(one) is False
+        assert contract_already_qualified(other) is False
+    finally:
+        reset_qualified_contract(token)
+    fresh = replace(result, observed_at="2099-01-01T00:00:00Z", expires_at="2099-01-01T00:05:00Z")
+    token = use_qualified_contract(one, fresh)
+    try:
+        assert contract_already_qualified(one) is True
+        assert contract_already_qualified(other) is False
+    finally:
+        reset_qualified_contract(token)

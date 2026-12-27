@@ -1037,3 +1037,23 @@ def test_planner_attempts_keep_plan_context_with_repo_map_digest(tmp_path: Path)
     assert verify_run_receipt(run_dir) == []
     stored = json.loads((run_dir / "receipt.json").read_text())
     assert stored["planner_attempts"] == attempts
+
+
+def test_failed_preflight_with_worker_attempt_is_not_preflight_refused() -> None:
+    from verdict.orchestration.receipt import completion_verdict
+
+    receipt = {
+        "schema": "verdict.run-receipt/v1",
+        "claimed_outcome": "BLOCKED",
+        "nodes": [
+            {
+                "node_id": "a",
+                "kind": "implement",
+                "final_state": "BLOCKED",
+                "preflight_refused": False,
+                "attempts": [{"outcome": "failure"}],
+                "validated_by": [],
+            }
+        ],
+    }
+    assert completion_verdict(receipt) == ("BLOCKED", "node a not VALIDATED (final_state=BLOCKED)")

@@ -675,7 +675,8 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
     preflight_refused = any(
         event.type == "preflight" and event.data.get("passed") is False for event in events
     )
-    if final_state == NodeState.PLANNED.value and not attempts and preflight_refused:
+    preflight_only = preflight_refused and not attempts
+    if final_state == NodeState.PLANNED.value and preflight_only:
         final_state = NodeState.BLOCKED.value
     for number, row in attempts.items():
         # A dispatched attempt with no terminal that is not the node's live attempt
@@ -688,7 +689,7 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
         "final_state": final_state,
         "attempts": [attempts[k] for k in sorted(attempts)],
         "validated_by": validated_by,
-        **({"preflight_refused": True} if preflight_refused else {}),
+        **({"preflight_refused": True} if preflight_only else {}),
     }
     if commit:
         record["commit"] = commit

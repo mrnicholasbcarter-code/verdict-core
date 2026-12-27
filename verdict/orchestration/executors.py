@@ -2000,22 +2000,7 @@ class _DirectPreflightMechanism:
         base = self.executor.base_url.rstrip("/")
         payload = {
             "model": contract.route_id,
-            "messages": [{"role": "user", "content": "Return a tool call with valid arguments."}],
-            "tools": [
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "submit",
-                        "description": "Return a structured response",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {"answer": {"type": "string"}},
-                            "required": ["answer"],
-                        },
-                    },
-                }
-            ],
-            "tool_choice": "required",
+            "messages": [{"role": "user", "content": "Reply with a short non-empty text result."}],
             "stream": False,
         }
         try:
@@ -2046,19 +2031,13 @@ class _DirectPreflightMechanism:
         body = response.json()
         choices = body.get("choices") or []
         message = choices[0].get("message", {}) if choices else {}
-        calls = message.get("tool_calls") or []
-        call = calls[0] if calls else {}
-        fn = call.get("function", {}) if isinstance(call, dict) else {}
-        raw_args = fn.get("arguments", {})
-        try:
-            arguments = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-        except ValueError:
-            arguments = None
+        text = message.get("content") if isinstance(message, Mapping) else None
         return {
             "ok": True,
             "route_id": contract.route_id,
             "model_id": body.get("model", ""),
-            "content_type": "application/json" if isinstance(arguments, Mapping) else "text/plain",
-            "tool_name": fn.get("name"),
-            "arguments": arguments,
+            "content_type": "application/json"
+            if isinstance(text, str) and text.strip()
+            else "text/plain",
+            "text": text,
         }
