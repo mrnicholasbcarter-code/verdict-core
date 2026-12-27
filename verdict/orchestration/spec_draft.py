@@ -58,6 +58,7 @@ _SCHEMA = "verdict.spec_draft/1"
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 _CAP = 32
+_DETAIL_LIMIT = 500
 
 
 def _publish_spec_draft_via_delivery(**kwargs: Any) -> _DraftOutcome:
@@ -116,7 +117,7 @@ class _DraftOutcome:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "status", _DraftStatus(self.status))
-        clean = " ".join(redact_text(self.detail).split())[:500]
+        clean = " ".join(redact_text(self.detail).split())[:_DETAIL_LIMIT]
         object.__setattr__(self, "detail", clean)
 
 
@@ -1275,10 +1276,24 @@ def _evaluate_review_result(result: Any) -> _DraftOutcome | None:
     )
     findings = getattr(result, "findings", None)
     if isinstance(findings, list) and findings:
-        if all(isinstance(item, str) for item in findings):
-            detail = f"{'; '.join(findings)}. {detail}"
+        prefix = ""
         if getattr(result, "status", "") == "PASS":
-            detail = f"PASS with {len(findings)} finding(s); expected zero. {detail}"
+            prefix = f"PASS with {len(findings)} finding(s); expected zero. "
+        if all(isinstance(item, str) for item in findings):
+            # Redact before clipping: a partial credential may no longer match the detector.
+            items = [" ".join(redact_text(item).split()) for item in findings]
+            available = _DETAIL_LIMIT - len(prefix)
+            if len("; ".join(items)) > available:
+                # Keep a readable excerpt per defect and account for omitted findings.
+                if len(items) > 20:
+                    items = [*items[:20], f"+{len(items) - 20} more"]
+                available -= 2 * (len(items) - 1)
+                # Reserve a share for each remaining finding in review order.
+                for index, item in enumerate(items):
+                    items[index] = item[: available // (len(items) - index)]
+                    available -= len(items[index])
+            detail = f"{'; '.join(items)}. {detail}"
+        detail = prefix + detail
     return _DraftOutcome(_DraftStatus.REVIEW_FAILED, detail)
 
 
