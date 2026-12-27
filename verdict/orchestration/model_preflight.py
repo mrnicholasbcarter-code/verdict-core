@@ -327,7 +327,7 @@ def probe_route(
     return result
 
 
-def _effective_executor(executor: Any) -> Any:
+def _effective_executor(executor: Any, node_id: str | None = None) -> Any:
     """Follow transparent wrappers to the executor that actually sends."""
     seen: set[int] = set()
     current = executor
@@ -337,16 +337,20 @@ def _effective_executor(executor: Any) -> Any:
         if nested is not None:
             current = nested
             continue
+        mapping = getattr(current, "_map", None)
+        if isinstance(mapping, Mapping) and node_id is not None and node_id in mapping:
+            current = mapping[node_id]
+            continue
         default = getattr(current, "_default", None)
-        if default is not None and not getattr(current, "_map", None):
+        if default is not None:
             current = default
             continue
         break
     return current
 
 
-def _effective_mode(executor: Any, phase: str) -> str:
-    effective = _effective_executor(executor)
+def _effective_mode(executor: Any, phase: str, node_id: str | None = None) -> str:
+    effective = _effective_executor(executor, node_id)
     if phase != "worker":
         return "structured-tool"
     if hasattr(effective, "_serve_base_url"):
@@ -357,11 +361,17 @@ def _effective_mode(executor: Any, phase: str) -> str:
 
 
 def contract_for_executor(
-    executor: Any, *, route_id: str, phase: str, prompt: str, tools: bool
+    executor: Any,
+    *,
+    route_id: str,
+    phase: str,
+    prompt: str,
+    tools: bool,
+    node_id: str | None = None,
 ) -> PreflightContract:
     """Bind the gate to the executor that actually performs the worker send."""
-    effective = _effective_executor(executor)
-    mode = _effective_mode(effective, phase)
+    effective = _effective_executor(executor, node_id)
+    mode = _effective_mode(effective, phase, node_id)
     request = {
         "phase": phase,
         "prompt_digest": _digest(prompt),
@@ -408,10 +418,12 @@ def _is_test_double(executor: Any, depth: int = 0) -> bool:
     return nested is not None and _is_test_double(nested, depth + 1)
 
 
-async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, tools: bool) -> Any:
+async def qualify_before_dispatch(
+    executor: Any, *, route_id: str, prompt: str, tools: bool, node_id: str | None = None
+) -> Any:
     """Qualify one actual executor route without dispatching or writing files."""
     contract = contract_for_executor(
-        executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools
+        executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools, node_id=node_id
     )
     if _is_test_double(executor):
         return PreflightResult(

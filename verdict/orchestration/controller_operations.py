@@ -389,7 +389,7 @@ async def bounded_executor_call(
         )
 
         contract = contract_for_executor(
-            executor, route_id=route_id, phase=phase, prompt="", tools=True
+            executor, route_id=route_id, phase=phase, prompt="", tools=True, node_id=node_id
         )
         # Runtime qualification is the only network probe. This final send
         # boundary must never perform a second paid probe after a worktree or

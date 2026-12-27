@@ -1561,10 +1561,15 @@ class DagRuntime:
             )
 
             _preflight_contract = contract_for_executor(
-                self.executor, route_id=choice.route_id, phase="worker", prompt="", tools=True
+                self.executor,
+                route_id=choice.route_id,
+                phase="worker",
+                prompt="",
+                tools=True,
+                node_id=node_id,
             )
             _qualified = await qualify_before_dispatch(
-                self.executor, route_id=choice.route_id, prompt="", tools=True
+                self.executor, route_id=choice.route_id, prompt="", tools=True, node_id=node_id
             )
             _preflight_token = use_qualified_contract(_preflight_contract, _qualified)
             if _qualified is None or not _qualified.passed:

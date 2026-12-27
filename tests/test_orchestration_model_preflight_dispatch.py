@@ -851,3 +851,25 @@ async def test_concurrent_qualification_of_same_contract_runs_one_probe() -> Non
     )
     assert calls == 1
     assert one.passed and two.passed
+
+
+def test_mixed_executor_contract_uses_mapped_node_executor() -> None:
+    from verdict.orchestration.executor_opencode import OpenCodeExecutor
+    from verdict.orchestration.executors import DirectGatewayExecutor, MixedExecutor
+    from verdict.orchestration.model_preflight import contract_for_executor
+
+    direct = DirectGatewayExecutor(base_url="http://fake:20128", api_key="k")
+    opencode = OpenCodeExecutor(
+        serve_base_url="http://serve.local", serve_token_provider=lambda: "token"
+    )
+    mixed = MixedExecutor({"node-1": direct}, default=opencode)
+    c1 = contract_for_executor(
+        mixed, route_id="cc/test", phase="worker", prompt="", tools=True, node_id="node-1"
+    )
+    c2 = contract_for_executor(
+        mixed, route_id="cc/test", phase="worker", prompt="", tools=True, node_id="node-2"
+    )
+    assert c1.executor == "DirectGatewayExecutor"
+    assert c1.mode == "text-file-result"
+    assert c2.executor == "OpenCodeExecutor"
+    assert c2.mode == "edit-tool"
