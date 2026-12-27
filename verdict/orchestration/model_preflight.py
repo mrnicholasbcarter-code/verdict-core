@@ -326,10 +326,14 @@ async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, 
     make = getattr(executor, "preflight_mechanism", None)
     mechanism = make() if callable(make) else None
     module = type(executor).__module__.split(".")[-1]
-    inner = getattr(executor, "inner", None)
+    inner = getattr(executor, "inner", None) or getattr(executor, "_default", None)
     inner_module = type(inner).__module__.split(".")[-1] if inner is not None else ""
     explicit = getattr(executor, "preflight_test_double", None)
     inner_explicit = getattr(inner, "preflight_test_double", None)
+    if getattr(executor, "_map", None):
+        mapped = list(executor._map.values())
+        if mapped and all(getattr(item, "preflight_test_double", False) for item in mapped):
+            inner_explicit = True
     if (
         (explicit is not True and inner_explicit is not True)
         or explicit is False

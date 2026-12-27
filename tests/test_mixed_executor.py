@@ -94,6 +94,8 @@ def _scripted(harness_label: str) -> ScriptedExecutor:
     inner = ScriptedExecutor(_script)
 
     class _Wrapper:
+        preflight_test_double = True
+
         async def run(
             self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
         ) -> WorkerTerminal:
