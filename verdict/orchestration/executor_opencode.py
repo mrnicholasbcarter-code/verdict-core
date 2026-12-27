@@ -1361,6 +1361,82 @@ class OpenCodeExecutor:
 
         return resolve_serve_receipts_db()
 
+    def preflight_mechanism(self) -> Any:
+        """Return the bounded, no-write route probe for this executor."""
+        return _OpenCodePreflight(self)
+
+    async def preflight_probe(self, contract: Any) -> dict[str, Any]:
+        """Use the configured serve route to verify a tool-bearing JSON exchange.
+
+        This only reads the probe response; it never runs the worker binary,
+        creates an assignment, writes a source file, or touches the worktree.
+        """
+        if not self._serve_token_provider:
+            from verdict.serve_service import resolve_serve_token
+
+            token = resolve_serve_token()
+        else:
+            token = self._serve_token_provider()
+        if not token:
+            from verdict.serve_service import resolve_serve_token
+
+            token = resolve_serve_token()
+        if not token:
+            return {"status": 401, "retry_after": None}
+        import httpx
+
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.post(
+                f"{self._serve_base_url.rstrip('/')}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json={
+                    "model": contract.route_id,
+                    "messages": [{"role": "user", "content": "Call the declared tool."}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "submit",
+                                "parameters": {
+                                    "type": "object",
+                                    "properties": {"answer": {"type": "string"}},
+                                    "required": ["answer"],
+                                },
+                            },
+                        }
+                    ],
+                    "tool_choice": "required",
+                    "stream": False,
+                },
+            )
+        status = resp.status_code
+        headers = getattr(resp, "headers", {})
+        retry = headers.get("retry-after")
+        retry_after = int(retry) if isinstance(retry, str) and retry.isdigit() else None
+        if status != 200:
+            return {"status": status, "retry_after": retry_after}
+        from verdict.served_identity import check_served, served_identity_from_headers
+
+        check = check_served(contract.route_id, served_identity_from_headers(headers))
+        if check.status != "verified":
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+        try:
+            body = resp.json()
+            choice = (body.get("choices") or [{}])[0]
+            msg = choice.get("message") or {}
+            call = (msg.get("tool_calls") or [{}])[0].get("function") or {}
+            args = json.loads(call.get("arguments", "null"))
+        except (ValueError, TypeError, AttributeError, IndexError):
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+        return {
+            "ok": True,
+            "route_id": contract.route_id,
+            "model_id": body.get("model", ""),
+            "content_type": "application/json",
+            "tool_name": call.get("name", ""),
+            "arguments": args,
+        }
+
     async def run(
         self,
         prompt: str,
@@ -1993,3 +2069,11 @@ class OpenCodeExecutor:
             session_ref=actual_session_id,
             usage=usage,
         )
+
+
+class _OpenCodePreflight:
+    def __init__(self, executor: OpenCodeExecutor) -> None:
+        self.executor = executor
+
+    async def probe(self, contract: Any) -> dict[str, Any]:
+        return await self.executor.preflight_probe(contract)

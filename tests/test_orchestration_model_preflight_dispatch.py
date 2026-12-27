@@ -192,7 +192,7 @@ def test_contract_digest_tracks_worker_route_and_phase(monkeypatch, tmp_path: Pa
     spy = SpyExecutor()
     got = []
 
-    def save(contract, mechanism, clock):
+    def save(contract, mechanism=None, clock=None):
         got.append(contract)
         return _qualifies(contract)
 
@@ -474,3 +474,61 @@ async def test_real_executor_passes_dispatch_only_after_matching_tool_probe(
     assert len(requests) == 2
     assert requests[0]["tool_choice"] == "required"
     assert not (tmp_path / "a.py").exists()
+
+
+@pytest.mark.asyncio
+async def test_default_opencode_executor_has_a_real_bounded_probe(monkeypatch):
+    import httpx
+
+    from verdict.orchestration.executor_opencode import OpenCodeExecutor
+
+    exe = OpenCodeExecutor(
+        serve_base_url="http://serve.local", serve_token_provider=lambda: "test-serve-token"
+    )
+    calls = []
+
+    class Response:
+        status_code = 200
+        headers: ClassVar[dict] = {
+            "content-type": "application/json",
+            "x-omniroute-provider": "cc",
+            "x-omniroute-model": "test",
+        }
+
+        def json(self):
+            return {
+                "model": "cc/test",
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {"function": {"name": "submit", "arguments": '{"answer":"ok"}'}}
+                            ]
+                        }
+                    }
+                ],
+            }
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            calls.append((url, kwargs))
+            return Response()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
+    mechanism = exe.preflight_mechanism()
+    from verdict.orchestration.model_preflight import contract_for_executor
+
+    contract = contract_for_executor(
+        exe, route_id="cc/test", phase="worker", prompt="implement", tools=True
+    )
+    result = await mechanism.probe(contract)
+    assert calls[0][0] == "http://serve.local:80/v1/chat/completions"
+    assert calls[0][1]["headers"]["Authorization"] == "Bearer test-serve-token"
+    assert calls[0][1]["json"]["tool_choice"] == "required"
+    assert result["tool_name"] == "submit"
