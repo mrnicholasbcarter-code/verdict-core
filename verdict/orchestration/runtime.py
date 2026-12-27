@@ -1549,6 +1549,41 @@ class DagRuntime:
                         )
                         return
                     continue
+            # Contract-bound qualification belongs before the worker budget is
+            # charged. A refused probe is a route failure: exclude it and let the
+            # selector choose another eligible route. No worktree or dispatch
+            # permit is created for this route.
+            from verdict.orchestration.model_preflight import qualify_before_dispatch
+
+            _qualified = await qualify_before_dispatch(
+                self.executor, route_id=choice.route_id, prompt="", tools=True
+            )
+            if _qualified is None or not _qualified.passed:
+                self.events.emit(
+                    "preflight",
+                    node_id,
+                    route_id=choice.route_id,
+                    passed=False,
+                    category=_qualified.category
+                    if _qualified is not None
+                    else "probe_contract_refused",
+                    evidence=list(_qualified.evidence) if _qualified is not None else [],
+                )
+                tried.add(choice.route_id)
+                revocations += 1
+                if revocations > self.policy.max_attempts_per_node:
+                    run.reason = "no preflight-qualified route"
+                    self._set(run, NodeState.BLOCKED, reason=run.reason)
+                    self.events.emit(
+                        "failure",
+                        node_id,
+                        category="preflight_refused",
+                        action="FAIL_CLOSED",
+                        route_id=choice.route_id,
+                        evidence=run.reason,
+                    )
+                    return
+                continue
             previous = run.route_id
             run.attempt += 1
             run.route_id = choice.route_id

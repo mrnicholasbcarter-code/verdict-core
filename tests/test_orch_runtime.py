@@ -2561,3 +2561,35 @@ def test_provider_error_policy_status_ignores_worker_prose() -> None:
 
     assert not provider_error_policy_status("Added a test for insufficient balance.")
     assert not provider_error_policy_status("Unsupported model\nRESULT: DONE")
+
+
+@pytest.mark.asyncio
+async def test_preflight_refusal_excludes_route_without_charging_worker(repo: Path) -> None:
+    from verdict.orchestration.model_preflight import PreflightResult
+
+    graph = WorkGraph("g", (node("a"),))
+    ex = Executor({}, delay=0.01)
+    rt, ev, _ = make(repo, graph, ex, ["cc/s"])
+
+    async def refuse(*_args: Any, **_kwargs: Any) -> PreflightResult:
+        return PreflightResult(
+            "probe_contract_refused",
+            False,
+            ("required_tool_missing",),
+            "cc/s",
+            "2026-12-27T04:00:00Z",
+            None,
+        )
+
+    import verdict.orchestration.model_preflight as preflight
+
+    original = preflight.qualify_before_dispatch
+    preflight.qualify_before_dispatch = refuse
+    try:
+        result = await rt.run()
+    finally:
+        preflight.qualify_before_dispatch = original
+    assert result.outcome is RunOutcome.BLOCKED
+    assert ex.calls == []
+    assert result.nodes["a"].attempt == 0
+    assert ev.of("preflight")[0]["route_id"] == "cc/s"

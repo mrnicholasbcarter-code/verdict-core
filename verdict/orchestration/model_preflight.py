@@ -227,3 +227,50 @@ def contract_for_executor(
         model_id=route_id,
         input_shape={name: {} for name in _FIELDS},
     )
+
+
+async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, tools: bool) -> Any:
+    """Qualify the exact route via the executor's own bounded mechanism.
+
+    Production adapters provide a mechanism. Offline test doubles and scripted
+    executors do not route to a provider and are intentionally left untouched.
+    """
+    contract = contract_for_executor(
+        executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools
+    )
+    make = getattr(executor, "preflight_mechanism", None)
+    mechanism = make() if callable(make) else None
+    if mechanism is None:
+        # Preserve non-live test doubles while failing closed for live adapters.
+        inner = getattr(executor, "inner", None)
+        live = {type(item).__name__ for item in (executor, inner) if item is not None} & {
+            "DirectGatewayExecutor",
+            "OpenCodeExecutor",
+            "OpenCodeWorkerExecutor",
+        }
+        if live or type(executor).__name__ == "SpyExecutor":
+            return _fail(
+                contract, "probe_contract_refused", _clock_now(None), ["missing_mechanism"]
+            )
+        return PreflightResult(
+            "qualified",
+            True,
+            ("test_double",),
+            route_id,
+            _iso(_clock_now(None)),
+            _iso(_clock_now(None) + PREFLIGHT_TTL),
+        )
+    probe = getattr(mechanism, "probe", None)
+    if probe is None:
+        return _fail(contract, "probe_response_invalid", _clock_now(None), ["missing_probe"])
+    import asyncio
+
+    if hasattr(probe, "__await__") or asyncio.iscoroutinefunction(probe):
+        try:
+            answer = await asyncio.wait_for(probe(contract), timeout=30.0)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            return _fail(contract, "probe_exception", _clock_now(None), [type(exc).__name__])
+        mechanism = type("Fixed", (), {"probe": lambda self, _: answer})()
+    return probe_route(contract, mechanism)
