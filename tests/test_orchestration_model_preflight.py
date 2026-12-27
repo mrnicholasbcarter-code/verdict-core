@@ -1,0 +1,135 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import datetime, timezone
+
+import pytest
+
+from verdict.orchestration.model_preflight import PreflightContract, PreflightReceipt, probe_route
+
+
+def contract() -> PreflightContract:
+    return PreflightContract(
+        operation="implement",
+        executor="direct",
+        mode="structured-tool",
+        input_schema_digest="schema-v1",
+        route_id="provider/route-a",
+        model_id="model-a",
+        input_shape={
+            "dependencies": {"type": "array"},
+            "attachments": {"type": "array"},
+            "return_schema": {"type": "object"},
+        },
+    )
+
+
+class Mechanism:
+    def __init__(self, answer=None):
+        self.answer = answer or {
+            "ok": True,
+            "route_id": "provider/route-a",
+            "model_id": "model-a",
+            "content_type": "application/json",
+            "tool_name": "submit",
+            "arguments": {"answer": "ok"},
+        }
+        self.calls = []
+
+    def probe(self, value):
+        self.calls.append(value)
+        return self.answer
+
+
+def clock():
+    return datetime(2026, 12, 27, 4, 0, tzinfo=timezone.utc)
+
+
+def test_a_matching_tool_call_passes_and_records_only_safe_evidence():
+    mech = Mechanism()
+    result = probe_route(contract(), mech, clock)
+    assert result.passed is True
+    assert result.category == "qualified"
+    assert result.route_id == "provider/route-a"
+    assert result.observed_at == "2026-12-27T04:00:00Z"
+    assert result.expires_at is not None
+    assert mech.calls == [contract()]
+
+
+def test_digest_binds_each_input_shape_field_executor_mode_and_route():
+    value = contract()
+    base = value.digest
+    assert PreflightReceipt(contract=value, result=probe_route(value, Mechanism(), clock)).digest
+    assert (
+        replace(value, input_shape={**value.input_shape, "attachments": {"type": "null"}}).digest
+        != base
+    )
+    assert replace(value, mode="different").digest != base
+    assert replace(value, route_id="provider/route-b").digest != base
+    with pytest.raises(AttributeError):
+        result = probe_route(value, Mechanism(), clock)
+        result.passed = False
+
+
+@pytest.mark.parametrize(
+    "override,category",
+    [
+        ({"ok": False}, "probe_contract_refused"),
+        ({"status": 401}, "probe_auth_refused"),
+        ({"status": 429, "retry_after": 37}, "probe_quota_refused"),
+        ({"tool_name": None}, "probe_contract_refused"),
+        ({"arguments": {"answer": "wrong"}}, "probe_contract_refused"),
+        ({"content_type": "text/plain"}, "probe_contract_refused"),
+        ({"model_id": "different"}, "probe_contract_refused"),
+        ({"route_id": "other"}, "probe_contract_refused"),
+    ],
+)
+def test_any_mismatch_or_known_auth_quota_refusal_is_never_a_pass(override, category):
+    answer = {
+        "ok": True,
+        "route_id": "provider/route-a",
+        "model_id": "model-a",
+        "content_type": "application/json",
+        "tool_name": "submit",
+        "arguments": {"answer": "ok"},
+        **override,
+    }
+    mech = type("M", (), {"probe": lambda self, contract: answer})()
+    result = probe_route(contract(), mech, lambda: datetime(2026, 12, 27, 4, tzinfo=timezone.utc))
+    assert result.passed is False
+    assert result.category == category
+    if category == "probe_quota_refused":
+        assert result.retry_after == 37
+
+
+def test_probe_exception_and_text_only_answer_fail_closed():
+    class Boom:
+        def probe(self, contract):
+            raise RuntimeError("provider leaked secret-token")
+
+    assert probe_route(contract(), Boom(), clock).category == "probe_exception"
+    mech = Mechanism(
+        {
+            "ok": True,
+            "route_id": "provider/route-a",
+            "model_id": "model-a",
+            "content_type": "application/json",
+        }
+    )
+    result = probe_route(contract(), mech, clock)
+    assert result.passed is False
+    assert "required_tool_missing" in result.evidence
+    assert "secret-token" not in repr(result)
+
+
+def test_receipt_is_bound_to_contract_route_and_time_window():
+    c = contract()
+    result = probe_route(c, Mechanism(), clock)
+    receipt = PreflightReceipt(c, result)
+    assert receipt.digest == PreflightReceipt(c, result).digest
+    with pytest.raises(ValueError):
+        PreflightReceipt(replace(c, route_id="other"), result)
+    with pytest.raises(AttributeError):
+        receipt.result = result
+    assert result.expires_at is not None
+    assert result.expires_at.endswith("Z")
