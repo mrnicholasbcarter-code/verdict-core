@@ -492,8 +492,7 @@ async def qualify_before_dispatch(
         return result
     except BaseException:
         if not pending.done():
-            pending.set_exception(RuntimeError("preflight_cancelled"))
-            pending.exception()  # mark observed; no waiter hangs
+            pending.set_result(_fail(contract, "probe_exception", _clock_now(None), ["cancelled"]))
         raise
     finally:
         _preflight_inflight.pop(contract.digest, None)

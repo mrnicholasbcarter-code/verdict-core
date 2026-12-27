@@ -2014,6 +2014,8 @@ class _PrimePreflight:
             if launch is not None:
                 launch.cleanup()
         base = (base or os.environ.get("VERDICT_GATEWAY", "http://127.0.0.1:20128")).rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
         key = resolve_api_key() or os.environ.get("OPENAI_API_KEY", "").strip()
         headers = {"content-type": "application/json"}
         if key:

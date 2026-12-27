@@ -913,3 +913,93 @@ def test_prime_and_acp_executors_expose_preflight_mechanisms() -> None:
 
     assert PrimeHeadlessExecutor().preflight_mechanism() is not None
     assert ACPExecutor(serve_base_url="http://serve.local").preflight_mechanism() is not None
+
+
+@pytest.mark.asyncio
+async def test_prime_preflight_joins_canonical_v1_base_without_duplication(monkeypatch):
+    import httpx
+
+    from verdict.orchestration.executors import PrimeHeadlessExecutor
+    from verdict.orchestration.model_preflight import contract_for_executor
+
+    exe = PrimeHeadlessExecutor()
+    seen = []
+
+    class Launch:
+        name = "/tmp/fake-launch"
+
+        def cleanup(self):
+            return None
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            seen.append(url)
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/json",
+                    "x-omniroute-provider": "cc",
+                    "x-omniroute-model": "test",
+                },
+                json={
+                    "model": "cc/test",
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [
+                                    {
+                                        "function": {
+                                            "name": "edit",
+                                            "arguments": '{"path":"probe.txt","content":"ok"}',
+                                        }
+                                    }
+                                ]
+                            }
+                        }
+                    ],
+                },
+            )
+
+    exe._prepare_launch = lambda: Launch()
+    exe._launch_origin = lambda _path: "http://gateway.local:20128/v1"
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
+    contract = contract_for_executor(exe, route_id="cc/test", phase="worker", prompt="", tools=True)
+    result = await exe.preflight_mechanism().probe(contract)
+    assert seen == ["http://gateway.local:20128/v1/chat/completions"]
+    assert result["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_cancelled_single_flight_waiters_receive_refusal_result():
+    import asyncio
+
+    from verdict.orchestration.model_preflight import qualify_before_dispatch
+
+    class Mechanism:
+        async def probe(self, contract):
+            await asyncio.sleep(10)
+
+    class Live:
+        preflight_test_double = False
+
+        def preflight_mechanism(self):
+            return Mechanism()
+
+    ex = Live()
+    first = asyncio.create_task(qualify_before_dispatch(ex, route_id="cc/x", prompt="", tools=True))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(
+        qualify_before_dispatch(ex, route_id="cc/x", prompt="", tools=True)
+    )
+    await asyncio.sleep(0.01)
+    first.cancel()
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert results[1].passed is False
+    assert results[1].category == "probe_exception"
