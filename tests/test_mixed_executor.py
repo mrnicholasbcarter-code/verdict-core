@@ -885,6 +885,9 @@ def test_default_executor_without_opencode_ends_in_one_clear_block_never_a_fallb
     args = _parse_orchestrate("--serve-url", f"http://127.0.0.1:{closed_loopback_port}")
     assert args.executor == "opencode"  # no --executor flag was given
     executor = _worker_executor(args)
+    # This test drives the real OpenCode constructor's configuration block;
+    # bypass the separate model-preflight gate so that path remains reachable.
+    executor.preflight_test_double = True
 
     runs_root = tmp_path / "runs"
     workspace = tmp_path / "ws"

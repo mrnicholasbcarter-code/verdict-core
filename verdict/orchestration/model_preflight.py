@@ -330,10 +330,20 @@ async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, 
     inner_module = type(inner).__module__.split(".")[-1] if inner is not None else ""
     explicit = getattr(executor, "preflight_test_double", None)
     inner_explicit = getattr(inner, "preflight_test_double", None)
-    if getattr(executor, "_map", None):
-        mapped = list(executor._map.values())
-        if mapped and all(getattr(item, "preflight_test_double", False) for item in mapped):
-            inner_explicit = True
+
+    def all_wrapped_doubles(value: object, depth: int = 0) -> bool:
+        if depth > 4 or value is None:
+            return False
+        if getattr(value, "preflight_test_double", False):
+            return True
+        mapped = list((getattr(value, "_map", None) or {}).values())
+        if mapped and all(all_wrapped_doubles(item, depth + 1) for item in mapped):
+            return True
+        nested = getattr(value, "inner", None) or getattr(value, "_default", None)
+        return nested is not None and all_wrapped_doubles(nested, depth + 1)
+
+    if all_wrapped_doubles(inner):
+        inner_explicit = True
     if (
         (explicit is not True and inner_explicit is not True)
         or explicit is False
