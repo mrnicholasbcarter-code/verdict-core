@@ -633,6 +633,7 @@ EVENT_TYPES = frozenset(
         "hydrate",
         "topology",
         "eligibility",
+        "preflight",
         "node_state",
         "selection",
         "dispatch",

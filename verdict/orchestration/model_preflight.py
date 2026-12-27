@@ -7,16 +7,39 @@ persisted.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import Any
 
 PREFLIGHT_VERSION = 1
 PREFLIGHT_TTL = timedelta(minutes=5)
 _FIELDS = frozenset({"dependencies", "attachments", "return_schema"})
+_qualified_contract: contextvars.ContextVar[tuple[str, str] | None] = contextvars.ContextVar(
+    "verdict_qualified_contract", default=None
+)
+
+
+def use_qualified_contract(
+    contract: PreflightContract, result: PreflightResult
+) -> contextvars.Token[tuple[str, str] | None]:
+    """Allow one in-flight worker call to consume the current qualification."""
+    if result.passed and result.expires_at:
+        return _qualified_contract.set((contract.route_id, result.expires_at))
+    return _qualified_contract.set(None)
+
+
+def reset_qualified_contract(token: contextvars.Token[tuple[str, str] | None]) -> None:
+    _qualified_contract.reset(token)
+
+
+def contract_already_qualified(contract: PreflightContract) -> bool:
+    value = _qualified_contract.get()
+    return value is not None and value[0] == contract.route_id
 
 
 def _clock_now(clock: Callable[[], datetime] | None) -> datetime:
@@ -39,7 +62,7 @@ class PreflightContract:
     input_schema_digest: str
     route_id: str
     model_id: str
-    input_shape: Mapping[str, Any] = field(default_factory=dict)
+    input_shape: Mapping[str, Any] = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         for name in (
@@ -56,8 +79,10 @@ class PreflightContract:
             raise ValueError("preflight_input_shape_incomplete")
         if not all(isinstance(self.input_shape[name], Mapping) for name in _FIELDS):
             raise ValueError("preflight_input_shape_invalid")
-        # Validate the full bound value now, and denormalize to a tuple-shaped
-        # frozen representation without permitting mutation after admission.
+        frozen = MappingProxyType(
+            {name: MappingProxyType(dict(self.input_shape[name])) for name in sorted(_FIELDS)}
+        )
+        object.__setattr__(self, "input_shape", frozen)
         _digest(self._body())
 
     def _body(self) -> dict[str, Any]:
@@ -94,9 +119,7 @@ class PreflightReceipt:
     result: PreflightResult
 
     def __post_init__(self) -> None:
-        if self.result.passed and (
-            self.contract.digest == "" or self.result.route_id != self.contract.route_id
-        ):
+        if self.result.route_id != self.contract.route_id or self.contract.digest == "":
             raise ValueError("preflight_receipt_contract_mismatch")
 
     @property
@@ -155,6 +178,11 @@ def _tool_pass(contract: PreflightContract, answer: Mapping[str, Any]) -> list[s
     arguments = answer.get("arguments")
     if not isinstance(arguments, Mapping) or arguments.get("answer") != "ok":
         flags.append("tool_arguments_invalid")
+    elif contract.input_shape.get("return_schema"):
+        schema = contract.input_shape["return_schema"]
+        required = schema.get("required") if isinstance(schema, Mapping) else None
+        if isinstance(required, list) and not set(required).issubset(arguments):
+            flags.append("tool_arguments_invalid")
     return flags
 
 
@@ -225,7 +253,15 @@ def contract_for_executor(
         input_schema_digest=_digest(request),
         route_id=route_id,
         model_id=route_id,
-        input_shape={name: {} for name in _FIELDS},
+        input_shape={
+            "dependencies": {"type": "array"},
+            "attachments": {"type": "array"},
+            "return_schema": {
+                "type": "object",
+                "required": ["answer"],
+                "properties": {"answer": {"type": "string", "const": "ok"}},
+            },
+        },
     )
 
 
@@ -241,25 +277,30 @@ async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, 
     make = getattr(executor, "preflight_mechanism", None)
     mechanism = make() if callable(make) else None
     if mechanism is None:
-        # Preserve non-live test doubles while failing closed for live adapters.
+        # No adapter is silently presumed to be an offline test double. Only
+        # explicit scripted/double objects may opt out by defining a local
+        # preflight mechanism; every other route fails closed.
+        # Offline scripted adapters are the only intentional non-network
+        # executors. Fault-injected wrappers must delegate their inner live
+        # mechanism rather than being mistaken for a pass.
+        kind = getattr(executor, "executor_kind", "")
         inner = getattr(executor, "inner", None)
-        live = {type(item).__name__ for item in (executor, inner) if item is not None} & {
-            "DirectGatewayExecutor",
-            "OpenCodeExecutor",
-            "OpenCodeWorkerExecutor",
-        }
-        if live or type(executor).__name__ == "SpyExecutor":
-            return _fail(
-                contract, "probe_contract_refused", _clock_now(None), ["missing_mechanism"]
+        inner_kind = getattr(inner, "executor_kind", "")
+        if (
+            kind == "scripted"
+            or inner_kind == "scripted"
+            or getattr(executor, "preflight_test_double", False)
+            or getattr(inner, "preflight_test_double", False)
+        ):
+            return PreflightResult(
+                "qualified",
+                True,
+                ("test_double",),
+                route_id,
+                _iso(_clock_now(None)),
+                _iso(_clock_now(None) + PREFLIGHT_TTL),
             )
-        return PreflightResult(
-            "qualified",
-            True,
-            ("test_double",),
-            route_id,
-            _iso(_clock_now(None)),
-            _iso(_clock_now(None) + PREFLIGHT_TTL),
-        )
+        return _fail(contract, "probe_contract_refused", _clock_now(None), ["missing_mechanism"])
     probe = getattr(mechanism, "probe", None)
     if probe is None:
         return _fail(contract, "probe_response_invalid", _clock_now(None), ["missing_probe"])

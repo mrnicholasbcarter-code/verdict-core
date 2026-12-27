@@ -672,6 +672,11 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
         )
     else:
         final_state = NodeState.PLANNED.value
+    preflight_refused = any(
+        event.type == "preflight" and event.data.get("passed") is False for event in events
+    )
+    if final_state == NodeState.PLANNED.value and not attempts and preflight_refused:
+        final_state = NodeState.BLOCKED.value
     for number, row in attempts.items():
         # A dispatched attempt with no terminal that is not the node's live attempt
         # was abandoned (controller stall/crash) — never counted as success.
@@ -683,6 +688,7 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
         "final_state": final_state,
         "attempts": [attempts[k] for k in sorted(attempts)],
         "validated_by": validated_by,
+        **({"preflight_refused": True} if preflight_refused else {}),
     }
     if commit:
         record["commit"] = commit
@@ -1417,6 +1423,8 @@ def completion_verdict(receipt: Mapping[str, Any]) -> tuple[str, str]:
         return blocked, "no implement/integrate nodes to validate"
     for node in work:
         if node.get("final_state") != NodeState.VALIDATED.value:
+            if node.get("preflight_refused"):
+                return blocked, "preflight_refused"
             return blocked, (
                 f"node {node.get('node_id')} not VALIDATED (final_state={node.get('final_state')})"
             )

@@ -860,6 +860,10 @@ class FaultInjectingExecutor:
     def release_origin_pin(self, node_id: str, *, route_id: str, cwd: Path) -> None:
         release_executor_origin_pin(self.inner, node_id, route_id=route_id, cwd=cwd)
 
+    def preflight_mechanism(self) -> Any:
+        inner = getattr(self.inner, "preflight_mechanism", None)
+        return inner() if callable(inner) else None
+
     @staticmethod
     def _is_worker_attempt(cwd: Path) -> bool:
         """True when ``cwd`` is a node attempt worktree named ``<node>-a<N>``."""
@@ -930,6 +934,7 @@ class ScriptedExecutor:
     """Deterministic executor backed by a plain (sync or async) callable."""
 
     answer_only_supported = True
+    preflight_test_double = True
 
     def __init__(self, script: ScriptFn, *, gateway_origin: str | None = None) -> None:
         self.script = script
@@ -1909,6 +1914,10 @@ class MixedExecutor:
         self._map = dict(node_map)
         self._default = default
 
+    def preflight_mechanism(self) -> Any:
+        make = getattr(self._default, "preflight_mechanism", None)
+        return make() if callable(make) else None
+
     @property
     def mapped_node_ids(self) -> frozenset[str]:
         """Node ids explicitly assigned to a non-default executor."""
@@ -2023,6 +2032,17 @@ class _DirectPreflightMechanism:
                 "status": status,
                 "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
             }
+        from verdict.served_identity import check_served, served_identity_from_headers
+
+        headers = getattr(response, "headers", {})
+        if (
+            check_served(contract.route_id, served_identity_from_headers(headers)).status
+            != "verified"
+        ):
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+        content_type = headers.get("content-type", "") if hasattr(headers, "get") else ""
+        if not content_type.startswith("application/json"):
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
         body = response.json()
         choices = body.get("choices") or []
         message = choices[0].get("message", {}) if choices else {}

@@ -156,6 +156,8 @@ class Classifier:
 class Executor:
     """Writes the owned file per a behaviour table keyed by (node, route)."""
 
+    preflight_test_double = True
+
     def __init__(self, behaviour: dict[tuple[str, str], str], delay: float = 0.05) -> None:
         self.behaviour = behaviour
         self.delay = delay
@@ -324,6 +326,8 @@ async def test_terminal_records_actual_executor_kind(
         return await worker.run(prompt, route_id=route, cwd=cwd, timeout_seconds=1)
 
     class TerminalExecutor:
+        preflight_test_double = True
+
         # Runtime must read the terminal, never this executor-level attribute.
         executor_kind = "misleading-adapter-marker"
 
@@ -2243,6 +2247,7 @@ async def test_missing_binary_during_verify_is_env_error(repo: Path) -> None:
     graph = WorkGraph("g", (n,))
 
     class _OkExecutor:
+        preflight_test_double = True
         calls: ClassVar[list[tuple[str, str]]] = []
 
         async def run(

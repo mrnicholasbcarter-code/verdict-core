@@ -133,3 +133,27 @@ def test_receipt_is_bound_to_contract_route_and_time_window():
         receipt.result = result
     assert result.expires_at is not None
     assert result.expires_at.endswith("Z")
+
+
+def test_contract_freezes_caller_input_shape_mapping() -> None:
+    nested = {"type": "object"}
+    shape = {
+        "dependencies": {"type": "array"},
+        "attachments": {"type": "array"},
+        "return_schema": nested,
+    }
+    value = PreflightContract(
+        operation="implement",
+        executor="direct",
+        mode="structured-tool",
+        input_schema_digest="schema-v1",
+        route_id="provider/route-a",
+        model_id="model-a",
+        input_shape=shape,
+    )
+    digest = value.digest
+    shape["attachments"]["type"] = "changed"
+    nested["type"] = "changed"
+    assert value.digest == digest
+    with pytest.raises(TypeError):
+        value.input_shape["attachments"]["type"] = "changed"

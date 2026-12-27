@@ -227,7 +227,11 @@ def test_live_direct_mechanism_uses_the_executor_transport_and_a_nonwriting_prob
 
     class Response:
         status_code = 200
-        headers: ClassVar[dict] = {}
+        headers: ClassVar[dict] = {
+            "content-type": "application/json",
+            "x-omniroute-provider": "cc",
+            "x-omniroute-model": "test",
+        }
 
         def raise_for_status(self):
             return None
@@ -389,7 +393,11 @@ async def test_real_executor_passes_dispatch_only_after_matching_tool_probe(
     requests = []
 
     class Response:
-        headers: ClassVar[dict] = {"content-type": "application/json"}
+        headers: ClassVar[dict] = {
+            "content-type": "application/json",
+            "x-omniroute-provider": "cc",
+            "x-omniroute-model": "test",
+        }
         status_code = 200
         text = ""
 
@@ -437,7 +445,13 @@ async def test_real_executor_passes_dispatch_only_after_matching_tool_probe(
             class Stream(Response):
                 def __init__(self):
                     super().__init__({})
-                    self.headers = httpx.Headers({"content-type": "application/json"})
+                    self.headers = httpx.Headers(
+                        {
+                            "content-type": "application/json",
+                            "x-omniroute-provider": "cc",
+                            "x-omniroute-model": "test",
+                        }
+                    )
                     self.status_code = 200
                     self.request = httpx.Request("POST", "http://fake:20128/v1/chat/completions")
 
@@ -532,3 +546,39 @@ async def test_default_opencode_executor_has_a_real_bounded_probe(monkeypatch):
     assert calls[0][1]["headers"]["Authorization"] == "Bearer test-serve-token"
     assert calls[0][1]["json"]["tool_choice"] == "required"
     assert result["tool_name"] == "submit"
+
+
+@pytest.mark.asyncio
+async def test_runtime_qualifies_once_and_reuses_for_bounded_dispatch(monkeypatch, tmp_path: Path):
+    """A selected route gets one qualification, not a second paid probe per attempt."""
+    from verdict.orchestration import model_preflight
+    from verdict.orchestration.executors import DirectGatewayExecutor
+
+    exe = DirectGatewayExecutor(base_url="http://fake:20128", api_key="k")
+    calls = []
+
+    class Mech:
+        async def probe(self, contract):
+            calls.append(contract.route_id)
+            return {
+                "ok": True,
+                "route_id": contract.route_id,
+                "model_id": contract.model_id,
+                "content_type": "application/json",
+                "tool_name": "submit",
+                "arguments": {"answer": "ok"},
+            }
+
+    exe.preflight_mechanism = lambda: Mech()
+    contract = model_preflight.contract_for_executor(
+        exe, route_id="cc/test", phase="worker", prompt="same", tools=True
+    )
+    result = await model_preflight.qualify_before_dispatch(
+        exe, route_id="cc/test", prompt="same", tools=True
+    )
+    token = model_preflight.use_qualified_contract(contract, result)
+    try:
+        assert model_preflight.contract_already_qualified(contract) is True
+    finally:
+        model_preflight.reset_qualified_contract(token)
+    assert calls == ["cc/test"]

@@ -1553,11 +1553,20 @@ class DagRuntime:
             # charged. A refused probe is a route failure: exclude it and let the
             # selector choose another eligible route. No worktree or dispatch
             # permit is created for this route.
-            from verdict.orchestration.model_preflight import qualify_before_dispatch
+            from verdict.orchestration.model_preflight import (
+                contract_for_executor,
+                qualify_before_dispatch,
+                reset_qualified_contract,
+                use_qualified_contract,
+            )
 
+            _preflight_contract = contract_for_executor(
+                self.executor, route_id=choice.route_id, phase="worker", prompt="", tools=True
+            )
             _qualified = await qualify_before_dispatch(
                 self.executor, route_id=choice.route_id, prompt="", tools=True
             )
+            _preflight_token = use_qualified_contract(_preflight_contract, _qualified)
             if _qualified is None or not _qualified.passed:
                 self.events.emit(
                     "preflight",
@@ -1635,7 +1644,10 @@ class DagRuntime:
                     reason=failures[-1].category,
                     attempt=run.attempt,
                 )
-            ok = await self._attempt(run, failures)
+            try:
+                ok = await self._attempt(run, failures)
+            finally:
+                reset_qualified_contract(_preflight_token)
             if ok is None:
                 # BOD-223: evidence changed while this node waited for a slot.
                 # Nothing was dispatched; undo the binding and reselect.

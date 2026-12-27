@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from verdict.orchestration.contracts import WorkGraph, WorkNode
@@ -59,10 +58,26 @@ def test_preflight_refusal_does_not_charge_execute_budget(tmp_path: Path) -> Non
     def runner(**kwargs):
         run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "events.jsonl").write_text(
-            json.dumps({"type": "run_finished", "data": {"outcome": "BLOCKED"}}) + "\n"
-        )
-        return GoldenRunResult(run_dir, "BLOCKED", "a: preflight_refused", run_dir / "receipt.json")
+        # Production completion_verdict maps a zero-attempt preflight refusal
+        # to this reason; the old execute stage missed it.
+        receipt = {
+            "schema": "verdict.run-receipt/v1",
+            "claimed_outcome": "BLOCKED",
+            "nodes": [
+                {
+                    "node_id": "a",
+                    "kind": "implement",
+                    "final_state": "BLOCKED",
+                    "preflight_refused": True,
+                    "attempts": [],
+                    "validated_by": [],
+                }
+            ],
+        }
+        from verdict.orchestration.receipt import completion_verdict
+
+        _outcome, reason = completion_verdict(receipt)
+        return GoldenRunResult(run_dir, "BLOCKED", reason, run_dir / "receipt.json")
 
     plan = make_plan_port(
         root=repo,

@@ -411,9 +411,24 @@ async def bounded_executor_call(
             )
             result = _helper(contract, mechanism, None)
         else:
-            result = await qualify_before_dispatch(
-                executor, route_id=route_id, prompt=prompt, tools=True
+            from verdict.orchestration.model_preflight import (
+                contract_already_qualified,
+                qualify_before_dispatch,
             )
+
+            contract = contract_for_executor(
+                executor, route_id=route_id, phase=phase, prompt=prompt, tools=True
+            )
+            if contract_already_qualified(contract):
+                result = type(
+                    "Qualified",
+                    (),
+                    {"passed": True, "category": "qualified", "evidence": ("already_qualified",)},
+                )()
+            else:
+                result = await qualify_before_dispatch(
+                    executor, route_id=route_id, prompt=prompt, tools=True
+                )
         if result is None or not result.passed:
             return WorkerTerminal(
                 ok=False,
