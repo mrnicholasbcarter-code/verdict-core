@@ -206,3 +206,30 @@ def test_story_clear_block_cli_resumes_blocked_story(
     assert data["story_id"] == story
     transitions = [entry for entry in ledger.fold() if entry.kind == "transition"]
     assert transitions[-1].fields["cleared_reason"] == "operator unblocked"
+
+
+def test_replan_action_requires_boolean() -> None:
+    result = run_action("story-clear-block", {"number": 42, "reason": "retry", "replan": "false"})
+    assert not result.ok and result.data["reason"] == "invalid_request"
+
+
+def test_replan_cli_cannot_clear_an_unproven_block(
+    accepted_issue: tuple[Path, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    from verdict.commands import parsers_story
+
+    state, story = accepted_issue
+    assert run_action("story-run", {"number": 42}).data["state"] == "blocked"
+    parser = argparse.ArgumentParser()
+    parsers_story.register(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(
+        ["story", "clear-block", "42", "--reason", "retry", "--replan", "--json"]
+    )
+    with pytest.raises(SystemExit) as exc:
+        dispatch(parser, args)
+    assert exc.value.code != 0
+    assert json.loads(capsys.readouterr().out)["reason"] == "replan_not_proven"
+    assert not any(
+        e.fields.get("event") == "clear_block"
+        for e in StageLedger(state / "lifecycle", story).fold()
+    )

@@ -227,6 +227,8 @@ def transition(
             fields["stage"] = evidence["stage"]
     elif event == StoryEvent.CLEAR_BLOCK:
         fields["cleared_reason"] = evidence["reason"]
+        if "replan" in evidence:
+            fields["replan"] = evidence["replan"]
     elif event == StoryEvent.MERGE_OBSERVED:
         fields["merge"] = {
             k: evidence[k]

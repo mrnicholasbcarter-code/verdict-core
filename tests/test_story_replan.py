@@ -1,0 +1,407 @@
+"""Synthetic, offline legacy runs for replan authorization and recovery."""
+
+import asyncio
+import hashlib
+import json
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_story_execute_stage import APPROVAL, FakeIntake, _graph, _init_repo, _plan_deps
+
+from verdict.orchestration.contracts import EligibilityStage, RouteVerdict, WorkGraph
+from verdict.orchestration.receipt import EventLog, verify_run_receipt, write_run_receipt
+from verdict.orchestration.recovery import FailureIntelligence
+from verdict.orchestration.run import run_golden_path
+from verdict.repository_identity import resolve_repository
+from verdict.story_lifecycle.budget import DEFAULT_BUDGET_CEILINGS, restore_budget
+from verdict.story_lifecycle.controller import Ports, StageResult, advance, clear_block
+from verdict.story_lifecycle.lease import StoryBusyError, StoryLease
+from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.machine import StoryEvent, StoryState
+from verdict.story_run import build_ports, make_execute_port, make_plan_port
+
+
+class NoRoute:
+    def select(self, requirements: Any, *, now: Any) -> Any:
+        return None, (
+            RouteVerdict(
+                "cc/test", "cc", EligibilityStage.TASK_ELIGIBLE, None, "probe_budget_exhausted"
+            ),
+        )
+
+
+@dataclass
+class BlockedRun:
+    repo: Path
+    ports: Ports
+    ledger: StageLedger
+    run_dir: Path
+    graph: WorkGraph
+    calls: list[str]
+
+    def clear(self) -> Any:
+        return clear_block(
+            self.repo, 42, ports=self.ports, reason="replace unused graph", replan=True
+        )
+
+
+@pytest.fixture
+def preflight_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BlockedRun:
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+    _init_repo(repo)
+    identity = resolve_repository(repo)
+    runs = home / "repos" / identity.key / "runs"
+    calls: list[str] = []
+    node = _graph().nodes[0]
+    graph = replace(
+        _graph(),
+        nodes=(
+            node,
+            replace(node, node_id="client", depends_on=("widget",), owned_files=("client.py",)),
+        ),
+    )
+
+    def plan(ctx: Any) -> WorkGraph:
+        calls.append("plan")
+        events = EventLog(runs / ctx.story_id / "events.jsonl")
+        events.emit("plan_started", route_id="cc/planner", attempt=1)
+        events.emit("plan_context")
+        events.emit("controller", state="HEALTHY", route_id="cc/planner", detail="plan produced")
+        events.emit("decision_signals")
+        return graph
+
+    def execute(**kwargs: Any) -> Any:
+        calls.append("execute")
+        kwargs.pop("execution_base")
+        return asyncio.run(
+            run_golden_path(
+                **kwargs,
+                selector=NoRoute(),
+                executor=object(),
+                classifier=FailureIntelligence(),
+                reviewer=None,
+            )
+        )
+
+    deps = _plan_deps([]) | {"planner": plan, "runner": execute}
+    ports = replace(
+        build_ports(42, root=repo, home=home),
+        intake=FakeIntake(identity.repository),
+        budget_ceilings=DEFAULT_BUDGET_CEILINGS | {"specify": 1},
+        specify=lambda ctx: StageResult(StoryEvent.DESIGN_STARTED, {}),
+        stages={
+            StoryState.WAIT_APPROVAL: lambda ctx: StageResult(
+                StoryEvent.DESIGN_APPROVED, {"merge_sha": APPROVAL.merge_sha}
+            ),
+            StoryState.PLAN: make_plan_port(root=repo, home=home, issue=42, deps=deps),
+            StoryState.EXECUTE: make_execute_port(root=repo, home=home, issue=42, deps=deps),
+        },
+    )
+    for _ in range(6):
+        result = advance(repo, 42, ports=ports)
+    assert result.state is StoryState.BLOCKED
+    run_dir = runs / result.story_id
+    ledger = StageLedger(runs.parent / "lifecycle", result.story_id)
+    assert not verify_run_receipt(run_dir, repair=False)
+    return BlockedRun(repo, ports, ledger, run_dir, graph, calls)
+
+
+def test_only_proven_preflight_block_allows_replan(preflight_block: BlockedRun) -> None:
+    run = preflight_block
+    before = restore_budget(run.ledger)
+    assert before.spent["execute"] == before.spent["plan"] == 1
+    assert before.remaining["specify"] == 0
+    original = {p.name: p.read_bytes() for p in run.run_dir.iterdir()}
+    assert "design_digest" not in json.loads(original["graph.json"])
+    receipt = json.loads(original["receipt.json"])
+    assert receipt["nodes"][0]["attempts"][0]["attempt"] == 1
+    assert run.clear().state is StoryState.INTAKE
+    with pytest.raises(ValueError, match="story_not_blocked"):
+        run.clear()
+    entries = run.ledger.fold()
+    (clear,) = [e for e in entries if e.fields.get("event") == "clear_block"]
+    assert clear.fields["cleared_reason"] == "replace unused graph"
+    auth = clear.fields["replan"]
+    assert auth["design_digest"] == APPROVAL.design_digest
+    assert auth["merge_sha"] == APPROVAL.merge_sha
+    assert auth["execution_base"] == next(
+        e.fields["base_revision"] for e in entries if e.kind == "execution_base"
+    )
+    assert auth["graph_digest"] == run.graph.digest()
+    assert auth["run_id"] == run.run_dir.name
+    assert auth["intake_seq"] == 7 and auth["intake_decision_sha256"] == "a" * 64
+    assert auth["binding_digest"] == next(
+        e.fields["self_digest"] for e in entries if e.kind == "story_bound"
+    )
+    assert auth["checkpoint_digest"] == next(e.sha256 for e in entries if e.kind == "checkpoint")
+    for name, key in [
+        ("receipt.json", "receipt_digest"),
+        ("events.jsonl", "events_digest"),
+        ("graph.json", "graph_file_digest"),
+    ]:
+        assert auth[key] == "sha256:" + hashlib.sha256(original[name]).hexdigest()
+    assert auth["events_bytes"] == len(original["events.jsonl"])
+    assert restore_budget(run.ledger) == before
+    assert run.calls == ["plan", "execute"]
+    assert {p.name: p.read_bytes() for p in run.run_dir.iterdir()} == original
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing",
+        "torn",
+        "symlink",
+        "binding",
+        "receipt",
+        "graph",
+        "progress",
+        "populated",
+        "artifact",
+        "outcomes",
+        "decision",
+        "superseded",
+        "deadline",
+        "live",
+        "reason",
+        "nonbool",
+    ],
+)
+def test_ambiguous_or_stale_proof_never_clears(
+    preflight_block: BlockedRun, case: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = preflight_block
+    path = run.run_dir / "events.jsonl"
+    if case == "missing":
+        (run.run_dir / "receipt.json").unlink()
+    elif case == "torn":
+        path.write_bytes(path.read_bytes() + b"{")
+    elif case == "symlink":
+        path.symlink_to(path.rename(run.repo / "other"))
+    elif case == "binding":
+        next(run.ports.home.rglob("binding.json")).unlink()
+    elif case == "artifact":
+        (run.run_dir / "workers").mkdir()
+    elif case == "outcomes":
+        (run.run_dir / "outcome-records.jsonl").write_text("{}\n")
+    elif case in ("receipt", "graph", "progress", "populated"):
+        file, key, value = {
+            "receipt": ("receipt", "outcome", "COMPLETE"),
+            "graph": ("graph", "goal", "changed"),
+            "progress": ("progress", "seq", 2),
+            "populated": ("run", "populated", 1),
+        }[case]
+        target = run.run_dir / (file + ".json")
+        target.write_text(json.dumps(json.loads(target.read_bytes()) | {key: value}))
+        if case == "graph":
+            write_run_receipt(run.run_dir)
+    elif case == "deadline":
+        run.ports = replace(run.ports, clock=lambda: restore_budget(run.ledger).deadline)
+    elif case == "decision":
+        old = run.ports.intake.verify_intake
+        monkeypatch.setattr(
+            run.ports.intake,
+            "verify_intake",
+            lambda *args: dict(old(*args), decision_sha256="f" * 64),
+        )
+    elif case == "superseded":
+        monkeypatch.setattr(
+            run.ports.intake, "recheck_eligibility", lambda *_: {"status": "newer_acceptance"}
+        )
+    before = path.read_bytes()
+    if case == "live":
+        with StoryLease.acquire(run.ledger, ttl_seconds=30), pytest.raises(StoryBusyError):
+            run.clear()
+    elif case in ("reason", "nonbool"):
+        with pytest.raises(ValueError):
+            clear_block(
+                run.repo,
+                42,
+                reason=" " if case == "reason" else "retry",
+                ports=run.ports,
+                replan=True if case == "reason" else "yes",
+            )
+    else:
+        with pytest.raises(ValueError):
+            run.clear()
+    assert path.read_bytes() == before
+    assert not any("replan" in e.fields for e in run.ledger.fold())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "dispatch",
+        "selection",
+        "attempt",
+        "route",
+        "failure",
+        "dependency",
+        "resumed",
+        "gap",
+        "second_start",
+        "completion",
+        "no_eligibility",
+        "abandoned",
+        "false_commit",
+    ],
+)
+def test_even_verified_receipts_need_positive_preflight_proof(
+    preflight_block: BlockedRun, case: str
+) -> None:
+    run = preflight_block
+    path = run.run_dir / "events.jsonl"
+    events = [json.loads(line) for line in path.read_bytes().splitlines()]
+    rows = {e["type"]: e for e in events}
+    if case == "dispatch":
+        rows["understand"].update(
+            type="dispatch", node_id="widget", data={"route_id": "cc/x", "attempt": 1}
+        )
+    elif case == "selection":
+        rows["eligibility"]["data"]["selected"] = "cc/x"
+    elif case == "attempt":
+        next(e for e in events if e["type"] == "node_state")["data"]["attempt"] = 1
+    elif case == "route":
+        rows["failure"]["data"]["route_id"] = "cc/x"
+    elif case == "failure":
+        rows["failure"]["data"]["category"] = "timeout"
+    elif case == "dependency":
+        rows["node_state"]["data"]["reason"] = "worker died"
+    elif case == "resumed":
+        rows["run_started"]["data"]["resumed_nodes"] = ["widget"]
+    elif case == "gap":
+        events.pop(1)
+    elif case == "second_start":
+        rows["understand"].update(type="run_started", data=rows["run_started"]["data"])
+    elif case == "completion":
+        rows["run_finished"]["data"]["outcome"] = "COMPLETE"
+    elif case == "abandoned":
+        rows["controller"]["data"]["state"] = "ABANDONED_ATTEMPT"
+    elif case == "false_commit":
+        next(e for e in events if e["type"] == "node_state")["data"]["commit"] = "a" * 40
+    elif case == "no_eligibility":
+        rows["eligibility"].update(type="topology", node_id="", data={})
+    path.write_text("".join(json.dumps(row) + "\n" for row in events))
+    write_run_receipt(run.run_dir)
+    assert not verify_run_receipt(run.run_dir, repair=False)
+    with pytest.raises(ValueError):
+        run.clear()
+    assert not any("replan" in e.fields for e in run.ledger.fold())
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "wrong_stage",
+        "approval",
+        "base",
+        "plan",
+        "plan_budget",
+        "execute_budget",
+        "wait_budget",
+        "excluded",
+        "attempt",
+        "checkpoint",
+        "unmatched",
+        "intent",
+        "wrong_outcome",
+        "duplicate",
+        "run_completed",
+        "delivery_published",
+        "prior_request",
+        "stray_outcome",
+        "second_execution",
+        "missing_effect_id",
+    ],
+)
+def test_inconsistent_ledger_never_authorizes(preflight_block: BlockedRun, case: str) -> None:
+    run = preflight_block
+    entries = run.ledger.fold()
+    by_kind = {e.kind: e.fields for e in entries}
+    transitions = {e.fields["event"]: e.fields for e in entries if e.kind == "transition"}
+    if case == "wrong_stage":
+        transitions["block"]["from"] = "PLAN"
+    elif case == "approval":
+        del transitions["plan_created"]["evidence"]["merge_sha"]
+    elif case == "base":
+        by_kind["execution_base"]["base_revision"] = "f" * 40
+    elif case == "plan":
+        by_kind["plan_recorded"]["graph_digest"] = "sha256:" + "0" * 64
+    elif case.endswith("_budget"):
+        by_kind["story_bound"]["ceilings"][
+            {"plan_budget": "plan", "execute_budget": "execute", "wait_budget": "wait_approval"}[
+                case
+            ]
+        ] = 1
+    elif case == "excluded":
+        by_kind["checkpoint"]["nodes"]["widget"]["excluded_routes"] = ["cc/x"]
+    elif case == "attempt":
+        by_kind["checkpoint"]["nodes"]["widget"]["attempt"] = 1
+    elif case == "checkpoint":
+        entries = [e for e in entries if e.kind != "checkpoint"]
+    elif case == "unmatched":
+        entries = [e for e in entries if e.fields is not by_kind["outcome"]]
+    elif case == "wrong_outcome":
+        by_kind["outcome"]["stage"] = "PLAN"
+    elif case == "missing_effect_id":
+        by_kind["intent"]["effect_id"] = by_kind["intent"]["identity"]["effect_id"] = next(
+            e.fields for e in entries if e.kind == "outcome"
+        )["effect_id"] = ""
+    elif case == "prior_request":
+        transitions["design_started"]["replan"] = {}
+    run.ledger.path.unlink()
+    for e in entries:
+        run.ledger.append(e.kind, e.fields, fence=e.fence)
+    if case == "stray_outcome":
+        run.ledger.append(
+            "outcome", {"stage": "EXECUTE", "status": "returned"}, fence=entries[-1].fence
+        )
+    if case == "second_execution":
+        run.ledger.append(
+            "debit",
+            by_kind["debit"] | {"ordinal": 2, "dispatch_id": "other"},
+            fence=entries[-1].fence,
+        )
+        run.ledger.append(
+            "outcome", by_kind["outcome"] | {"dispatch_id": "other"}, fence=entries[-1].fence
+        )
+    if case == "duplicate":
+        run.ledger.append("outcome", by_kind["outcome"], fence=entries[-1].fence)
+    if case in ("intent", "run_completed", "delivery_published"):
+        run.ledger.append(case, {"effect_id": "pending"}, fence=entries[-1].fence)
+    with pytest.raises(ValueError):
+        run.clear()
+    assert not any(e.fields.get("event") == "clear_block" for e in run.ledger.fold())
+
+
+def test_concurrent_replans_commit_once(preflight_block: BlockedRun) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    ready = Barrier(2)
+
+    def request() -> bool:
+        ready.wait(timeout=10)
+        try:
+            preflight_block.clear()
+        except (StoryBusyError, ValueError):
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = [pool.submit(request) for _ in range(2)]
+    assert sum(f.result() for f in results) == 1
+    assert sum("replan" in e.fields for e in preflight_block.ledger.fold()) == 1
+
+
+def test_plain_clear_reuses_plan_without_authorization(preflight_block: BlockedRun) -> None:
+    run = preflight_block
+    clear_block(run.repo, 42, ports=run.ports, reason="retry")
+    for _ in range(5):
+        result = advance(run.repo, 42, ports=run.ports)
+    assert result.state is StoryState.EXECUTE
+    assert run.calls == ["plan", "execute"]
+    assert not any("replan" in e.fields for e in run.ledger.fold())

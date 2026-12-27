@@ -291,33 +291,55 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
         )
 
 
-def clear_block(repository: Path, issue: int, *, reason: str, ports: Ports) -> StoryResult:
+def clear_block(
+    repository: Path, issue: int, *, reason: str, ports: Ports, replan: bool = False
+) -> StoryResult:
     """Operator resume: clear BLOCKED to INTAKE with one fenced transition."""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("blocked_reason_required")
+    if type(replan) is not bool:
+        raise ValueError("invalid_request")
     identity = ports.resolver(repository)
     state_home = repository_state_dir(repository, home=ports.home, resolver=ports.resolver)
     intake = IntakeGate(ports.intake)
     accepted = intake.accept(identity.repository, issue)
     digest = str(accepted["content_digest"])
     story_id = f"story-{issue}-{digest[:12]}"
-    ledger = StageLedger(state_home, story_id)
+    ledger = StageLedger(state_home, story_id, reject_symlinks=replan)
     if _state(ledger.fold()) is not StoryState.BLOCKED:
         raise ValueError("story_not_blocked")
     run_dir = state_home.parent / "runs" / story_id
-    with StoryLease.acquire(ledger, ttl_seconds=30, run_dir=run_dir) as lease:
+    # Authorization must not take over an uncertain writer or clean up its artifacts.
+    with StoryLease.acquire(ledger, ttl_seconds=30, run_dir=None if replan else run_dir) as lease:
         state = _state(ledger.fold())
         if state is not StoryState.BLOCKED:
             raise ValueError("story_not_blocked")
-        state = transition(
-            state,
-            StoryEvent.CLEAR_BLOCK,
-            {"reason": reason},
-            ledger=ledger,
-            fence=lease.fence,
-            lease=lease,
-        )
-        return StoryResult(state, story_id)
+
+        def clear() -> StoryResult:
+            evidence: dict[str, Any] = {"reason": reason}
+            if replan:
+                from verdict.story_lifecycle.replan import prove_replan
+
+                evidence["replan"] = prove_replan(
+                    ledger,
+                    BindingStore(state_home, identity.repository, issue, digest),
+                    accepted,
+                    run_dir,
+                    ports.clock,
+                )
+            target = transition(
+                state,
+                StoryEvent.CLEAR_BLOCK,
+                evidence,
+                ledger=ledger,
+                fence=lease.fence,
+                lease=lease,
+            )
+            return StoryResult(target, story_id)
+
+        if replan:
+            return cast(StoryResult, intake.recheck(accepted, clear))
+        return clear()
 
 
 def _dispatch(

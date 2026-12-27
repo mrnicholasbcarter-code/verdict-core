@@ -3081,7 +3081,8 @@ def _action_story_clear_block(**kwargs: Any) -> ActionResult:
 
     issue = kwargs.get("number")
     reason = kwargs.get("reason")
-    if isinstance(issue, bool) or not isinstance(issue, int) or issue <= 0:
+    replan = kwargs.get("replan", False)
+    if type(issue) is not int or issue <= 0 or type(replan) is not bool:
         return ActionResult(
             data={"status": "refused", "reason": "invalid_request", "reasons": ["invalid_request"]},
             ok=False,
@@ -3105,7 +3106,7 @@ def _action_story_clear_block(**kwargs: Any) -> ActionResult:
     root = Path.cwd()
     try:
         ports = build_ports(issue, home=verdict_home(), root=root)
-        result = clear_block(root, issue, reason=reason, ports=ports)
+        result = clear_block(root, issue, reason=reason, ports=ports, replan=replan)
         return ActionResult(
             data={"state": result.state.value, "story_id": result.story_id}, ok=True, exit_code=0
         )
