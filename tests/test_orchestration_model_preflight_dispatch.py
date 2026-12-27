@@ -19,6 +19,8 @@ def _terminal(route: str) -> WorkerTerminal:
 
 
 class SpyExecutor:
+    preflight_test_double = False
+
     def __init__(self):
         self.calls: list[tuple[str, str, bool]] = []
         self.run = AsyncMock(side_effect=self._run)
@@ -47,8 +49,16 @@ def test_no_worker_dispatch_without_a_matching_pass(monkeypatch, tmp_path: Path)
         calls.append(contract)
         return _qualifies(contract)
 
+    async def fake_qualify(executor, *, route_id, prompt, tools):
+        from verdict.orchestration.model_preflight import contract_for_executor
+
+        contract = contract_for_executor(
+            executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools
+        )
+        return fake_probe(contract, None, None)
+
     monkeypatch.setattr(
-        "verdict.orchestration.controller_operations._preflight_worker_route", fake_probe
+        "verdict.orchestration.model_preflight.qualify_before_dispatch", fake_qualify
     )
     terminal = asyncio.run(
         operations.bounded_executor_call(
@@ -86,8 +96,16 @@ def test_route_contract_refusal_never_dispatches_to_the_worker(monkeypatch, tmp_
             ["required_tool_missing"],
         )
 
+    async def async_refuse(executor, *, route_id, prompt, tools):
+        from verdict.orchestration.model_preflight import contract_for_executor
+
+        contract = contract_for_executor(
+            executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools
+        )
+        return refuse(contract, None, None)
+
     monkeypatch.setattr(
-        "verdict.orchestration.controller_operations._preflight_worker_route", refuse
+        "verdict.orchestration.model_preflight.qualify_before_dispatch", async_refuse
     )
     assert True
     terminal = asyncio.run(
@@ -110,8 +128,17 @@ def test_route_contract_refusal_never_dispatches_to_the_worker(monkeypatch, tmp_
 
 def test_non_worker_call_cannot_be_dispatched_with_the_worker_contract(monkeypatch, tmp_path: Path):
     spy = SpyExecutor()
+
+    async def async_qualify(executor, *, route_id, prompt, tools):
+        from verdict.orchestration.model_preflight import contract_for_executor
+
+        contract = contract_for_executor(
+            executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools
+        )
+        return _qualifies(contract)
+
     monkeypatch.setattr(
-        "verdict.orchestration.controller_operations._preflight_worker_route", _qualifies
+        "verdict.orchestration.model_preflight.qualify_before_dispatch", async_qualify
     )
     terminal = asyncio.run(
         operations.bounded_executor_call(
@@ -196,7 +223,16 @@ def test_contract_digest_tracks_worker_route_and_phase(monkeypatch, tmp_path: Pa
         got.append(contract)
         return _qualifies(contract)
 
-    monkeypatch.setattr("verdict.orchestration.controller_operations._preflight_worker_route", save)
+    async def async_save(executor, *, route_id, prompt, tools):
+        from verdict.orchestration.model_preflight import contract_for_executor
+
+        return save(
+            contract_for_executor(
+                executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools
+            )
+        )
+
+    monkeypatch.setattr("verdict.orchestration.model_preflight.qualify_before_dispatch", async_save)
     asyncio.run(
         operations.bounded_executor_call(
             spy,

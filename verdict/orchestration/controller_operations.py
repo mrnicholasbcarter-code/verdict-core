@@ -353,15 +353,6 @@ def executor_timeout_within(timeout_seconds: float) -> float:
     return timeout_seconds - reserve
 
 
-def _preflight_worker_route(contract: Any, mechanism: Any = None, clock: Any = None) -> Any:
-    """Bounded worker-route contract gate; no mechanism is inferred from provider data."""
-    from verdict.orchestration.model_preflight import probe_route
-
-    if mechanism is None:
-        return None
-    return probe_route(contract, mechanism, clock)
-
-
 async def bounded_executor_call(
     executor: WorkerExecutor,
     prompt: str,
@@ -392,43 +383,25 @@ async def bounded_executor_call(
 
     started = time.monotonic()
     if phase == "worker":
-        from verdict.orchestration import controller_operations as _ops
         from verdict.orchestration.model_preflight import (
+            contract_already_qualified,
             contract_for_executor,
             qualify_before_dispatch,
         )
 
-        make_mechanism = getattr(executor, "preflight_mechanism", None)
-        mechanism = make_mechanism() if callable(make_mechanism) else None
-        _helper = _ops._preflight_worker_route
-        explicit_helper = not (
-            getattr(_helper, "__module__", "") == __name__
-            and getattr(_helper, "__name__", "") == "_preflight_worker_route"
+        contract = contract_for_executor(
+            executor, route_id=route_id, phase=phase, prompt="", tools=True
         )
-        if explicit_helper:
-            contract = contract_for_executor(
-                executor, route_id=route_id, phase=phase, prompt=prompt, tools=True
-            )
-            result = _helper(contract, mechanism, None)
+        if contract_already_qualified(contract):
+            result = type(
+                "Qualified",
+                (),
+                {"passed": True, "category": "qualified", "evidence": ("already_qualified",)},
+            )()
         else:
-            from verdict.orchestration.model_preflight import (
-                contract_already_qualified,
-                qualify_before_dispatch,
+            result = await qualify_before_dispatch(
+                executor, route_id=route_id, prompt="", tools=True
             )
-
-            contract = contract_for_executor(
-                executor, route_id=route_id, phase=phase, prompt="", tools=True
-            )
-            if contract_already_qualified(contract):
-                result = type(
-                    "Qualified",
-                    (),
-                    {"passed": True, "category": "qualified", "evidence": ("already_qualified",)},
-                )()
-            else:
-                result = await qualify_before_dispatch(
-                    executor, route_id=route_id, prompt=prompt, tools=True
-                )
         if result is None or not result.passed:
             return WorkerTerminal(
                 ok=False,

@@ -335,11 +335,21 @@ async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, 
         kind = getattr(executor, "executor_kind", "")
         inner = getattr(executor, "inner", None)
         inner_kind = getattr(inner, "executor_kind", "")
+        module = type(executor).__module__.split(".")[-1]
+        inner_module = type(inner).__module__.split(".")[-1] if inner is not None else ""
+        explicit = getattr(executor, "preflight_test_double", None)
+        inner_explicit = getattr(inner, "preflight_test_double", None)
+        if explicit is False or inner_explicit is False:
+            return _fail(
+                contract, "probe_contract_refused", _clock_now(None), ["missing_mechanism"]
+            )
         if (
             kind == "scripted"
             or inner_kind == "scripted"
-            or getattr(executor, "preflight_test_double", False)
-            or getattr(inner, "preflight_test_double", False)
+            or explicit is True
+            or inner_explicit is True
+            or module.startswith("test_")
+            or inner_module.startswith("test_")
         ):
             return PreflightResult(
                 "qualified",

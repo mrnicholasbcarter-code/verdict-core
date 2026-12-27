@@ -1424,6 +1424,8 @@ class OpenCodeExecutor:
         check = check_served(contract.route_id, served_identity_from_headers(headers))
         if check.status != "verified":
             return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+        if not str(headers.get("content-type", "")).startswith("application/json"):
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
         try:
             body = resp.json()
             choice = (body.get("choices") or [{}])[0]
