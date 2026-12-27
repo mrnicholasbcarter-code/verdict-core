@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import json
+import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,30 @@ from typing import Any
 
 PREFLIGHT_VERSION = 1
 PREFLIGHT_TTL = timedelta(minutes=5)
+_SYNC_PROBE_TIMEOUT_SECONDS = 30.0
+
+
+def _call_sync_probe(probe: Callable[[PreflightContract], Any], contract: PreflightContract) -> Any:
+    """Call a synchronous probe without letting it exceed the sync probe bound."""
+    outcome: list[Any] = []
+    errors: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            outcome.append(probe(contract))
+        except BaseException as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=run, name="verdict-model-preflight", daemon=True)
+    worker.start()
+    worker.join(_SYNC_PROBE_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        raise TimeoutError
+    if errors:
+        raise errors[0]
+    return outcome[0]
+
+
 _FIELDS = frozenset({"dependencies", "attachments", "return_schema"})
 _qualified_contract: contextvars.ContextVar[tuple[str, str, float] | None] = contextvars.ContextVar(
     "verdict_qualified_contract", default=None
@@ -239,7 +264,7 @@ def probe_route(
     """
     at = _clock_now(clock)
     try:
-        answer = mechanism.probe(contract)
+        answer = _call_sync_probe(mechanism.probe, contract)
         if hasattr(answer, "__await__"):
             import asyncio
 
@@ -413,6 +438,12 @@ async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, 
             answer = await asyncio.wait_for(probe(contract), timeout=30.0)
         except asyncio.CancelledError:
             raise
+        except Exception as exc:
+            return _fail(contract, "probe_exception", _clock_now(None), [type(exc).__name__])
+        mechanism = type("Fixed", (), {"probe": lambda self, _: answer})()
+    else:
+        try:
+            answer = _call_sync_probe(probe, contract)
         except Exception as exc:
             return _fail(contract, "probe_exception", _clock_now(None), [type(exc).__name__])
         mechanism = type("Fixed", (), {"probe": lambda self, _: answer})()

@@ -497,6 +497,63 @@ async def test_real_executor_passes_dispatch_only_after_matching_tool_probe(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("served_headers", "expected_ok"),
+    [
+        ({"x-omniroute-provider": "cc", "x-omniroute-model": "test"}, True),
+        ({"x-omniroute-provider": "other", "x-omniroute-model": "test"}, False),
+        ({}, False),
+    ],
+)
+async def test_opencode_probe_accepts_only_matching_served_identity(
+    monkeypatch, served_headers, expected_ok
+):
+    import httpx
+
+    from verdict.orchestration.executor_opencode import OpenCodeExecutor
+    from verdict.orchestration.model_preflight import contract_for_executor
+
+    exe = OpenCodeExecutor(
+        serve_base_url="http://serve.local", serve_token_provider=lambda: "test-serve-token"
+    )
+
+    class Response:
+        status_code = 200
+        headers: ClassVar[dict] = {**served_headers, "content-type": "application/json"}
+
+        def json(self):
+            return {
+                "model": "cc/test",
+                "choices": [
+                    {
+                        "message": {
+                            "tool_calls": [
+                                {"function": {"name": "submit", "arguments": '{"answer":"ok"}'}}
+                            ]
+                        }
+                    }
+                ],
+            }
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            return Response()
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
+    contract = contract_for_executor(
+        exe, route_id="cc/test", phase="worker", prompt="implement", tools=True
+    )
+    result = await exe.preflight_mechanism().probe(contract)
+    assert result["ok"] is expected_ok
+
+
+@pytest.mark.asyncio
 async def test_default_opencode_executor_has_a_real_bounded_probe(monkeypatch):
     import httpx
 

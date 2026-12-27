@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
 
+from verdict.orchestration import model_preflight
 from verdict.orchestration.model_preflight import (
     PreflightContract,
     PreflightReceipt,
@@ -125,6 +128,24 @@ def test_probe_exception_and_text_only_answer_fail_closed():
     assert result.passed is False
     assert "required_tool_missing" in result.evidence
     assert "secret-token" not in repr(result)
+
+
+def test_sync_probe_is_bounded_by_timeout(monkeypatch):
+    release = threading.Event()
+
+    class Slow:
+        def probe(self, contract):
+            release.wait(2.0)
+            return {}
+
+    monkeypatch.setattr(model_preflight, "_SYNC_PROBE_TIMEOUT_SECONDS", 0.01)
+    started = time.monotonic()
+    result = probe_route(contract(), Slow(), clock)
+    elapsed = time.monotonic() - started
+    release.set()
+    assert result.category == "probe_exception"
+    assert "TimeoutError" in result.evidence
+    assert elapsed < 0.5
 
 
 def test_receipt_is_bound_to_contract_route_and_time_window():
