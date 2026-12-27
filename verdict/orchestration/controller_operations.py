@@ -353,6 +353,15 @@ def executor_timeout_within(timeout_seconds: float) -> float:
     return timeout_seconds - reserve
 
 
+def _preflight_worker_route(contract: Any, mechanism: Any = None, clock: Any = None) -> Any:
+    """Bounded worker-route contract gate; no mechanism is inferred from provider data."""
+    from verdict.orchestration.model_preflight import probe_route
+
+    if mechanism is None:
+        return None
+    return probe_route(contract, mechanism, clock)
+
+
 async def bounded_executor_call(
     executor: WorkerExecutor,
     prompt: str,
@@ -381,6 +390,28 @@ async def bounded_executor_call(
     # Lazy import keeps the self-registering launcher lightweight and standalone.
     from verdict.orchestration.contracts import WorkerTerminal, run_executor
 
+    started = time.monotonic()
+    if phase == "worker":
+        from verdict.orchestration.model_preflight import PreflightContract
+
+        contract = PreflightContract(
+            operation="implement",
+            executor=type(executor).__name__,
+            mode="structured-tool",
+            input_schema_digest="worker-structured-v1",
+            route_id=route_id,
+            model_id=route_id,
+            input_shape={"dependencies": {}, "attachments": {}, "return_schema": {}},
+        )
+        mechanism = getattr(executor, "_preflight_mechanism", None)
+        result = _preflight_worker_route(contract, mechanism, None)
+        if result is None or not result.passed:
+            return WorkerTerminal(
+                ok=False,
+                error="preflight_refused",
+                model=route_id,
+                duration_seconds=time.monotonic() - started,
+            )
     started = time.monotonic()
     with operation_scope(
         run_dir, phase=phase, attempt_id=attempt_id, timeout_seconds=timeout_seconds
