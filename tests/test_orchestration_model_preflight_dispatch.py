@@ -45,6 +45,7 @@ def _qualifies(contract, mechanism=None, clock=None):
         contract.route_id,
         "2099-12-27T04:02:00Z",
         "2099-12-27T04:07:00Z",
+        contract_digest=contract.digest,
     )
 
 
@@ -56,11 +57,11 @@ def test_no_worker_dispatch_without_a_matching_pass(monkeypatch, tmp_path: Path)
         calls.append(contract)
         return _qualifies(contract)
 
-    async def fake_qualify(executor, *, route_id, prompt, tools):
+    async def fake_qualify(executor, *, route_id, prompt, tools, node_id=None):
         from verdict.orchestration.model_preflight import contract_for_executor
 
         contract = contract_for_executor(
-            executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools
+            executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools, node_id=node_id
         )
         return fake_probe(contract, None, None)
 
@@ -81,7 +82,7 @@ def test_no_worker_dispatch_without_a_matching_pass(monkeypatch, tmp_path: Path)
             spy, route_id="provider/route-a", phase="worker", prompt="", tools=True
         )
         qualified = await qualify_before_dispatch(
-            spy, route_id="provider/route-a", prompt=prompt, tools=True
+            spy, route_id="provider/route-a", prompt="", tools=True
         )
         token = use_qualified_contract(contract, qualified)
         try:

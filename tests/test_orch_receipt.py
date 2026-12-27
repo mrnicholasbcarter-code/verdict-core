@@ -1057,3 +1057,23 @@ def test_failed_preflight_with_worker_attempt_is_not_preflight_refused() -> None
         ],
     }
     assert completion_verdict(receipt) == ("BLOCKED", "node a not VALIDATED (final_state=BLOCKED)")
+
+
+def test_preflight_refused_with_dependency_blocked_integrate_is_preserved() -> None:
+    from verdict.orchestration.receipt import completion_verdict
+
+    receipt = {
+        "schema": "verdict.run-receipt/v1",
+        "claimed_outcome": "BLOCKED",
+        "nodes": [
+            {
+                "node_id": "a",
+                "kind": "implement",
+                "final_state": "BLOCKED",
+                "preflight_refused": True,
+                "attempts": [],
+            },
+            {"node_id": "integrate", "kind": "integrate", "final_state": "BLOCKED", "attempts": []},
+        ],
+    }
+    assert completion_verdict(receipt) == ("BLOCKED", "preflight_refused")

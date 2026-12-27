@@ -46,6 +46,7 @@ def qualified_context(
         route_id,
         "2099-01-01T00:00:00Z",
         "2099-01-05T00:00:00Z",
+        contract_digest=contract.digest,
     )
     token = use_qualified_contract(contract, result)
     try:

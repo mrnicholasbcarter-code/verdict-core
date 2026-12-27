@@ -62,11 +62,7 @@ def use_qualified_contract(
     contract: PreflightContract, result: PreflightResult
 ) -> contextvars.Token[tuple[str, str, float] | None]:
     """Allow one in-flight worker call to consume its verified qualification."""
-    if (
-        not result.passed
-        or not result.expires_at
-        or (result.contract_digest and result.contract_digest != contract.digest)
-    ):
+    if not result.passed or not result.expires_at or result.contract_digest != contract.digest:
         return _qualified_contract.set(None)
     if result.route_id != contract.route_id:
         return _qualified_contract.set(None)
@@ -199,7 +195,7 @@ class PreflightReceipt:
         if (
             self.result.route_id != self.contract.route_id
             or self.contract.digest == ""
-            or (self.result.contract_digest and self.result.contract_digest != self.contract.digest)
+            or self.result.contract_digest != self.contract.digest
         ):
             raise ValueError("preflight_receipt_contract_mismatch")
 
@@ -438,6 +434,7 @@ async def qualify_before_dispatch(
             route_id,
             _iso(_clock_now(None)),
             _iso(_clock_now(None) + PREFLIGHT_TTL),
+            contract_digest=contract.digest,
         )
     existing = _preflight_inflight.get(contract.digest)
     if existing is not None:

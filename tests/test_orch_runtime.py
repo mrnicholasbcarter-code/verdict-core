@@ -2604,3 +2604,61 @@ async def test_preflight_refusal_excludes_route_without_charging_worker(repo: Pa
         else True
     )
     assert ev.of("dispatch") == []
+
+
+@pytest.mark.asyncio
+async def test_preflight_quota_refusal_fails_over_to_another_route(repo: Path) -> None:
+    from verdict.orchestration.model_preflight import PreflightResult
+
+    graph = WorkGraph("g", (node("a"),))
+    ex = Executor({}, delay=0.01)
+    rt, _, _ = make(repo, graph, ex, ["cc/s", "cx/g"])
+    results = [
+        PreflightResult(
+            "probe_quota_refused",
+            False,
+            ("quota_reset_required",),
+            "cc/s",
+            "2026-12-27T04:00:00Z",
+            None,
+            60,
+        ),
+        PreflightResult(
+            "qualified", True, ("ok",), "cx/g", "2099-01-01T00:00:00Z", "2099-01-05T00:00:00Z"
+        ),
+    ]
+
+    async def qualify(*_args: Any, **kwargs: Any) -> PreflightResult:
+        result = results.pop(0)
+        if result.passed:
+            from verdict.orchestration.model_preflight import contract_for_executor
+
+            contract = contract_for_executor(
+                _args[0],
+                route_id=result.route_id,
+                phase="worker",
+                prompt="",
+                tools=True,
+                node_id=kwargs.get("node_id"),
+            )
+            return PreflightResult(
+                result.category,
+                True,
+                result.evidence,
+                result.route_id,
+                result.observed_at,
+                result.expires_at,
+                contract_digest=contract.digest,
+            )
+        return result
+
+    import verdict.orchestration.model_preflight as preflight
+
+    original = preflight.qualify_before_dispatch
+    preflight.qualify_before_dispatch = qualify
+    try:
+        result = await rt.run()
+    finally:
+        preflight.qualify_before_dispatch = original
+    assert result.outcome is RunOutcome.COMPLETE, result.reason
+    assert ex.calls == [("a", "cx/g")]

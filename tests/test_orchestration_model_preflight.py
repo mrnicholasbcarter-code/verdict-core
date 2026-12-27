@@ -218,7 +218,13 @@ def test_qualified_contract_requires_matching_digest_and_fresh_expiry() -> None:
     one = contract()
     other = replace(one, route_id="provider/route-b")
     result = PreflightResult(
-        "qualified", True, ("ok",), one.route_id, "2020-01-01T00:00:00Z", "2020-01-01T00:05:00Z"
+        "qualified",
+        True,
+        ("ok",),
+        one.route_id,
+        "2020-01-01T00:00:00Z",
+        "2020-01-01T00:05:00Z",
+        contract_digest=one.digest,
     )
     token = use_qualified_contract(one, result)
     try:
@@ -226,7 +232,12 @@ def test_qualified_contract_requires_matching_digest_and_fresh_expiry() -> None:
         assert contract_already_qualified(other) is False
     finally:
         reset_qualified_contract(token)
-    fresh = replace(result, observed_at="2099-01-01T00:00:00Z", expires_at="2099-01-01T00:05:00Z")
+    fresh = replace(
+        result,
+        observed_at="2099-01-01T00:00:00Z",
+        expires_at="2099-01-01T00:05:00Z",
+        contract_digest=one.digest,
+    )
     token = use_qualified_contract(one, fresh)
     try:
         assert contract_already_qualified(one) is True
