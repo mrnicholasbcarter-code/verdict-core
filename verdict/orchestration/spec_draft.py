@@ -1288,11 +1288,9 @@ def _evaluate_review_result(result: Any) -> _DraftOutcome | None:
                 if len(items) > 20:
                     items = [*items[:20], f"+{len(items) - 20} more"]
                 available -= 2 * (len(items) - 1)
-                # Allocate short findings first; render in the original review order.
-                for count, index in enumerate(
-                    sorted(range(len(items)), key=lambda i: len(items[i]))
-                ):
-                    items[index] = items[index][: available // (len(items) - count)]
+                # Reserve a share for each remaining finding in review order.
+                for index, item in enumerate(items):
+                    items[index] = item[: available // (len(items) - index)]
                     available -= len(items[index])
             detail = f"{'; '.join(items)}. {detail}"
         detail = prefix + detail
