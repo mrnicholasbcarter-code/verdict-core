@@ -856,3 +856,51 @@ def test_mixed_executor_contract_uses_mapped_node_executor() -> None:
     assert c1.mode == "text-file-result"
     assert c2.executor == "OpenCodeExecutor"
     assert c2.mode == "edit-tool"
+
+
+@pytest.mark.asyncio
+async def test_opencode_preflight_accepts_production_tuple_serve_token(monkeypatch):
+    import httpx
+
+    from verdict.orchestration.executor_opencode import OpenCodeExecutor
+    from verdict.orchestration.model_preflight import contract_for_executor
+
+    monkeypatch.setattr(
+        "verdict.serve_service.resolve_serve_token", lambda: ("production-token", "environment")
+    )
+    exe = OpenCodeExecutor(serve_base_url="http://serve.local")
+    seen = {}
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, **kwargs):
+            seen.update(kwargs)
+            return httpx.Response(
+                200,
+                headers={
+                    "content-type": "application/json",
+                    "x-omniroute-provider": "cc",
+                    "x-omniroute-model": "test",
+                },
+                json={
+                    "model": "cc/test",
+                    "choices": [
+                        {
+                            "message": {
+                                "tool_calls": [{"function": {"name": "edit", "arguments": "{}"}}]
+                            }
+                        }
+                    ],
+                },
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
+    contract = contract_for_executor(exe, route_id="cc/test", phase="worker", prompt="", tools=True)
+    result = await exe.preflight_mechanism().probe(contract)
+    assert seen["headers"]["Authorization"] == "Bearer production-token"
+    assert result["ok"] is True

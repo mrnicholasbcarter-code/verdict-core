@@ -1583,6 +1583,18 @@ class DagRuntime:
                     else "probe_contract_refused",
                     evidence=list(_qualified.evidence) if _qualified is not None else [],
                 )
+                if _qualified is not None and _qualified.category == "probe_quota_refused":
+                    run.reason = "preflight_quota_refused"
+                    self._set(run, NodeState.BLOCKED, reason=run.reason)
+                    self.events.emit(
+                        "failure",
+                        node_id,
+                        category="preflight_quota_refused",
+                        action="FAIL_CLOSED",
+                        route_id=choice.route_id,
+                        evidence=run.reason,
+                    )
+                    return
                 tried.add(choice.route_id)
                 revocations += 1
                 if revocations > self.policy.max_attempts_per_node:
@@ -2074,6 +2086,30 @@ class DagRuntime:
         worktree = self._worktrees / f"{node.node_id}-a{run.attempt}"
         branch = f"verdict/run-{self.run_dir.name}/{node.node_id}-a{run.attempt}"
         async with self._slots:
+            if run.node.kind in {NodeKind.IMPLEMENT, NodeKind.RESEARCH}:
+                from verdict.orchestration.model_preflight import (
+                    contract_already_qualified,
+                    contract_for_executor,
+                )
+
+                current = contract_for_executor(
+                    self.executor,
+                    route_id=run.route_id,
+                    phase="worker",
+                    prompt="",
+                    tools=True,
+                    node_id=node.node_id,
+                )
+                if not contract_already_qualified(current):
+                    self.events.emit(
+                        "preflight",
+                        node.node_id,
+                        route_id=run.route_id,
+                        passed=False,
+                        category="qualification_expired",
+                        evidence=[],
+                    )
+                    return None
             # BOD-223: the node may have waited for a slot while a sibling's
             # failure cooled this route/provider. Re-check launch-critical
             # evidence now, immediately before dispatch, not only at binding.

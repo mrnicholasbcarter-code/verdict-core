@@ -1422,10 +1422,13 @@ def completion_verdict(receipt: Mapping[str, Any]) -> tuple[str, str]:
         if receipt.get("graph_digest") is None and receipt.get("claimed_reason"):
             return blocked, str(receipt["claimed_reason"])
         return blocked, "no implement/integrate nodes to validate"
+    if work and all(
+        node.get("preflight_refused") and node.get("final_state") != NodeState.VALIDATED.value
+        for node in work
+    ):
+        return blocked, "preflight_refused"
     for node in work:
         if node.get("final_state") != NodeState.VALIDATED.value:
-            if node.get("preflight_refused"):
-                return blocked, "preflight_refused"
             return blocked, (
                 f"node {node.get('node_id')} not VALIDATED (final_state={node.get('final_state')})"
             )

@@ -1371,20 +1371,18 @@ class OpenCodeExecutor:
         This only reads the probe response; it never runs the worker binary,
         creates an assignment, writes a source file, or touches the worktree.
         """
-        token: str | None
+        token: str | None = None
         if self._serve_token_provider:
             raw_token = self._serve_token_provider()
+            if isinstance(raw_token, tuple):
+                raw_token = raw_token[0] if raw_token else None
             token = raw_token if isinstance(raw_token, str) else None
-        else:
-            from verdict.serve_service import resolve_serve_token
-
-            resolved = resolve_serve_token()
-            token = resolved if isinstance(resolved, str) else None
         if not token:
             from verdict.serve_service import resolve_serve_token
 
             resolved = resolve_serve_token()
-            token = resolved if isinstance(resolved, str) else None
+            resolved_token = resolved[0] if isinstance(resolved, tuple) and resolved else resolved
+            token = resolved_token if isinstance(resolved_token, str) else None
         if not token:
             return {"status": 401, "retry_after": None}
         import httpx

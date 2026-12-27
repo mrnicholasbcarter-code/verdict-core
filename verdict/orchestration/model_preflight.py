@@ -62,7 +62,11 @@ def use_qualified_contract(
     contract: PreflightContract, result: PreflightResult
 ) -> contextvars.Token[tuple[str, str, float] | None]:
     """Allow one in-flight worker call to consume its verified qualification."""
-    if not result.passed or not result.expires_at:
+    if (
+        not result.passed
+        or not result.expires_at
+        or (result.contract_digest and result.contract_digest != contract.digest)
+    ):
         return _qualified_contract.set(None)
     if result.route_id != contract.route_id:
         return _qualified_contract.set(None)
@@ -183,6 +187,7 @@ class PreflightResult:
     observed_at: str
     expires_at: str | None
     retry_after: int | None = None
+    contract_digest: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,7 +196,11 @@ class PreflightReceipt:
     result: PreflightResult
 
     def __post_init__(self) -> None:
-        if self.result.route_id != self.contract.route_id or self.contract.digest == "":
+        if (
+            self.result.route_id != self.contract.route_id
+            or self.contract.digest == ""
+            or (self.result.contract_digest and self.result.contract_digest != self.contract.digest)
+        ):
             raise ValueError("preflight_receipt_contract_mismatch")
 
     @property
@@ -232,6 +241,7 @@ def _fail(
         observed_at=_iso(at),
         expires_at=None,
         retry_after=retry_after,
+        contract_digest=contract.digest,
     )
 
 
@@ -315,6 +325,7 @@ def probe_route(
         route_id=contract.route_id,
         observed_at=_iso(at),
         expires_at=_iso(at + PREFLIGHT_TTL),
+        contract_digest=contract.digest,
     )
     # Validate serialization before returning; receipt remains immutable.
     PreflightReceipt(contract, result)
