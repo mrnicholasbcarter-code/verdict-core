@@ -233,3 +233,26 @@ def test_qualified_contract_requires_matching_digest_and_fresh_expiry() -> None:
         assert contract_already_qualified(other) is False
     finally:
         reset_qualified_contract(token)
+
+
+def test_probe_route_async_mechanism_is_bounded(monkeypatch) -> None:
+    import asyncio
+
+    from verdict.orchestration import model_preflight
+
+    class Slow:
+        async def probe(self, _contract):
+            await asyncio.sleep(10)
+
+    real_wait_for = asyncio.wait_for
+
+    async def short_wait_for(awaitable, *, timeout):
+        if timeout == 30.0:
+            awaitable.close()
+            raise asyncio.TimeoutError
+        return await real_wait_for(awaitable, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", short_wait_for)
+    result = model_preflight.probe_route(contract(), Slow())
+    assert result.passed is False
+    assert result.category == "probe_exception"

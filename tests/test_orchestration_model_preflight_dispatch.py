@@ -791,3 +791,48 @@ async def test_async_probe_timeout_is_a_refusal(monkeypatch):
     )
     assert result.passed is False
     assert result.category == "probe_exception"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_qualification_of_same_contract_runs_one_probe() -> None:
+    import asyncio
+
+    from verdict.orchestration.model_preflight import qualify_before_dispatch
+
+    calls = 0
+
+    class Mechanism:
+        async def probe(self, contract):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.02)
+            if contract.mode == "text-file-result":
+                return {
+                    "ok": True,
+                    "route_id": contract.route_id,
+                    "model_id": contract.model_id,
+                    "content_type": "application/json",
+                    "text": "RESULT: DONE",
+                }
+            return {
+                "ok": True,
+                "route_id": contract.route_id,
+                "model_id": contract.model_id,
+                "content_type": "application/json",
+                "tool_name": "submit",
+                "arguments": {"answer": "ok"},
+            }
+
+    class Live:
+        preflight_test_double = False
+
+        def preflight_mechanism(self):
+            return Mechanism()
+
+    executor = Live()
+    one, two = await asyncio.gather(
+        qualify_before_dispatch(executor, route_id="cc/test", prompt="", tools=True),
+        qualify_before_dispatch(executor, route_id="cc/test", prompt="", tools=True),
+    )
+    assert calls == 1
+    assert one.passed and two.passed

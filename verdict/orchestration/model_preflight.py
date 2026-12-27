@@ -7,6 +7,7 @@ persisted.
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 import hashlib
 import json
@@ -47,6 +48,7 @@ _FIELDS = frozenset({"dependencies", "attachments", "return_schema"})
 _qualified_contract: contextvars.ContextVar[tuple[str, str, float] | None] = contextvars.ContextVar(
     "verdict_qualified_contract", default=None
 )
+_preflight_inflight: dict[str, asyncio.Future[PreflightResult]] = {}
 
 
 def _expiry_epoch(value: str) -> float:
@@ -271,7 +273,7 @@ def probe_route(
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
-                answer = asyncio.run(answer)
+                answer = asyncio.run(asyncio.wait_for(answer, timeout=30.0))
             else:
                 answer.close()
                 raise RuntimeError("awaitable_mechanism_requires_async_dispatch")
@@ -398,23 +400,47 @@ async def qualify_before_dispatch(executor: Any, *, route_id: str, prompt: str, 
             _iso(_clock_now(None)),
             _iso(_clock_now(None) + PREFLIGHT_TTL),
         )
-    make = getattr(executor, "preflight_mechanism", None)
-    mechanism = make() if callable(make) else None
-    if mechanism is None:
-        return _fail(contract, "probe_contract_refused", _clock_now(None), ["missing_mechanism"])
-    probe = getattr(mechanism, "probe", None)
-    if probe is None:
-        return _fail(contract, "probe_response_invalid", _clock_now(None), ["missing_probe"])
-    import asyncio
-
+    existing = _preflight_inflight.get(contract.digest)
+    if existing is not None:
+        return await asyncio.shield(existing)
+    loop = asyncio.get_running_loop()
+    pending: asyncio.Future[PreflightResult] = loop.create_future()
+    _preflight_inflight[contract.digest] = pending
     try:
-        if hasattr(probe, "__await__") or asyncio.iscoroutinefunction(probe):
-            answer = await asyncio.wait_for(probe(contract), timeout=30.0)
+        make = getattr(executor, "preflight_mechanism", None)
+        mechanism = make() if callable(make) else None
+        if mechanism is None:
+            result = _fail(
+                contract, "probe_contract_refused", _clock_now(None), ["missing_mechanism"]
+            )
         else:
-            answer = _call_sync_probe(probe, contract)
-    except asyncio.CancelledError:
+            probe = getattr(mechanism, "probe", None)
+            if probe is None:
+                result = _fail(
+                    contract, "probe_response_invalid", _clock_now(None), ["missing_probe"]
+                )
+            else:
+                try:
+                    if hasattr(probe, "__await__") or asyncio.iscoroutinefunction(probe):
+                        answer = await asyncio.wait_for(probe(contract), timeout=30.0)
+                    else:
+                        answer = await asyncio.to_thread(_call_sync_probe, probe, contract)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    result = _fail(
+                        contract, "probe_exception", _clock_now(None), [type(exc).__name__]
+                    )
+                else:
+                    fixed = type("Fixed", (), {"probe": lambda self, _: answer})()
+                    result = probe_route(contract, fixed)
+        if not pending.done():
+            pending.set_result(result)
+        return result
+    except BaseException:
+        if not pending.done():
+            pending.set_exception(RuntimeError("preflight_cancelled"))
+            pending.exception()  # mark observed; no waiter hangs
         raise
-    except Exception as exc:
-        return _fail(contract, "probe_exception", _clock_now(None), [type(exc).__name__])
-    fixed = type("Fixed", (), {"probe": lambda self, _: answer})()
-    return probe_route(contract, fixed)
+    finally:
+        _preflight_inflight.pop(contract.digest, None)
