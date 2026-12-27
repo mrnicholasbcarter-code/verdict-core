@@ -1,15 +1,104 @@
 """Recorded, redacted gateway evidence. No live requests or home writes."""
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from verdict.admission import admit
+import pytest
+
+from verdict.admission import RuntimeEvidence, RuntimeObservation, admit
 from verdict.orchestration.run import sanitize_connections
 from verdict.orchestration.verified_models import EvidenceSnapshots, project_verified_models
 
 NOW = datetime(2026, 10, 9, 3, 45, tzinfo=timezone.utc)
 ROW = {"id": "cc/sonnet", "owned_by": "claude"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("route", "key", "allowed"),
+    [
+        ("cx/gpt-5.5", "spark", True),
+        ("codex/gpt-5.3-codex-spark", "codex", True),
+        ("codex/Bengalfox", "codex", True),
+        ("codex/Bengalfox", "spark", False),
+        ("codex/gpt-5.5", "omniroute/codex/gpt-5.5", False),
+        ("codex/gpt-5.5", "codex/gpt-5.5-mini", True),
+        ("codex/gpt-5.5", "unrecognized", False),
+        ("codex/gpt-5.5", "unsafe scope", False),
+        ("cc/sonnet", "spark", False),
+    ],
+)
+def test_codex_bucket_scope(reverse: bool, route: str, key: str, allowed: bool) -> None:
+    provider = "claude" if route == "cc/sonnet" else "codex"
+    window = {key: (NOW + timedelta(minutes=2)).isoformat()}
+    connections = sanitize_connections(
+        [
+            {
+                "provider": provider,
+                "id": name,
+                "isActive": True,
+                "providerSpecificData": {"codexScopeRateLimitedUntil": window},
+            }
+            for name in ("a", "b")
+        ]
+    )
+    if reverse:
+        connections.reverse()
+    admitted = admit(
+        [{"id": route, "owned_by": provider}], connections, None, now=NOW, require_runtime=False
+    )
+    assert (route in admitted) is allowed
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("extra", "wide", "minutes"),
+    [
+        (5, None, 3),
+        (0, None, 2),
+        (-1, None, 2),
+        (None, None, 3),
+        (5, "provider:codex", 7),
+        (5, "route:cx/gpt-5.5", 7),
+    ],
+)
+def test_codex_limit_recovery(
+    reverse: bool, extra: int | None, wide: str | None, minutes: int
+) -> None:
+    def stamp(n: int) -> str:
+        return (NOW + timedelta(minutes=n)).isoformat()
+
+    route = "cx/gpt-5.5"
+    windows = [
+        {"codex": stamp(2), route: stamp(extra) if extra is not None else "malformed"},
+        {"spark": stamp(10), "codex": stamp(3)},
+    ]
+    connections = sanitize_connections(
+        [
+            {
+                "provider": "codex",
+                "id": str(index),
+                "isActive": True,
+                "providerSpecificData": {"codexScopeRateLimitedUntil": window},
+            }
+            for index, window in enumerate(windows)
+        ]
+    )
+    if reverse:
+        connections.reverse()
+    runtime = (
+        RuntimeEvidence(
+            (RuntimeObservation(wide, "cooldown", "rate_limit", "test", until=stamp(7)),)
+        )
+        if wide
+        else None
+    )
+    admitted = admit(
+        [{"id": route, "owned_by": "codex"}], connections, runtime, now=NOW, require_runtime=False
+    )
+    assert route not in admitted
+    assert admitted.first_failure(route).until == stamp(minutes)
 
 
 def connection():

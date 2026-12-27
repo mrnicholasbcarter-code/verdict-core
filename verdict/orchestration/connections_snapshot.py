@@ -51,6 +51,8 @@ _ENUMS = {
         "exhausted",
         "quota_exhausted",
         "banned",
+        "deactivated",
+        "credits_exhausted",
     },
     "scope_type": {"model", "account", "provider", "pool"},
     "lastError": {"rate_limited"},
@@ -164,7 +166,8 @@ def sanitize_evidence(item: dict[str, Any]) -> dict[str, Any]:
         kept: dict[str, str] = {}
         for model, until in limited.items():
             if not _valid("model", model):
-                continue
+                # Never retain the raw key or silently discard its restriction.
+                model = "unknown"
             stamp = _normalize_stamp(until) if until is not None else None
             kept[model] = (
                 stamp

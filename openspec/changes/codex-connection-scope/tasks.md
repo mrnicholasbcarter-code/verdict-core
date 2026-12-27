@@ -1,0 +1,10 @@
+## 1. Account and bucket scope
+
+- [x] 1.1 Prove order-independent admission, bucket isolation, binding, overlapping resets and hard denials with sanitized fixtures.
+- [x] 1.2 Resolve applicable windows per eligible connection without suppressing global limits.
+
+## 2. Selection and dispatch
+
+- [ ] 2.1 Verify quota, billing, authorization and launch revalidation use compatible selectable connections; prove revocation before worker start.
+- [ ] 2.2 Run focused tests and repository gates.
+- [ ] (post-merge) 2.3 Verify installed acceptance and read-only eligibility; record actual mixed-window evidence separately when available.

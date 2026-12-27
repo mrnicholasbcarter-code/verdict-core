@@ -19,6 +19,7 @@ from verdict.capacity_models import (
     ConnectionIdentity,
     EvidenceAuthority,
 )
+from verdict.orchestration.run import sanitize_connections
 from verdict.subscription_headroom import DEFAULT_SUBSCRIPTION_FRESHNESS_TTL_SECONDS
 
 NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -526,11 +527,7 @@ def test_rate_limited_sibling_does_not_confer_viability() -> None:
     """F4 (direction check): a sibling under a live rate-limit window is not viable.
 
     acct-b carries a future rate_limited_until window for the route, so it
-    cannot stand in for exhausted acct-a. This case does not distinguish
-    04e299d: the earlier per-connection rate-limit loop in _judge() already
-    hard-drops any route with a live window on any active connection, so the
-    rate-limit clause in _connection_is_viable() is defence-in-depth for
-    callers that reach it before that loop. Kept to pin the direction.
+    cannot stand in for exhausted acct-a.
     """
     inventory = [{"id": "openai/gpt-4", "owned_by": "openai", "capabilities": {}}]
     connections = [
@@ -557,3 +554,149 @@ def test_rate_limited_sibling_does_not_confer_viability() -> None:
     assert record is not None
     assert not record.admitted, record.to_dict()
     assert not result.launchable("openai/gpt-4")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("binding", "sibling", "allowed"),
+    [
+        ({}, {}, True),
+        ({"account_id": "a"}, {}, False),
+        ({"account_id": "b"}, {}, True),
+        ({"account_id": "missing"}, {}, False),
+        ({"pool_id": "one"}, {}, False),
+        ({"subscription_pool_id": "two"}, {}, True),
+        ({"workspace_id": "other"}, {}, True),
+        ({"workspace_id": "here"}, {}, False),
+        ({"account_id": "b", "pool_id": "one"}, {}, False),
+        ({}, {"id": None}, False),
+        ({}, {"id": "a"}, False),
+        ({}, {"isActive": False}, False),
+        ({}, {"testStatus": "deactivated"}, False),
+        ({}, {"testStatus": "credits_exhausted"}, False),
+        ({}, {"authType": "apikey"}, False),
+        ({}, {"provider": "cx"}, False),
+        ({}, {"quota_percent": 0}, False),
+        ({"account_id": "b"}, {"testStatus": "deactivated"}, False),
+        ({"account_id": "b"}, {"testStatus": "credits_exhausted"}, False),
+    ],
+)
+def test_codex_scope_and_binding(
+    reverse: bool, binding: dict[str, str], sibling: dict[str, object], allowed: bool
+) -> None:
+    route = "cx/gpt-5.5"
+    row = {"id": route, "owned_by": "codex", **binding}
+    base = {"provider": "codex", "isActive": True, "authType": "oauth", "testStatus": "ok"}
+    windows = {"codex": (NOW + timedelta(minutes=5)).isoformat()}
+    connections = sanitize_connections(
+        [
+            dict(
+                base,
+                id="a",
+                pool_id="one",
+                providerSpecificData={"codexScopeRateLimitedUntil": windows},
+            ),
+            {**base, "id": "b", "pool_id": "two", **sibling},
+        ]
+    )
+    connections[0]["workspace_id"] = "here"
+    connections[1]["workspace_id"] = "other"
+    if reverse:
+        connections.reverse()
+    admitted = admit([row], connections, None, now=NOW, require_runtime=False)
+    assert (route in admitted) is allowed
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("category", ["payment", "permission", "lockout", "authentication"])
+def test_codex_exhaustion_does_not_erase_hard_denial(reverse: bool, category: str) -> None:
+    route = "codex/gpt-5.5"
+    connections = sanitize_connections(
+        [{"provider": "codex", "isActive": True, "id": name} for name in ("a", "b")]
+    )
+    if reverse:
+        connections.reverse()
+    runtime = RuntimeEvidence(
+        (
+            RuntimeObservation(
+                "provider:codex", "exhausted", "quota_exhausted", "test", account_id="a"
+            ),
+            RuntimeObservation("provider:codex", "unauthorized", category, "test", account_id="a"),
+        )
+    )
+    admitted = admit([{"id": route}], connections, runtime, now=NOW, require_runtime=False)
+    assert route not in admitted
+    assert admitted.first_failure(route).reason == category
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("scope", ["provider", "pool", "model", "unknown"])
+def test_codex_wider_limit_survives_binding(reverse: bool, scope: str) -> None:
+    route = "cx/gpt-5.5"
+    row = {"id": route, "owned_by": "codex-app-server", "account_id": "b"}
+    base = {"provider": "codex", "isActive": True, "pool_id": "shared"}
+    connections = sanitize_connections(
+        [
+            dict(
+                base,
+                id="a",
+                scope_type=scope,
+                model=route,
+                rateLimitedUntil=(NOW + timedelta(minutes=3)).isoformat(),
+            ),
+            dict(base, id="b"),
+        ]
+    )
+    if reverse:
+        connections.reverse()
+    assert route not in admit([row], connections, None, now=NOW, require_runtime=False)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("key", "allowed"),
+    [("account:b", False), ("pool:shared", False), ("pool:other", True), ("provider:codex", False)],
+)
+def test_codex_scoped_runtime_blockers(reverse: bool, key: str, allowed: bool) -> None:
+    route = "cx/gpt-5.5"
+    row = {"id": route, "owned_by": "codex-app-server"}
+    base = {"provider": "codex", "isActive": True, "pool_id": "shared"}
+    until = (NOW + timedelta(minutes=5)).isoformat()
+    connections = sanitize_connections(
+        [dict(base, id="a", rateLimitedUntil=until), dict(base, id="b")]
+    )
+    if reverse:
+        connections.reverse()
+    runtime = RuntimeEvidence(
+        (RuntimeObservation(key, "cooldown", "rate_limit", "test", until=until),)
+    )
+    admitted = admit([row], connections, runtime, now=NOW, require_runtime=False)
+    assert (route in admitted) is allowed
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_codex_encoded_account_uses_only_its_own_window(reverse: bool) -> None:
+    route = "codex/a/gpt-5.5"
+    row = {"id": route, "owned_by": "codex/a"}
+    base = {"provider": "codex", "isActive": True}
+    until = (NOW + timedelta(minutes=5)).isoformat()
+    connections = sanitize_connections(
+        [dict(base, id="a"), dict(base, id="b", rateLimitedUntil=until)]
+    )
+    if reverse:
+        connections.reverse()
+    assert route in admit([row], connections, None, now=NOW, require_runtime=False)
+
+
+def test_non_codex_legacy_pool_without_connection_marker_keeps_subscription() -> None:
+    inventory, connections = _inventory()
+    inventory[0]["subscription_pool_id"] = "daily"
+    admitted = admit(
+        inventory,
+        connections,
+        None,
+        now=NOW,
+        require_runtime=False,
+        subscription_snapshots=[_snapshot(CapacityPool("daily", status="available"))],
+    )
+    assert "openai/gpt-4" in admitted
