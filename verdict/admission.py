@@ -46,6 +46,7 @@ from typing import Any
 from verdict.availability import QuotaEvidence, account_forms
 from verdict.capacity_models import CapacitySnapshot
 from verdict.connection_billing import BILLING_KEYLESS, lookup
+from verdict.orchestration.credential_pools import pool_of
 from verdict.orchestration.provider_catalog import resolve_provider
 from verdict.paths import verdict_home
 from verdict.subscription_headroom import (
@@ -902,6 +903,32 @@ def _connection_limit_until(
     return latest
 
 
+def _quota_blocked_until(
+    connection: Mapping[str, Any], *, route_id: str, now: datetime
+) -> datetime | None:
+    if (
+        resolve_provider(str(connection.get("provider") or "")) == "codex"
+        and connection.get("rateLimitedUntil") is not None
+        and connection.get("scope_type") not in {"model", "account", "provider", "pool"}
+    ):
+        return _parse_iso(connection.get("rateLimitedUntil")) or datetime.max.replace(
+            tzinfo=timezone.utc
+        )
+    if connection.get("scope_id") and connection.get("scope_type") not in {
+        "model",
+        "account",
+        "provider",
+        "pool",
+    }:
+        return datetime.max.replace(tzinfo=timezone.utc)
+    quota = QuotaEvidence.from_connection(connection)
+    if quota.scope == "model" and (
+        not quota.scope_id or canonical_route_id(quota.scope_id) != canonical_route_id(route_id)
+    ):
+        return None
+    return quota.blocked_until(now)
+
+
 RATE_LIMIT_COOLDOWN_CATEGORIES = frozenset({"rate_limited", "rate_limit", "quota_exhausted"})
 
 
@@ -938,7 +965,7 @@ def _connection_is_viable(connection: Mapping[str, Any], *, route_id: str, now: 
         return False
     return (
         _connection_limit_until(connection, route_id=route_id, now=now) is None
-        and QuotaEvidence.from_connection(connection).blocked_until(now) is None
+        and _quota_blocked_until(connection, route_id=route_id, now=now) is None
     )
 
 
@@ -969,6 +996,7 @@ def _availability_blocker(
         if (
             bound
             or not obs.account_id
+            or obs.key.startswith("pool:")
             or obs.category in _AUTH_CATEGORIES | {"lockout", "payment", "permission_denied"}
         ):
             wide.append(obs)
@@ -1026,6 +1054,9 @@ def _judge(
     # string ("devin-cli").  The alias table bridges the gap.
     resolved = resolve_provider(owned) if owned else ""
     provider = resolved or owned or prefix
+    codex = provider == "codex" or prefix == "codex"
+    if codex:
+        provider = "codex"
     stamp = _iso(now)
 
     def drop(stage: AdmissionStage, reason: str, source: str, **kw: Any) -> AdmissionRecord:
@@ -1098,7 +1129,11 @@ def _judge(
                     connections_source,
                     stamp,
                     _iso(window),
-                    account_id=(_account(conn) or None) if provider == "codex" else None,
+                    account_id=(
+                        (_account(conn) or None)
+                        if provider == "codex" and conn.get("scope_type") != "unknown"
+                        else None
+                    ),
                 )
             )
     # A provider, pool or model block on another connection still governs
@@ -1118,29 +1153,42 @@ def _judge(
         if conn.get("isActive") is not True:
             continue
         quota = QuotaEvidence.from_connection(conn)
-        until = quota.blocked_until(now, last_success)
+        until = _quota_blocked_until(conn, route_id=route_id, now=now)
         if until is None:
             continue
+        if (
+            provider == "codex"
+            and conn.get("rateLimitedUntil") is not None
+            and conn.get("scope_type") == "unknown"
+        ):
+            quota = replace(quota, scope="provider", scope_id=provider)
+        if quota.scope == "model":
+            key = f"route:{canonical_route_id(quota.scope_id or '')}"
+        elif quota.scope == "account":
+            key = f"account:{quota.scope_id or _account(conn)}"
+        elif quota.scope == "pool":
+            key = f"pool:{quota.scope_id or ''}"
+        else:
+            key = f"provider:{provider}"
         gateway_obs.append(
             RuntimeObservation(
-                f"route:{canonical_route_id(quota.scope_id or '')}"
-                if quota.scope == "model" and quota.scope_id
-                else f"provider:{provider}",
+                key,
                 "cooldown",
                 "rate_limit",
                 quota.source,
                 _iso(quota.observed_at) if quota.observed_at else None,
                 _iso(until),
                 pool_id=quota.scope_id if quota.scope == "pool" else None,
-                account_id=(_account(conn) or None)
-                if quota.scope == "account" and conn.get("scope_type", "account") == "account"
-                else None,
+                account_id=quota.scope_id if quota.scope == "account" else None,
             )
         )
     route_obs += tuple(o for o in gateway_obs if o.key == f"route:{route_id}")
-    provider_obs_all += tuple(o for o in gateway_obs if o.key == f"provider:{provider}")
+    provider_obs_all += tuple(
+        o for o in gateway_obs if o.key.startswith(("provider:", "account:", "pool:"))
+    )
     encoded_account = _encoded_account(route_id, row)
     markers = account_forms(str(row.get("subscription_pool_id") or row.get("pool_id") or ""))
+    pool_markers = markers | (account_forms(pool_of(route_id)) if codex else set())
     bound = bool(markers or encoded_account or row.get("account_id") or row.get("workspace_id"))
     active_accounts = {form for c in active for form in account_forms(_account(c))}
     if not active_accounts and encoded_account:
@@ -1148,8 +1196,13 @@ def _judge(
     active_workspaces = {
         form for c in active for form in account_forms(str(c.get("workspace_id") or ""))
     }
+    active_pools = {
+        form
+        for c in active
+        for form in account_forms(str(c.get("pool_id") or c.get("subscription_pool_id") or ""))
+    }
     if provider == "codex":
-        pools = markers | {
+        pools = pool_markers | {
             form
             for c in active
             for form in account_forms(str(c.get("pool_id") or c.get("subscription_pool_id") or ""))
@@ -1170,9 +1223,10 @@ def _judge(
             or (not active_workspaces and len(active) == 1)
         )
         and (
-            not markers
-            or not o.pool_id
-            or account_forms(o.pool_id) & markers
+            not o.pool_id
+            or (not codex and not markers)
+            or account_forms(o.pool_id) & pool_markers
+            or account_forms(o.pool_id) & active_pools
             or o.pool_id in route_id
         )
     )
@@ -1289,7 +1343,18 @@ def _judge(
         if denied:
             return drop(AdmissionStage.POLICY, denied, "policy")
 
-    healthy = [o for o in route_obs + provider_obs if o.state == "healthy"]
+    blocked_accounts = {
+        form
+        for o in provider_obs
+        if o.state in {"exhausted", "cooldown"} and o.account_id
+        for form in account_forms(o.account_id)
+    }
+    healthy = [
+        o
+        for o in route_obs + provider_obs
+        if o.state == "healthy"
+        and not (o.account_id and account_forms(o.account_id) & blocked_accounts)
+    ]
     if healthy:
         latest = healthy[-1]
         return AdmissionRecord(
