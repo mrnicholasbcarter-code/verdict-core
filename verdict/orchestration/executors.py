@@ -2000,7 +2000,12 @@ class _DirectPreflightMechanism:
         base = self.executor.base_url.rstrip("/")
         payload = {
             "model": contract.route_id,
-            "messages": [{"role": "user", "content": "Reply with a short non-empty text result."}],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Reply with a short safe result in this exact text form: FILE: probe.txt followed by a fenced block. Do not edit files.",
+                }
+            ],
             "stream": False,
         }
         try:
@@ -2032,6 +2037,19 @@ class _DirectPreflightMechanism:
         choices = body.get("choices") or []
         message = choices[0].get("message", {}) if choices else {}
         text = message.get("content") if isinstance(message, Mapping) else None
+        contract_text = (
+            contract.input_shape.get("return_schema", {}).get("expected_file", "")
+            if isinstance(contract.input_shape, Mapping)
+            else ""
+        )
+        if contract_text and (not isinstance(text, str) or contract_text not in text):
+            return {
+                "ok": False,
+                "route_id": contract.route_id,
+                "model_id": body.get("model", ""),
+                "content_type": "text/plain",
+                "text": text,
+            }
         return {
             "ok": True,
             "route_id": contract.route_id,

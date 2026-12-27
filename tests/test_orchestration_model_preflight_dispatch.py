@@ -330,7 +330,12 @@ def test_live_direct_mechanism_uses_the_executor_transport_and_a_nonwriting_prob
         def json(self):
             return {
                 "model": "cc/test",
-                "choices": [{"finish_reason": "stop", "message": {"content": "RESULT: DONE"}}],
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "FILE: probe.txt\n```text\nRESULT: DONE\n```"},
+                    }
+                ],
             }
 
     class Client:
@@ -358,7 +363,7 @@ def test_live_direct_mechanism_uses_the_executor_transport_and_a_nonwriting_prob
     assert calls[0][0].endswith("/v1/chat/completions")
     assert calls[0][1]["model"] == "cc/test"
     assert "tools" not in calls[0][1]
-    assert result.get("text") == "RESULT: DONE"
+    assert "FILE: probe.txt" in result.get("text", "")
 
 
 @pytest.mark.asyncio
@@ -490,7 +495,12 @@ async def test_real_executor_passes_dispatch_only_after_matching_tool_probe(
             return Response(
                 {
                     "model": "cc/test",
-                    "choices": [{"finish_reason": "stop", "message": {"content": "RESULT: DONE"}}],
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": "FILE: probe.txt\n```text\nRESULT: DONE\n```"},
+                        }
+                    ],
                 }
             )
 

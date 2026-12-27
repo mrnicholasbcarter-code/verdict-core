@@ -362,6 +362,7 @@ def contract_for_executor(
                 "type": "object",
                 "required": ["answer"],
                 "properties": {"answer": {"type": "string", "const": "ok"}},
+                **({"expected_file": "FILE: probe.txt"} if mode == "text-file-result" else {}),
             },
         },
     )
