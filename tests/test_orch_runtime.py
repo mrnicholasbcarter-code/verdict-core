@@ -2598,3 +2598,9 @@ async def test_preflight_refusal_excludes_route_without_charging_worker(repo: Pa
     assert ex.calls == []
     assert result.nodes["a"].attempt == 0
     assert ev.of("preflight")[0]["route_id"] == "cc/s"
+    assert (
+        not list((repo.parent / "worktrees").glob("a-a*"))
+        if (repo.parent / "worktrees").exists()
+        else True
+    )
+    assert ev.of("dispatch") == []
