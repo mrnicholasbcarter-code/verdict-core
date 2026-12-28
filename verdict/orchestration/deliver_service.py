@@ -784,6 +784,8 @@ def _bind_review(
     run_dir: Path, plan: DeliverPlan, ev: _DeliveryEvidence, extra: ReviewResult | None
 ) -> _DeliveryEvidence:
     """Recover the successful OCR attempt, not the ready gate's summary hash."""
+    attempts: tuple[Mapping[str, object], ...]
+    ref: object
     if extra is not None:
         attempts = extra.attempts
         ref = extra.raw_ref
