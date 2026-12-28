@@ -136,6 +136,7 @@ class _DraftApproval:
     risk_tier: str = "high"
     content_digest: str = ""
     extra_files: tuple[str, ...] | list[str] = ()
+    declared_risk_tier: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -172,6 +173,8 @@ class _DraftApproval:
         if self.content_digest and not _HEX64_RE.fullmatch(self.content_digest):
             raise ValueError("invalid content_digest")
         tier = self.risk_tier if self.risk_tier in ("low", "medium", "high") else "high"
+        if self.declared_risk_tier != tier or self.risk_tier != tier:
+            object.__setattr__(self, "declared_risk_tier", None)
         object.__setattr__(self, "risk_tier", tier)
         fp: list[tuple[str, bool, str]] = []
         for item in self.tasks_fingerprint:
@@ -201,6 +204,7 @@ class _DraftApproval:
             "design_digest": self.design_digest,
             "tasks_fingerprint": [list(x) for x in self.tasks_fingerprint],
             "risk_tier": self.risk_tier,
+            "declared_risk_tier": self.declared_risk_tier,
             "content_digest": self.content_digest,
             "extra_files": list(self.extra_files),
         }
@@ -227,6 +231,7 @@ def _approval_from_dict(raw: dict[str, Any]) -> _DraftApproval:
         design_digest=raw.get("design_digest", ""),
         tasks_fingerprint=raw.get("tasks_fingerprint", ()),
         risk_tier=raw.get("risk_tier", "high"),
+        declared_risk_tier=raw.get("declared_risk_tier"),
         content_digest=raw.get("content_digest", ""),
         extra_files=raw.get("extra_files", ()),
     )
@@ -1280,6 +1285,7 @@ _CAPABILITY_RE = re.compile(r"[a-z][a-z0-9-]{1,40}")
 _CLOSING_KEYWORD_RE = re.compile(r"\b(?:closes|fixes|resolves)\s+#\d+\b", re.IGNORECASE)
 _MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 _TASK_LINE_RE = re.compile(r"(?m)^\s*-\s*\[[ xX]\]")
+_RISK_TIER_LINE = re.compile(r"(?m)^Risk tier:[ \t]*(low|medium|high)[ \t]*\r?$")
 _POST_MERGE_TASK_RE = re.compile(r"^\s*- \[ \] \(post-merge\) \d+(?:\.\d+)*[ \t]+\S")
 
 
@@ -1474,7 +1480,7 @@ def _check_draft_size_and_shape(
             _DraftStatus.SHAPE_INVALID,
             "acceptance check not quoted verbatim: copy the exact acceptance_check text from ISSUE-DATA into proposal.md",
         )
-    if not re.search(r"(?m)^Risk tier:\s*(?:low|medium|high)\s*$", bundle.proposal):
+    if not _RISK_TIER_LINE.search(bundle.proposal):
         return _DraftOutcome(
             _DraftStatus.SHAPE_INVALID,
             "missing Risk tier line: proposal.md must contain a line Risk tier: low (or medium or high)",
@@ -1957,7 +1963,7 @@ def _design_digest(proposal: str, design: str, specs: Mapping[str, str]) -> str:
 
 
 def _risk_tier_of(proposal: str) -> str:
-    match = re.search(r"(?m)^Risk tier:\s*(low|medium|high)\s*$", proposal)
+    match = _RISK_TIER_LINE.search(proposal)
     return match.group(1) if match else "high"
 
 
@@ -2103,17 +2109,17 @@ def _is_ancestor_commit(repo_root: Path, merge_sha: str) -> bool:
     return True
 
 
-def _parse_risk_tier(proposal_text: str) -> str:
-    """Extract ``Risk tier: low|medium|high`` from proposal text; default ``high``."""
+def _declared_risk_tier(proposal_text: str) -> str | None:
+    """Only a parseable declaration on the same line is evidence for the lifecycle."""
     if not isinstance(proposal_text, str):
-        return "high"
-    match = re.search(
-        r"^\s*Risk tier:\s*([^\r\n]+?)\s*$", proposal_text, re.MULTILINE | re.IGNORECASE
-    )
-    if match is None:
-        return "high"
-    value = match.group(1).strip().lower()
-    return value if value in ("low", "medium", "high") else "high"
+        return None
+    match = re.search(r"(?im)^[ \t]*Risk tier:([^\n]*)$", proposal_text)
+    value = match.group(1).strip().lower() if match else None
+    return value if value in ("low", "medium", "high") else None
+
+
+def _parse_risk_tier(proposal_text: str) -> str:
+    return _declared_risk_tier(proposal_text) or "high"
 
 
 def _hash_posix_files(files: Mapping[str, str | bytes]) -> str:
@@ -2372,7 +2378,7 @@ def _design_status(
         t_fp = ()
     s_digest = spec_revision_digest or (_hash_posix_files(files) if files is not None else d_digest)
     proposal_text = _mapping_text(files, "proposal.md")
-    tier = risk_tier if risk_tier is not None else _parse_risk_tier(proposal_text or "")
+    declared = _declared_risk_tier(proposal_text or "")
     extras = tuple(extra_files) if extra_files is not None else _extra_files_from_pr(pr, change_id)
 
     try:
@@ -2387,7 +2393,8 @@ def _design_status(
             spec_revision_digest=s_digest,
             design_digest=d_digest,
             tasks_fingerprint=t_fp,
-            risk_tier=tier,
+            risk_tier=risk_tier if risk_tier is not None else declared or "high",
+            declared_risk_tier=declared,
             content_digest="",
             extra_files=extras,
         )
@@ -3407,8 +3414,7 @@ def _make_approval_poll_port(
                 repo_root=Path(root), issue=issue, change_id=change_id, home=Path(home)
             )
             if approval is not None and problem is None:
-                declared = getattr(approval, "risk_tier", None)
-                risk = declared if declared in {"low", "medium", "high"} else "risk_undeclared"
+                declared = getattr(approval, "declared_risk_tier", None)
                 return StageResult(
                     StoryEvent.DESIGN_APPROVED,
                     {
@@ -3419,7 +3425,7 @@ def _make_approval_poll_port(
                         "spec_revision_digest": getattr(approval, "spec_revision_digest", ""),
                         "tasks_fingerprint": getattr(approval, "tasks_fingerprint", ()),
                         "risk_tier": declared,
-                        "risk": risk,
+                        "risk": declared or "risk_undeclared",
                     },
                 )
         except Exception:
