@@ -200,6 +200,7 @@ def _sanitize_verification_feedback(text: str) -> str:
     sanitized = redact_text(text)
     sanitized = re.sub(r"bearer\s+[a-z0-9._-]+", "REDACTED", sanitized, flags=re.IGNORECASE)
     sanitized = re.sub(r"sk-[a-z0-9]+", "REDACTED", sanitized, flags=re.IGNORECASE)
+    sanitized = re.sub(r"\b(?:gh[opusr]|github_pat)_[A-Za-z0-9_]+", "REDACTED", sanitized)
     sanitized = re.sub(
         r"(api[_-]?key|token|secret)[=:\s]+[a-z0-9._-]+", "REDACTED", sanitized, flags=re.IGNORECASE
     )

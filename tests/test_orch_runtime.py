@@ -1857,6 +1857,7 @@ async def test_verification_gate_feedback_redacts_secrets(repo: Path) -> None:
     prompts: list[str] = []
     fake_bearer = "auth" + "tok" + "1234567890"
     fake_ghp = "ghp_" + "1234567890abcdefghij1234567890"
+    fake_github_pat = "github_pat_" + "11AA22BB_secret999"
     leaky_out = (
         "REAL_DIAG: F841 unused variable\n"
         "key1=sk-proj-secret1234567890abcdef\n"
@@ -1869,6 +1870,7 @@ async def test_verification_gate_feedback_redacts_secrets(repo: Path) -> None:
         + ("a.py:9:1: E501 " + "y" * 60 + "\n") * 5
         + "late_api_key=latesecret999\n"
         + f"{fake_ghp}\n"
+        + f"{fake_github_pat}\n"
     )
 
     class AlwaysWritesOk(Executor):
@@ -1920,6 +1922,7 @@ async def test_verification_gate_feedback_redacts_secrets(repo: Path) -> None:
         "topsecretval",
         "latesecret999",
         fake_ghp,
+        fake_github_pat,
     ):
         assert secret not in prompts[1], f"leaked {secret!r} into prompt"
         assert secret not in feedback, f"leaked {secret!r} into failure_feedback"
