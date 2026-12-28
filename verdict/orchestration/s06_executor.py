@@ -179,8 +179,8 @@ def _start_step_child(
     child = subprocess.Popen(
         [sys.executable, "-m", "verdict.orchestration.s06_child"],
         stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         cwd=str(cwd),
     )
     assert child.stdin is not None

@@ -175,6 +175,7 @@ class SelfBuildProof:
         harness = FaultHarness()
         fault_evidence: dict[str, Any] | None = None
         previous_fault = os.environ.get(FAULT_ENV)
+        previous_evidence = os.environ.get("VERDICT_S06_EVIDENCE")
         try:
             if self.fault is not None:
                 fault_evidence = self._arm_execution_fault(harness, self.fault)
@@ -203,6 +204,10 @@ class SelfBuildProof:
                 os.environ.pop(FAULT_ENV, None)
             else:
                 os.environ[FAULT_ENV] = previous_fault
+            if previous_evidence is None:
+                os.environ.pop("VERDICT_S06_EVIDENCE", None)
+            else:
+                os.environ["VERDICT_S06_EVIDENCE"] = previous_evidence
 
         closeout = dict(self.ports.closeout_status(number))
         merge = self.refuse_unauthorized_merge(number)
@@ -272,6 +277,10 @@ class SelfBuildProof:
 
     def _arm_execution_fault(self, harness: FaultHarness, fault_type: str) -> dict[str, Any]:
         os.environ[FAULT_ENV] = fault_type
+        evidence_path = self.output_dir / "s06_fault_events.jsonl"
+        if evidence_path.exists():
+            evidence_path.unlink()
+        os.environ["VERDICT_S06_EVIDENCE"] = str(evidence_path)
         try:
             if fault_type == "ci_failure":
                 harness.arm_ci_failure()
@@ -439,27 +448,12 @@ def production_ports(*, repo: Path | None = None) -> ProofPorts:
         story_id = data.get("story_id")
         if isinstance(story_id, str) and story_id:
             data.update(load_story_evidence(story_id, home=verdict_home(), root=root))
-        from verdict.orchestration.s06_faults import (
-            CI_FAILURE_ENV,
-            FAULT_ENV,
-            parse_gateway_endpoint,
-            tcp_refused,
-        )
+        from verdict.orchestration.s06_faults import load_fault_evidence
 
-        if os.environ.get(FAULT_ENV) == "network_partition":
-            host, port = parse_gateway_endpoint()
-            refused = tcp_refused(host, port)
-            data["partition_refused"] = refused
-            data["fault_type"] = "network_partition"
-            blocked = data.get("ok") is not True or str(data.get("state") or "") in {
-                "blocked",
-                "failed",
-            }
-            data["fault_fired"] = refused and blocked
-        if os.environ.get(CI_FAILURE_ENV) == "1":
-            data["ci_failure_observed"] = True
-            data["fault_type"] = "ci_failure"
-            data["fault_fired"] = True
+        events = load_fault_evidence()
+        if events:
+            data["s06_fault_events"] = events
+            data["s06_fault"] = events[-1]
         return data
 
     def closeout_status(issue: int) -> Mapping[str, Any]:
@@ -542,7 +536,54 @@ def load_story_evidence(story_id: str, *, home: Path, root: Path) -> dict[str, A
                 evidence["ready_at"] = delivered
             if delivery.get("ready") is True and not evidence.get("ready_at"):
                 evidence["ready_at"] = delivery.get("delivered_at")
+    from verdict.orchestration.s06_faults import load_fault_evidence
+
+    events = load_fault_evidence(run_dir=run_dir)
+    if events:
+        evidence["s06_fault_events"] = events
+        evidence["s06_fault"] = events[-1]
+    ledger_path = (
+        home / "repos" / identity.key / "lifecycle" / "stories" / story_id / "ledger.jsonl"
+    )
+    if ledger_path.is_file():
+        evidence["ledger_fault"] = _fault_from_ledger(ledger_path)
     return evidence
+
+
+def _fault_from_ledger(path: Path) -> dict[str, Any]:
+    """Extract CI-gate or gateway-refusal evidence from story ledger transitions."""
+    found: dict[str, Any] = {}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return found
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        checks = entry.get("checks")
+        if isinstance(checks, list) and any(
+            isinstance(item, Mapping) and item.get("name") == "s06-ci-failure" for item in checks
+        ):
+            found = {
+                "fault_type": "ci_failure",
+                "fault_fired": True,
+                "ci_gate_failed": True,
+                "source": "ledger",
+            }
+        detail = str(entry.get("detail") or entry.get("reason") or "")
+        if "connection" in detail.lower() and "refus" in detail.lower():
+            found = {
+                "fault_type": "network_partition",
+                "fault_fired": True,
+                "gateway_attempted": True,
+                "connection_refused": True,
+                "source": "ledger",
+            }
+    return found
 
 
 def _research_from_receipt(receipt: Mapping[str, Any]) -> list[dict[str, Any]] | None:
@@ -578,8 +619,6 @@ def _story_recovered(story: Mapping[str, Any]) -> bool:
 
 def fault_fired_in_story(story: Mapping[str, Any], fault_type: str) -> bool:
     """True only when first-run evidence shows the expected fault actually fired."""
-    if story.get("fault_fired") is True and story.get("fault_type") == fault_type:
-        return True
     receipt = story.get("receipt")
     if isinstance(receipt, Mapping):
         if receipt.get("fault_injected") is True and receipt.get("fault_type") == fault_type:
@@ -594,12 +633,27 @@ def fault_fired_in_story(story: Mapping[str, Any], fault_type: str) -> bool:
                     and attempt.get("fault_type") == fault_type
                 ):
                     return True
-    if fault_type == "ci_failure" and story.get("ci_failure_observed") is True:
-        return True
-    if fault_type != "network_partition" or story.get("partition_refused") is not True:
-        return False
-    state = str(story.get("state") or "")
-    return story.get("ok") is not True or state in FAILED_STATES
+    records: list[Mapping[str, Any]] = []
+    raw_events = story.get("s06_fault_events")
+    if isinstance(raw_events, list):
+        records.extend(item for item in raw_events if isinstance(item, Mapping))
+    for key in ("s06_fault", "ledger_fault"):
+        item = story.get(key)
+        if isinstance(item, Mapping):
+            records.append(item)
+    if fault_type == "ci_failure":
+        return any(
+            record.get("fault_type") == "ci_failure" and record.get("ci_gate_failed") is True
+            for record in records
+        )
+    if fault_type == "network_partition":
+        return any(
+            record.get("fault_type") == "network_partition"
+            and record.get("gateway_attempted") is True
+            and record.get("connection_refused") is True
+            for record in records
+        )
+    return story.get("fault_fired") is True and story.get("fault_type") == fault_type
 
 
 def _require_issue_fields(issue: Mapping[str, Any]) -> dict[str, Any]:

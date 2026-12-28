@@ -190,6 +190,24 @@ def test_labeled_executor_planner_timeout(tmp_path: Path, monkeypatch: pytest.Mo
     assert wrapped.fault_fired is True
 
 
+def test_verbose_child_output_does_not_masquerade_as_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(
+        "VERDICT_S06_STEP_CMD",
+        "python -c \"import sys; sys.stdout.write('x'*200000); sys.stderr.write('y'*200000)\"",
+    )
+    wrapped = S06LabeledExecutor(_Ok(), "planner_timeout", planner_timeout_seconds=2.0)
+
+    async def _run() -> WorkerTerminal:
+        return await wrapped.run("p", route_id="r", cwd=tmp_path, timeout_seconds=5)
+
+    terminal = asyncio.run(_run())
+    assert wrapped.fault_fired is False
+    assert terminal.fault_type == ""
+    assert terminal.ok is True
+
+
 def test_labeled_executor_planner_timeout_miss_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

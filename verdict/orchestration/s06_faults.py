@@ -14,6 +14,7 @@ is verified against the real execution or endpoint after the fault is cleared.
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import socket
@@ -40,6 +41,8 @@ CLOSED_SERVE_URL = "http://127.0.0.1:1"
 SERVE_URL_ENV = "VERDICT_SERVE_URL"
 GATEWAY_URL_ENV = "VERDICT_GATEWAY"
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:20128"
+FAULT_EVIDENCE_ENV = "VERDICT_S06_EVIDENCE"
+FAULT_EVIDENCE_NAME = "s06_fault.json"
 
 
 class S06FaultError(ValueError):
@@ -255,6 +258,57 @@ def ci_failure_armed() -> bool:
 def ci_gate_fails() -> bool:
     """True when the S06 CI env is armed; used by repo gates and wait-checks."""
     return ci_failure_armed()
+
+
+def record_fault_evidence(
+    payload: Mapping[str, Any], *, run_dir: Path | None = None
+) -> dict[str, Any]:
+    """Persist concrete fault-firing evidence from the stage that observed it."""
+    record = dict(payload)
+    if run_dir is not None:
+        path = Path(run_dir) / FAULT_EVIDENCE_NAME
+        path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+    evidence_path = os.environ.get(FAULT_EVIDENCE_ENV)
+    if evidence_path:
+        dest = Path(evidence_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+    return record
+
+
+def load_fault_evidence(
+    *, run_dir: Path | None = None, evidence_path: Path | None = None
+) -> list[dict[str, Any]]:
+    """Load fault evidence written by CI/wait-checks or execute."""
+    records: list[dict[str, Any]] = []
+    paths: list[Path] = []
+    if run_dir is not None:
+        paths.append(Path(run_dir) / FAULT_EVIDENCE_NAME)
+    env_path = evidence_path or (
+        Path(os.environ[FAULT_EVIDENCE_ENV]) if os.environ.get(FAULT_EVIDENCE_ENV) else None
+    )
+    if env_path is not None:
+        paths.append(env_path)
+    seen: set[str] = set()
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in raw.splitlines():
+            if not line.strip() or line in seen:
+                continue
+            seen.add(line)
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                records.append(parsed)
+    return records
 
 
 def parse_serve_endpoint(url: str | None = None) -> tuple[str, int]:

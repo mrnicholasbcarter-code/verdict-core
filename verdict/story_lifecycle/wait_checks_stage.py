@@ -56,6 +56,20 @@ def make_wait_checks_port(
         observed = read_checks(live_head, ctx=ctx, root=root, deps=injected)
         if not isinstance(observed, Mapping):
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
+        from verdict.orchestration.s06_faults import ci_gate_fails, record_fault_evidence
+
+        if ci_gate_fails() and str(observed.get("state") or "") == "red":
+            record_fault_evidence(
+                {
+                    "fault_type": "ci_failure",
+                    "fault_fired": True,
+                    "ci_gate_failed": True,
+                    "source": "wait_checks",
+                    "head": live_head,
+                    "checks": list(observed.get("checks") or []),
+                },
+                run_dir=run_dir,
+            )
         check_head = str(observed.get("head_sha") or "").lower()
         if check_head != expected_head:
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_stale"})

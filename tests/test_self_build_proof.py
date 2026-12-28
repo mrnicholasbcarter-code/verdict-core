@@ -355,6 +355,147 @@ def test_armed_fault_that_never_fires_fails_closed(tmp_path: Path) -> None:
         runner.run_proof(10)
 
 
+def _ready_story(number: int) -> dict[str, object]:
+    return {
+        "ok": True,
+        "state": "ready",
+        "story_id": f"story-{number}-abc",
+        "ready_at": "2026-12-01T01:00:00Z",
+        "receipt": _receipt(),
+        "research_fetches": [{"identity": "pack", "context_bytes": 12}],
+    }
+
+
+def _blocked_story(number: int) -> dict[str, object]:
+    return {
+        "ok": False,
+        "state": "blocked",
+        "story_id": f"story-{number}-abc",
+        "ready_at": "2026-12-01T01:00:00Z",
+        "receipt": _receipt(),
+        "research_fetches": [{"identity": "pack", "context_bytes": 12}],
+    }
+
+
+def _assert_fault_did_not_fire(tmp_path: Path, fault: str, story: dict[str, object]) -> None:
+    ports = _ports()
+    ports.story_run = lambda number: dict(story)
+    runner = _runner(tmp_path, ports=ports, fault=fault)
+    with pytest.raises(SelfBuildProofError, match="did not fire"):
+        runner.run_proof(10)
+
+
+def test_ci_failure_already_ready_fails_closed(tmp_path: Path) -> None:
+    _assert_fault_did_not_fire(tmp_path, "ci_failure", _ready_story(10))
+
+
+def test_ci_failure_pre_exec_blocked_fails_closed(tmp_path: Path) -> None:
+    _assert_fault_did_not_fire(tmp_path, "ci_failure", _blocked_story(10))
+
+
+def test_network_partition_already_ready_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    server = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("VERDICT_SERVE_URL", f"http://127.0.0.1:{port}")
+    try:
+        _assert_fault_did_not_fire(tmp_path, "network_partition", _ready_story(10))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_network_partition_pre_exec_blocked_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    server = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("VERDICT_SERVE_URL", f"http://127.0.0.1:{port}")
+    try:
+        _assert_fault_did_not_fire(tmp_path, "network_partition", _blocked_story(10))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ci_failure_genuine_gate_failure_recovers(tmp_path: Path) -> None:
+    n = {"count": 0}
+
+    def story_run(number: int) -> dict[str, object]:
+        n["count"] += 1
+        story = _ready_story(number)
+        if n["count"] == 1:
+            story["ok"] = False
+            story["state"] = "blocked"
+            story["s06_fault"] = {
+                "fault_type": "ci_failure",
+                "fault_fired": True,
+                "ci_gate_failed": True,
+                "source": "wait_checks",
+            }
+        return story
+
+    ports = _ports()
+    ports.story_run = story_run
+    runner = _runner(tmp_path, ports=ports, fault="ci_failure")
+    report = runner.run_proof(10)
+    assert report["fault"]["fault_fired"] is True
+    assert report["fault"]["recovered"] is True
+    assert report["runs"][0]["claim"] == "autonomous"
+
+
+def test_network_partition_genuine_refusal_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    server = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("VERDICT_SERVE_URL", f"http://127.0.0.1:{port}")
+    n = {"count": 0}
+
+    def story_run(number: int) -> dict[str, object]:
+        n["count"] += 1
+        story = _ready_story(number)
+        if n["count"] == 1:
+            story["ok"] = False
+            story["state"] = "blocked"
+            story["s06_fault"] = {
+                "fault_type": "network_partition",
+                "fault_fired": True,
+                "gateway_attempted": True,
+                "connection_refused": True,
+                "source": "execute",
+            }
+        return story
+
+    ports = _ports()
+    ports.story_run = story_run
+    try:
+        runner = _runner(tmp_path, ports=ports, fault="network_partition")
+        report = runner.run_proof(10)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert report["fault"]["fault_fired"] is True
+    assert report["fault"]["recovered"] is True
+    assert report["runs"][0]["claim"] == "autonomous"
+
+
 def test_network_partition_requires_refused_first_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

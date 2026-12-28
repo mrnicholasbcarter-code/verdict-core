@@ -253,6 +253,21 @@ def _live_run(
     try:
         selector = build_selector(gateway, scope="", prefer="claude", capacity=capacity)
     except GatewayDiscoveryError as exc:
+        from verdict.orchestration.s06_faults import FAULT_ENV, record_fault_evidence
+
+        if os.environ.get(FAULT_ENV) == "network_partition" and exc.status_code is None:
+            record_fault_evidence(
+                {
+                    "fault_type": "network_partition",
+                    "fault_fired": True,
+                    "gateway_attempted": True,
+                    "connection_refused": True,
+                    "source": "execute",
+                    "gateway": gateway,
+                    "detail": str(exc)[:240],
+                },
+                run_dir=run_dir,
+            )
         raise PreDispatchError("execute_unavailable") from exc
     reviewer = OpenCodeReviewer(
         selector, out_dir=run_dir / "review", gateway_url=gateway.rstrip("/") + "/v1"

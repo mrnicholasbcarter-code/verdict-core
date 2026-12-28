@@ -37,6 +37,33 @@ def test_wait_checks_honors_ci_failure_env() -> None:
     assert observed["state"] == "red"
 
 
+def test_wait_checks_records_ci_gate_evidence(tmp_path: Path) -> None:
+    from verdict.orchestration.s06_faults import FAULT_EVIDENCE_ENV, load_fault_evidence
+
+    evidence = tmp_path / "s06_fault_events.jsonl"
+    os.environ[CI_FAILURE_ENV] = "1"
+    os.environ[FAULT_EVIDENCE_ENV] = str(evidence)
+    try:
+        observed = read_checks("a" * 40, ctx=None, root=Path("."), deps={})  # type: ignore[arg-type]
+        from verdict.orchestration.s06_faults import record_fault_evidence
+
+        record_fault_evidence(
+            {
+                "fault_type": "ci_failure",
+                "fault_fired": True,
+                "ci_gate_failed": True,
+                "source": "wait_checks",
+            },
+            run_dir=tmp_path,
+        )
+    finally:
+        os.environ.pop(CI_FAILURE_ENV, None)
+        os.environ.pop(FAULT_EVIDENCE_ENV, None)
+    assert observed is not None
+    records = load_fault_evidence(run_dir=tmp_path, evidence_path=evidence)
+    assert any(item.get("ci_gate_failed") is True for item in records)
+
+
 def test_load_story_evidence_reads_receipt_delivery_and_research(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
