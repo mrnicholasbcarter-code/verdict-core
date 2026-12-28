@@ -152,27 +152,6 @@ def make_deliver_port(
             pr_url = str(published.get("pr_url") or "")
         if not pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
-        ready_effect = Effect(
-            stage="READY",
-            kind="ready_mark",
-            target=pr_url,
-            ordinal=0,
-            identity={"pr_url": pr_url, "head": str(published.get("integration_commit") or "")},
-            retry_safety="state-set",
-        )
-
-        def _ready_dispatch(_identity: dict[str, Any]) -> dict[str, Any]:
-            return {"pr_url": pr_url, "ready": True}
-
-        def _ready_reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
-            observed = _observed_delivery(run_dir, ctx.story_id, issue)
-            if observed is None or observed.get("ready") is not True:
-                return None
-            return {"identity": identity, "state": "ready", **observed}
-
-        marked = gate.run(ready_effect, _ready_dispatch, _ready_reconcile)
-        if marked is None:
-            return StageResult(StoryEvent.BLOCK, {"reason": "effect_unconfirmed"})
         return StageResult(
             StoryEvent.DELIVERY_PUBLISHED,
             {

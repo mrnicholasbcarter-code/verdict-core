@@ -4,18 +4,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import pytest
+
+from tests.test_story_lifecycle_replay import (
+    HEAD,
+    PR_URL,
+    FakeIntake,
+    _init_repo,
+    _production_deps,
+    _write_ready_evidence,
+)
+from verdict.repository_identity import resolve_repository
+from verdict.story_lifecycle.controller import Ports, StageResult, advance
 from verdict.story_lifecycle.effects import EFFECT_RETRY_SAFETY, Effect, EffectGate
 from verdict.story_lifecycle.github_surface import command_is_allowed
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.machine import StoryEvent, StoryState
 from verdict.story_lifecycle.plan_stage import _fresh_approval
-from verdict.story_lifecycle.readiness import recompute_ready
-from verdict.story_lifecycle.repair_lineage import walk_repair_lineage
-
-HEAD = "f" * 40
+from verdict.story_lifecycle.readiness import git_diff_digest, recompute_ready
+from verdict.story_lifecycle.repair_lineage import lookalike_without_intent, walk_repair_lineage
+from verdict.story_run import make_ready_port, make_wait_checks_port
 
 
 def test_effect_classes_keep_deterministic_identity(tmp_path: Path) -> None:
@@ -69,32 +83,134 @@ def test_intervening_closure_adopts_closed_match(tmp_path: Path) -> None:
     lease.release()
 
 
-def test_ready_missing_coverage_is_unverified(tmp_path: Path) -> None:
-    ledger = StageLedger(tmp_path, "story-cov")
-    ledger.append(
-        "run_sealed",
-        {
-            "integration_commit": HEAD,
-            "receipt_digest": "sha256:" + ("c" * 64),
-            "events_digest": "sha256:" + ("d" * 64),
+def _ready_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Any]:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    _init_repo(repo)
+    identity = resolve_repository(repo)
+    evidence = tmp_path / "closeout.md"
+    evidence.write_text("accepted\n", encoding="utf-8")
+    shared = _production_deps(repo, home, evidence)
+
+    def specify(ctx: Any) -> StageResult:
+        if ctx.state is StoryState.SPECIFY:
+            return StageResult(StoryEvent.DESIGN_STARTED, {})
+        return StageResult(
+            StoryEvent.DESIGN_APPROVED,
+            {"merge_sha": "d" * 40, "design_digest": "e" * 64, "risk_tier": "low"},
+        )
+
+    from verdict.story_run import (
+        make_deliver_port,
+        make_execute_port,
+        make_plan_port,
+        make_verify_port,
+        make_wait_merge_port,
+    )
+
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        lambda story_id: (
+            (home / "repos" / identity.key / "runs" / story_id).mkdir(parents=True, exist_ok=True)
+            or SimpleNamespace(outcome="RESERVED", reason="reserved")
+        ),
+        resolver=resolve_repository,
+        specify=specify,
+        stages={
+            StoryState.WAIT_APPROVAL: specify,
+            StoryState.PLAN: make_plan_port(root=repo, home=home, issue=42, deps=shared),
+            StoryState.EXECUTE: make_execute_port(root=repo, home=home, issue=42, deps=shared),
+            StoryState.VERIFY: make_verify_port(root=repo, home=home, issue=42, deps=shared),
+            StoryState.DELIVER: make_deliver_port(root=repo, home=home, issue=42, deps=shared),
+            StoryState.WAIT_CHECKS: make_wait_checks_port(
+                root=repo, home=home, issue=42, deps=shared
+            ),
+            StoryState.READY: make_ready_port(root=repo, home=home, issue=42, deps=shared),
+            StoryState.WAIT_MERGE: make_wait_merge_port(
+                root=repo, home=home, issue=42, deps=shared
+            ),
         },
-        fence=1,
+        runner=lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, stdout="c" * 40 + "\n", stderr=""
+        ),
     )
-    ready, reason = recompute_ready(
-        ledger=ledger,
-        run_dir=tmp_path,
-        repository="acme/widgets",
-        live_head=HEAD,
-        checks={"state": "green", "head_sha": HEAD},
-        review_status="PASS",
-    )
-    assert ready is False
-    assert reason in {"evidence_missing", "review_coverage_unverified"}
+    result = None
+    for _ in range(16):
+        result = advance(repo, 42, ports=ports)
+        if result.state in {StoryState.READY, StoryState.BLOCKED, StoryState.FAILED}:
+            break
+    assert result is not None
+    run_dir = home / "repos" / identity.key / "runs" / result.story_id
+    return repo, home, run_dir, identity
 
 
-def test_declared_and_unparseable_risk_recording() -> None:
-    assert "low" in {"low", "medium", "high"}
-    assert "weird" not in {"low", "medium", "high"}
+def test_ready_missing_coverage_is_unverified(tmp_path: Path) -> None:
+    repo, home, run_dir, identity = _ready_fixture(tmp_path)
+    _write_ready_evidence(run_dir, identity.repository)
+    (run_dir / "review-raw.json").unlink()
+    raw = json.loads((run_dir / "delivery-ready-evidence.json").read_text(encoding="utf-8"))
+    raw.pop("raw_ref", None)
+    (run_dir / "delivery-ready-evidence.json").write_text(json.dumps(raw) + "\n", encoding="utf-8")
+    shared = _production_deps(repo, home, tmp_path / "closeout.md")
+    ready_port = make_ready_port(root=repo, home=home, issue=42, deps=shared)
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        lambda _s: (_ for _ in ()).throw(AssertionError("resume")),
+        resolver=resolve_repository,
+        stages={StoryState.READY: ready_port},
+    )
+    result = advance(repo, 42, ports=ports)
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "review_coverage_unverified"
+
+
+@pytest.mark.parametrize(
+    ("risk_tier", "expected"),
+    [("low", "low"), (None, "risk_undeclared"), ("nope", "risk_undeclared")],
+)
+def test_design_approved_records_declared_absent_and_unparseable_risk(
+    tmp_path: Path, risk_tier: str | None, expected: str
+) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    _init_repo(repo)
+    identity = resolve_repository(repo)
+
+    def specify(ctx: Any) -> StageResult:
+        if ctx.state is StoryState.SPECIFY:
+            return StageResult(StoryEvent.DESIGN_STARTED, {})
+        evidence: dict[str, Any] = {"merge_sha": "d" * 40, "design_digest": "e" * 64}
+        if risk_tier is not None:
+            evidence["risk_tier"] = risk_tier
+        return StageResult(StoryEvent.DESIGN_APPROVED, evidence)
+
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        lambda story_id: (
+            (home / "repos" / identity.key / "runs" / story_id).mkdir(parents=True, exist_ok=True)
+            or SimpleNamespace(outcome="RESERVED", reason="reserved")
+        ),
+        resolver=resolve_repository,
+        specify=specify,
+        stages={StoryState.WAIT_APPROVAL: specify},
+        runner=lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, stdout="c" * 40 + "\n", stderr=""
+        ),
+    )
+    result = None
+    for _ in range(8):
+        result = advance(repo, 42, ports=ports)
+        if result.state in {StoryState.PLAN, StoryState.BLOCKED}:
+            break
+    assert result is not None and result.state is StoryState.PLAN
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    approved = next(entry for entry in ledger.fold() if entry.kind == "design_approved")
+    assert approved.fields["risk"] == expected
 
 
 def test_design_changed_problem_maps_from_checker(tmp_path: Path) -> None:
@@ -136,10 +252,12 @@ def test_checkbox_only_fingerprint_is_stable() -> None:
 
 def test_lookalike_repair_without_lineage_is_rejected(tmp_path: Path) -> None:
     assert walk_repair_lineage(tmp_path, delivery_head="1" * 40, target_head="2" * 40) is None
+    assert lookalike_without_intent(tmp_path, delivery_head="1" * 40, target_head="2" * 40)
 
 
 def test_missing_label_and_merge_are_forbidden() -> None:
     assert not command_is_allowed(["gh", "pr", "edit", "1", "--add-label", "bug"])
+    assert not command_is_allowed(["gh", "pr", "edit", "1", "-l", "bug"])
     assert not command_is_allowed(["gh", "pr", "merge", "1"])
     assert command_is_allowed(["gh", "pr", "edit", "1", "--add-label", "wip"])
 
@@ -181,3 +299,211 @@ def test_pipeline_autofix_head_is_not_adopted(tmp_path: Path) -> None:
         "sha256:" + hashlib.sha256(raw).hexdigest() + "\n", encoding="utf-8"
     )
     assert walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired) is None
+
+
+def test_git_diff_digest_hashes_real_diff(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    (repo / "note.txt").write_text("change\n", encoding="utf-8")
+    subprocess.run(["git", "add", "note.txt"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.org",
+            "commit",
+            "-qm",
+            "head",
+        ],
+        cwd=repo,
+        check=True,
+    )
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    digest = git_diff_digest(repo, base, head)
+    raw = subprocess.check_output(
+        ["git", "diff", "--no-color", "--no-ext-diff", f"{base}...{head}"], cwd=repo
+    )
+    assert digest == "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _drive_ready_block(tmp_path: Path, mutate) -> tuple[Any, StageLedger]:
+    repo, home, run_dir, identity = _ready_fixture(tmp_path)
+    mutate(run_dir, identity)
+    shared = _production_deps(repo, home, tmp_path / "closeout.md")
+    ready_port = make_ready_port(root=repo, home=home, issue=42, deps=shared)
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        lambda _s: (_ for _ in ()).throw(AssertionError("resume")),
+        resolver=resolve_repository,
+        stages={StoryState.READY: ready_port},
+    )
+    result = advance(repo, 42, ports=ports)
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    return result, ledger
+
+
+def test_hand_readied_pr_after_failed_checks(tmp_path: Path) -> None:
+    repo, home, _run_dir, identity = _ready_fixture(tmp_path)
+    shared = _production_deps(repo, home, tmp_path / "closeout.md")
+    shared["pr_reader"] = lambda _url: {
+        "state": "OPEN",
+        "head_sha": HEAD,
+        "url": PR_URL,
+        "is_draft": False,
+    }
+    shared["check_reader"] = lambda _head: {"state": "red", "head_sha": HEAD, "checks": []}
+    ready_port = make_ready_port(root=repo, home=home, issue=42, deps=shared)
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        lambda _s: (_ for _ in ()).throw(AssertionError("resume")),
+        resolver=resolve_repository,
+        stages={StoryState.READY: ready_port},
+    )
+    result = advance(repo, 42, ports=ports)
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "checks_not_green"
+
+
+def test_receipt_substitution_blocks(tmp_path: Path) -> None:
+    def mutate(run_dir: Path, identity: Any) -> None:
+        delivery = json.loads((run_dir / "delivery.json").read_text(encoding="utf-8"))
+        delivery["receipt_digest"] = "sha256:" + ("0" * 64)
+        raw = (json.dumps(delivery, sort_keys=True) + "\n").encode()
+        (run_dir / "delivery.json").write_bytes(raw)
+        (run_dir / "delivery.sha256").write_text(
+            "sha256:" + hashlib.sha256(raw).hexdigest() + "\n", encoding="utf-8"
+        )
+
+    result, ledger = _drive_ready_block(tmp_path, mutate)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "receipt_mismatch"
+
+
+def test_reviewer_fixer_overlap_blocks(tmp_path: Path) -> None:
+    repo, home, _run_dir, identity = _ready_fixture(tmp_path)
+    shared = _production_deps(repo, home, tmp_path / "closeout.md")
+    shared["fixer_families"] = ["other"]
+    ready_port = make_ready_port(root=repo, home=home, issue=42, deps=shared)
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        lambda _s: (_ for _ in ()).throw(AssertionError("resume")),
+        resolver=resolve_repository,
+        stages={StoryState.READY: ready_port},
+    )
+    result = advance(repo, 42, ports=ports)
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "review_not_passed"
+
+
+def test_head_movement_during_review_blocks(tmp_path: Path) -> None:
+    def mutate(run_dir: Path, _identity: Any) -> None:
+        raw = json.loads((run_dir / "delivery-ready-evidence.json").read_text(encoding="utf-8"))
+        raw["head_at_end"] = "a" * 40
+        (run_dir / "delivery-ready-evidence.json").write_text(
+            json.dumps(raw) + "\n", encoding="utf-8"
+        )
+
+    result, ledger = _drive_ready_block(tmp_path, mutate)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "review_not_passed"
+
+
+def test_intake_replaced_by_refusal_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    _init_repo(repo)
+    identity = resolve_repository(repo)
+    intake = FakeIntake(identity.repository)
+    ports = Ports(
+        intake,
+        home,
+        lambda story_id: (
+            (home / "repos" / identity.key / "runs" / story_id).mkdir(parents=True, exist_ok=True)
+            or SimpleNamespace(outcome="RESERVED", reason="reserved")
+        ),
+        resolver=resolve_repository,
+        specify=lambda _ctx: None,
+        runner=lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, stdout="c" * 40 + "\n", stderr=""
+        ),
+    )
+    first = advance(repo, 42, ports=ports)
+    assert first.state is StoryState.RESEARCH
+    intake.refuse = True
+    try:
+        advance(repo, 42, ports=ports)
+    except ValueError as exc:
+        assert "intake" in str(exc) or "superseded" in str(exc) or "not_accepted" in str(exc)
+    else:
+        ledger = StageLedger(home / "repos" / identity.key / "lifecycle", first.story_id)
+        assert any(
+            entry.kind == "transition" and entry.fields.get("to") == "BLOCKED"
+            for entry in ledger.fold()
+        )
+
+
+def test_same_content_newer_acceptance_blocks(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    home = tmp_path / "home"
+    _init_repo(repo)
+    identity = resolve_repository(repo)
+    intake = FakeIntake(identity.repository)
+    ports = Ports(
+        intake,
+        home,
+        lambda story_id: (
+            (home / "repos" / identity.key / "runs" / story_id).mkdir(parents=True, exist_ok=True)
+            or SimpleNamespace(outcome="RESERVED", reason="reserved")
+        ),
+        resolver=resolve_repository,
+        specify=lambda _ctx: None,
+        runner=lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv, 0, stdout="c" * 40 + "\n", stderr=""
+        ),
+    )
+    first = advance(repo, 42, ports=ports)
+    intake.newer = True
+    try:
+        advance(repo, 42, ports=ports)
+    except ValueError as exc:
+        assert "superseded" in str(exc) or "newer" in str(exc)
+    else:
+        ledger = StageLedger(home / "repos" / identity.key / "lifecycle", first.story_id)
+        assert any(
+            entry.kind == "transition" and "intake" in str(entry.fields.get("reason") or "")
+            for entry in ledger.fold()
+        )
+
+
+def test_recompute_ready_requires_coverage_and_pass(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-ready")
+    ledger.append(
+        "run_sealed",
+        {
+            "integration_commit": HEAD,
+            "receipt_digest": "sha256:" + ("c" * 64),
+            "events_digest": "sha256:" + ("d" * 64),
+        },
+        fence=1,
+    )
+    ready, reason = recompute_ready(
+        ledger=ledger,
+        run_dir=tmp_path,
+        repository="acme/widgets",
+        live_head=HEAD,
+        checks={"state": "green", "head_sha": HEAD},
+    )
+    assert ready is False
+    assert reason == "evidence_missing"

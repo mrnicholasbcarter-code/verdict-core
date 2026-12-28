@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+import subprocess
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,30 @@ from verdict.orchestration.deliver_service import read_delivery_record, read_rea
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.repair_lineage import walk_repair_lineage
 from verdict.story_lifecycle.review_coverage import ReviewCoverageAdapter
+
+DiffRunner = Callable[..., Any]
+
+
+def git_diff_digest(
+    repo: Path, base: str, head: str, *, runner: DiffRunner | None = None
+) -> str | None:
+    """SHA-256 of ``git diff base...head``. ``None`` when the diff cannot be read."""
+    if not base or not head:
+        return None
+    argv = ["git", "diff", "--no-color", "--no-ext-diff", f"{base}...{head}"]
+    try:
+        if runner is None:
+            completed = subprocess.run(argv, cwd=repo, check=False, capture_output=True, text=True)
+        else:
+            completed = runner(argv, cwd=repo)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    code = getattr(completed, "returncode", 1)
+    if code != 0:
+        return None
+    stdout = getattr(completed, "stdout", "")
+    payload = stdout.encode("utf-8") if isinstance(stdout, str) else bytes(stdout or b"")
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
 
 
 def recompute_ready(
@@ -79,16 +104,14 @@ def recompute_ready(
     if start != head or end != head:
         return False, "review_not_passed"
     recorded_diff = str(diff_digest or evidence.get("diff_digest") or "")
-    live_diff = str(
-        recomputed_diff_digest
-        or (diff_digest_for(str(record.base_branch or "main"), head) if recorded_diff else "")
-        or recorded_diff
-    )
-    if recorded_diff and live_diff and recorded_diff != live_diff:
+    live_diff = str(recomputed_diff_digest or "")
+    if not recorded_diff or not live_diff or recorded_diff != live_diff:
         return False, "review_not_passed"
-    family = str(reviewer_family or evidence.get("reviewer_family") or "")
+    family = str(reviewer_family or evidence.get("reviewer_family") or "").strip()
+    if not family:
+        return False, "review_not_passed"
     blocked_families = set(producer_families or ()) | set(fixer_families or ())
-    if family and family in blocked_families:
+    if family in blocked_families:
         return False, "review_not_passed"
     adapter = coverage_adapter or ReviewCoverageAdapter()
     raw_ref = review_raw_ref or str(evidence.get("raw_ref") or "")
@@ -99,7 +122,3 @@ def recompute_ready(
     if coverage is None:
         return False, "review_coverage_unverified"
     return True, ""
-
-
-def diff_digest_for(base: str, head: str) -> str:
-    return "sha256:" + hashlib.sha256(f"{base}:{head}".encode()).hexdigest()

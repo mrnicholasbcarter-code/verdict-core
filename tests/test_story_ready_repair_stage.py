@@ -72,6 +72,7 @@ def _write_evidence(
         "raw_ref": str(raw_path),
         "head_at_start": head,
         "head_at_end": head,
+        "diff_digest": "sha256:" + ("d" * 64),
         "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
         "collected_at": "2026-12-25T00:00:00Z",
         "ci_polls": 1,

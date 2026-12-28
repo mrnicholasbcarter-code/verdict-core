@@ -56,6 +56,8 @@ def walk_repair_lineage(run_dir: Path, *, delivery_head: str, target_head: str) 
     return None
 
 
-def lookalike_without_intent(run_dir: Path, *, head: str) -> bool:
-    """True when a head is claimed without a recorded intended/observed link."""
-    return walk_repair_lineage(run_dir, delivery_head=head, target_head=head) is None
+def lookalike_without_intent(run_dir: Path, *, delivery_head: str, target_head: str) -> bool:
+    """True when target_head is not an observed lineage successor of delivery_head."""
+    return (
+        walk_repair_lineage(run_dir, delivery_head=delivery_head, target_head=target_head) is None
+    )

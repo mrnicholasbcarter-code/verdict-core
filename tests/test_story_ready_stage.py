@@ -219,6 +219,8 @@ def _observe_deps(**overrides: Any) -> dict[str, Any]:
             "head_sha": HEAD,
             "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
         },
+        "ready_marker": lambda _url, _head: {"ready": True},
+        "diff_digest_reader": lambda _base, _head: "sha256:" + ("d" * 64),
     }
     deps.update(overrides)
     return deps
