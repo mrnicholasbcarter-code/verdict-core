@@ -648,6 +648,43 @@ def test_serve_check_gives_authenticated_serve_a_receipts_db(
     assert seen["LLMGATE_AUTH_TOKEN"]
 
 
+def test_serve_check_clears_stale_receipts_db_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path))
+    acc_dir = tmp_path / "acceptance"
+    acc_dir.mkdir()
+    db = acc_dir / "serve-receipts.db"
+    sidecars = [db, Path(f"{db}-wal"), Path(f"{db}-shm")]
+    for path in sidecars:
+        path.write_bytes(b"stale")
+    seen: dict[str, Any] = {}
+    existed_at_launch: list[bool] = []
+
+    class _Exited:
+        returncode = 3
+
+        def __init__(self, argv: list[str], **kw: Any) -> None:
+            seen.update(kw["env"])
+            existed_at_launch.extend(path.exists() for path in sidecars)
+            kw["stderr"].write("boom")
+
+        def poll(self) -> int:
+            return 3
+
+        def terminate(self) -> None:
+            return None
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 3
+
+    monkeypatch.setattr(acceptance.subprocess, "Popen", _Exited)
+    check = acceptance.serve_check("http://gw", startup_seconds=1)
+    assert check.passed is False
+    assert seen["VERDICT_RECEIPTS_DB"] == str(db)
+    assert existed_at_launch == [False, False, False]
+
+
 def test_acceptance_cli_does_not_infer_a_repair_from_report_only_doctor_evidence(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
