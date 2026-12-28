@@ -270,7 +270,13 @@ def test_orchestrate_returns_gate_refusal(tmp_path: Path, monkeypatch: pytest.Mo
 def test_call_graph_orchestrate_passes_through_gate_before_orchestration() -> None:
     import inspect
 
-    src = inspect.getsource(orch_cli._orchestrate)
+    wrapper = ast.parse(inspect.getsource(orch_cli._orchestrate)).body[0]
+    assert isinstance(wrapper, ast.FunctionDef)
+    assert any(
+        isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_orchestrate_body"
+        for n in ast.walk(wrapper)
+    )
+    src = inspect.getsource(orch_cli._orchestrate_body)
     tree = ast.parse(src)
     fn = tree.body[0]
     assert isinstance(fn, ast.FunctionDef)

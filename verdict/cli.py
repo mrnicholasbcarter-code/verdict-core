@@ -3594,6 +3594,7 @@ def main() -> None:
         parsers_pr_watcher,
         parsers_routing,
         parsers_runtime,
+        parsers_self_build_proof,
         parsers_setup,
         parsers_story,
     )
@@ -3617,6 +3618,7 @@ def main() -> None:
     parsers_autodev.register(subparsers)
     parsers_census.register(subparsers)
     parsers_closeout.register(subparsers)
+    parsers_self_build_proof.register(subparsers)
     parsers_deliver.register(subparsers)
     parsers_discovery.register(subparsers)
     parsers_identify.register(subparsers)

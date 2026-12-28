@@ -225,6 +225,12 @@ def _save_callback(ctx: StageContext) -> Any:
     return _save
 
 
+def _s06_wrap(executor: Any, *, role: str) -> Any:
+    from verdict.orchestration.s06_executor import wrap_from_env
+
+    return wrap_from_env(executor, role=role)
+
+
 def _live_run(
     *,
     home: Path,
@@ -247,6 +253,21 @@ def _live_run(
     try:
         selector = build_selector(gateway, scope="", prefer="claude", capacity=capacity)
     except GatewayDiscoveryError as exc:
+        from verdict.orchestration.s06_faults import FAULT_ENV, record_fault_evidence
+
+        if os.environ.get(FAULT_ENV) == "network_partition" and exc.status_code is None:
+            record_fault_evidence(
+                {
+                    "fault_type": "network_partition",
+                    "fault_fired": True,
+                    "gateway_attempted": True,
+                    "connection_refused": True,
+                    "source": "execute",
+                    "gateway": gateway,
+                    "detail": str(exc)[:240],
+                },
+                run_dir=run_dir,
+            )
         raise PreDispatchError("execute_unavailable") from exc
     reviewer = OpenCodeReviewer(
         selector, out_dir=run_dir / "review", gateway_url=gateway.rstrip("/") + "/v1"
@@ -258,9 +279,13 @@ def _live_run(
             repo=repo,
             runs_root=runs_root,
             selector=selector,
-            executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
+            executor=_s06_wrap(
+                DirectGatewayExecutor(base_url=gateway, api_key=api_key), role="worker"
+            ),
             classifier=FailureIntelligence(),
-            planner_executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
+            planner_executor=_s06_wrap(
+                DirectGatewayExecutor(base_url=gateway, api_key=api_key), role="planner"
+            ),
             reviewer=reviewer,
             graph=graph,
             run_id=run_id,

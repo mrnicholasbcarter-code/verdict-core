@@ -245,6 +245,19 @@ async def subprocess_runner(argv: Sequence[str], cwd: Path, timeout: float) -> t
     try:
         child_env = dict(os.environ)
         scrub_fencing_env(child_env)
+        if child_env.get("VERDICT_S06_CI_FAILURE") == "1":
+            from verdict.orchestration.s06_faults import record_fault_evidence
+
+            record_fault_evidence(
+                {
+                    "fault_type": "ci_failure",
+                    "fault_fired": True,
+                    "ci_gate_failed": True,
+                    "source": "repo_gate",
+                    "detail": "s06 ci_failure injected",
+                }
+            )
+            return 1, "s06 ci_failure injected"
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
@@ -2454,6 +2467,7 @@ class DagRuntime:
                     error=terminal.error,
                     attempt=run.attempt,
                     fault_injected=terminal.executor_kind == "fault-injected",
+                    **({"fault_type": terminal.fault_type} if terminal.fault_type else {}),
                     **(
                         {
                             "usage": {
@@ -2979,6 +2993,7 @@ class DagRuntime:
             route_id=run.route_id,
             evidence=failure.evidence[:300],
             fault_injected=terminal.executor_kind == "fault-injected",
+            **({"fault_type": terminal.fault_type} if terminal.fault_type else {}),
             attempt=run.attempt,
             **(
                 {"permit_id": permit.permit_id, "permit_epoch": permit.epoch}

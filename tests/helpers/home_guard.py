@@ -165,6 +165,7 @@ HOST_STATE_ENV: tuple[str, ...] = (
     # Verdict state locations (override the HOME-relative defaults).
     "VERDICT_HOME",
     "VERDICT_SESSION_EVIDENCE",
+    "VERDICT_S06_EVIDENCE",
     "VERDICT_HEALTH_CACHE",
     "VERDICT_OUTCOME_SHADOW_ROOTS",
     "VERDICT_PROVE_AT_REST_STATE",

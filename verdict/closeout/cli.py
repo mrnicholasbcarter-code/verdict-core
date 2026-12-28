@@ -206,11 +206,57 @@ def production_context() -> Context:
     return Context(_production_runtime, _utc_now, sys.stdout, sys.stderr)
 
 
+def _proof_mode_measurements(args: argparse.Namespace) -> int:
+    """Fail closed unless proof-mode closeout can read all ten S06 metrics."""
+    from verdict.orchestration.s06_metrics import (
+        METRIC_NAMES,
+        S06MetricsError,
+        require_complete_metrics,
+        require_non_null_metrics,
+    )
+
+    path_value = getattr(args, "measurement_output", None)
+    if not path_value:
+        print("closeout: --proof-mode requires --measurement-output", file=sys.stderr)
+        return EXIT_OTHER
+    path = Path(path_value)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"closeout: measurement file unreadable: {exc}", file=sys.stderr)
+        return EXIT_OTHER
+    try:
+        if isinstance(payload, dict) and "metrics" in payload:
+            metrics = require_complete_metrics(payload)
+        elif isinstance(payload, dict) and "aggregate" in payload:
+            metrics = require_complete_metrics(payload["aggregate"])
+        else:
+            raise S06MetricsError("measurement file missing metrics")
+    except S06MetricsError as exc:
+        print(f"closeout: {exc}", file=sys.stderr)
+        return EXIT_OTHER
+    missing = [name for name in METRIC_NAMES if name not in metrics]
+    if missing:
+        print("closeout: missing metric fields: " + ", ".join(missing), file=sys.stderr)
+        return EXIT_OTHER
+    try:
+        require_non_null_metrics(metrics)
+    except S06MetricsError as exc:
+        print(f"closeout: {exc}", file=sys.stderr)
+        return EXIT_OTHER
+    print(json.dumps({"proof_mode": True, "metrics": metrics}, sort_keys=True))
+    return EXIT_OK
+
+
 def main(args: argparse.Namespace) -> int:
     """Entry point for the parsed ``verdict closeout`` arguments."""
     ctx = production_context()
     action = args.closeout_action
     if action == "run":
+        if getattr(args, "proof_mode", False):
+            code = _proof_mode_measurements(args)
+            if code != 0:
+                return code
         return run_command(ctx, args.story)
     if action == "status":
         return status_command(ctx, as_json=args.json)
