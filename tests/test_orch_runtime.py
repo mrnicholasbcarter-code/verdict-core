@@ -1707,6 +1707,226 @@ async def test_ownership_feedback_rehydrates_then_follows_route_escalation(
     ]
 
 
+def _commit_gate_pyproject(repo: Path, content: str) -> None:
+    (repo / "pyproject.toml").write_text(content)
+    subprocess.run(["git", "add", "pyproject.toml"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "-m",
+            "declare repo gates",
+        ],
+        cwd=repo,
+        check=True,
+    )
+
+
+async def test_multigate_verification_failure_surfaces_all_newly_failing_gates(repo: Path) -> None:
+    """When ruff-check and mypy both newly fail, retry feedback includes both gates."""
+    from verdict.orchestration.recovery import FailureIntelligence
+
+    _commit_gate_pyproject(
+        repo, '[tool.ruff]\nline-length = 100\n\n[tool.mypy]\nfiles = ["a.txt"]\n'
+    )
+    prompts: list[str] = []
+
+    class AlwaysWritesOk(Executor):
+        async def run(
+            self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
+        ) -> WorkerTerminal:
+            prompts.append(prompt)
+            self.calls.append(("a", route_id))
+            (cwd / "a.txt").write_text("ok\n")
+            return WorkerTerminal(
+                ok=True, output="done\nRESULT: DONE", model=route_id, stop_reason="stop"
+            )
+
+    events, ex = Events(), AlwaysWritesOk({})
+    rt = DagRuntime(
+        repo=repo,
+        run_dir=repo.parent / "run-multigate",
+        graph=WorkGraph("g", (node("a"),)),
+        selector=Selector(["cc/s", "cx/g"]),
+        executor=ex,
+        classifier=FailureIntelligence(),
+        events=events,
+        prompt_for=lambda n, cwd: f"{n.node_id}: {n.objective}",
+        reviewer=Reviewer(),
+        policy=RuntimePolicy(),
+        now=lambda: NOW,
+    )
+    normal_runner = rt.runner
+
+    async def runner(argv: Any, cwd: Path, timeout: float) -> tuple[int, str]:
+        name = Path(argv[0]).name
+        if name == "ruff":
+            if cwd.name.startswith("a-") and len(prompts) == 1 and "check" in argv:
+                return 1, "a.py:1:1: F401 unused import os\n"
+            return 0, ""
+        if name == "mypy":
+            if cwd.name.startswith("a-") and len(prompts) == 1:
+                return 1, "a.py:2: error: Incompatible return value type  [return-value]\n"
+            return 0, "Success: no issues found"
+        return await normal_runner(argv, cwd, timeout)
+
+    rt.runner = runner
+    result = await rt.run()
+
+    assert result.outcome is RunOutcome.COMPLETE, result.reason
+    assert len(prompts) == 2
+    assert "PREVIOUS_ATTEMPT_FAILED_VERIFICATION" in prompts[1]
+    assert "repo_gate_failed: ruff-check exit 1" in prompts[1]
+    assert "F401 unused import os" in prompts[1]
+    assert "repo_gate_failed: mypy exit 1" in prompts[1]
+    assert "Incompatible return value type" in prompts[1]
+    assert len(result.nodes["a"].failure_feedback) <= 2000
+
+
+async def test_long_verification_gate_feedback_exceeds_300_chars_while_event_stays_truncated(
+    repo: Path,
+) -> None:
+    """Worker retry feedback preserves >300 chars (head+tail); failure event stays <=300."""
+    from verdict.orchestration.recovery import FailureIntelligence
+
+    _commit_gate_pyproject(repo, "[tool.ruff]\nline-length = 100\n")
+    prompts: list[str] = []
+    long_out = (
+        "FIRST_LINT_ERROR: E501 line too long in a.py:1\n"
+        + ("a.py:2:1: E501 " + "x" * 70 + "\n") * 10
+        + "SUMMARY_LINE: Found 12 errors.\n"
+    )
+    assert len(long_out) > 800
+
+    class AlwaysWritesOk(Executor):
+        async def run(
+            self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
+        ) -> WorkerTerminal:
+            prompts.append(prompt)
+            self.calls.append(("a", route_id))
+            (cwd / "a.txt").write_text("ok\n")
+            return WorkerTerminal(
+                ok=True, output="done\nRESULT: DONE", model=route_id, stop_reason="stop"
+            )
+
+    events, ex = Events(), AlwaysWritesOk({})
+    rt = DagRuntime(
+        repo=repo,
+        run_dir=repo.parent / "run-long-feedback",
+        graph=WorkGraph("g", (node("a"),)),
+        selector=Selector(["cc/s", "cx/g"]),
+        executor=ex,
+        classifier=FailureIntelligence(),
+        events=events,
+        prompt_for=lambda n, cwd: f"{n.node_id}: {n.objective}",
+        reviewer=Reviewer(),
+        policy=RuntimePolicy(),
+        now=lambda: NOW,
+    )
+    normal_runner = rt.runner
+
+    async def runner(argv: Any, cwd: Path, timeout: float) -> tuple[int, str]:
+        if Path(argv[0]).name == "ruff":
+            if cwd.name.startswith("a-") and len(prompts) == 1 and "check" in argv:
+                return 1, long_out
+            return 0, ""
+        return await normal_runner(argv, cwd, timeout)
+
+    rt.runner = runner
+    result = await rt.run()
+
+    assert result.outcome is RunOutcome.COMPLETE, result.reason
+    feedback = result.nodes["a"].failure_feedback
+    assert 300 < len(feedback) <= 2000
+    assert "FIRST_LINT_ERROR" in prompts[1]
+    assert "SUMMARY_LINE" in prompts[1]
+    failure_event = events.of("failure", "a")[0]
+    assert len(failure_event["evidence"]) <= 300
+
+
+async def test_verification_gate_feedback_redacts_secrets(repo: Path) -> None:
+    """Secrets in failing gate output must be redacted from retry prompts."""
+    from verdict.orchestration.recovery import FailureIntelligence
+
+    _commit_gate_pyproject(repo, "[tool.ruff]\nline-length = 100\n")
+    prompts: list[str] = []
+    fake_bearer = "auth" + "tok" + "1234567890"
+    fake_ghp = "ghp_" + "1234567890abcdefghij1234567890"
+    leaky_out = (
+        "REAL_DIAG: F841 unused variable\n"
+        "key1=sk-proj-secret1234567890abcdef\n"
+        "key2=sk-abc123\n"
+        f"Authorization: Bearer {fake_bearer}\n"
+        "Bearer tok123\n"
+        "api_key=supersecretvalue\n"
+        "token=anothersecret\n"
+        "secret=topsecretval\n"
+        + ("a.py:9:1: E501 " + "y" * 60 + "\n") * 5
+        + "late_api_key=latesecret999\n"
+        + f"{fake_ghp}\n"
+    )
+
+    class AlwaysWritesOk(Executor):
+        async def run(
+            self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
+        ) -> WorkerTerminal:
+            prompts.append(prompt)
+            self.calls.append(("a", route_id))
+            (cwd / "a.txt").write_text("ok\n")
+            return WorkerTerminal(
+                ok=True, output="done\nRESULT: DONE", model=route_id, stop_reason="stop"
+            )
+
+    events, ex = Events(), AlwaysWritesOk({})
+    rt = DagRuntime(
+        repo=repo,
+        run_dir=repo.parent / "run-redact",
+        graph=WorkGraph("g", (node("a"),)),
+        selector=Selector(["cc/s", "cx/g"]),
+        executor=ex,
+        classifier=FailureIntelligence(),
+        events=events,
+        prompt_for=lambda n, cwd: f"{n.node_id}: {n.objective}",
+        reviewer=Reviewer(),
+        policy=RuntimePolicy(),
+        now=lambda: NOW,
+    )
+    normal_runner = rt.runner
+
+    async def runner(argv: Any, cwd: Path, timeout: float) -> tuple[int, str]:
+        if Path(argv[0]).name == "ruff":
+            if cwd.name.startswith("a-") and len(prompts) == 1 and "check" in argv:
+                return 1, leaky_out
+            return 0, ""
+        return await normal_runner(argv, cwd, timeout)
+
+    rt.runner = runner
+    result = await rt.run()
+
+    assert result.outcome is RunOutcome.COMPLETE, result.reason
+    feedback = result.nodes["a"].failure_feedback
+    for secret in (
+        "sk-proj-secret1234567890abcdef",
+        "sk-abc123",
+        fake_bearer,
+        "tok123",
+        "supersecretvalue",
+        "anothersecret",
+        "topsecretval",
+        "latesecret999",
+        fake_ghp,
+    ):
+        assert secret not in prompts[1], f"leaked {secret!r} into prompt"
+        assert secret not in feedback, f"leaked {secret!r} into failure_feedback"
+    assert "REAL_DIAG: F841 unused variable" in prompts[1]
+    assert len(feedback) > 300
+
+
 async def test_real_skipped_ocr_result_blocks_runtime_completion(repo: Path) -> None:
     from verdict.orchestration.review import OcrRun, OpenCodeReviewer
 
