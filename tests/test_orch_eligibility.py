@@ -124,6 +124,211 @@ def by_route(verdicts: tuple[Any, ...]) -> dict[str, Any]:
 REQ = TaskRequirements()
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_codex_bound_account_cannot_borrow_quota(tmp_path: Path, reverse: bool) -> None:
+    rid = "cx/gpt-5.5"
+    accounts = [
+        dict(conn("codex"), id="a", quota_percent=90),
+        dict(conn("codex"), id="b", quota_percent=0),
+    ]
+    if reverse:
+        accounts.reverse()
+    ladder, _ = make_ladder(tmp_path, [dict(row(rid, owned_by="codex"), account_id="b")], accounts)
+    (verdict,) = ladder.evaluate(REQ, now=NOW)
+    assert verdict.reason == "quota_low"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_codex_other_bucket_does_not_block_selection(tmp_path: Path, reverse: bool) -> None:
+    rid = "codex/gpt-5.5"
+    until = (NOW + timedelta(minutes=4)).isoformat()
+    accounts = [
+        dict(conn("codex", rate_limited_until={"spark": until}), id=name) for name in ("a", "b")
+    ]
+    if reverse:
+        accounts.reverse()
+    ladder, _ = make_ladder(tmp_path, [row(rid)], accounts)
+    assert ladder.select(REQ, now=NOW)[0] is not None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_codex_route_binding_is_not_a_gateway_billing_pin(tmp_path: Path, reverse: bool) -> None:
+    rid = "cx/gpt-5.5"
+    accounts = [dict(conn("codex"), id="a"), dict(conn("codex", auth="apikey"), id="b")]
+    if reverse:
+        accounts.reverse()
+    ladder, probe = make_ladder(
+        tmp_path, [dict(row(rid, owned_by="codex"), account_id="a")], accounts
+    )
+    assert ladder.capacity_fact(rid)[0] is CapacityClass.UNKNOWN
+    assert ladder.select(REQ, now=NOW)[0] is None
+    assert not probe.calls
+
+
+def test_codex_capacity_filter_and_refresh_use_same_gateway_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict import omniroute_health
+    from verdict.admission import RuntimeEvidence
+    from verdict.orchestration import eligibility_report, run
+
+    rid = "cx/gpt-5.5"
+    cooled = dict(
+        conn("codex", rate_limited_until={"codex": "2099-01-01T00:00:00Z"}),
+        id="a",
+        quota_percent=90,
+    )
+    ready = dict(conn("codex"), id="b", quota_percent=60)
+    accounts = [cooled, ready]
+    monkeypatch.setattr(run, "resolve_api_key", lambda: None)
+    monkeypatch.setattr(run, "fetch_inventory", lambda *a, **kw: [row(rid, owned_by="codex")])
+    monkeypatch.setattr(
+        run, "fetch_connections", lambda *a, **kw: list(accounts) if kw.get("include_quota") else []
+    )
+    monkeypatch.setattr(
+        omniroute_health, "load_omniroute_health", lambda *a, **kw: RuntimeEvidence()
+    )
+    ladder = eligibility_report.build_selector(
+        "http://127.0.0.1:1",
+        scope="",
+        prefer="",
+        capacity=("subscription",),
+        state_file=tmp_path / "state.json",
+        now=NOW,
+        no_confirm=True,
+        openrouter_free_set=None,
+    )
+    assert rid in ladder.admitted
+    assert ladder.dispatch_blocker(rid, now=NOW) is None
+    accounts.pop()
+    assert ladder.dispatch_blocker(rid, now=NOW) is not None
+
+
+def test_codex_dispatch_keeps_selected_billing_when_input_mutates(tmp_path: Path) -> None:
+    rid = "codex/gpt-5.5"
+    accounts = [dict(conn("codex"), id=name, quota_percent=60) for name in ("a", "b")]
+    ladder, _ = make_ladder(tmp_path, [row(rid)], accounts, refresh_connections=lambda: accounts)
+    chosen, _ = ladder.select(REQ, now=NOW)
+    assert chosen is not None and chosen.capacity_class is CapacityClass.SUBSCRIPTION
+    for account in accounts:
+        account["authType"] = "apikey"
+    assert ladder.dispatch_blocker(rid, now=NOW) is not None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"isActive": False},
+        {"quota_percent": 0},
+        {"authType": "apikey"},
+        {"testStatus": "unauthorized"},
+    ],
+)
+def test_codex_single_account_local_revocation(tmp_path: Path, change: dict[str, Any]) -> None:
+    rid = "codex/gpt-5.5"
+    account = dict(conn("codex"), id="a", quota_percent=60)
+    ladder, _ = make_ladder(tmp_path, [row(rid)], [account])
+    chosen, _ = ladder.select(REQ, now=NOW)
+    assert chosen is not None and chosen.capacity_class is CapacityClass.SUBSCRIPTION
+    assert ladder.dispatch_blocker(rid, now=NOW) is None
+    account.update(change)
+    assert ladder.dispatch_blocker(rid, now=NOW) is not None
+
+
+@pytest.mark.parametrize("terminal", ["success", "failure", "revoked", "session_failure"])
+def test_codex_authorization_lasts_until_last_dispatch_finishes(
+    tmp_path: Path, terminal: str
+) -> None:
+    rid = "codex/gpt-5.5"
+    account = dict(conn("codex"), id="a", quota_percent=60)
+    ladder, _ = make_ladder(tmp_path, [row(rid)], [account])
+    for _ in range(2):
+        chosen, _ = ladder.select(REQ, now=NOW)
+        assert chosen is not None and chosen.capacity_class is CapacityClass.SUBSCRIPTION
+        assert ladder.dispatch_blocker(rid, now=NOW) is None
+    ladder.record_success(rid, now=NOW)
+    account["id"] = "b"
+    assert ladder.select(REQ, now=NOW)[0] is None  # second dispatch is still in flight
+    if terminal == "success":
+        ladder.record_success(rid, now=NOW)
+    elif terminal == "revoked":
+        assert ladder.dispatch_blocker(rid, now=NOW) is not None
+    elif terminal == "session_failure":
+        from verdict.orchestration.contracts import WorkerTerminal
+
+        ladder.record_session_failure(
+            rid,
+            FailureClassification("verification_failed", "REROUTE", 0, "none"),
+            WorkerTerminal(ok=False, model=rid),
+            now=NOW,
+            provenance="fixture",
+        )
+    else:
+        ladder.record_failure(
+            rid, FailureClassification("verification_failed", "REROUTE", 0, "none"), now=NOW
+        )
+    chosen, _ = ladder.select(REQ, now=NOW)
+    assert chosen is not None and chosen.capacity_class is CapacityClass.SUBSCRIPTION
+    assert ladder.dispatch_blocker(rid, now=NOW) is None
+
+
+def test_codex_failure_publishes_cooldown_before_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    rid = "codex/gpt-5.5"
+    account = dict(conn("codex"), id="a", quota_percent=60)
+    ladder, _ = make_ladder(tmp_path, [row(rid)], [account])
+    assert ladder.select(REQ, now=NOW)[0] is not None
+    assert ladder.dispatch_blocker(rid, now=NOW) is None
+    account["id"] = "b"
+    released, resume = Event(), Event()
+    release = ladder._release_codex
+
+    def pause_after_release(route_id: str) -> None:
+        release(route_id)
+        released.set()
+        assert resume.wait(timeout=10)
+
+    monkeypatch.setattr(ladder, "_release_codex", pause_after_release)
+    failure = FailureClassification("rate_limited", "REROUTE", 60, "provider")
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(ladder.record_failure, rid, failure, now=NOW)
+        try:
+            assert released.wait(timeout=10)
+            replacement, _ = ladder.select(REQ, now=NOW)
+            assert replacement is None or ladder.dispatch_blocker(rid, now=NOW) is not None
+            # A second reader cannot rely on the original ladder's in-memory veto.
+            fresh, _ = make_ladder(tmp_path, [row(rid)], [account])
+            assert fresh.dispatch_blocker(rid, now=NOW) == "pool:codex"
+        finally:
+            resume.set()
+            pending.result(timeout=10)
+    assert ladder.select(REQ, now=NOW + timedelta(seconds=61))[0] is not None
+
+
+def test_codex_prefix_cannot_hide_owner_cooldown(tmp_path: Path) -> None:
+    import json
+
+    rid = "codex/gpt-5.5"
+    ladder, _ = make_ladder(
+        tmp_path, [row(rid, owned_by="claude")], [conn("codex"), conn("claude")]
+    )
+    until = (NOW + timedelta(minutes=5)).isoformat()
+    (tmp_path / "state.json").write_text(
+        json.dumps(
+            {
+                "health": {},
+                "cooldowns": {"provider:claude": {"until": until, "category": "permission"}},
+            }
+        )
+    )
+    assert ladder.dispatch_blocker(rid, now=NOW) == "provider:claude"
+    assert ladder.select(REQ, now=NOW)[0] is None
+
+
 class TestDiscovered:
     def test_opaque_routers_skipped(self, tmp_path: Path) -> None:
         rows = [

@@ -212,6 +212,7 @@ def sanitize_connections(raw: Any) -> list[dict[str, Any]]:
         # Allowlisted evidence only. Never retain provider error free text.
         for field in (
             "pool_id",
+            "workspace_id",
             "scope_type",
             "scope_id",
             "model",
@@ -231,7 +232,7 @@ def sanitize_connections(raw: Any) -> list[dict[str, Any]]:
                 item[field] = row[field]
         # Connection and account ids are scoping keys only: keep a stable
         # opaque token (equality is all scoping needs), never the raw id.
-        for field in ("id", "account_id"):
+        for field in ("id", "account_id", "workspace_id"):
             if row.get(field):
                 item[field] = opaque_connection_token(str(row[field]))
         if item.get("id") and not item.get("account_id"):

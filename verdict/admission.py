@@ -43,9 +43,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from verdict.availability import QuotaEvidence
+from verdict.availability import QuotaEvidence, account_forms
 from verdict.capacity_models import CapacitySnapshot
 from verdict.connection_billing import BILLING_KEYLESS, lookup
+from verdict.orchestration.credential_pools import pool_of
 from verdict.orchestration.provider_catalog import resolve_provider
 from verdict.paths import verdict_home
 from verdict.subscription_headroom import (
@@ -830,22 +831,96 @@ def _connections_for(
     return [c for c in connections if str(c.get("provider", "")).lower() in wanted]
 
 
-def _connection_is_rate_limited(
+def _account(connection: Mapping[str, Any]) -> str:
+    return str(connection.get("account_id") or connection.get("id") or "").strip()
+
+
+def _encoded_account(route_id: str, row: Mapping[str, Any]) -> str:
+    parts = route_id.split("/")
+    owned = str(row.get("owned_by") or "").lower()
+    return parts[1] if len(parts) > 2 and owned.startswith(parts[0].lower() + "/") else ""
+
+
+def _scoped_connections(
+    connections: Sequence[Mapping[str, Any]], *, route_id: str, row: Mapping[str, Any]
+) -> list[Mapping[str, Any]]:
+    """Restrict provider connections to active paths satisfying every inventory binding."""
+    route_id = canonical_route_id(route_id)
+    encoded = _encoded_account(route_id, row)
+    provider = resolve_provider(str(row.get("owned_by") or route_provider_prefix(route_id)))
+    codex = provider == "codex" or (encoded and route_provider_prefix(route_id) == "codex")
+    active = [
+        c
+        for c in connections
+        if c.get("isActive") is True
+        and (not codex or resolve_provider(str(c.get("provider") or "")) == "codex")
+    ]
+    for binding, field in (
+        (row.get("account_id"), "account_id"),
+        (encoded, "encoded"),
+        (row.get("workspace_id"), "workspace_id"),
+        (row.get("subscription_pool_id"), "pool_id"),
+        (row.get("pool_id"), "pool_id"),
+    ):
+        if not binding:
+            continue
+        forms = account_forms(str(binding))
+        matches = []
+        for conn in active:
+            value = _account(conn) if field in {"account_id", "encoded"} else conn.get(field)
+            if field == "pool_id":
+                value = value or conn.get("subscription_pool_id")
+            # Legacy pool/encoded markers can exist only in subscription evidence.
+            if (
+                not codex and not value and field in {"pool_id", "encoded", "workspace_id"}
+            ) or forms & account_forms(str(value or "")):
+                matches.append(conn)
+        active = matches
+    return active
+
+
+def _connection_limit_until(
     connection: Mapping[str, Any], *, route_id: str, now: datetime
-) -> bool:
-    """True when this connection carries a live rate-limit window for the route."""
-    if QuotaEvidence.from_connection(connection).blocked_until(now) is not None:
-        return True
+) -> datetime | None:
+    """Latest applicable scoped window, independent of quota and runtime observations."""
     windows = connection.get("rate_limited_until") or {}
     if not isinstance(windows, Mapping):
-        return False
+        return datetime.max.replace(tzinfo=timezone.utc)
+    route_id = canonical_route_id(route_id)
+    model = route_id.rsplit("/", 1)[-1].lower()
+    bucket = "spark" if "spark" in model or "bengalfox" in model else "codex"
+    codex = resolve_provider(str(connection.get("provider") or "")) == "codex"
+    latest = None
     for key, value in windows.items():
         if "/" in str(key) and canonical_route_id(str(key)) != route_id:
             continue
-        until = _parse_iso(value)
-        if until is not None and until > now:
-            return True
-    return False
+        if codex and key in ("codex", "spark") and key != bucket:
+            continue
+        # Unknown bare keys still apply. An unreadable expiry cannot prove recovery.
+        until = _parse_iso(value) or datetime.max.replace(tzinfo=timezone.utc)
+        if until > now and (latest is None or until > latest):
+            latest = until
+    return latest
+
+
+def _quota_blocked_until(
+    connection: Mapping[str, Any],
+    *,
+    route_id: str,
+    now: datetime,
+    last_success: datetime | None = None,
+) -> datetime | None:
+    quota = QuotaEvidence.from_connection(connection)
+    # Only a positively identified different model can exclude a restriction.
+    if (
+        quota.scope == "model"
+        and quota.scope_id
+        and canonical_route_id(quota.scope_id) != canonical_route_id(route_id)
+    ):
+        return None
+    if connection.get("rateLimitedUntil") is not None and quota.observed_cooldown_until is None:
+        return datetime.max.replace(tzinfo=timezone.utc)
+    return quota.blocked_until(now, last_success)
 
 
 RATE_LIMIT_COOLDOWN_CATEGORIES = frozenset({"rate_limited", "rate_limit", "quota_exhausted"})
@@ -882,7 +957,76 @@ def _connection_is_viable(connection: Mapping[str, Any], *, route_id: str, now: 
     status = str(connection.get("testStatus", "") or "").strip().lower()
     if status in _BAD_TEST_STATUS:
         return False
-    return not _connection_is_rate_limited(connection, route_id=route_id, now=now)
+    return (
+        _connection_limit_until(connection, route_id=route_id, now=now) is None
+        and _quota_blocked_until(connection, route_id=route_id, now=now) is None
+    )
+
+
+def _availability_blocker(
+    route_obs: Sequence[RuntimeObservation],
+    provider_obs: Sequence[RuntimeObservation],
+    active: Sequence[Mapping[str, Any]],
+    *,
+    route_id: str,
+    now: datetime,
+    bound: bool,
+    codex: bool,
+) -> RuntimeObservation | None:
+    """Last reset per account, first recovery across alternatives, then wider limits."""
+
+    def recovery(obs: RuntimeObservation) -> datetime:
+        return (
+            _parse_iso(obs.until)
+            or _parse_iso(obs.reset_at)
+            or datetime.max.replace(tzinfo=timezone.utc)
+        )
+
+    wide = [o for o in route_obs if o.state in {"exhausted", "cooldown"}]
+    scoped = []
+    for obs in provider_obs:
+        if obs.state not in {"exhausted", "cooldown"}:
+            continue
+        if (
+            bound
+            or not obs.account_id
+            or obs.key.startswith("pool:")
+            or obs.category in _AUTH_CATEGORIES | {"lockout", "payment", "permission_denied"}
+        ):
+            wide.append(obs)
+        else:
+            scoped.append(obs)
+    if scoped:
+        paths = []
+        for conn in active:
+            account = _account(conn)
+            if not account or str(conn.get("testStatus") or "").strip().lower() in _BAD_TEST_STATUS:
+                continue
+            limits = [
+                o
+                for o in scoped
+                if account in account_forms(o.account_id or "")
+                or o.account_id in account_forms(account)
+            ]
+            if limits:
+                paths.append(max(limits, key=recovery))
+            elif _connection_is_viable(conn, route_id=route_id, now=now):
+                if codex:
+                    from verdict.orchestration.eligibility import quota_remaining
+
+                    remaining = quota_remaining(conn, route_id)
+                    if remaining is not None and remaining <= 0:
+                        continue
+                    if any(
+                        c.get("authType") != conn.get("authType")
+                        or bool(c.get("import_free_only")) != bool(conn.get("import_free_only"))
+                        for c in active
+                    ):
+                        continue
+                break  # This identified path is clear; only wider limits remain.
+        else:
+            wide.append(min(paths, key=recovery) if paths else max(scoped, key=recovery))
+    return max(wide, key=recovery, default=None)
 
 
 def _judge(
@@ -904,6 +1048,9 @@ def _judge(
     # string ("devin-cli").  The alias table bridges the gap.
     resolved = resolve_provider(owned) if owned else ""
     provider = resolved or owned or prefix
+    codex = provider == "codex" or prefix == "codex"
+    if codex:
+        provider = "codex"
     stamp = _iso(now)
 
     def drop(stage: AdmissionStage, reason: str, source: str, **kw: Any) -> AdmissionRecord:
@@ -924,7 +1071,7 @@ def _judge(
         return drop(AdmissionStage.DISCOVERED, "opaque_route", "inventory")
 
     conns = _connections_for(connections, (resolved, owned, prefix))
-    active = [c for c in conns if c.get("isActive") is True]
+    active = _scoped_connections(conns, route_id=route_id, row=row)
     if not active:
         # BOD-413: keyless providers that have a billing fact are entitled
         # even without an active connection record — they don't need auth.
@@ -952,23 +1099,6 @@ def _judge(
             connections_source,
             health=_state_for_category(status),
         )
-    for conn in active:
-        windows = conn.get("rate_limited_until") or {}
-        if not isinstance(windows, Mapping):
-            continue
-        for key, value in windows.items():
-            if "/" in str(key) and canonical_route_id(str(key)) != route_id:
-                continue
-            until = _parse_iso(value)
-            if until is not None and until > now:
-                return drop(
-                    AdmissionStage.AVAILABLE,
-                    "provider_rate_limited",
-                    connections_source,
-                    health="exhausted",
-                    until=_iso(until),
-                )
-
     route_obs = tuple(
         obs
         for obs in runtime.for_key(f"route:{route_id}")
@@ -977,93 +1107,126 @@ def _judge(
         or ((expires := _parse_iso(obs.until)) is not None and expires > now)
     )
     provider_obs_all = tuple(
-        o for name in {owned, prefix} if name for o in runtime.for_key(f"provider:{name}")
+        o for name in {provider, owned, prefix} if name for o in runtime.for_key(f"provider:{name}")
     )
     # Feed observed gateway cooldowns into the existing scoped admission path.
     # A usable sibling account can suppress an account cooldown, never a provider one.
     gateway_obs: list[RuntimeObservation] = []
     for conn in active:
+        window = _connection_limit_until(conn, route_id=route_id, now=now)
+        if window is not None:
+            gateway_obs.append(
+                RuntimeObservation(
+                    f"provider:{provider}",
+                    "exhausted",
+                    "provider_rate_limited",
+                    connections_source,
+                    stamp,
+                    _iso(window),
+                    account_id=(
+                        (_account(conn) or None)
+                        if provider == "codex" and conn.get("scope_type") != "unknown"
+                        else None
+                    ),
+                )
+            )
+    # A provider, pool or model block on another connection still governs
+    # the bound account. Only account-scoped evidence narrows with the path.
+    last_success = max(
+        (
+            success_at
+            for o in route_obs
+            if o.state in {"healthy", "success_hint"}
+            # Passive rows are stamped at fetch time, not actual success time.
+            if o.category != "passive_success"
+            if (success_at := _parse_iso(o.observed_at)) is not None
+        ),
+        default=None,
+    )
+    for conn in conns:
+        if conn.get("isActive") is not True:
+            continue
         quota = QuotaEvidence.from_connection(conn)
-        last_success = max(
-            (
-                success_at
-                for o in route_obs
-                if o.state in {"healthy", "success_hint"}
-                # Passive rows are stamped observed_at=fetch-time, not the real
-                # last-success time (OmniRoute's stats API gives no such
-                # field). A fetch-time stamp must never look newer than a
-                # current rate limit, so passive rows never clear a cooldown.
-                if o.category != "passive_success"
-                if (success_at := _parse_iso(o.observed_at)) is not None
-            ),
-            default=None,
+        until = _quota_blocked_until(
+            conn,
+            route_id=route_id,
+            now=now,
+            last_success=last_success if provider != "codex" else None,
         )
-        until = quota.blocked_until(now, last_success)
         if until is None:
             continue
+        if (quota.scope == "model" and not quota.scope_id) or (
+            provider == "codex" and conn.get("scope_type") == "unknown"
+        ):
+            quota = replace(quota, scope="provider", scope_id=provider)
+        if quota.scope == "model":
+            key = f"route:{canonical_route_id(quota.scope_id or '')}"
+        elif quota.scope == "account":
+            key = f"account:{quota.scope_id or _account(conn)}"
+        elif quota.scope == "pool":
+            key = f"pool:{quota.scope_id or ''}"
+        else:
+            key = f"provider:{provider}"
         gateway_obs.append(
             RuntimeObservation(
-                f"route:{canonical_route_id(quota.scope_id or '')}"
-                if quota.scope == "model"
-                else f"provider:{provider}",
+                key,
                 "cooldown",
                 "rate_limit",
                 quota.source,
                 _iso(quota.observed_at) if quota.observed_at else None,
                 _iso(until),
                 pool_id=quota.scope_id if quota.scope == "pool" else None,
-                account_id=(str(conn.get("account_id") or conn.get("id") or "") or None)
-                if quota.scope == "account"
-                else None,
+                account_id=quota.scope_id if quota.scope == "account" else None,
             )
         )
     route_obs += tuple(o for o in gateway_obs if o.key == f"route:{route_id}")
-    provider_obs_all += tuple(o for o in gateway_obs if o.key == f"provider:{provider}")
-    # Capacity evidence is scoped to the concrete active connection. Provider
-    # names alone are never sufficient: acct-a must not govern acct-b.
-    markers = {str(row.get("subscription_pool_id") or row.get("pool_id") or "")}
-    markers.discard("")
-    # Snapshot pool identities are opaque, just like connection/account ids.
-    from verdict.availability import account_forms
-
-    markers = {form for marker in markers for form in account_forms(marker)}
-    bound_account = str(row.get("account_id") or "")
-    if bound_account:
-        # Sanitized connections carry opaque tokens; inventory rows may carry
-        # the raw id. Match either form, never a provider-only fallback.
-        from verdict.availability import account_forms
-
-        bound_forms = account_forms(bound_account)
-        active = [c for c in active if str(c.get("account_id") or c.get("id") or "") in bound_forms]
-    active_accounts = {str(c.get("account_id") or c.get("id") or "") for c in active}
-    active_accounts.discard("")
-    # Some legacy inventory rows encode the account in owned_by/route id while
-    # the connection payload omits it. Use that concrete marker, never a
-    # provider-only fallback. Ambiguous provider-only rows reject account
-    # scoped subscription evidence rather than applying the wrong account.
-    route_parts = route_id.split("/")
-    encoded_account = ""
-    if len(route_parts) > 2 and owned.startswith(prefix + "/"):
-        encoded_account = route_parts[1]
+    provider_obs_all += tuple(
+        o for o in gateway_obs if o.key.startswith(("provider:", "account:", "pool:"))
+    )
+    encoded_account = _encoded_account(route_id, row)
+    markers = account_forms(str(row.get("subscription_pool_id") or row.get("pool_id") or ""))
+    pool_markers = markers | (account_forms(pool_of(route_id)) if codex else set())
+    bound = bool(markers or encoded_account or row.get("account_id") or row.get("workspace_id"))
+    active_accounts = {form for c in active for form in account_forms(_account(c))}
     if not active_accounts and encoded_account:
-        active_accounts.add(encoded_account)
-    active_workspaces = {str(c.get("workspace_id") or "") for c in active}
-    active_workspaces.discard("")
-    # Ambiguous provider-only rows (no concrete account marker resolved for
-    # any active connection) reject account-scoped subscription evidence
-    # outright. This matches the comment above: never guess which account
-    # foreign evidence belongs to.
+        active_accounts.update(account_forms(encoded_account))
+    active_workspaces = {
+        form for c in active for form in account_forms(str(c.get("workspace_id") or ""))
+    }
+    active_pools = {
+        form
+        for c in active
+        for form in account_forms(str(c.get("pool_id") or c.get("subscription_pool_id") or ""))
+    }
+    if provider == "codex":
+        pools = pool_markers | active_pools
+        for observation in runtime.observations:
+            scope, _, name = observation.key.partition(":")
+            if scope == "account" and account_forms(name) & active_accounts:
+                provider_obs_all += (replace(observation, account_id=name),)
+            elif scope == "pool" and account_forms(name) & pools:
+                provider_obs_all += (replace(observation, pool_id=name),)
     provider_obs = tuple(
         o
         for o in provider_obs_all
-        if (o.account_id is None or o.account_id in active_accounts)
+        if (
+            not o.account_id
+            or account_forms(o.account_id) & active_accounts
+            # The account reporting a pool restriction is not its target.
+            or (o.key.startswith("pool:") and o.state in {"cooldown", "exhausted", "unauthorized"})
+        )
         and (
-            o.workspace_id is None
-            or not o.workspace_id
-            or o.workspace_id in active_workspaces
+            not o.workspace_id
+            or account_forms(o.workspace_id) & active_workspaces
             or (not active_workspaces and len(active) == 1)
         )
-        and (not markers or not o.pool_id or o.pool_id in markers or o.pool_id in route_id)
+        and (
+            not o.pool_id
+            or (not codex and not markers)
+            or account_forms(o.pool_id) & pool_markers
+            or account_forms(o.pool_id) & active_pools
+            or o.pool_id in route_id
+        )
     )
     # BOD-407: a locally persisted provider rate-limit cooldown is refuted by
     # newer live evidence: the gateway tested an active, viable connection for
@@ -1074,6 +1237,9 @@ def _judge(
         o
         for o in provider_obs
         if o in gateway_obs
+        or o.account_id
+        or o.pool_id
+        or o.workspace_id
         or o.state not in {"cooldown", "exhausted"}
         or o.category not in RATE_LIMIT_COOLDOWN_CATEGORIES
         or not any(
@@ -1081,43 +1247,8 @@ def _judge(
             for c in active
         )
     )
-    # Sibling-account suppression. An account-agnostic route may be served by
-    # any active account, so one exhausted or cooled-down account must not sink
-    # the provider while a demonstrably usable sibling account exists. Three
-    # guards keep this from failing open:
-    #   1. The route must have no resolvable account binding. A pool marker
-    #      (subscription_pool_id/pool_id) or an account encoded in the route id
-    #      pins the route to one account; that account's evidence governs and no
-    #      sibling can stand in for it.
-    #   2. Only "exhausted" and "cooldown" are suppressible. ENTITLED-stage
-    #      lockout, auth and payment failures ("unauthorized") are hard safety
-    #      floors and are never cleared by a sibling account.
-    #   3. The sibling must be positively viable: an active connection whose
-    #      testStatus is not bad and which is not itself rate limited. Absence
-    #      of bad subscription evidence alone is not viability.
-    route_is_account_bound = bool(markers) or bool(encoded_account) or bool(bound_account)
-    if not route_is_account_bound:
-        _suppressible_states = {"exhausted", "cooldown"}
-        _accounts_with_bad_evidence = {
-            o.account_id for o in provider_obs if o.account_id and o.state in _suppressible_states
-        }
-        _viable_accounts = {
-            account
-            for account in active_accounts - _accounts_with_bad_evidence
-            if any(
-                str(c.get("account_id") or c.get("id") or "") == account
-                and _connection_is_viable(c, route_id=route_id, now=now)
-                for c in active
-            )
-        }
-        if _viable_accounts:
-            provider_obs = tuple(
-                o
-                for o in provider_obs
-                if o.account_id is None or o.account_id not in _accounts_with_bad_evidence
-            )
     for obs in route_obs + provider_obs:
-        if obs.state in {"unauthorized"}:
+        if obs.state == "unauthorized":
             return drop(
                 AdmissionStage.ENTITLED,
                 obs.category,
@@ -1137,28 +1268,37 @@ def _judge(
                 health=obs.state,
                 until=obs.until,
             )
-    for obs in route_obs + provider_obs:
-        if obs.state in {"exhausted", "cooldown"}:
-            return drop(
-                AdmissionStage.AVAILABLE,
-                obs.category
-                if obs.category
-                in {
-                    "subscription_exhaustion",
-                    "subscription_unknown",
-                    "rate_limit",
-                    "concurrency_limit",
-                    "provider_overload",
-                    "lockout",
-                    "payment",
-                }
-                else f"{obs.state}:{obs.category}",
-                obs.source,
-                observed_at=obs.observed_at,
-                health=obs.state,
-                until=obs.until,
-                reset_at=obs.reset_at,
-            )
+    blocker = _availability_blocker(
+        route_obs,
+        provider_obs,
+        active,
+        route_id=route_id,
+        now=now,
+        bound=bound,
+        codex=provider == "codex",
+    )
+    if blocker is not None:
+        return drop(
+            AdmissionStage.AVAILABLE,
+            blocker.category
+            if blocker.category
+            in {
+                "subscription_exhaustion",
+                "subscription_unknown",
+                "provider_rate_limited",
+                "rate_limit",
+                "concurrency_limit",
+                "provider_overload",
+                "lockout",
+                "payment",
+            }
+            else f"{blocker.state}:{blocker.category}",
+            blocker.source,
+            observed_at=blocker.observed_at,
+            health=blocker.state,
+            until=blocker.until,
+            reset_at=blocker.reset_at,
+        )
 
     # Unknown subscription headroom is admitted only for bounded confirmation;
     # unrelated healthy route evidence cannot make it launchable.
@@ -1201,7 +1341,18 @@ def _judge(
         if denied:
             return drop(AdmissionStage.POLICY, denied, "policy")
 
-    healthy = [o for o in route_obs + provider_obs if o.state == "healthy"]
+    blocked_accounts = {
+        form
+        for o in provider_obs
+        if o.state in {"exhausted", "cooldown"} and o.account_id
+        for form in account_forms(o.account_id)
+    }
+    healthy = [
+        o
+        for o in route_obs + provider_obs
+        if o.state == "healthy"
+        and not (o.account_id and account_forms(o.account_id) & blocked_accounts)
+    ]
     if healthy:
         latest = healthy[-1]
         return AdmissionRecord(

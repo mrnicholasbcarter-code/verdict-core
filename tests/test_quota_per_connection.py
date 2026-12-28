@@ -74,6 +74,85 @@ def _verdicts(tmp_path: Path, accounts: list[dict[str, Any]]) -> dict[str, Any]:
     return {v.route_id: v for v in ladder.evaluate(REQ, now=NOW)}
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("other", "allowed", "remaining"),
+    [
+        ({"quota_percent": 0}, False, None),
+        ({"quota_percent": 4}, False, None),
+        ({"quota_percent": 60}, True, 60),
+        ({}, True, None),
+        ({"quota_percent": 60, "authType": "apikey"}, False, None),
+        ({"quota_percent": 60, "authType": None}, False, None),
+        ({"quota_percent": 60, "testStatus": "unauthorized"}, False, None),
+        ({"quota_percent": 60, "id": None, "account_id": None}, False, None),
+        ({"quota_percent": 60, "scope_type": "provider", "rateLimitedUntil": RESET}, False, None),
+    ],
+)
+def test_codex_selection_uses_one_selectable_set(
+    tmp_path: Path, reverse: bool, other: dict[str, Any], allowed: bool, remaining: int | None
+) -> None:
+    accounts = [
+        _account("a", quota_percent=90, rate_limited_until={"codex": RESET}),
+        _account("b", **other),
+    ]
+    if reverse:
+        accounts.reverse()
+    ladder, probe = make_ladder(tmp_path, [_rows()[0]], accounts)
+    (verdict,) = ladder.evaluate(REQ, now=NOW)
+    choice, _ = ladder.select(REQ, now=NOW)
+    if allowed:
+        assert choice is not None and choice.route_id == CX
+        assert verdict.rank_components["quota_percent"] == remaining
+        assert ladder.capacity_fact(CX)[0].value == "subscription"
+    else:
+        assert verdict.failed_stage is not None
+        assert choice is None
+        assert probe.calls == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("other_auth", ["apikey", None])
+def test_codex_mixed_pool_never_qualifies_as_subscription(
+    tmp_path: Path, reverse: bool, other_auth: str | None
+) -> None:
+    accounts = [_account("a"), _account("b", authType=other_auth)]
+    if reverse:
+        accounts.reverse()
+    ladder, probe = make_ladder(tmp_path, [_rows()[0]], accounts, allow_unknown_capacity=True)
+    assert ladder.capacity_fact(CX)[0].value == "unknown"
+    assert ladder.select(REQ, now=NOW)[0] is None
+    assert probe.calls == []
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_codex_account_restriction_follows_target_not_reporting_row(
+    tmp_path: Path, reverse: bool
+) -> None:
+    accounts = [
+        _account(
+            "a", quota_percent=70, scope_type="account", scope_id="conn-b", rateLimitedUntil=RESET
+        ),
+        _account("b", quota_percent=0),
+    ]
+    if reverse:
+        accounts.reverse()
+    # The reporting connection is explicitly bound. Unbound contradictory
+    # identity evidence is denied by canonical admission and must stay denied.
+    bound = dict(_rows()[0], account_id="conn-a")
+    ladder, _ = make_ladder(tmp_path, [bound], accounts)
+    (verdict,) = ladder.evaluate(REQ, now=NOW)
+    assert verdict.failed_stage is None
+    assert verdict.rank_components["quota_percent"] == 70
+    assert _verdicts(tmp_path, accounts)[CX].failed_stage is not None
+
+
+def test_codex_duplicate_account_does_not_combine_quota(tmp_path: Path) -> None:
+    accounts = [_account("a", quota_percent=90), _account("a", quota_percent=0)]
+    verdict = _verdicts(tmp_path, accounts)[CX]
+    assert verdict.failed_stage is not None
+
+
 def test_recorded_usage_bodies_read_as_the_gateway_returned_them() -> None:
     """Pin what the recorded bodies mean to Verdict, so the tests below stay honest.
 
