@@ -3024,6 +3024,10 @@ def _require_approved_design(
     return _require_approved_decision(sval, out.approval, latest_cd)
 
 
+#: Routes one buildability check may try before the draft is blocked.
+_BUILDER_ROUTE_LIMIT = 3
+
+
 def _build_live_specify_draft_deps(
     *,
     root: Path,
@@ -3150,6 +3154,11 @@ def _build_live_specify_draft_deps(
     builder_route = builder_pool[0]
 
     excluded_families = {route_family(selection), route_family(builder_route)}
+    # A failed call may move to another route, but only within the families the reviewer
+    # pool already excludes, so the review stays independent of whichever route answered.
+    builder_routes = [r for r in builder_pool if route_family(r) in excluded_families][
+        :_BUILDER_ROUTE_LIMIT
+    ]
     reviewer_pool: list[str] = []
     for route_id in _ordered_ids([*worker_verdicts, *frontier_verdicts]):
         if route_family(route_id) not in excluded_families and route_id not in reviewer_pool:
@@ -3190,17 +3199,22 @@ def _build_live_specify_draft_deps(
             + "\n\n"
             + serialized
         )
-        try:
-            terminal = asyncio.run(
-                answer_only.run(prompt, route_id=builder_route, cwd=call_cwd, timeout_seconds=600.0)
-            )
-            if getattr(terminal, "ok", False) and isinstance(
-                getattr(terminal, "output", None), str
-            ):
-                return str(terminal.output)
-        except Exception:
-            pass
-        return '{"blocking":["builder call failed"]}'
+        failures: list[str] = []
+        for route in builder_routes:
+            try:
+                terminal = asyncio.run(
+                    answer_only.run(prompt, route_id=route, cwd=call_cwd, timeout_seconds=600.0)
+                )
+            except Exception as exc:
+                failures.append(f"{route} ({type(exc).__name__})")
+                continue
+            output = getattr(terminal, "output", None)
+            if getattr(terminal, "ok", False) and isinstance(output, str):
+                return output
+            # Only the leading category: the rest of an error is provider text.
+            category = re.match(r"[a-z_]{1,40}(?=:|$)", str(getattr(terminal, "error", "") or ""))
+            failures.append(f"{route} ({category.group() if category else 'no_answer'})")
+        return json.dumps({"blocking": ["builder call failed: " + ", ".join(failures)]})
 
     truncated_routes: set[str] = set()
 
