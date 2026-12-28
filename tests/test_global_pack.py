@@ -22,6 +22,7 @@ from verdict.orchestration.global_pack import (
     item_identity,
     load_global_pack,
     load_or_build_global_pack,
+    pack_identity,
     pad_to_budget,
     refresh_stale_items,
     save_global_pack,
@@ -256,7 +257,73 @@ def test_same_budget_control_pads_without_exceeding_treatment(
 
 def test_item_identity_changes_when_content_changes() -> None:
     scope = ScopeTags(owned_files=("a.py",))
-    assert item_identity("one", "a.py", scope) != item_identity("two", "a.py", scope)
+    assert item_identity("one", "a.py", scope, "claim", "rev") != item_identity(
+        "two", "a.py", scope, "claim", "rev"
+    )
+
+
+def test_pack_identity_and_item_validation_bind_claim_and_source_revision(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    pack = build_global_pack(_graph(), repo=repo)
+    item = pack.items[0]
+
+    for field in ("claim", "source_revision"):
+        changed = dict(pack.to_dict())
+        changed_items = [dict(value) for value in changed["items"]]
+        changed_items[0][field] = str(changed_items[0][field]) + " edited"
+        changed["items"] = changed_items
+        with pytest.raises(GlobalPackError):
+            PackItem.from_dict(changed_items[0])
+        with pytest.raises(GlobalPackError):
+            GlobalPack.from_dict(changed)
+
+        altered = PackItem(
+            item_id=item.item_id,
+            content=item.content,
+            source=item.source,
+            source_revision=(item.source_revision + " edited")
+            if field == "source_revision"
+            else item.source_revision,
+            claim=(item.claim + " edited") if field == "claim" else item.claim,
+            scope=item.scope,
+            withdrawn=item.withdrawn,
+            withdrawn_reason=item.withdrawn_reason,
+        )
+        altered_items = (altered, *pack.items[1:])
+        assert (
+            pack_identity(pack.repo_revision, pack.source_revisions, altered_items, pack.goal)
+            != pack.pack_id
+        )
+
+
+def test_slice_final_context_respects_byte_and_token_budgets(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    base = build_global_pack(_graph(), repo=repo)
+    scope = ScopeTags(owned_files=("alpha.py",))
+    content = "界" * 400
+    item = PackItem(
+        item_id=item_identity(content, "alpha.py", scope, "unicode evidence", "revision-1"),
+        content=content,
+        source="alpha.py",
+        source_revision="revision-1",
+        claim="unicode evidence",
+        scope=scope,
+    )
+    pack = GlobalPack(
+        pack_id=pack_identity(base.repo_revision, {"alpha.py": "revision-1"}, (item,), base.goal),
+        repo_revision=base.repo_revision,
+        source_revisions={"alpha.py": "revision-1"},
+        items=(item,),
+        goal=base.goal,
+    )
+    max_context_bytes = 1_000
+
+    sliced = slice_for_node(pack, _graph().nodes[0], repo=repo, max_context_bytes=max_context_bytes)
+
+    assert not sliced.items
+    assert item.item_id in sliced.omitted_item_ids
+    assert len(sliced.context.text.encode("utf-8")) <= max_context_bytes
+    assert estimate_tokens(sliced.context.text) <= max_context_bytes // 4
 
 
 class _Events:
@@ -345,7 +412,7 @@ def test_head_advance_rebuilds_pack(tmp_path: Path) -> None:
 def test_pad_to_budget_uses_accumulated_text() -> None:
     scope = ScopeTags(owned_files=("a.py",))
     control_item = PackItem(
-        item_id=item_identity("core", "a.py", scope),
+        item_id=item_identity("core", "a.py", scope, "core", "rev"),
         content="core",
         source="a.py",
         source_revision="rev",
@@ -353,7 +420,7 @@ def test_pad_to_budget_uses_accumulated_text() -> None:
         scope=scope,
     )
     extra = PackItem(
-        item_id=item_identity("extra-item-content-xxxx", "b.py", scope),
+        item_id=item_identity("extra-item-content-xxxx", "b.py", scope, "extra", "rev"),
         content="extra-item-content-xxxx",
         source="b.py",
         source_revision="rev",

@@ -10,7 +10,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -455,25 +455,23 @@ def arm_a_pack(task: BenchTask, repo: Path, *, local_only: bool = True) -> str:
     return build_worker_context(node, repo=repo, local_only=local_only).text
 
 
-def pad_arm_c(arm_a_items: Sequence[str], target_tokens: int) -> tuple[str, bool]:
-    """Pad arm A with next-ranked items. Never exceed arm B. Never truncate an item."""
-    chosen: list[str] = []
-    for item in arm_a_items:
-        candidate = "\n".join([*chosen, item])
-        if chosen and estimate_tokens(candidate) > target_tokens:
-            break
-        if not chosen and estimate_tokens(item) > target_tokens:
-            break
-        chosen.append(item)
-    text = "\n".join(chosen)
-    size = estimate_tokens(text) if text else 0
+def pad_arm_c(arm_a_pack: str, ranked_items: Sequence[str], target_tokens: int) -> tuple[str, bool]:
+    """Extend arm A with whole ranked retrieval items without exceeding arm B."""
     if target_tokens <= 0:
-        return text, False
+        return arm_a_pack, False
+    size = estimate_tokens(arm_a_pack) if arm_a_pack else 0
     if size > target_tokens:
-        return text, False
-    if size >= 0.95 * target_tokens:
-        return text, True
-    return text, False
+        return arm_a_pack, False
+
+    candidates = [item for item in ranked_items if item and item not in arm_a_pack]
+    text = arm_a_pack
+    for item in candidates:
+        candidate = f"{text}\n{item}" if text else item
+        if estimate_tokens(candidate) > target_tokens:
+            return text, size >= 0.95 * target_tokens
+        text = candidate
+        size = estimate_tokens(text)
+    return text, True
 
 
 def _repeated_share(kept: Sequence[Finding], arm_a: str) -> tuple[int, float]:
@@ -485,6 +483,7 @@ def _repeated_share(kept: Sequence[Finding], arm_a: str) -> tuple[int, float]:
 
 def _arm_metrics(rows: Sequence[ArmResult]) -> dict[str, Any]:
     usable = [row for row in rows if not row.size_control_invalid]
+    excluded_size_control = {row.task_id for row in rows if row.size_control_invalid}
     accepted = [row for row in usable if row.passed]
     frontier = sum(row.frontier_tokens for row in usable)
     free = sum(row.free_tokens for row in usable)
@@ -500,7 +499,7 @@ def _arm_metrics(rows: Sequence[ArmResult]) -> dict[str, Any]:
         "citation_errors": citations,
         "repeated_research_share": (repeated / kept) if kept else 0.0,
         "tasks": len(usable),
-        "excluded_size_control": sum(1 for row in rows if row.size_control_invalid),
+        "excluded_size_control": len(excluded_size_control),
     }
 
 
@@ -646,7 +645,9 @@ def run_research_pack_bench(
                     synth.get("frontier_tokens") or 0, "synthesizer frontier_tokens"
                 )
                 synth_calls = 1
-                claimed = synth.get("kept") or findings
+                claimed = (
+                    synth["kept"] if "kept" in synth and synth["kept"] is not None else findings
+                )
                 verified: list[Finding] = []
                 citation_errors = 0
                 for kept_item in claimed:
@@ -677,7 +678,7 @@ def run_research_pack_bench(
                     calls=synth_calls,
                     tokens=synth_frontier,
                 )
-        pack_c, size_ok = pad_arm_c(items_ranked, estimate_tokens(pack_b) if pack_b else 0)
+        pack_c, size_ok = pad_arm_c(pack_a, items_ranked, estimate_tokens(pack_b) if pack_b else 0)
         repeated, _share = _repeated_share(kept, pack_a)
 
         def _run(current: BenchTask, pack: str, arm: str) -> ArmResult:
@@ -693,7 +694,7 @@ def run_research_pack_bench(
             ledger.settle(held, calls=1, tokens=row.frontier_tokens + row.free_tokens)
             return row
 
-        row_a = _run(task, pack_a, "A")
+        row_a = replace(_run(task, pack_a, "A"), size_control_invalid=not size_ok)
         worker_b = _run(task, pack_b, "B")
         row_b = ArmResult(
             task_id=worker_b.task_id,
@@ -710,6 +711,7 @@ def run_research_pack_bench(
             repeated_findings=repeated,
             kept_findings=len(kept),
             error=worker_b.error,
+            size_control_invalid=not size_ok,
         )
         worker_c = _run(task, pack_c, "C")
         row_c = ArmResult(
@@ -775,7 +777,7 @@ def run_research_pack_bench(
             "C": _arm_metrics([r for r in results if r.arm == "C"]),
         },
         "per_task": per_task,
-        "comparison": compare_arms(results),
+        "comparison": compare_arms([row for row in results if not row.size_control_invalid]),
         "fixture_mode": fixture_mode,
         "stopped_early": stopped_early,
         "checkpoint_triggered": checkpoint_triggered,

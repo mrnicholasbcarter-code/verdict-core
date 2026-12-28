@@ -104,12 +104,21 @@ def test_uncited_findings_dropped_and_bad_citation_counted() -> None:
     assert "widget.py" in pack
 
 
-def test_arm_c_padding_and_size_control() -> None:
-    text, ok = pad_arm_c(("aaaa", "bbbbbbbb", "cccccccccccc"), 4)
-    assert ok or text
-    too_small, valid = pad_arm_c(("short",), 100)
+def test_arm_c_extends_arm_a_and_accepts_exhausted_retrieval() -> None:
+    arm_a = "ARM A retrieval context"
+    padded, valid = pad_arm_c(arm_a, ("ARM A retrieval context", "next ranked fact"), 100)
+
+    assert padded.startswith(arm_a)
+    assert "next ranked fact" in padded
+    assert valid is True
+
+
+def test_arm_c_reports_unexhausted_retrieval_below_size_threshold() -> None:
+    arm_a = "base"
+    padded, valid = pad_arm_c(arm_a, ("z" * 800,), 100)
+
+    assert padded == arm_a
     assert valid is False
-    assert too_small == "short"
 
 
 def test_arm_c_fetches_items_beyond_arm_a_budget(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -122,6 +131,65 @@ def test_arm_c_fetches_items_beyond_arm_a_budget(monkeypatch: pytest.MonkeyPatch
     arm_a = retrieval_items(task, LABELLED_REPO, expand=False)
     assert expanded
     assert len(expanded) >= len(arm_a)
+
+
+def test_invalid_size_control_excludes_task_from_all_arms_and_comparison(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = load_task_set(LABELLED_TASKS)[0]
+    monkeypatch.setattr("verdict.research_pack_bench.load_task_set", lambda _path: (task,))
+    monkeypatch.setattr("verdict.research_pack_bench.arm_a_pack", lambda *_args, **_kwargs: "base")
+    monkeypatch.setattr(
+        "verdict.research_pack_bench.retrieval_items", lambda *_args, **_kwargs: ("z" * 800,)
+    )
+
+    report = run_research_pack_bench(
+        task_set=LABELLED_TASKS,
+        stop_rule=STOP,
+        repo=LABELLED_REPO,
+        worker_route="fixture/worker",
+        worker_budget=512,
+        worker=lambda *_args: {"passed": True, "frontier_tokens": 0, "free_tokens": 0},
+        researchers=lambda *_args: [],
+        fixture_mode=True,
+    )
+
+    for arm in ("A", "B", "C"):
+        assert report["arms"][arm]["tasks"] == 0
+        assert report["arms"][arm]["excluded_size_control"] == 1
+    assert report["comparison"]["task_count"] == 0
+
+
+def test_custom_synthesizer_empty_kept_list_drops_all_findings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task = load_task_set(LABELLED_TASKS)[0]
+    monkeypatch.setattr("verdict.research_pack_bench.load_task_set", lambda _path: (task,))
+    monkeypatch.setattr(
+        "verdict.research_pack_bench.arm_a_pack", lambda *_args, **_kwargs: "A pack"
+    )
+    monkeypatch.setattr("verdict.research_pack_bench.retrieval_items", lambda *_args, **_kwargs: ())
+    seen: list[str] = []
+
+    def worker(_task, pack: str, _route: str, _budget: int) -> dict[str, object]:
+        seen.append(pack)
+        return {"passed": True, "frontier_tokens": 0, "free_tokens": 0}
+
+    report = run_research_pack_bench(
+        task_set=LABELLED_TASKS,
+        stop_rule=STOP,
+        repo=LABELLED_REPO,
+        worker_route="fixture/worker",
+        worker_budget=512,
+        worker=worker,
+        researchers=lambda *_args: [{"claim": "return value + 1", "source": "widget.py"}],
+        synthesizer=lambda *_args: {"kept": [], "frontier_tokens": 0},
+        fixture_mode=True,
+    )
+
+    assert len(seen) == 3
+    assert "return value + 1" not in seen[1]
+    assert report["arms"]["B"]["tasks"] == 1
 
 
 def test_three_arms_same_worker_and_report_metrics(tmp_path: Path) -> None:
@@ -287,7 +355,7 @@ def test_custom_synthesizer_citations_are_rechecked() -> None:
         synthesizer=synthesizer,
         fixture_mode=True,
     )
-    assert report["arms"]["B"]["citation_errors"] >= 1
+    assert sum(row["citation_errors"] for row in report["per_task"]) >= 1
 
 
 def test_citation_holds_requires_claim_tokens_and_numbers() -> None:

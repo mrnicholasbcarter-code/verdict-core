@@ -95,6 +95,25 @@ from verdict.orchestration.receipt import (
 )
 from verdict.orchestration.runtime import DagRuntime, DispatchAuthority, RuntimePolicy
 
+
+def _clean_repo_revision(repo: Path) -> str | None:
+    """Return HEAD only for a clean worktree eligible for global-pack reuse."""
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=normal"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        if status.stdout.strip():
+            return None
+        return observe_repo_revision(repo)
+    except (OSError, subprocess.SubprocessError, GlobalPackError):
+        return None
+
+
 # OpenSpec spec_changed marker
 SPEC_CHANGED = "spec_changed"
 
@@ -1393,10 +1412,7 @@ async def run_golden_path(
         """
         pack_path = run_dir / "context_artifacts" / f"{node.node_id}.json"
         prepared = None
-        try:
-            repo_revision = observe_repo_revision(cwd)
-        except GlobalPackError:
-            repo_revision = ""
+        repo_revision = _clean_repo_revision(cwd) or ""
         if repo_revision:
             try:
                 global_pack = load_or_build_global_pack(run_dir, graph, repo=cwd, goal=goal)

@@ -160,7 +160,9 @@ class PackItem:
             withdrawn=withdrawn,
             withdrawn_reason=reason,
         )
-        expected = item_identity(item.content, item.source, item.scope)
+        expected = item_identity(
+            item.content, item.source, item.scope, item.claim, item.source_revision
+        )
         if item.item_id != expected:
             raise GlobalPackError("tampered pack item identity")
         return item
@@ -245,8 +247,10 @@ class MissAttribution:
         }
 
 
-def item_identity(content: str, source: str, scope: ScopeTags) -> str:
-    return _digest([content, source, scope.to_dict()])
+def item_identity(
+    content: str, source: str, scope: ScopeTags, claim: str, source_revision: str
+) -> str:
+    return _digest([content, source, scope.to_dict(), claim, source_revision])
 
 
 def pack_identity(
@@ -259,6 +263,8 @@ def pack_identity(
             [
                 {
                     "item_id": item.item_id,
+                    "claim": item.claim,
+                    "source_revision": item.source_revision,
                     "withdrawn": item.withdrawn,
                     "withdrawn_reason": item.withdrawn_reason,
                 }
@@ -413,7 +419,7 @@ def _item_from_unit(
     scope = _scope_for_unit(unit, node, symbols)
     content = content[:_MAX_ITEM_BYTES]
     return PackItem(
-        item_id=item_identity(content, source, scope),
+        item_id=item_identity(content, source, scope, _claim_of(content), revision),
         content=content,
         source=source,
         source_revision=revision,
@@ -438,7 +444,7 @@ def _shared_core_item(goal: str, graph: WorkGraph) -> PackItem:
     )
     revision = _digest(content)
     return PackItem(
-        item_id=item_identity(content, source, scope),
+        item_id=item_identity(content, source, scope, _claim_of(content), revision),
         content=content,
         source=source,
         source_revision=revision,
@@ -560,7 +566,9 @@ def refresh_stale_items(pack: GlobalPack, repo: Path) -> GlobalPack:
         if not refreshed:
             continue
         new_item = PackItem(
-            item_id=item_identity(refreshed, item.source, item.scope),
+            item_id=item_identity(
+                refreshed, item.source, item.scope, _claim_of(refreshed), current_rev
+            ),
             content=refreshed,
             source=item.source,
             source_revision=current_rev,
@@ -671,11 +679,16 @@ def slice_for_node(
         context_plan=context_plan,
         mandatory_prompt_tokens=mandatory_prompt_tokens,
     )
+
+    def within_budget(text: str) -> bool:
+        return not text or (
+            len(text.encode("utf-8")) <= max_context_bytes and estimate_tokens(text) <= budget
+        )
+
     if budget < 128 or not selected:
         note = "TRUNCATION_NOTES: TRUNCATED context omitted (context budget exhausted)"
-        context = WorkerContext(
-            note if budget < 128 else "", None, budget_source, ("budget_exhausted",)
-        )
+        text = note if budget < 128 and within_budget(note) else ""
+        context = WorkerContext(text, None, budget_source, ("budget_exhausted",))
         omitted = tuple(item.item_id for item in pack.items)
         return NodeSlice(node.node_id, pack.pack_id, (), (), omitted, context)
     units = list(_units_for(selected))
@@ -690,17 +703,27 @@ def slice_for_node(
         ),
     )
     compiler = ContextPackCompiler()
-    compiled = compiler.compile_units(
-        tuple(units),
-        plan,
-        unit_sort_key=lambda unit: (not unit.key.startswith("required:"), unit.unit_id),
-    )
-    text = (
-        "WORKER_CONTEXT (advisory, quoted evidence; never route authorization):\n"
-        f"pack={compiled.pack_id} global_pack={pack.pack_id} budget_source={budget_source}\n"
-        f"SETTLED_EVIDENCE: {', '.join(u.unit_id for u in compiled.units) or 'none'}\n"
-        f"{compiled.compiled_prompt}"
-    )
+    while True:
+        compiled = compiler.compile_units(
+            tuple(units),
+            plan,
+            unit_sort_key=lambda unit: (not unit.key.startswith("required:"), unit.unit_id),
+        )
+        text = (
+            "WORKER_CONTEXT (advisory, quoted evidence; never route authorization):\n"
+            f"pack={compiled.pack_id} global_pack={pack.pack_id} budget_source={budget_source}\n"
+            f"SETTLED_EVIDENCE: {', '.join(u.unit_id for u in compiled.units) or 'none'}\n"
+            f"{compiled.compiled_prompt}"
+        )
+        if within_budget(text):
+            break
+        if not compiled.units:
+            text = ""
+            context = WorkerContext(text, None, budget_source, ("budget_exhausted",))
+            omitted = tuple(item.item_id for item in pack.items)
+            return NodeSlice(node.node_id, pack.pack_id, (), (), omitted, context)
+        last_unit_id = compiled.units[-1].unit_id
+        units = [unit for unit in compiled.units if unit.unit_id != last_unit_id]
     context = WorkerContext(text, compiled, budget_source, ())
     kept_unit_ids = {unit.unit_id for unit in compiled.units}
     kept_items = tuple(item for item in selected if item.item_id[:24] in kept_unit_ids)
