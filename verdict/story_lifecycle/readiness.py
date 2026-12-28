@@ -8,7 +8,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.deliver_service import read_delivery_record, read_ready_evidence
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.repair_lineage import walk_repair_lineage
 from verdict.story_lifecycle.review_coverage import ReviewCoverageAdapter, _is_sha40
@@ -60,6 +59,8 @@ def recompute_ready(
     reviewer_family: str | None = None,
 ) -> tuple[bool, str]:
     """Return (ready, reason). Identity records alone never authorize READY."""
+    from verdict.orchestration.deliver_service import read_delivery_record, read_ready_evidence
+
     sealed = next((entry for entry in reversed(ledger.fold()) if entry.kind == "run_sealed"), None)
     if sealed is None:
         return False, "evidence_missing"
