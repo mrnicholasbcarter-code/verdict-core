@@ -11,6 +11,7 @@ import pytest
 
 from tests.test_spec_draft_band_routes import _deps, _v
 from verdict.orchestration import spec_draft as sd
+from verdict.orchestration.contracts import AnswerOnlyExecutor
 
 ROWS = [
     _v("strong/qwen-one-32b:free", 1),
@@ -33,7 +34,7 @@ def _call(
             raise result
         return result
 
-    monkeypatch.setattr(sd.AnswerOnlyExecutor, "run", run)
+    monkeypatch.setattr(AnswerOnlyExecutor, "run", run)
     deps = _deps(tmp_path, ROWS)
     bundle = SimpleNamespace(files=lambda: {"proposal.md": b"text"})
     return json.loads(deps["builder_call"](bundle)), called, deps
@@ -83,25 +84,84 @@ def test_exhausted_calls_are_bounded_reported_and_skip_the_reviewer_family(
     assert not set(called) & set(deps["reviewer_candidates"])
     [reason] = payload["blocking"]
     assert reason.startswith("builder call failed")
-    assert all(route in reason for route in called)
+    assert all(f"{route} (quota)" in reason for route in called)
     assert "secret" not in reason
 
 
-def test_three_calls_bound_the_whole_attempt_and_failed_routes_are_not_retried(
+def test_route_attempt_cap_resets_and_falls_back_to_the_next_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The design allows three buildability calls per attempt, revisions included."""
-    _, called, deps = _call(tmp_path, monkeypatch, {"strong/qwen-two-32b:free": OK})
-    bundle = SimpleNamespace(files=lambda: {"proposal.md": b"revised"})
-    assert json.loads(deps["builder_call"](bundle)) == {"blocking": []}
+    payload, called, deps = _call(tmp_path, monkeypatch, {"strong/qwen-four-32b:free": OK})
+    [reason] = payload["blocking"]
+    assert reason.startswith("builder call failed")
+    assert all(f"{route} (quota)" in reason for route in called)
     assert called == [
         "strong/qwen-one-32b:free",
         "strong/qwen-two-32b:free",
-        "strong/qwen-two-32b:free",
+        "strong/qwen-three-32b:free",
     ]
-    [reason] = json.loads(deps["builder_call"](bundle))["blocking"]
-    assert reason == "builder call failed: call limit reached"
-    assert len(called) == 3
+
+    payload = json.loads(
+        deps["builder_call"](SimpleNamespace(files=lambda: {"proposal.md": b"revised again"}))
+    )
+    assert payload == {"blocking": []}
+    assert called == [
+        "strong/qwen-one-32b:free",
+        "strong/qwen-two-32b:free",
+        "strong/qwen-three-32b:free",
+        "strong/qwen-four-32b:free",
+    ]
+
+
+def test_exhausted_routes_report_no_route_left_without_another_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, called, deps = _call(tmp_path, monkeypatch, {})
+    [failure_reason] = json.loads(
+        deps["builder_call"](SimpleNamespace(files=lambda: {"proposal.md": b"revised"}))
+    )["blocking"]
+    assert failure_reason.startswith("builder call failed")
+    assert "strong/qwen-four-32b:free (quota)" in failure_reason
+    assert len(called) == 4
+
+    payload = json.loads(
+        deps["builder_call"](SimpleNamespace(files=lambda: {"proposal.md": b"revised again"}))
+    )
+    assert payload == {"blocking": ["builder call failed: no route left"]}
+    assert len(called) == 4
+
+
+def test_four_revisions_can_exceed_the_route_cap_gate_evaluation_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[str] = []
+
+    async def run(self: Any, prompt: str, *, route_id: str, **_: Any) -> Any:
+        called.append(route_id)
+        blockers = ["revise"] if len(called) <= 4 else []
+        return SimpleNamespace(ok=True, output=json.dumps({"blocking": blockers}), error="")
+
+    monkeypatch.setattr(AnswerOnlyExecutor, "run", run)
+    deps = _deps(tmp_path, ROWS)
+    bundle = sd._DraftBundle("proposal", "design", "tasks", {})
+
+    def draft(
+        prompt: str, budget: sd._RevisionBudget
+    ) -> tuple[sd._DraftBundle | None, sd._DraftOutcome | None]:
+        return bundle, None
+
+    def builder_gate(
+        current: sd._DraftBundle, budget: sd._RevisionBudget
+    ) -> sd._DraftOutcome | None:
+        return sd._evaluate_builder_payload(deps["builder_call"](current))
+
+    result, problem = sd._run_revision_loop(
+        "initial", draft=draft, gates=[builder_gate], max_revisions=4
+    )
+
+    assert problem is None
+    assert result == bundle
+    assert called == ["strong/qwen-one-32b:free"] * 5
 
 
 def test_calls_never_run_past_the_attempt_wall_clock(
@@ -116,7 +176,7 @@ def test_calls_never_run_past_the_attempt_wall_clock(
         return SimpleNamespace(ok=False, output="", error="timeout: slow")
 
     monkeypatch.setattr(sd, "_monotonic", lambda: now[0])
-    monkeypatch.setattr(sd.AnswerOnlyExecutor, "run", run)
+    monkeypatch.setattr(AnswerOnlyExecutor, "run", run)
     deps = _deps(tmp_path, ROWS)
     now[0] = 1700.0  # drafting used most of the 2400 seconds
     bundle = SimpleNamespace(files=lambda: {"proposal.md": b"text"})
