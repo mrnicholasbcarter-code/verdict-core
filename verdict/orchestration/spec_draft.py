@@ -2825,9 +2825,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                     return None
                 return {"identity": identity, "state": found.get("state") or "OPEN", **dict(found)}
 
-            def _publish_gate(
-                branch: str, invoke: Callable[[], _DraftOutcome]
-            ) -> _DraftOutcome:
+            def _publish_gate(branch: str, invoke: Callable[[], _DraftOutcome]) -> _DraftOutcome:
                 effect = Effect(
                     "SPECIFY",
                     "design_pr",
@@ -2855,10 +2853,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                     read_only=_reconcile,
                 )
                 if gated is None:
-                    return _DraftOutcome(
-                        _DraftStatus.CREATION_UNCONFIRMED,
-                        "effect_unconfirmed",
-                    )
+                    return _DraftOutcome(_DraftStatus.CREATION_UNCONFIRMED, "effect_unconfirmed")
                 if isinstance(gated, Mapping) and gated.get("status"):
                     return _DraftOutcome(
                         str(gated.get("status")),
@@ -2872,10 +2867,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                         str(gated.get("detail") or "adopted design PR"),
                         pr_url=str(gated["pr_url"]),
                     )
-                return _DraftOutcome(
-                    _DraftStatus.CREATION_UNCONFIRMED,
-                    "effect_unconfirmed",
-                )
+                return _DraftOutcome(_DraftStatus.CREATION_UNCONFIRMED, "effect_unconfirmed")
 
             outcome = _draft_spec(
                 root=Path(ctx.repository),
