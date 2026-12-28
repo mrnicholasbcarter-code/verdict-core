@@ -385,6 +385,8 @@ def run_research_pack_bench(
 ) -> dict[str, Any]:
     """Run the three-arm bench. Refuses without a stop rule; no model call then."""
     rule = load_stop_rule(stop_rule)
+    for tool in sorted(READ_TOOLS):
+        grant_researcher_tool(tool)
     if not fixture_mode:
         if not allow_live:
             raise ResearchBenchError("live research bench requires explicit consent")

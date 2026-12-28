@@ -61,6 +61,7 @@ from verdict.orchestration.global_pack import (
     GlobalPackError,
     load_or_build_global_pack,
     observe_repo_revision,
+    pad_to_budget,
     record_slice_sidecar,
     refresh_stale_items,
     save_global_pack,
@@ -1407,6 +1408,22 @@ async def run_golden_path(
                     mandatory_prompt_tokens=estimate_tokens(mandatory_suffix) + 1,
                 )
                 record_slice_sidecar(run_dir, node_slice)
+                control = pad_to_budget(node_slice, node_slice, global_pack.items)
+                control_path = run_dir / "context_artifacts" / f"{node.node_id}.control.json"
+                control_path.write_text(
+                    json.dumps(
+                        {
+                            "node_id": node.node_id,
+                            "pack_id": control.pack_id,
+                            "item_ids": list(control.item_ids),
+                            "tokens": estimate_tokens(control.context.text),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
                 prepared = node_slice.context
             except (GlobalPackError, OSError, ValueError, json.JSONDecodeError):
                 prepared = None
