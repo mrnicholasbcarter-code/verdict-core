@@ -376,13 +376,47 @@ def _cmd_bench_context_lift(args: argparse.Namespace) -> None:
             print(f"{context_lift_service.TIMER} {status}: {result.get('plan')}")
         return
 
-    from verdict.context_lift import _RECEIPT_FIELDS, run_context_lift
+    from verdict.context_lift import (
+        _FORWARDING_RECEIPT_FIELDS,
+        _RECEIPT_FIELDS,
+        run_context_lift,
+        run_context_lift_forwarding,
+    )
     from verdict.live_routing import DEFAULT_GATEWAY
     from verdict.paths import verdict_home
 
     base_url = getattr(args, "base_url", None) or DEFAULT_GATEWAY
     execute = not getattr(args, "dry_run", False)
     allow_priced = getattr(args, "allow_priced", False)
+    forwarding = getattr(args, "forwarding", False)
+
+    if forwarding:
+        try:
+            result = run_context_lift_forwarding(
+                base_url=base_url, execute=execute, allow_priced=allow_priced
+            )
+        except FileNotFoundError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(2)
+        raw = result.get("receipt") or {}
+        receipt = {k: raw.get(k) for k in _FORWARDING_RECEIPT_FIELDS}
+        home = verdict_home()
+        out_dir = home / "context-lift"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        out_file = out_dir / f"ctx-forwarding-{stamp}.json"
+        receipt["invocation_id"] = os.environ.get("INVOCATION_ID") or None
+        payload = _json.dumps(receipt, indent=2)
+        out_file.write_text(payload, encoding="utf-8")
+        (out_dir / "latest-forwarding.json").write_text(payload, encoding="utf-8")
+        conclusion = receipt.get("conclusion", "unknown")
+        if getattr(args, "json", False):
+            print(payload)
+        else:
+            print(f"context-lift-forwarding: {conclusion}; evidence written to {out_file}")
+        # OpenSpec: the forwarding bench exits 0 on blocked routes.
+        return
 
     result = run_context_lift(base_url=base_url, execute=execute, allow_priced=allow_priced)
     # Build evidence from an explicit allowlist so that internal fields such as
