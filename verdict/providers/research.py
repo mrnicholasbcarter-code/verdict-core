@@ -5,7 +5,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from verdict.providers.protocol import ProviderHit, ProviderOutcome, ProviderQuery
+from verdict.providers.protocol import (
+    ProviderHit,
+    ProviderOutcome,
+    ProviderQuery,
+    contained_repo_path,
+)
 from verdict.providers.redact import redact_before_egress
 
 _MAX_OUTPUT = 32_768
@@ -36,12 +41,24 @@ class ResearchProvider:
                 omission="research:results_absent",
                 source_sha=query.source_sha,
             )
+        allowed = tuple(item for item in query.depends_on if item.strip())
+        if not allowed:
+            return ProviderOutcome(
+                provider_id=self.provider_id,
+                omission="research:no_predecessors",
+                source_sha=query.source_sha,
+            )
         hits: list[ProviderHit] = []
-        for path in sorted(results.glob("*.json")):
+        for node_id in allowed:
+            path = contained_repo_path(results, f"{node_id}.json")
+            if path is None or not path.is_file():
+                continue
             payload = _load_result(path)
             if payload is None:
                 continue
-            node_id = str(payload.get("node_id") or path.stem)
+            recorded = str(payload.get("node_id") or path.stem)
+            if recorded != node_id:
+                continue
             output = redact_before_egress(str(payload.get("output") or ""))[:_MAX_OUTPUT]
             if not output.strip():
                 continue

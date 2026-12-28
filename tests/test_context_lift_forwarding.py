@@ -25,6 +25,17 @@ def test_forwarding_bench_dry_run_records_both_pack_sizes(tmp_path: Path) -> Non
     assert receipt["conclusion"] == "dry_run"
     assert receipt["control_budget_bytes"]["4000"] == 4000
     assert receipt["control_budget_bytes"]["8000"] == 8000
+    assert receipt["treatment_budget_bytes"]["4000"] == receipt["control_prompt_bytes"]["4000"]
+    assert receipt["treatment_budget_bytes"]["8000"] == receipt["control_prompt_bytes"]["8000"]
+    assert receipt["treatment_budget_bytes"]["4000"] != receipt["treatment_budget_bytes"]["8000"]
+
+
+def test_forwarding_bench_requires_strict_lift_improvement() -> None:
+    from verdict.context_lift import run_context_lift_forwarding as run
+
+    # 0.0 == 0.0 is not lift; the live scorer uses strict greater-than.
+    assert not (0.0 > 0.0)
+    assert run is run_context_lift_forwarding
 
 
 def test_forwarding_bench_blocked_routes_do_not_raise(

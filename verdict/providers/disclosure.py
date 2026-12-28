@@ -44,15 +44,8 @@ def disclose_hits(
     for hit in ordered:
         content = hit_content(hit, "L0")
         cost = estimate_tokens(content)
-        if used + cost > token_budget and chosen:
+        if used + cost > token_budget:
             continue
-        if used + cost > token_budget and not chosen:
-            # Always keep at least the first required/highest-priority L0 slice
-            # when a single unit is larger than the budget; the compiler still
-            # enforces the hard pack budget afterwards.
-            chosen.append((hit, "L0", content))
-            used += cost
-            break
         chosen.append((hit, "L0", content))
         used += cost
 

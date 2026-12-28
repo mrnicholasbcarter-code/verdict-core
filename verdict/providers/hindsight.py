@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Mapping
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 from verdict.http_safety import open_no_redirect
 from verdict.providers.protocol import HttpTransport, ProviderHit, ProviderOutcome, ProviderQuery
@@ -21,6 +21,24 @@ from verdict.providers.redact import redact_before_egress
 DEFAULT_LOCAL_URL = "http://127.0.0.1:8888"
 DEFAULT_BANK = "shared"
 _BACKENDS = frozenset({"local", "gcp", "cloudflare"})
+_MAX_RESPONSE_BYTES = 65_536
+
+
+def _read_capped(response: object) -> bytes:
+    reader = getattr(response, "read", None)
+    if not callable(reader):
+        return b""
+    payload = reader(_MAX_RESPONSE_BYTES + 1)
+    if not isinstance(payload, (bytes, bytearray)):
+        return b""
+    return bytes(payload[:_MAX_RESPONSE_BYTES])
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    reason = getattr(exc, "reason", None)
+    return isinstance(reason, TimeoutError)
 
 
 def resolve_hindsight_endpoint(
@@ -57,9 +75,9 @@ def _default_transport(
         request.add_header(key, value)
     try:
         with open_no_redirect(request, timeout=timeout) as response:
-            return int(response.status), response.read()
+            return int(response.status), _read_capped(response)
     except urllib.error.HTTPError as exc:
-        payload = exc.read() if hasattr(exc, "read") else b""
+        payload = _read_capped(exc)
         return int(exc.code), payload
 
 
@@ -141,17 +159,23 @@ class HindsightProvider:
         token = (env.get("VERDICT_HINDSIGHT_TOKEN") or "").strip()
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        url = urljoin(base_url + "/", f"v1/default/banks/{bank}/memories/recall")
+        url = urljoin(base_url + "/", f"v1/default/banks/{quote(bank, safe='')}/memories/recall")
         try:
             status, raw = self._transport(url, body, query.timeout_seconds, headers)
-        except TimeoutError:
+        except (TimeoutError, urllib.error.URLError, OSError) as exc:
+            if _is_timeout(exc):
+                return ProviderOutcome(
+                    provider_id=self.provider_id,
+                    omission="hindsight:timeout",
+                    timed_out=True,
+                    source_sha=query.source_sha,
+                )
             return ProviderOutcome(
                 provider_id=self.provider_id,
-                omission="hindsight:timeout",
-                timed_out=True,
+                omission="hindsight:unavailable",
                 source_sha=query.source_sha,
             )
-        except (OSError, urllib.error.URLError, ValueError):
+        except ValueError:
             return ProviderOutcome(
                 provider_id=self.provider_id,
                 omission="hindsight:unavailable",

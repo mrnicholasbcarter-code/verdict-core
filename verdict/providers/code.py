@@ -7,7 +7,12 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from verdict.providers.protocol import ProviderHit, ProviderOutcome, ProviderQuery
+from verdict.providers.protocol import (
+    ProviderHit,
+    ProviderOutcome,
+    ProviderQuery,
+    contained_repo_path,
+)
 from verdict.providers.redact import redact_before_egress
 
 _MAX_FILE_BYTES = 65_536
@@ -32,22 +37,37 @@ def _symbol_hits(query: ProviderQuery) -> list[ProviderHit]:
     files = query.owned_files or query.symbols
     paths: list[Path] = []
     for rel in query.owned_files:
-        path = query.repo / rel
-        if path.suffix == ".py" and path.is_file():
+        path = contained_repo_path(query.repo, rel)
+        if path is not None and path.suffix == ".py" and path.is_file():
             paths.append(path)
+    root = query.repo.resolve()
     if not paths:
         for symbol in query.symbols:
             for path in query.repo.rglob("*.py"):
-                if any(part.startswith(".") for part in path.parts):
+                contained = contained_repo_path(query.repo, path)
+                if contained is None:
                     continue
-                text = _read_python(path)
+                try:
+                    relative = contained.relative_to(root)
+                except ValueError:
+                    continue
+                if any(part.startswith(".") for part in relative.parts):
+                    continue
+                text = _read_python(contained)
                 if text and symbol in text:
-                    paths.append(path)
+                    paths.append(contained)
                     break
     seen: set[str] = set()
     wanted = {item.lower() for item in (*query.symbols, *files) if item}
     for path in paths[:8]:
-        rel = str(path.relative_to(query.repo)).replace("\\", "/")
+        contained = contained_repo_path(query.repo, path)
+        if contained is None:
+            continue
+        try:
+            rel = str(contained.relative_to(root)).replace("\\", "/")
+        except ValueError:
+            continue
+        path = contained
         if rel in seen:
             continue
         seen.add(rel)

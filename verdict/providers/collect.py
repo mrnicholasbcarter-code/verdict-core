@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -76,12 +77,25 @@ def collect_provider_outcomes(
     """Invoke every provider with a fail-open timeout."""
     selected = tuple(providers) if providers is not None else default_providers()
     outcomes: list[ProviderOutcome] = []
-    timeout = max(0.05, float(query.timeout_seconds))
-    with ThreadPoolExecutor(max_workers=max(1, len(selected))) as pool:
+    timeout = max(0.0, float(query.timeout_seconds))
+    deadline = time.monotonic() + timeout
+    pool = ThreadPoolExecutor(max_workers=max(1, len(selected)))
+    try:
         futures = [(provider, pool.submit(_invoke, provider, query)) for provider in selected]
         for provider, future in futures:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                outcomes.append(
+                    ProviderOutcome(
+                        provider_id=provider.provider_id,
+                        omission=f"{provider.provider_id}:timeout",
+                        timed_out=True,
+                        source_sha=query.source_sha,
+                    )
+                )
+                continue
             try:
-                outcomes.append(future.result(timeout=timeout + 0.25))
+                outcomes.append(future.result(timeout=remaining))
             except FuturesTimeout:
                 outcomes.append(
                     ProviderOutcome(
@@ -99,6 +113,8 @@ def collect_provider_outcomes(
                         source_sha=query.source_sha,
                     )
                 )
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
     return tuple(outcomes)
 
 
@@ -114,6 +130,7 @@ def collect_provider_units(
     required_context: tuple[str, ...] = (),
     run_dir: Path | None = None,
     symbols: tuple[str, ...] = (),
+    depends_on: tuple[str, ...] = (),
     providers: Sequence[ContextProvider] | None = None,
 ) -> tuple[tuple[ContextUnit, ...], tuple[str, ...], str]:
     """Return disclosed units, named omissions, and the observed source SHA."""
@@ -129,6 +146,7 @@ def collect_provider_units(
         required_context=required_context,
         run_dir=run_dir,
         symbols=symbols,
+        depends_on=depends_on,
     )
     outcomes = collect_provider_outcomes(request, providers=providers)
     hits: list[ProviderHit] = []
@@ -139,5 +157,5 @@ def collect_provider_units(
             omissions.append(outcome.omission)
         elif not outcome.hits:
             omissions.append(f"{outcome.provider_id}:empty")
-    disclosed = disclose_hits(hits, token_budget=max(1, token_budget))
+    disclosed = disclose_hits(hits, token_budget=token_budget)
     return hits_to_units(disclosed), tuple(dict.fromkeys(omissions)), sha

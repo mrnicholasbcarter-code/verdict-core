@@ -31,6 +31,19 @@ class ProviderQuery:
     required_context: tuple[str, ...] = ()
     run_dir: Path | None = None
     symbols: tuple[str, ...] = ()
+    depends_on: tuple[str, ...] = ()
+
+
+def contained_repo_path(repo: Path, candidate: str | Path) -> Path | None:
+    """Return a resolved path only when it stays inside ``repo``."""
+    try:
+        root = repo.resolve()
+        raw = Path(candidate)
+        resolved = raw.resolve() if raw.is_absolute() else (root / raw).resolve()
+        resolved.relative_to(root)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved
 
 
 @dataclass(frozen=True)

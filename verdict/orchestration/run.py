@@ -1450,23 +1450,6 @@ async def run_golden_path(
             run_dir=run_dir, run_id=run_dir.name, node=node
         )
         extra = tuple(unit for unit in ((shared,) if shared is not None else ()) + upstream)
-        try:
-            from verdict.story_lifecycle.ledger import StageLedger
-            from verdict.story_lifecycle.research import ResearchBasis
-
-            story_id = run_dir.name
-            ledger = StageLedger(run_dir, story_id)
-            basis = ResearchBasis(ledger)
-            provider_pack = basis.node_pack(
-                node,
-                repo=cwd,
-                token_budget=max(128, context_budget_bytes // 8),
-                run_dir=run_dir,
-                query=node.objective,
-            )
-            extra = extra + tuple(provider_pack.units)
-        except (OSError, ValueError):
-            pass
         merged = merge_coordinator_context(
             prompt.context,
             extra,

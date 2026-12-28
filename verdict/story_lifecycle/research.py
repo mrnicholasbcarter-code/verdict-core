@@ -82,6 +82,7 @@ class ResearchBasis:
         objective = query or str(getattr(node, "objective", "") or "context")
         owned = tuple(getattr(node, "owned_files", ()) or ())
         required = tuple(getattr(node, "required_context", ()) or ())
+        depends = tuple(getattr(node, "depends_on", ()) or ())
         node_id = str(getattr(node, "node_id", "") or "node")
         sha = source_sha or resolve_source_sha(repo)
         units, _omissions, _observed = collect_provider_units(
@@ -94,12 +95,15 @@ class ResearchBasis:
             owned_files=owned,
             required_context=required,
             run_dir=run_dir,
+            depends_on=depends,
         )
         plan = ContextPlan(
             plan_id=f"node-pack:{node_id}",
             candidate_id="research-basis",
-            token_budget=max(1, token_budget),
+            token_budget=token_budget if token_budget >= 1 else 1,
         )
+        if token_budget < 1:
+            units = ()
         return ContextPackCompiler().compile_units(units, plan)
 
     def pack_node(

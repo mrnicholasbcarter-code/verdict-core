@@ -377,6 +377,72 @@ def _blocked(
 FORWARDING_STOP_RULE = Path(
     "openspec/changes/coordinator-context-forwarding/forwarding-stop-rule.md"
 )
+
+
+def _forwarding_arm_prompts(planted: str, pack_size: int) -> tuple[str, str, int, int]:
+    """Build same-budget treatment and control prompts via forwarding merge."""
+    from tempfile import TemporaryDirectory
+
+    from verdict.orchestration.contracts import NodeKind, WorkNode
+    from verdict.orchestration.forwarding import (
+        build_shared_core_unit,
+        build_upstream_units,
+        write_validated_results,
+    )
+    from verdict.orchestration.worker_context import WorkerContext, merge_coordinator_context
+
+    ask = 'Reply with only this JSON object: {"lift_fact":"<exact planted token>"}'
+    with TemporaryDirectory() as raw:
+        root = Path(raw)
+        write_validated_results(
+            root,
+            WorkNode("research", "plant", kind=NodeKind.RESEARCH),
+            output=planted,
+            git_head="a" * 40,
+            repo=root,
+            base="a" * 40,
+        )
+        dependent = WorkNode(
+            "implement",
+            "recall",
+            kind=NodeKind.IMPLEMENT,
+            depends_on=("research",),
+            owned_files=("widget.py",),
+            verification_command=("true",),
+        )
+        shared, _ = build_shared_core_unit(
+            run_id="bench", goal="recall the planted token", constraints="", required_context=()
+        )
+        upstream, _ = build_upstream_units(run_dir=root, run_id="bench", node=dependent)
+        empty = WorkerContext("", None, "bench", ())
+        extra = tuple(([shared] if shared is not None else []) + list(upstream))
+        treatment = merge_coordinator_context(
+            empty, extra, (), repo=root, max_context_bytes=pack_size
+        )
+        noise = "NOISE_PAD " * max(1, pack_size // 16)
+        control = merge_coordinator_context(
+            empty, (), ("control:no_upstream",), repo=root, max_context_bytes=pack_size
+        )
+        treatment_prompt = f"{treatment.text}\n{ask}"
+        control_body = f"{control.text}\n{noise}\n{ask}"
+        target = max(pack_size, len(treatment_prompt.encode()), len(control_body.encode()))
+        if len(treatment_prompt.encode()) < target:
+            treatment_prompt += " PAD" * ((target - len(treatment_prompt.encode()) + 3) // 4)
+        if len(control_body.encode()) < target:
+            control_body += " PAD" * ((target - len(control_body.encode()) + 3) // 4)
+        treatment_prompt = treatment_prompt.encode()[:target].decode("utf-8", errors="ignore")
+        control_body = control_body.encode()[:target].decode("utf-8", errors="ignore")
+        treatment_bytes = len(treatment_prompt.encode())
+        control_bytes = len(control_body.encode())
+        if control_bytes < treatment_bytes:
+            control_body += " " * (treatment_bytes - control_bytes)
+            control_bytes = len(control_body.encode())
+        elif treatment_bytes < control_bytes:
+            treatment_prompt += " " * (control_bytes - treatment_bytes)
+            treatment_bytes = len(treatment_prompt.encode())
+        return treatment_prompt, control_body, treatment_bytes, control_bytes
+
+
 _FORWARDING_RECEIPT_FIELDS: tuple[str, ...] = (
     "schema_version",
     "conclusion",
@@ -426,17 +492,13 @@ def run_context_lift_forwarding(
         "block_reason": None,
         "control_budget_bytes": {},
     }
-    treatment_prompt = (
-        f"UPSTREAM_RESULT: {planted}\n"
-        "Reply with only this JSON object: "
-        '{"lift_fact":"<exact planted token>"}'
-    )
-    control_prompt = (
-        "NOISE_PAD " * 20 + "\nReply with only this JSON object: "
-        '{"lift_fact":"<exact planted token>"}'
-    )
-    for size in pack_sizes:
+    packs = {size: _forwarding_arm_prompts(planted, size) for size in pack_sizes}
+    for size, (treatment_prompt, control_prompt, treatment_bytes, control_bytes) in packs.items():
         evidence["control_budget_bytes"][str(size)] = size
+        evidence.setdefault("treatment_budget_bytes", {})[str(size)] = treatment_bytes
+        evidence.setdefault("control_prompt_bytes", {})[str(size)] = control_bytes
+        if treatment_bytes != control_bytes:
+            raise ContextIntelligenceError("invalid_pair", "control budget differs from treatment")
         if planted not in treatment_prompt:
             raise ContextIntelligenceError("invalid_pair", "forwarded token missing")
         if planted in control_prompt:
@@ -485,16 +547,13 @@ def run_context_lift_forwarding(
     trials = 0
     for size in pack_sizes:
         trials += 1
+        treatment_prompt, control_prompt, _tb, _cb = packs[size]
         try:
             packed = execute_chat(
-                base_url,
-                chosen.identity_id,
-                [{"role": "user", "content": treatment_prompt[: size * 4]}],
+                base_url, chosen.identity_id, [{"role": "user", "content": treatment_prompt}]
             )
             control = execute_chat(
-                base_url,
-                chosen.identity_id,
-                [{"role": "user", "content": control_prompt[: size * 4]}],
+                base_url, chosen.identity_id, [{"role": "user", "content": control_prompt}]
             )
         except (LiveRoutingError, LiveSurfaceBlocked):
             evidence["block_reason"] = "live_surface_blocked"
@@ -508,7 +567,7 @@ def run_context_lift_forwarding(
     evidence["arm_b_pass_rate"] = arm_b_passes / trials
     evidence["arm_c_pass_rate"] = arm_c_passes / trials
     evidence["conclusion"] = (
-        "lift" if evidence["arm_b_pass_rate"] >= evidence["arm_c_pass_rate"] else "no_lift"
+        "lift" if evidence["arm_b_pass_rate"] > evidence["arm_c_pass_rate"] else "no_lift"
     )
     evidence["identity_id"] = chosen.identity_id
     return {"receipt": evidence}

@@ -187,3 +187,67 @@ def test_upstream_forward_survives_when_native_must_drop(tmp_path: Path) -> None
     assert "upstream:research" in keys
     if "def:pkg/widget.py:compute_widget:201" in keys:
         assert keys.index("upstream:research") < keys.index("def:pkg/widget.py:compute_widget:201")
+
+
+def test_research_collect_does_not_duplicate_forwarded_upstream(tmp_path: Path) -> None:
+    from verdict.providers.collect import collect_provider_units
+
+    write_validated_results(
+        tmp_path,
+        _research(),
+        output="UPSTREAM_ONCE",
+        git_head="e" * 40,
+        repo=tmp_path,
+        base="e" * 40,
+    )
+    units, _omissions, _sha = collect_provider_units(
+        repo=tmp_path,
+        query="compute_widget",
+        token_budget=1024,
+        run_dir=tmp_path,
+        depends_on=("research",),
+        timeout_seconds=0.3,
+    )
+    research_keys = [unit.key for unit in units if unit.key.startswith("research:")]
+    upstream, _ = build_upstream_units(run_dir=tmp_path, run_id="run-fwd", node=_implement())
+    merged_keys = [unit.key for unit in upstream] + research_keys
+    assert merged_keys.count("upstream:research") == 1
+    assert "research:research" in research_keys
+    # Hydration injects upstream units and does not re-collect the same predecessors.
+    assert "UPSTREAM_ONCE" in upstream[0].content
+
+
+def test_merge_enforces_hard_token_budget(tmp_path: Path) -> None:
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "pkg" / "widget.py").write_text(
+        "def compute_widget(value: int) -> int:\n    return value + 1\n"
+    )
+    (tmp_path / "docs" / "design.md").write_text("REQUIRED_CONTRACT_CANARY\n")
+    node = WorkNode(
+        "widget",
+        "Update compute_widget",
+        owned_files=("pkg/widget.py",),
+        required_context=("docs/design.md",),
+        verification_command=("true",),
+    )
+    context = build_worker_context(node, repo=tmp_path, max_context_bytes=4000)
+    shared, _ = build_shared_core_unit(
+        run_id="run-fwd", goal="Ship " + ("word " * 400), constraints="c", required_context=()
+    )
+    assert shared is not None
+    merged = merge_coordinator_context(
+        context,
+        (shared,),
+        (),
+        repo=tmp_path,
+        max_context_bytes=200,
+        context_plan=ContextPlan(plan_id="fwd", candidate_id="test", token_budget=32),
+    )
+    if merged.pack is not None:
+        assert merged.pack.used_tokens <= merged.pack.token_budget
+    assert (
+        "budget_exhausted" in merged.omissions
+        or merged.pack is None
+        or (merged.pack.used_tokens <= 32)
+    )

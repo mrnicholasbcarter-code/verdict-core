@@ -84,7 +84,7 @@ def test_research_provider_reads_validated_results(tmp_path: Path) -> None:
             }
         )
     )
-    outcome = ResearchProvider().retrieve(_query(repo, run_dir=run_dir))
+    outcome = ResearchProvider().retrieve(_query(repo, run_dir=run_dir, depends_on=("research",)))
     assert outcome.hits
     assert "SETTLED_VALUE alpha" in outcome.hits[0].content_l2
     assert outcome.hits[0].source_uri.startswith("urn:verdict:run:")
@@ -145,6 +145,7 @@ def test_collect_fail_open_timeout_does_not_raise(tmp_path: Path) -> None:
             time.sleep(1.0)
             raise AssertionError("should have timed out")
 
+    started = time.monotonic()
     units, omissions, sha = collect_provider_units(
         repo=_repo(tmp_path),
         query="compute_widget",
@@ -153,9 +154,11 @@ def test_collect_fail_open_timeout_does_not_raise(tmp_path: Path) -> None:
         timeout_seconds=0.05,
         providers=(Slow(),),  # type: ignore[arg-type]
     )
+    elapsed = time.monotonic() - started
     assert units == ()
     assert "slow:timeout" in omissions
     assert sha == "c" * 40
+    assert elapsed < 0.5
 
 
 def test_disclosure_stays_inside_token_budget() -> None:
@@ -182,11 +185,24 @@ def test_disclosure_stays_inside_token_budget() -> None:
     disclosed = disclose_hits(hits, token_budget=40)
     assert disclosed
     total = sum(max(1, (len(content) + 3) // 4) for _hit, _level, content in disclosed)
-    assert total <= 80
+    assert total <= 40
     assert all("source_sha=" + "d" * 40 in content for _hit, _level, content in disclosed)
     tight = disclose_hits(hits, token_budget=12)
     assert all(level in {"L0", "L1", "L2"} for _hit, level, _content in tight)
-    assert any(level == "L0" for _hit, level, _content in tight)
+    assert disclose_hits(hits, token_budget=0) == ()
+    assert disclose_hits(hits, token_budget=-3) == ()
+    huge = (
+        ProviderHit(
+            provider_id="docs",
+            key="docs:huge",
+            content_l0="H" * 400,
+            content_l1="H" * 400,
+            content_l2="H" * 400,
+            source_uri="README.md",
+            source_sha="d" * 40,
+        ),
+    )
+    assert disclose_hits(huge, token_budget=8) == ()
 
 
 def test_source_sha_tag_and_resolve(tmp_path: Path) -> None:
@@ -247,3 +263,51 @@ def test_collect_includes_all_local_providers(tmp_path: Path) -> None:
     assert all(unit.revision == "f" * 40 or unit.revision for unit in units)
     assert sha == "f" * 40
     assert isinstance(omissions, tuple)
+
+
+def test_research_provider_does_not_leak_sibling_results(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    run_dir = tmp_path / "run-sib"
+    results = run_dir / "results"
+    results.mkdir(parents=True)
+    (results / "research.json").write_text(
+        json.dumps({"node_id": "research", "output": "PRED_ONLY", "git_head": "b" * 40})
+    )
+    (results / "sibling.json").write_text(
+        json.dumps({"node_id": "sibling", "output": "SIBLING_LEAK", "git_head": "b" * 40})
+    )
+    outcome = ResearchProvider().retrieve(_query(repo, run_dir=run_dir, depends_on=("research",)))
+    texts = " ".join(hit.content_l2 for hit in outcome.hits)
+    assert "PRED_ONLY" in texts
+    assert "SIBLING_LEAK" not in texts
+
+
+def test_docs_and_code_reject_path_traversal(tmp_path: Path) -> None:
+    (tmp_path / "repo").mkdir()
+    repo = _repo(tmp_path / "repo")
+    outsider = tmp_path / "secret.md"
+    outsider.write_text("TRAVERSAL_SECRET compute_widget\n")
+    py_out = tmp_path / "escape.py"
+    py_out.write_text("def compute_widget(value: int) -> int:\n    return 0\n")
+    docs = DocsProvider().retrieve(_query(repo, required_context=("../secret.md", str(outsider))))
+    code = CodeIntelligenceProvider().retrieve(
+        _query(repo, owned_files=("../escape.py", str(py_out)), symbols=("compute_widget",))
+    )
+    joined = " ".join(hit.content_l2 for hit in (*docs.hits, *code.hits))
+    assert "TRAVERSAL_SECRET" not in joined
+    assert all(not hit.source_uri.startswith("..") for hit in (*docs.hits, *code.hits))
+    assert all(not Path(hit.source_uri).is_absolute() for hit in (*docs.hits, *code.hits))
+
+
+def test_code_provider_reads_worktree_relative_python(tmp_path: Path) -> None:
+    repo = tmp_path / ".worktrees" / "node"
+    repo.mkdir(parents=True)
+    (repo / "pkg").mkdir()
+    (repo / "pkg" / "widget.py").write_text(
+        "def compute_widget(value: int) -> int:\n    return value + 1\n"
+    )
+    outcome = CodeIntelligenceProvider().retrieve(
+        _query(repo, owned_files=(), symbols=("compute_widget",))
+    )
+    assert outcome.hits
+    assert any("compute_widget" in hit.content_l0 for hit in outcome.hits)

@@ -625,6 +625,9 @@ def _cited(
     raw_content = _redact_worker_context_secrets(unit.content)
     transformed = raw_content != unit.content
     content = truncate_utf8(raw_content, _MAX_EXCERPT_BYTES)
+    if content.startswith("source_sha="):
+        content = "\n".join(content.splitlines()[1:])
+        transformed = True
     if not content.strip():
         return None
     digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
@@ -653,6 +656,7 @@ def _cited(
             "span": span,
             "excerpt_digest": digest,
             "revision": unit.revision,
+            "source_sha": unit.revision,
             "observed_at": unit.observed_at,
             "trust": unit.trust,
             "authority": unit.authority,
@@ -840,31 +844,26 @@ def build_worker_context(
     if retrieval is not None:
         units.extend(retrieval.units)
         omissions.extend(f"{gap.capability_id}:{gap.reason}" for gap in retrieval.coverage.omitted)
-    for name, probe in (
-        ("code-review-graph", _provide_code_review_graph),
-        ("serena", _provide_serena),
-        ("hindsight", _provide_hindsight),
-    ):
-        try:
-            provider_text = probe(node, repo, symbols)
-            if not isinstance(provider_text, str) or not provider_text.strip():
-                omissions.append(f"{name}:provider_unavailable")
-                continue
-            unit = ContextUnit(
-                unit_id=hashlib.sha256(f"provider:{name}".encode()).hexdigest()[:24],
-                slot_type="evidence",
-                key=f"provider:{name}",
-                content=provider_text,
-                source_uri=f"provider://{name}",
-                source_digest="sha256:" + hashlib.sha256(provider_text.encode()).hexdigest(),
-                authority=f"provider:{name}",
-                trust="external-provider",
-                transform_lineage=("provider", name),
+    try:
+        serena_text = _provide_serena(node, repo, symbols)
+        if isinstance(serena_text, str) and serena_text.strip():
+            units.append(
+                ContextUnit(
+                    unit_id=hashlib.sha256(b"provider:serena").hexdigest()[:24],
+                    slot_type="evidence",
+                    key="provider:serena",
+                    content=serena_text,
+                    source_uri="provider://serena",
+                    source_digest="sha256:" + hashlib.sha256(serena_text.encode()).hexdigest(),
+                    authority="provider:serena",
+                    trust="external-provider",
+                    transform_lineage=("provider", "serena"),
+                )
             )
-        except Exception:
-            omissions.append(f"{name}:provider_error")
-            continue
-        units.append(unit)
+        else:
+            omissions.append("serena:provider_unavailable")
+    except Exception:
+        omissions.append("serena:provider_error")
     provider_units, provider_omissions, _source_sha = collect_provider_units(
         repo=repo,
         query=node.objective,
@@ -873,6 +872,7 @@ def build_worker_context(
         owned_files=node.owned_files,
         required_context=node.required_context,
         symbols=symbols,
+        depends_on=node.depends_on,
         timeout_seconds=0.6,
     )
     units.extend(provider_units)
@@ -1344,10 +1344,10 @@ def merge_coordinator_context(
             ]
             if not remaining:
                 return WorkerContext(
-                    text,
+                    "",
                     pack,
                     budget_source,
-                    open_items,
+                    (*omissions, "budget_exhausted"),
                     context.research_pack_id,
                     context.research_revision,
                     context.research_deltas,

@@ -5,7 +5,12 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-from verdict.providers.protocol import ProviderHit, ProviderOutcome, ProviderQuery
+from verdict.providers.protocol import (
+    ProviderHit,
+    ProviderOutcome,
+    ProviderQuery,
+    contained_repo_path,
+)
 from verdict.providers.redact import redact_before_egress
 
 _DOC_NAMES = ("README.md", "AGENTS.md", "CONTRIBUTING.md", "ETHOS.md")
@@ -38,21 +43,27 @@ class DocsProvider:
         terms = _terms(query.query)
         candidates: list[Path] = []
         for name in _DOC_NAMES:
-            path = query.repo / name
-            if path.is_file():
+            path = contained_repo_path(query.repo, name)
+            if path is not None and path.is_file():
                 candidates.append(path)
-        docs_dir = query.repo / "docs"
-        if docs_dir.is_dir():
+        docs_dir = contained_repo_path(query.repo, "docs")
+        if docs_dir is not None and docs_dir.is_dir():
             for path in sorted(docs_dir.glob("*.md"))[:20]:
-                candidates.append(path)
+                contained = contained_repo_path(query.repo, path)
+                if contained is not None:
+                    candidates.append(contained)
         for rel in query.required_context:
-            path = query.repo / rel
-            if path.is_file() and path.suffix.lower() in {".md", ".txt"}:
+            path = contained_repo_path(query.repo, rel)
+            if path is not None and path.is_file() and path.suffix.lower() in {".md", ".txt"}:
                 candidates.append(path)
         hits: list[ProviderHit] = []
         seen: set[str] = set()
+        root = query.repo.resolve()
         for path in candidates:
-            rel = str(path.relative_to(query.repo)).replace("\\", "/")
+            try:
+                rel = str(path.resolve().relative_to(root)).replace("\\", "/")
+            except ValueError:
+                continue
             if rel in seen:
                 continue
             seen.add(rel)
