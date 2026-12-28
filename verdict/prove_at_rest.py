@@ -2450,6 +2450,25 @@ def _untrusted_exchange(
     )
 
 
+def _connection_dropped(exc: Exception) -> bool:
+    """True for a request lost in transit; false when the gateway cannot be reached.
+
+    A lost request is one failed probe. An unreachable gateway is evidence about no
+    route, so the caller stops instead of recording a failure for every one.
+    """
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(
+        cause,
+        (
+            TimeoutError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+            http.client.IncompleteRead,
+        ),
+    )
+
+
 def live_agentic_transport(
     base_url: str, *, api_key: str | None
 ) -> Callable[[str, dict[str, Any], float], ProbeExchange]:
@@ -2494,7 +2513,9 @@ def live_agentic_transport(
                 )
         except urllib.error.HTTPError as exc:
             return _http_error_exchange(exc, (time.monotonic() - started) * 1000.0)
-        except TimeoutError:
+        except (OSError, http.client.IncompleteRead) as exc:
+            if not _connection_dropped(exc):
+                raise
             return ProbeExchange(http_status=None, ok=False, error_category="timeout")
 
     return transport
