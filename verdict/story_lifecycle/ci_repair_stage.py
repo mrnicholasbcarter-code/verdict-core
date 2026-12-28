@@ -170,14 +170,42 @@ def make_ci_repair_port(
         branch = (record.branch or "").strip()
         if not branch:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        pushed = _push_repair(
-            injected,
-            branch=branch,
-            expected_head=expected_head,
-            new_head=new_head,
-            worktree=worktree,
-            command_exec=command_exec,
+        from verdict.story_lifecycle.effects import Effect, EffectGate
+
+        gate = EffectGate(ctx.lease, ctx.identity.repository, issue)
+        repair_effect = Effect(
+            stage="CI_REPAIR",
+            kind="repair_push",
+            target=branch,
+            ordinal=int(injected.get("repair_attempts_spent") or 0),
+            identity={"branch": branch, "parent": expected_head, "head": new_head},
+            retry_safety="content-addressed",
         )
+
+        def _repair_dispatch(_identity: dict[str, Any]) -> dict[str, Any]:
+            ok = _push_repair(
+                injected,
+                branch=branch,
+                expected_head=expected_head,
+                new_head=new_head,
+                worktree=worktree,
+                command_exec=command_exec,
+            )
+            return {"pushed": ok, "head": new_head}
+
+        def _repair_reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
+            reader = injected.get("repair_head_reader")
+            live = reader(branch) if callable(reader) else None
+            if str(live or "").lower() == new_head:
+                return {"identity": identity, "state": "pushed", "head": new_head}
+            return None
+
+        pushed_result = gate.run(repair_effect, _repair_dispatch, _repair_reconcile)
+        pushed = isinstance(pushed_result, Mapping) and (
+            pushed_result.get("pushed") is True or pushed_result.get("state") == "pushed"
+        )
+        if pushed_result is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "effect_unconfirmed"})
         if not pushed:
             return StageResult(
                 StoryEvent.BLOCK,

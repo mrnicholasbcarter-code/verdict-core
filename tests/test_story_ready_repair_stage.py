@@ -51,6 +51,15 @@ def test_ready_green_checks_do_not_authorize_merge(tmp_path: Path) -> None:
 def _write_evidence(
     run_dir: Path, *, repository: str, head: str = HEAD, review_status: str = "PASS"
 ) -> None:
+    import hashlib
+
+    raw_payload = {
+        "head": head,
+        "manifest": {"coverage": {"selected": ["pkg/widget.py"], "completed": ["pkg/widget.py"]}},
+    }
+    raw = (json.dumps(raw_payload, sort_keys=True) + "\n").encode()
+    raw_path = run_dir / "review-raw.json"
+    raw_path.write_bytes(raw)
     payload = {
         "schema": "verdict.delivery-ready-evidence/v1",
         "repository": repository,
@@ -59,7 +68,10 @@ def _write_evidence(
         "reviewer_route": "review/other-family",
         "reviewer_family": "other",
         "review_status": review_status,
-        "review_digest": "sha256:" + ("a" * 64),
+        "review_digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+        "raw_ref": str(raw_path),
+        "head_at_start": head,
+        "head_at_end": head,
         "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
         "collected_at": "2026-12-25T00:00:00Z",
         "ci_polls": 1,

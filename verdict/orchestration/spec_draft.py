@@ -2807,9 +2807,50 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                 charge_budget=False,
             )
         try:
-            outcome = _draft_spec(
-                root=Path(ctx.repository), home=Path(home), issue=ctx.issue, **payload
+            from verdict.story_lifecycle.effects import Effect, run_gated_effect
+
+            branch = f"verdict/issue-{ctx.issue}-design"
+            effect = Effect(
+                "SPECIFY",
+                "design_pr",
+                branch,
+                0,
+                {"branch": branch, "base": "main", "issue": ctx.issue},
+                "none",
             )
+
+            def _dispatch(_identity: dict[str, Any]) -> Any:
+                return _draft_spec(
+                    root=Path(ctx.repository), home=Path(home), issue=ctx.issue, **payload
+                )
+
+            def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
+                finder = payload.get("find_design_pr")
+                if not callable(finder):
+                    return None
+                found = finder(identity)
+                if not isinstance(found, Mapping):
+                    return None
+                return {"identity": identity, "state": found.get("state") or "OPEN", **dict(found)}
+
+            gated = run_gated_effect(
+                ctx.lease,
+                repository=ctx.identity.repository,
+                issue=ctx.issue,
+                effect=effect,
+                dispatch=_dispatch,
+                read_only=_reconcile,
+            )
+            if gated is None:
+                return StageResult(StoryEvent.BLOCK, {"reason": "effect_unconfirmed"})
+            if isinstance(gated, Mapping) and gated.get("pr_url"):
+                outcome = _DraftOutcome(
+                    _DraftStatus.AWAITING_APPROVAL,
+                    str(gated.get("detail") or "adopted design PR"),
+                    pr_url=str(gated["pr_url"]),
+                )
+            else:
+                outcome = gated
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             return StageResult(
                 StoryEvent.BLOCK,
@@ -3280,12 +3321,19 @@ def _make_approval_poll_port(
                 repo_root=Path(root), issue=issue, change_id=change_id, home=Path(home)
             )
             if approval is not None and problem is None:
+                declared = getattr(approval, "risk_tier", None)
+                risk = declared if declared in {"low", "medium", "high"} else "risk_undeclared"
                 return StageResult(
                     StoryEvent.DESIGN_APPROVED,
                     {
                         "merge_sha": approval.merge_sha,
                         "pr_url": approval.pr_url,
                         "reason": "operator_merged_design_verified",
+                        "design_digest": getattr(approval, "design_digest", ""),
+                        "spec_revision_digest": getattr(approval, "spec_revision_digest", ""),
+                        "tasks_fingerprint": getattr(approval, "tasks_fingerprint", ()),
+                        "risk_tier": declared,
+                        "risk": risk,
                     },
                 )
         except Exception:

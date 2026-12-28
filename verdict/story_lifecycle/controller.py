@@ -44,6 +44,7 @@ from verdict.story_lifecycle.machine import (
     block_not_installed,
     transition,
 )
+from verdict.story_lifecycle.recovery import recover_takeover
 from verdict.story_lifecycle.repository import repository_state_dir
 from verdict.story_lifecycle.research import ResearchBasis
 
@@ -192,6 +193,10 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             return StoryResult(StoryState.FAILED, story_id)
         if state in _STOPPED:
             return StoryResult(state, story_id)
+        if lease.recovering or state is StoryState.RECOVERING:
+            state = recover_takeover(state, ledger=ledger, lease=lease)
+            if state in _STOPPED:
+                return StoryResult(state, story_id)
         reconcile_reader = ports.reconcile_run
 
         def _reconcile() -> Mapping[str, Any] | None:
@@ -354,6 +359,22 @@ def _dispatch(
     state, lease, ledger = ctx.state, ctx.lease, ctx.ledger
 
     def apply(event: StoryEvent, evidence: Mapping[str, Any]) -> StoryState:
+        if event is StoryEvent.DESIGN_APPROVED:
+            declared = evidence.get("risk_tier")
+            risk = declared if declared in {"low", "medium", "high"} else "risk_undeclared"
+            lease.append(
+                "design_approved",
+                {
+                    "design_digest": evidence.get("design_digest") or "",
+                    "spec_revision_digest": evidence.get("spec_revision_digest") or "",
+                    "tasks_fingerprint": [
+                        list(item) if isinstance(item, tuple) else item
+                        for item in (evidence.get("tasks_fingerprint") or [])
+                    ],
+                    "risk": risk,
+                    "merge_sha": evidence.get("merge_sha") or "",
+                },
+            )
         return transition(state, event, evidence, ledger=ledger, fence=lease.fence, lease=lease)
 
     def block(reason: str) -> StoryState:

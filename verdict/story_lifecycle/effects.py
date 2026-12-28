@@ -134,7 +134,19 @@ class EffectGate:
             "effect_id": self.effect_id(effect),
         }
         observed = read_only(identity)
+        if observed is None:
+            return None
+        if isinstance(observed, list):
+            matches = [item for item in observed if isinstance(item, dict)]
+            if len(matches) != 1:
+                return None
+            observed = matches[0]
         if not isinstance(observed, dict):
+            return None
+        if observed.get("truncated") is True or observed.get("unreadable") is True:
+            return None
+        candidates = observed.get("candidates")
+        if isinstance(candidates, list) and len(candidates) != 1:
             return None
         actual = observed.get("identity")
         if not isinstance(actual, dict) or any(
@@ -258,3 +270,19 @@ class EffectGate:
         result = dispatch(identity)
         self.outcome(effect, "completed", {"value": result})
         return result
+
+
+def run_gated_effect(
+    lease: Any,
+    *,
+    repository: str,
+    issue: int,
+    effect: Effect,
+    dispatch: Callable[[dict[str, Any]], Any],
+    read_only: Callable[[dict[str, Any]], dict[str, Any] | None],
+    retry_proof: bool = False,
+) -> Any:
+    """Append intent, dispatch once, and reconcile interrupted attempts."""
+    return EffectGate(lease, repository, issue).run(
+        effect, dispatch, read_only, retry_proof=retry_proof
+    )

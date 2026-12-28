@@ -134,6 +134,14 @@ def _fresh_approval(
     except Exception:
         return None, "design_not_approved"
     if approval is None or problem is not None:
+        status = getattr(problem, "status", None)
+        detail = getattr(problem, "detail", None)
+        if str(status) == "design_changed" or str(detail) == "design_changed":
+            return None, "design_changed"
+        if isinstance(problem, Mapping) and (
+            problem.get("status") == "design_changed" or problem.get("reason") == "design_changed"
+        ):
+            return None, "design_changed"
         return None, "design_not_approved"
     bound = _bound_digest(ctx)
     approval_digest = str(getattr(approval, "content_digest", "") or "")

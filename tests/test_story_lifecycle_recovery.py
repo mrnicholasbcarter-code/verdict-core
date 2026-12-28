@@ -1,0 +1,116 @@
+"""Holder-death recovery transitions and remaining named crash cases."""
+
+from __future__ import annotations
+
+import fcntl
+from pathlib import Path
+from typing import Any
+
+from verdict.repository_identity import RepositoryIdentity
+from verdict.story_lifecycle.binding import MergeAuthority, MergeDeniedError, ReadRunBindingPort
+from verdict.story_lifecycle.controller import Ports, advance
+from verdict.story_lifecycle.lease import StoryLease
+from verdict.story_lifecycle.ledger import (
+    LedgerCorruptError,
+    SchemaVersionUnsupportedError,
+    StageLedger,
+)
+from verdict.story_lifecycle.machine import StoryState
+from verdict.story_lifecycle.recovery import recover_takeover, resume_state
+
+DIGEST = "b" * 64
+
+
+class FakeIntake:
+    def verify_intake(self, repository: str, issue: int) -> dict[str, Any]:
+        return {
+            "status": "accepted",
+            "seq": 7,
+            "decision_sha256": "a" * 64,
+            "content_digest": DIGEST,
+        }
+
+    def recheck_eligibility(self, expected: object, authorize: Any) -> dict[str, Any]:
+        authorize()
+        return {"status": "accepted"}
+
+
+def test_takeover_enters_recovering_then_restores_prior_state(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    identity = RepositoryIdentity(tmp_path / "repo", "Acme", "Project")
+    story_id = "story-42-" + "b" * 12
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", story_id)
+    ports = Ports(
+        FakeIntake(),
+        home,
+        lambda _story: None,
+        resolver=lambda root: identity,
+        runner=lambda argv, **kwargs: __import__("subprocess").CompletedProcess(
+            argv, 0, stdout="c" * 40 + "\n", stderr=""
+        ),
+    )
+    first = advance(tmp_path / "repo", 42, ports=ports)
+    assert first.state is StoryState.RESEARCH
+    abandoned = StoryLease.acquire(ledger, ttl_seconds=30)
+    fcntl.flock(abandoned._lock_file.fileno(), fcntl.LOCK_UN)
+    abandoned._lock_file.close()
+    resumed = advance(tmp_path / "repo", 42, ports=ports)
+    assert resumed.state is StoryState.SPECIFY
+    events = [entry.fields.get("event") for entry in ledger.fold() if entry.kind == "transition"]
+    assert "recovery_started" in events
+    assert "recovery_completed" in events
+    assert resume_state(ledger.fold()) is StoryState.SPECIFY
+
+
+def test_recover_takeover_helper_records_typed_transitions(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-recover")
+    ledger.append(
+        "transition", {"from": "INTAKE", "to": "EXECUTE", "event": "run_started"}, fence=1
+    )
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        restored = recover_takeover(StoryState.EXECUTE, ledger=ledger, lease=lease)
+    assert restored is StoryState.EXECUTE
+    kinds = [entry.fields.get("to") for entry in ledger.fold() if entry.kind == "transition"]
+    assert kinds[-2:] == ["RECOVERING", "EXECUTE"]
+
+
+def test_manual_unbound_denied_at_merge_port(tmp_path: Path) -> None:
+    port = MergeAuthority(ReadRunBindingPort("Acme/Project", tmp_path))
+    try:
+        port.authorize("story-42-" + "b" * 12, {"binding": "manual_unbound"})
+    except MergeDeniedError as exc:
+        assert "run_binding_missing" in str(exc) or "merge_authority_disabled" in str(exc)
+    else:
+        raise AssertionError("merge port must deny")
+
+
+def test_tampered_ledger_names_first_bad_seq(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-tamper")
+    ledger.append("transition", {"to": "INTAKE"}, fence=1)
+    ledger.append("transition", {"to": "RESEARCH"}, fence=1)
+    lines = ledger.path.read_text(encoding="utf-8").splitlines()
+    lines[1] = lines[1].replace("RESEARCH", "SPECIFY")
+    ledger.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    try:
+        ledger.fold()
+    except LedgerCorruptError as exc:
+        assert exc.seq == 2
+    else:
+        raise AssertionError("tamper must fail closed")
+
+
+def test_unsupported_schema_writes_nothing(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-schema")
+    ledger.append("transition", {"to": "INTAKE"}, fence=1)
+    raw = ledger.path.read_text(encoding="utf-8").replace(
+        '"schema_version":"1.0"', '"schema_version":"2.0"'
+    )
+    ledger.path.write_text(raw, encoding="utf-8")
+    before = ledger.path.read_bytes()
+    try:
+        ledger.fold()
+    except (SchemaVersionUnsupportedError, LedgerCorruptError):
+        pass
+    else:
+        raise AssertionError("unsupported schema must refuse")
+    assert ledger.path.read_bytes() == before
