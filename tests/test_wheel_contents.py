@@ -29,7 +29,10 @@ ALLOWED_PACKAGE_SUFFIXES = {".py", ".json", ".typed", ".md"}
 ALLOWED_VERDICT_MEMORY_ROOTS = {"verdict_memory"}
 
 # Exact non-suffix package data the runtime reads from the installed package.
-ALLOWED_PACKAGE_FILES: set[str] = set()
+ALLOWED_PACKAGE_FILES: set[str] = {
+    # RS1 stop rule is YAML (D18 shape) and ships with the default bench fixtures.
+    "verdict/data/benchmarks/fixtures/research-pack-stop-rule.yaml"
+}
 
 # Each shipped demo module must be a documented entry point or a runtime import of one.
 ALLOWED_DEMO_MODULES = {
