@@ -518,6 +518,177 @@ class TestMappingAndDrops:
         # The zero score must be preserved — not overwritten by the twin's 55.0.
         assert found.record.scores.aa_coding.value == 0.0
 
+    @pytest.mark.parametrize(
+        ("canonical_id", "alias_id", "gateway_id", "score_value"),
+        [
+            (
+                "mistral/mistral-5-flash",
+                "mistralai/mistral-5-flash",
+                "openrouter/mistral-5-flash",
+                37.0,
+            ),
+            ("alibaba/qwen4-max", "qwen/qwen4-max", "openrouter/qwen4-max", 39.0),
+            ("xai/grok-4.7", "x-ai/grok-4.7", "kc/grok-4.7", 34.0),
+            ("zhipuai/glm-5.4", "z-ai/glm-5.4", "openrouter/glm-5.4", 37.0),
+        ],
+    )
+    def test_exact_provider_alias_twin_merges_scores_all_join_paths(
+        self, canonical_id: str, alias_id: str, gateway_id: str, score_value: float
+    ) -> None:
+        """Exact same-vendor alias twins merge scores while preserving models.json caps."""
+        prov_models = FieldProvenance(
+            source=SOURCE_MODELS_DEV_MODELS, fetched_at=FETCHED_AT, version="fixture"
+        )
+        prov_api = FieldProvenance(source=SOURCE_MODELS_DEV, fetched_at=FETCHED_AT)
+        prov_aa = FieldProvenance(
+            source=SOURCE_OPENROUTER_AA, fetched_at=FETCHED_AT, raw_id=alias_id
+        )
+        snapshot = MetadataSnapshot(
+            schema_version=METADATA_SCHEMA_VERSION,
+            refreshed_at=FETCHED_AT,
+            sources={},
+            records=(
+                ModelMetadataRecord(
+                    id=canonical_id,
+                    caps=CapabilityCaps(
+                        tools=ProvenancedField(value=True, provenance=prov_models),
+                        context=ProvenancedField(value=1_000_000, provenance=prov_models),
+                    ),
+                ),
+                ModelMetadataRecord(
+                    id=alias_id,
+                    caps=CapabilityCaps(
+                        context=ProvenancedField(value=1_048_576, provenance=prov_api)
+                    ),
+                    scores=SoftScores(
+                        aa_intelligence=ProvenancedField(value=score_value, provenance=prov_aa)
+                    ),
+                ),
+            ),
+        )
+        for query, expected_join in (
+            (canonical_id, "explicit"),
+            (alias_id, "explicit"),
+            (gateway_id, "leaf"),
+        ):
+            found = lookup_omniroute_id(snapshot, query, required=("tools",))
+            assert found.drop is None, f"{query} unexpectedly dropped: {found.drop}"
+            assert found.join == expected_join
+            assert found.record is not None
+            assert found.record.id == canonical_id
+            assert found.record.caps.tools is not None and found.record.caps.tools.value is True
+            assert found.record.caps.context is not None
+            assert found.record.caps.context.value == 1_000_000
+            assert found.record.caps.context.provenance.source == SOURCE_MODELS_DEV_MODELS
+            assert found.record.scores.aa_intelligence is not None
+            assert found.record.scores.aa_intelligence.value == score_value
+            assert found.record.scores.aa_intelligence.provenance.raw_id == alias_id
+
+    def test_explicit_dash_form_merges_same_namespace_dot_twin_scores(self) -> None:
+        """Direct lookup of a models.json dash id still merges its same-ns dot twin's scores."""
+        snapshot = self._dash_dot_snapshot()
+        found = lookup_omniroute_id(snapshot, "anthropic/claude-opus-5-5")
+        assert found.drop is None
+        assert found.join == "explicit"
+        assert found.record is not None
+        assert found.record.id == "anthropic/claude-opus-5-5"
+        assert found.record.caps.context is not None
+        assert found.record.caps.context.value == 512_000
+        assert found.record.caps.context.provenance.source == SOURCE_MODELS_DEV_MODELS
+        assert found.record.scores.aa_coding is not None
+        assert found.record.scores.aa_coding.value == 80.0
+
+    def test_provider_alias_twin_handles_dash_dot_and_preserves_zero(self) -> None:
+        """Alias twin lookup normalizes digit-dash-digit and never overwrites a real 0.0."""
+        prov_models = FieldProvenance(
+            source=SOURCE_MODELS_DEV_MODELS, fetched_at=FETCHED_AT, version="fixture"
+        )
+        prov_aa = FieldProvenance(source=SOURCE_OPENROUTER_AA, fetched_at=FETCHED_AT)
+        snapshot = MetadataSnapshot(
+            schema_version=METADATA_SCHEMA_VERSION,
+            refreshed_at=FETCHED_AT,
+            sources={},
+            records=(
+                ModelMetadataRecord(
+                    id="zhipuai/glm-5-3-flash",
+                    caps=CapabilityCaps(tools=ProvenancedField(value=True, provenance=prov_models)),
+                    scores=SoftScores(
+                        aa_coding=ProvenancedField(value=0.0, provenance=prov_models)
+                    ),
+                ),
+                ModelMetadataRecord(
+                    id="z-ai/glm-5.3-flash",
+                    scores=SoftScores(
+                        aa_coding=ProvenancedField(value=55.0, provenance=prov_aa),
+                        aa_intelligence=ProvenancedField(value=26.0, provenance=prov_aa),
+                    ),
+                ),
+            ),
+        )
+        found = lookup_omniroute_id(snapshot, "zhipuai/glm-5-3-flash")
+        assert found.record is not None
+        assert found.record.id == "zhipuai/glm-5-3-flash"
+        assert found.record.scores.aa_coding is not None
+        assert found.record.scores.aa_coding.value == 0.0
+        assert found.record.scores.aa_intelligence is not None
+        assert found.record.scores.aa_intelligence.value == 26.0
+
+    def test_unrelated_providers_do_not_merge_or_swap(self) -> None:
+        """Same leaf across unrelated provider namespaces must never merge scores or swap."""
+        prov_models = FieldProvenance(
+            source=SOURCE_MODELS_DEV_MODELS, fetched_at=FETCHED_AT, version="fixture"
+        )
+        prov_api = FieldProvenance(source=SOURCE_MODELS_DEV, fetched_at=FETCHED_AT)
+        prov_aa = FieldProvenance(source=SOURCE_OPENROUTER_AA, fetched_at=FETCHED_AT)
+        snapshot = MetadataSnapshot(
+            schema_version=METADATA_SCHEMA_VERSION,
+            refreshed_at=FETCHED_AT,
+            sources={},
+            records=(
+                # Generic unrelated vendor pair.
+                ModelMetadataRecord(
+                    id="acme/shared-model",
+                    caps=CapabilityCaps(tools=ProvenancedField(value=True, provenance=prov_models)),
+                ),
+                ModelMetadataRecord(
+                    id="rival/shared-model",
+                    caps=CapabilityCaps(tools=ProvenancedField(value=False, provenance=prov_api)),
+                    scores=SoftScores(
+                        aa_intelligence=ProvenancedField(value=99.0, provenance=prov_aa)
+                    ),
+                ),
+                # Real-world shape: non-Mistral api.json record hosted under mistral/
+                # must NOT swap to or merge scores from deepseek/.
+                ModelMetadataRecord(
+                    id="mistral/deepseek-v4.1-flash-1017",
+                    caps=CapabilityCaps(tools=ProvenancedField(value=True, provenance=prov_api)),
+                ),
+                ModelMetadataRecord(
+                    id="deepseek/deepseek-v4.1-flash-1017",
+                    caps=CapabilityCaps(tools=ProvenancedField(value=True, provenance=prov_models)),
+                    scores=SoftScores(
+                        aa_intelligence=ProvenancedField(value=42.0, provenance=prov_aa)
+                    ),
+                ),
+            ),
+        )
+        acme = lookup_omniroute_id(snapshot, "acme/shared-model")
+        assert acme.record is not None
+        assert acme.record.id == "acme/shared-model"
+        assert acme.record.scores.aa_intelligence is None
+
+        rival = lookup_omniroute_id(snapshot, "rival/shared-model")
+        assert rival.record is not None
+        assert rival.record.id == "rival/shared-model"
+        assert rival.record.caps.tools is not None and rival.record.caps.tools.value is False
+        assert rival.record.scores.aa_intelligence is not None
+        assert rival.record.scores.aa_intelligence.value == 99.0
+
+        hosted = lookup_omniroute_id(snapshot, "mistral/deepseek-v4.1-flash-1017")
+        assert hosted.record is not None
+        assert hosted.record.id == "mistral/deepseek-v4.1-flash-1017"
+        assert hosted.record.scores.aa_intelligence is None
+
 
 class TestInventNever:
     def test_soft_scores_absent_unless_fetched(self, tmp_path: Path) -> None:

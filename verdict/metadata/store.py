@@ -281,6 +281,86 @@ def _normalize_leaf_version(leaf: str) -> str:
     return re.sub(r"(?<=\d)-(?=\d)", ".", leaf)
 
 
+_PROVIDER_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("mistral/", "mistralai/"),
+    ("alibaba/", "qwen/"),
+    ("xai/", "x-ai/"),
+    ("zhipuai/", "z-ai/"),
+)
+_PROVIDER_ALIASES: dict[str, tuple[str, ...]] = {
+    ns: tuple(alias for alias in group if alias != ns)
+    for group in _PROVIDER_ALIAS_GROUPS
+    for ns in group
+}
+
+
+def _namespace_prefix(model_id: str) -> str:
+    """Return the ``provider/`` prefix (including trailing ``/``), or ``""``."""
+    slash = model_id.rfind("/")
+    return model_id[: slash + 1] if slash >= 0 else ""
+
+
+def _same_vendor_namespace(a_ns: str, b_ns: str) -> bool:
+    """True when two namespace prefixes are identical or exact vendor aliases."""
+    return a_ns == b_ns or b_ns in _PROVIDER_ALIASES.get(a_ns, ())
+
+
+def _exact_score_twins(
+    snapshot: MetadataSnapshot, record: ModelMetadataRecord
+) -> list[ModelMetadataRecord]:
+    """Return exact same-vendor dot/alias twin records for a models.json base."""
+    if not _record_from_models_json(record):
+        return []
+    raw_leaf = model_id_leaf(record.id)
+    norm_leaf = _normalize_leaf_version(raw_leaf)
+    provider_ns = _namespace_prefix(record.id)
+    candidate_ids: list[str] = []
+    if raw_leaf != norm_leaf:
+        candidate_ids.append(provider_ns + norm_leaf)
+    for alias_ns in _PROVIDER_ALIASES.get(provider_ns, ()):
+        candidate_ids.append(alias_ns + raw_leaf)
+        if raw_leaf != norm_leaf:
+            candidate_ids.append(alias_ns + norm_leaf)
+    twins: list[ModelMetadataRecord] = []
+    seen = {record.id}
+    for cand_id in candidate_ids:
+        if cand_id in seen:
+            continue
+        seen.add(cand_id)
+        twin = snapshot.record_by_id(cand_id)
+        if twin is not None:
+            twins.append(twin)
+    return twins
+
+
+def _merge_twin_scores(
+    record: ModelMetadataRecord, twins: Sequence[ModelMetadataRecord]
+) -> ModelMetadataRecord:
+    """Fill missing scores on ``record`` from exact twin records without touching caps.
+
+    Uses ``is None`` so a real ``0.0`` score on ``record`` (or an earlier twin)
+    is never overwritten by a later twin.
+    """
+    if not twins:
+        return record
+    from dataclasses import replace as _replace
+
+    from verdict.metadata.records import SCORE_FIELDS
+
+    updates: dict[str, Any] = {}
+    for name in SCORE_FIELDS:
+        if getattr(record.scores, name) is not None:
+            continue
+        for twin in twins:
+            candidate = getattr(twin.scores, name)
+            if candidate is not None:
+                updates[name] = candidate
+                break
+    if not updates:
+        return record
+    return _replace(record, scores=_replace(record.scores, **updates))
+
+
 def all_records_normalized_leaf_index(
     snapshot: MetadataSnapshot,
 ) -> dict[str, ModelMetadataRecord | tuple[str, ...]]:
@@ -358,16 +438,16 @@ def lookup_omniroute_id(
     2. Exact ``_omniroute_index`` hit (record carries this id as an
        ``omniroute_id``).
 
-    For steps 1-2: if the resolved target is a dot-form id, the same
-    capability-safe merge applies as in step 3 — a models.json dash twin in
-    the same provider namespace is used as the base and only scores from the
-    dot target are merged in.
+    For steps 1-2: if the resolved target has a models.json twin with the same
+    normalised leaf in the same provider namespace or an exact vendor-alias
+    namespace (``_PROVIDER_ALIASES``), the models.json record is used as the
+    base and only scores from the twin are merged in.
 
     3. Normalised-leaf index (models.json records only): strip provider prefix,
        replace digit-dash-digit with digit-dot-digit, then match a unique
-       models.json record.  If that record is a dash form with a scored dot
-       twin in the same provider namespace, scores from the dot twin are merged
-       in while capability facts are preserved from the models.json record.
+       models.json record.  If that record has a same-namespace dot twin or an
+       exact vendor-alias twin, missing scores from the twin are merged in
+       while capability facts are preserved from the models.json record.
        Ambiguous normalised leaves are named drops (never an arbitrary pick).
 
     Join provenance is recorded in ``MetadataLookup.join``: ``"explicit"`` for
@@ -401,40 +481,35 @@ def lookup_omniroute_id(
     if models_dev_id is None and key in index:
         models_dev_id = index[key].id
         join = "explicit"
-    dot_twin: ModelMetadataRecord | None = None
-    # Explicit-path capability guard: if the explicit target is a dot-form id,
-    # look for a models.json dash twin in the same provider namespace and swap
-    # it in as the base so that capability facts are never lost to the api.json
-    # twin.  Scores from the dot twin are merged below exactly as in step 3.
+    swapped_twins: list[ModelMetadataRecord] = []
+    # Explicit-path capability guard: if the explicit target has a models.json
+    # twin with the same normalised leaf in the same provider namespace or an
+    # exact vendor-alias namespace, swap the models.json record in as the base
+    # so that capability facts are never lost to the api.json twin.  Scores
+    # from the twin (and any other exact same-vendor twins) are merged below.
     if join == "explicit" and models_dev_id is not None:
         _xleaf = model_id_leaf(models_dev_id)
         _xnorm = _normalize_leaf_version(_xleaf)
-        if _xleaf == _xnorm:  # target is already in dot/normalised form
-            _xns = models_dev_id[: models_dev_id.rfind("/") + 1]
-            _xhit = snapshot._normalized_leaf_index.get(_xnorm)
-            if (
-                isinstance(_xhit, ModelMetadataRecord)
-                and _xhit.id != models_dev_id
-                and _xhit.id.startswith(_xns)
-            ):
-                dot_twin = snapshot.record_by_id(models_dev_id)
-                models_dev_id = _xhit.id
+        _xns = _namespace_prefix(models_dev_id)
+        _xhit = snapshot._normalized_leaf_index.get(_xnorm)
+        if (
+            isinstance(_xhit, ModelMetadataRecord)
+            and _xhit.id != models_dev_id
+            and _same_vendor_namespace(_xns, _namespace_prefix(_xhit.id))
+        ):
+            original_twin = snapshot.record_by_id(models_dev_id)
+            if original_twin is not None:
+                swapped_twins.append(original_twin)
+            models_dev_id = _xhit.id
     if models_dev_id is None:
         # Step 3: normalised-leaf index (models.json records only).
         leaf = model_id_leaf(key)
         norm_leaf = _normalize_leaf_version(leaf)
         norm_hit = snapshot._normalized_leaf_index.get(norm_leaf)
         if isinstance(norm_hit, ModelMetadataRecord):
-            # Unique models.json record found.  If the matched record is a dash
-            # form (raw leaf ≠ normalised leaf), look for a scored dot twin in
-            # the same provider namespace.  Capability facts stay with the
-            # models.json record; scores from the twin are merged below so that
-            # a later required= check never loses a cap field the dash record
-            # had.
-            raw_hit_leaf = model_id_leaf(norm_hit.id)
-            if raw_hit_leaf != norm_leaf:
-                provider_ns = norm_hit.id[: norm_hit.id.rfind("/") + 1]
-                dot_twin = snapshot.record_by_id(provider_ns + norm_leaf)
+            # Unique models.json record found.  Capability facts stay with the
+            # models.json record; scores from any same-namespace dot twin or
+            # exact vendor-alias twin are merged below.
             models_dev_id = norm_hit.id
             join = "leaf"
         elif isinstance(norm_hit, tuple):
@@ -475,26 +550,16 @@ def lookup_omniroute_id(
             ),
             join=join,
         )
-    # Merge scores from the dot twin (api.json) while preserving capability
-    # facts from the models.json record.  The models.json record is authoritative
-    # for caps; the dot twin supplies scores that the dash form lacks.
-    if dot_twin is not None:
-        from dataclasses import replace as _replace
-
-        from verdict.metadata.records import SCORE_FIELDS
-
-        merged_scores = _replace(
-            record.scores,
-            **{
-                name: (
-                    getattr(record.scores, name)
-                    if getattr(record.scores, name) is not None
-                    else getattr(dot_twin.scores, name)
-                )
-                for name in SCORE_FIELDS
-            },
-        )
-        record = _replace(record, scores=merged_scores)
+    # Merge scores from exact same-vendor twins (same-namespace dot twin and
+    # exact provider-alias twins) while preserving capability facts from the
+    # models.json base record.
+    twins: list[ModelMetadataRecord] = []
+    seen_ids = {record.id}
+    for twin in (*swapped_twins, *_exact_score_twins(snapshot, record)):
+        if twin.id not in seen_ids:
+            seen_ids.add(twin.id)
+            twins.append(twin)
+    record = _merge_twin_scores(record, twins)
     missing = []
     for name in required:
         field_name = resolve_required_name(name)
