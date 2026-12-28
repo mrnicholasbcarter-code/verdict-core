@@ -12,10 +12,12 @@ from verdict.orchestration import spec_draft as sd
 from verdict.repository_identity import RepositoryIdentity
 from verdict.story_lifecycle.binding import MergeAuthority, MergeDeniedError, ReadRunBindingPort
 from verdict.story_lifecycle.controller import Ports, advance
+from verdict.story_lifecycle.effects import Effect, EffectGate
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import (
     LedgerCorruptError,
     SchemaVersionUnsupportedError,
+    StageEntry,
     StageLedger,
 )
 from verdict.story_lifecycle.machine import StoryState
@@ -75,6 +77,132 @@ def test_recover_takeover_helper_records_typed_transitions(tmp_path: Path) -> No
     assert restored is StoryState.EXECUTE
     kinds = [entry.fields.get("to") for entry in ledger.fold() if entry.kind == "transition"]
     assert kinds[-2:] == ["RECOVERING", "EXECUTE"]
+
+
+@pytest.mark.parametrize(
+    "mismatch",
+    [
+        {"head": "c" * 40},
+        {"repository": "Other/Project"},
+        {"effect_id": "foreign"},
+        {"issue": True},
+    ],
+)
+def test_takeover_blocks_mismatched_identity(tmp_path: Path, mismatch: dict[str, Any]) -> None:
+    ledger = StageLedger(tmp_path, "story-recover")
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        gate = EffectGate(lease, "Acme/Project", 1)
+        expected = gate.intent(Effect("SPECIFY", "design_pr", "spec/1", 0, {"head": "a" * 40}))
+        observed = {"identity": {**expected, **mismatch}, "state": "OPEN"}
+        state = recover_takeover(
+            StoryState.SPECIFY, ledger=ledger, lease=lease, reconcile=lambda _: observed
+        )
+        assert not any(entry.kind == "outcome" for entry in ledger.fold())
+        assert state is StoryState.BLOCKED
+        assert ledger.fold()[-1].fields["reason"] == "effect_unconfirmed"
+
+
+@pytest.mark.parametrize(
+    "candidates",
+    [
+        [{"state": "OPEN"}],
+        [{"identity": {"effect_id": "foreign"}}],
+        [{"identity": {"effect_id": "e1"}, "truncated": True}],
+        [{"identity": {"effect_id": "e1"}, "unreadable": True}],
+        [{"identity": {"effect_id": "e1"}}] * 2,
+    ],
+)
+def test_takeover_cannot_rely_on_envelope_identity(
+    tmp_path: Path, candidates: list[dict[str, Any]]
+) -> None:
+    ledger = StageLedger(tmp_path, "story-recover")
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        expected = {"effect_id": "e1"}
+        lease.append("intent", {"effect_id": "e1", "identity": expected})
+        observed = {"identity": expected, "candidates": candidates}
+        state = recover_takeover(
+            StoryState.SPECIFY, ledger=ledger, lease=lease, reconcile=lambda _: observed
+        )
+        assert state is StoryState.BLOCKED
+        assert not any(entry.kind == "outcome" for entry in ledger.fold())
+
+
+@pytest.mark.parametrize("identity", [None, {}, {"effect_id": "other"}])
+def test_takeover_requires_identity_bound_to_pending_effect(tmp_path: Path, identity: Any) -> None:
+    ledger = StageLedger(tmp_path, "story-recover")
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        lease.append("intent", {"effect_id": "e1", "identity": identity})
+        state = recover_takeover(
+            StoryState.SPECIFY,
+            ledger=ledger,
+            lease=lease,
+            reconcile=lambda _: {"identity": identity},
+        )
+        assert state is StoryState.BLOCKED
+        assert not any(entry.kind == "outcome" for entry in ledger.fold())
+
+
+def test_takeover_unconfirmed_create_stays_pending(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-recover")
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        gate = EffectGate(lease, "Acme/Project", 42)
+        gate.intent(Effect("SPECIFY", "design_pr", "spec/42", 0, {}))
+        state = recover_takeover(
+            StoryState.SPECIFY, ledger=ledger, lease=lease, reconcile=lambda _: None
+        )
+        assert state is StoryState.BLOCKED
+        assert not any(entry.kind == "outcome" for entry in ledger.fold())
+
+
+def test_takeover_reader_cannot_change_expected_head(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-recover")
+
+    def read(intent: StageEntry) -> dict[str, Any]:
+        intent.fields["identity"]["head"] = "c" * 40
+        return {"identity": intent.fields["identity"], "state": "OPEN"}
+
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        gate = EffectGate(lease, "Acme/Project", 42)
+        gate.intent(Effect("SPECIFY", "design_pr", "spec/42", 0, {"head": "a" * 40}))
+        state = recover_takeover(StoryState.SPECIFY, ledger=ledger, lease=lease, reconcile=read)
+        assert state is StoryState.BLOCKED
+        assert not any(entry.kind == "outcome" for entry in ledger.fold())
+
+
+def test_takeover_rejects_previous_head_for_same_effect(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-recover")
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        gate = EffectGate(lease, "Acme/Project", 42)
+        old = gate.intent(Effect("READY", "ready_mark", "pr/7", 0, {"head": "a" * 40}, "state-set"))
+        gate.intent(Effect("READY", "ready_mark", "pr/7", 0, {"head": "c" * 40}, "state-set"))
+        state = recover_takeover(
+            StoryState.READY, ledger=ledger, lease=lease, reconcile=lambda _: {"identity": old}
+        )
+        assert state is StoryState.BLOCKED
+        assert not any(entry.kind == "outcome" for entry in ledger.fold())
+
+
+def test_takeover_adopts_closed_match_once_and_replays_candidate(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-recover")
+    effect = Effect("SPECIFY", "design_pr", "spec/42", 0, {"head": "a" * 40})
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        gate = EffectGate(lease, "Acme/Project", 42)
+        gate.intent(effect)
+        gate.not_dispatched(effect, previous_writer_dead=True, revoke_verified=True)
+        expected = gate.intent(effect)
+        match = {"identity": {**expected, "pr_number": 7}, "state": "CLOSED"}
+        restored = recover_takeover(
+            StoryState.SPECIFY,
+            ledger=ledger,
+            lease=lease,
+            reconcile=lambda _: {"candidates": [match]},
+        )
+        assert restored is StoryState.SPECIFY
+        replay = gate.run(effect, lambda _: pytest.fail("duplicate create"), lambda _: None)
+        assert replay == match
+        outcomes = [entry.fields for entry in ledger.fold() if entry.kind == "outcome"]
+        assert [o["status"] for o in outcomes] == ["not_dispatched", "adopted"]
+        assert outcomes[-1]["effect_id"] == expected["effect_id"]
 
 
 def test_manual_unbound_denied_at_merge_port(tmp_path: Path) -> None:

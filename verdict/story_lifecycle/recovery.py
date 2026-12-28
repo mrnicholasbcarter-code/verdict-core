@@ -3,8 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from typing import Any
 
+from verdict.story_lifecycle.effects import (
+    _flag_is_blocking,
+    _identity_matches,
+    _singleton_observation,
+)
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageEntry, StageLedger
 from verdict.story_lifecycle.machine import StoryEvent, StoryState, transition
@@ -32,24 +38,39 @@ def resume_state(entries: list[StageEntry]) -> StoryState:
 
 
 def pending_intents(entries: list[StageEntry]) -> list[StageEntry]:
-    """Intents that still have no completed, adopted, or blocked outcome."""
-    closed = {
-        entry.fields.get("effect_id")
-        for entry in entries
-        if entry.kind == "outcome"
-        and entry.fields.get("status") in {"completed", "adopted", "blocked", "not_dispatched"}
-    }
-    pending: list[StageEntry] = []
-    seen: set[str] = set()
+    """Keep the latest open attempt; retries reuse the same effect id."""
+    pending: dict[str, StageEntry] = {}
     for entry in entries:
-        if entry.kind != "intent":
+        effect_id = entry.fields.get("effect_id")
+        if not isinstance(effect_id, str) or not effect_id:
             continue
-        effect_id = str(entry.fields.get("effect_id") or "")
-        if not effect_id or effect_id in closed or effect_id in seen:
-            continue
-        seen.add(effect_id)
-        pending.append(entry)
-    return pending
+        if entry.kind == "intent":
+            pending[effect_id] = entry
+        elif entry.kind == "outcome" and entry.fields.get("status") in {
+            "completed",
+            "adopted",
+            "blocked",
+            "not_dispatched",
+        }:
+            pending.pop(effect_id, None)
+    return list(pending.values())
+
+
+def _matched_candidate(
+    intent: StageEntry, observed: Mapping[str, Any] | None
+) -> Mapping[str, Any] | None:
+    expected = intent.fields.get("identity")
+    if not isinstance(expected, Mapping) or expected.get("effect_id") != intent.fields["effect_id"]:
+        return None
+    candidate = _singleton_observation(observed, expected_identity=expected)
+    if (
+        candidate is None
+        or _flag_is_blocking(candidate, "truncated")
+        or _flag_is_blocking(candidate, "unreadable")
+        or not _identity_matches(candidate.get("identity"), expected)
+    ):
+        return None
+    return candidate
 
 
 def recover_takeover(
@@ -59,7 +80,7 @@ def recover_takeover(
     lease: StoryLease,
     reconcile: Callable[[StageEntry], Mapping[str, Any] | None] | None = None,
 ) -> StoryState:
-    """Enter RECOVERING, optionally adopt pending effects, then restore the prior state.
+    """Restore the prior state unless a reconciliation read is unconfirmed.
 
     Worker revocation already ran inside ``StoryLease.acquire``. This function only
     records the typed recovery transitions and leaves pending intents for the
@@ -81,17 +102,28 @@ def recover_takeover(
     if reconcile is not None:
         for intent in pending_intents(ledger.fold()):
             try:
-                observed = reconcile(intent)
+                observed = reconcile(deepcopy(intent))
             except Exception:
                 observed = None
-            if observed is None:
-                continue
+            else:
+                if observed is None and intent.fields.get("retry_safety", "none") != "none":
+                    continue  # The owning gate decides whether a retry is permitted.
+            candidate = _matched_candidate(intent, observed)
+            if candidate is None:
+                return transition(
+                    state,
+                    StoryEvent.BLOCK,
+                    {"reason": "effect_unconfirmed"},
+                    ledger=ledger,
+                    fence=lease.fence,
+                    lease=lease,
+                )
             lease.append(
                 "outcome",
                 {
                     "effect_id": intent.fields.get("effect_id"),
                     "status": "adopted",
-                    "result": dict(observed),
+                    "result": dict(candidate),
                 },
             )
     return transition(
