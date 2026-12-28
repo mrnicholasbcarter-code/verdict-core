@@ -3058,6 +3058,12 @@ def _require_approved_design(
     return _require_approved_decision(sval, out.approval, latest_cd)
 
 
+#: Buildability calls one attempt may make, revisions and failover included.
+_BUILDER_CALL_LIMIT = 3
+_ATTEMPT_WALL_SECONDS = 2400.0
+_monotonic = time.monotonic
+
+
 def _build_live_specify_draft_deps(
     *,
     root: Path,
@@ -3184,6 +3190,11 @@ def _build_live_specify_draft_deps(
     builder_route = builder_pool[0]
 
     excluded_families = {route_family(selection), route_family(builder_route)}
+    # A failed call may move to another route, but only within the families the reviewer
+    # pool already excludes, so the review stays independent of whichever route answered.
+    builder_routes = [r for r in builder_pool if route_family(r) in excluded_families]
+    builder_calls = 0
+    attempt_deadline = _monotonic() + _ATTEMPT_WALL_SECONDS
     reviewer_pool: list[str] = []
     for route_id in _ordered_ids([*worker_verdicts, *frontier_verdicts]):
         if route_family(route_id) not in excluded_families and route_id not in reviewer_pool:
@@ -3224,17 +3235,35 @@ def _build_live_specify_draft_deps(
             + "\n\n"
             + serialized
         )
-        try:
-            terminal = asyncio.run(
-                answer_only.run(prompt, route_id=builder_route, cwd=call_cwd, timeout_seconds=600.0)
-            )
-            if getattr(terminal, "ok", False) and isinstance(
-                getattr(terminal, "output", None), str
-            ):
-                return str(terminal.output)
-        except Exception:
-            pass
-        return '{"blocking":["builder call failed"]}'
+        nonlocal builder_calls
+        failures: list[str] = []
+        while builder_routes:
+            remaining = attempt_deadline - _monotonic()
+            if builder_calls >= _BUILDER_CALL_LIMIT or remaining <= 0:
+                spent = "time" if remaining <= 0 else "call"
+                failures.append(f"{spent} limit reached")
+                break
+            builder_calls += 1
+            route = builder_routes[0]
+            try:
+                terminal = asyncio.run(
+                    answer_only.run(
+                        prompt, route_id=route, cwd=call_cwd, timeout_seconds=min(600.0, remaining)
+                    )
+                )
+            except Exception as exc:
+                failures.append(f"{route} ({type(exc).__name__})")
+                builder_routes.remove(route)
+                continue
+            output = getattr(terminal, "output", None)
+            if getattr(terminal, "ok", False) and isinstance(output, str):
+                return output
+            # Only the leading category: the rest of an error is provider text.
+            category = re.match(r"[a-z_]{1,40}(?=:|$)", str(getattr(terminal, "error", "") or ""))
+            failures.append(f"{route} ({category.group() if category else 'no_answer'})")
+            builder_routes.remove(route)
+        reason = ", ".join(failures) or "no route left"
+        return json.dumps({"blocking": [f"builder call failed: {reason}"]})
 
     truncated_routes: set[str] = set()
 
