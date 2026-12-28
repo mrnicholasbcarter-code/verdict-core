@@ -19,7 +19,7 @@ import yaml
 from verdict.bench_harness import ArmResult, BenchTask, compare_arms, load_task_set, run_arm
 from verdict.context_pack import estimate_tokens
 from verdict.orchestration.contracts import WorkNode
-from verdict.orchestration.worker_context import build_worker_context
+from verdict.orchestration.worker_context import MAX_PACK_TOKEN_BUDGET, build_worker_context
 
 READ_TOOLS = frozenset({"read_file", "search_code", "read_doc", "memory_search"})
 WRITE_TOOLS = frozenset({"write_file", "apply_patch", "edit_file", "shell", "bash"})
@@ -47,6 +47,131 @@ class ResearchBenchError(ValueError):
     """Bench refused to run or produced an invalid report."""
 
 
+#: Deterministic refusal reasons. Fixed text only: no clock, ordering or randomness.
+NO_RESERVATION = "live invocation refused: no provable reservation"
+UNCOVERED_RESERVATION = "live invocation refused: reservation cannot cover the invocation"
+OVERRUN_RESERVATION = "live invocation refused: reported usage exceeded its reservation"
+
+
+@dataclass(frozen=True)
+class LiveReservation:
+    """Caller-asserted authority for live spend, proven against the budget."""
+
+    reservation_id: str
+    calls: int
+    tokens: int
+
+
+@dataclass(frozen=True)
+class BudgetReservation:
+    """One proven claim on remaining calls and tokens."""
+
+    kind: str
+    calls: int
+    tokens: int
+
+
+def parse_live_reservation(value: Any) -> LiveReservation:
+    """Return a provable reservation or refuse. Never defaults to authority."""
+    if isinstance(value, LiveReservation):
+        raw_id: Any = value.reservation_id
+        raw_calls: Any = value.calls
+        raw_tokens: Any = value.tokens
+    elif isinstance(value, Mapping):
+        raw_id = value.get("reservation_id")
+        raw_calls = value.get("calls")
+        raw_tokens = value.get("tokens")
+    else:
+        raise ResearchBenchError(NO_RESERVATION)
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise ResearchBenchError(NO_RESERVATION)
+    calls = _require_positive_int(raw_calls, "reservation calls")
+    tokens = _require_positive_int(raw_tokens, "reservation tokens")
+    return LiveReservation(reservation_id=raw_id, calls=calls, tokens=tokens)
+
+
+class _BudgetLedger:
+    """Deterministic call/token ledger. Refuses anything it cannot prove."""
+
+    def __init__(
+        self,
+        *,
+        max_calls: int | None,
+        max_tokens: int | None,
+        live: bool,
+        reservation: LiveReservation | None,
+    ) -> None:
+        self._max_calls = max_calls
+        self._max_tokens = max_tokens
+        self._live = live
+        self._reservation = reservation
+        self._calls = 0
+        self._tokens = 0
+        self._held_calls = 0
+        self._held_tokens = 0
+        self._reservation_calls = reservation.calls if reservation is not None else 0
+        self._reservation_tokens = reservation.tokens if reservation is not None else 0
+
+    def remaining_calls(self) -> int | None:
+        if self._max_calls is None:
+            return None
+        return self._max_calls - self._calls - self._held_calls
+
+    def remaining_tokens(self) -> int | None:
+        if self._max_tokens is None:
+            return None
+        return self._max_tokens - self._tokens - self._held_tokens
+
+    def bound_caps(self, call_cap: int, token_cap: int) -> tuple[int, int]:
+        """Return researcher caps no larger than the remaining budget."""
+        remaining_calls = self.remaining_calls()
+        remaining_tokens = self.remaining_tokens()
+        if remaining_calls is not None and remaining_calls <= 0:
+            raise ResearchBenchError("call budget exhausted")
+        if remaining_tokens is not None and remaining_tokens <= 0:
+            raise ResearchBenchError("token budget exhausted")
+        calls = call_cap if remaining_calls is None else min(call_cap, remaining_calls)
+        tokens = token_cap if remaining_tokens is None else min(token_cap, remaining_tokens)
+        return calls, tokens
+
+    def admit(self, kind: str, *, calls: int, tokens: int) -> BudgetReservation:
+        """Prove one invocation fits before it runs; hold it until settled."""
+        if self._live:
+            if self._reservation is None:
+                raise ResearchBenchError(NO_RESERVATION)
+            remaining_calls = self.remaining_calls()
+            remaining_tokens = self.remaining_tokens()
+            if remaining_calls is not None and calls > remaining_calls:
+                raise ResearchBenchError("call budget exhausted")
+            if remaining_tokens is not None and tokens > remaining_tokens:
+                raise ResearchBenchError("token budget exhausted")
+            if calls > self._reservation_calls or tokens > self._reservation_tokens:
+                raise ResearchBenchError(UNCOVERED_RESERVATION)
+            self._reservation_calls -= calls
+            self._reservation_tokens -= tokens
+        else:
+            if self._max_calls is not None and self._calls + 1 > self._max_calls:
+                raise ResearchBenchError("call budget exhausted")
+            if self._max_tokens is not None and self._tokens >= self._max_tokens:
+                raise ResearchBenchError("token budget exhausted")
+        self._held_calls += calls
+        self._held_tokens += tokens
+        return BudgetReservation(kind=kind, calls=calls, tokens=tokens)
+
+    def settle(self, held: BudgetReservation, *, calls: int, tokens: int) -> None:
+        """Apply reported usage. Live usage may never exceed what was proven."""
+        self._held_calls -= held.calls
+        self._held_tokens -= held.tokens
+        if self._live and (calls > held.calls or tokens > held.tokens):
+            raise ResearchBenchError(OVERRUN_RESERVATION)
+        self._calls += calls
+        self._tokens += tokens
+        if self._max_calls is not None and self._calls > self._max_calls:
+            raise ResearchBenchError("call budget exhausted")
+        if self._max_tokens is not None and self._tokens > self._max_tokens:
+            raise ResearchBenchError("token budget exhausted")
+
+
 @dataclass(frozen=True)
 class Finding:
     claim: str
@@ -69,6 +194,24 @@ class StopRule:
 ResearcherFn = Callable[[BenchTask, int, int], Sequence[Mapping[str, Any]] | Mapping[str, Any]]
 SynthFn = Callable[[BenchTask, Sequence[Finding], Path, int], Mapping[str, Any]]
 SourceReader = Callable[[str, Path], str | None]
+
+
+def _require_positive_int(value: Any, name: str) -> int:
+    """Reject zero, negative, boolean and non-integer budgets before any call."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ResearchBenchError(f"{name} must be a positive integer")
+    if value < 1:
+        raise ResearchBenchError(f"{name} must be a positive integer")
+    return value
+
+
+def _require_non_negative_int(value: Any, name: str) -> int:
+    """Reported usage must be a real non-negative integer before more work."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ResearchBenchError(f"{name} must be a non-negative integer")
+    if value < 0:
+        raise ResearchBenchError(f"{name} must be a non-negative integer")
+    return value
 
 
 def stop_rule_digest(raw: bytes) -> str:
@@ -272,7 +415,9 @@ def synthesize_pack(
     return text, errors, tuple(kept)
 
 
-def retrieval_items(task: BenchTask, repo: Path, *, expand: bool = False) -> tuple[str, ...]:
+def retrieval_items(
+    task: BenchTask, repo: Path, *, expand: bool = False, local_only: bool = True
+) -> tuple[str, ...]:
     node = WorkNode(
         task.task_id,
         task.objective,
@@ -281,7 +426,7 @@ def retrieval_items(task: BenchTask, repo: Path, *, expand: bool = False) -> tup
         verification_command=task.verification_command,
     )
     context = build_worker_context(
-        node, repo=repo, max_context_bytes=1_000_000 if expand else 60_000
+        node, repo=repo, max_context_bytes=1_000_000 if expand else 60_000, local_only=local_only
     )
     ranked: list[str] = []
     if context.pack is not None:
@@ -299,7 +444,7 @@ def retrieval_items(task: BenchTask, repo: Path, *, expand: bool = False) -> tup
     return tuple(ranked)
 
 
-def arm_a_pack(task: BenchTask, repo: Path) -> str:
+def arm_a_pack(task: BenchTask, repo: Path, *, local_only: bool = True) -> str:
     node = WorkNode(
         task.task_id,
         task.objective,
@@ -307,7 +452,7 @@ def arm_a_pack(task: BenchTask, repo: Path) -> str:
         required_context=task.required_context,
         verification_command=task.verification_command,
     )
-    return build_worker_context(node, repo=repo).text
+    return build_worker_context(node, repo=repo, local_only=local_only).text
 
 
 def pad_arm_c(arm_a_items: Sequence[str], target_tokens: int) -> tuple[str, bool]:
@@ -402,35 +547,38 @@ def run_research_pack_bench(
     researcher_call_cap: int = DEFAULT_RESEARCHER_CALL_CAP,
     researcher_token_cap: int = DEFAULT_RESEARCHER_TOKEN_CAP,
     fixture_mode: bool = False,
+    reservation: LiveReservation | Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run the three-arm bench. Refuses without a stop rule; no model call then."""
     rule = load_stop_rule(stop_rule)
     for tool in sorted(READ_TOOLS):
         grant_researcher_tool(tool)
-    if not fixture_mode:
+    live = not fixture_mode
+    if live:
         if not allow_live:
             raise ResearchBenchError("live research bench requires explicit consent")
         if max_calls is None or max_calls < 1 or max_tokens is None or max_tokens < 1:
             raise ResearchBenchError("live research bench requires a call and token budget")
+        if researchers is None:
+            raise ResearchBenchError("researchers are required for a live run")
     if not worker_route.strip():
         raise ResearchBenchError("worker_route is required")
+    # Budgets and explicit caps are validated before the first callback: a zero,
+    # negative, boolean or non-integer budget must never spend a call.
+    _require_positive_int(worker_budget, "worker_budget")
+    _require_positive_int(researcher_call_cap, "researcher_call_cap")
+    _require_positive_int(researcher_token_cap, "researcher_token_cap")
+    if max_calls is not None:
+        _require_positive_int(max_calls, "max_calls")
+    if max_tokens is not None:
+        _require_positive_int(max_tokens, "max_tokens")
+    live_reservation = parse_live_reservation(reservation) if live else None
     tasks = load_task_set(task_set)
     results: list[ArmResult] = []
     per_task: list[dict[str, Any]] = []
-    calls = 0
-    tokens = 0
-
-    def _account(row: ArmResult) -> None:
-        _account_usage(1, row.frontier_tokens + row.free_tokens)
-
-    def _account_usage(call_count: int, token_count: int) -> None:
-        nonlocal calls, tokens
-        calls += call_count
-        tokens += token_count
-        if max_calls is not None and calls > max_calls:
-            raise ResearchBenchError("call budget exhausted")
-        if max_tokens is not None and tokens > max_tokens:
-            raise ResearchBenchError("token budget exhausted")
+    ledger = _BudgetLedger(
+        max_calls=max_calls, max_tokens=max_tokens, live=live, reservation=live_reservation
+    )
 
     stopped_early = False
     checkpoint_triggered: int | None = None
@@ -439,8 +587,16 @@ def run_research_pack_bench(
     for task in tasks:
         if task.plan_nodes < 2:
             continue
-        pack_a = arm_a_pack(task, repo)
-        items_ranked = retrieval_items(task, repo, expand=True)
+        if live:
+            held_a = ledger.admit("retrieval:arm_a", calls=1, tokens=MAX_PACK_TOKEN_BUDGET)
+            pack_a = arm_a_pack(task, repo, local_only=False)
+            ledger.settle(held_a, calls=1, tokens=0)
+            held_items = ledger.admit("retrieval:ranked", calls=1, tokens=MAX_PACK_TOKEN_BUDGET)
+            items_ranked = retrieval_items(task, repo, expand=True, local_only=False)
+            ledger.settle(held_items, calls=1, tokens=0)
+        else:
+            pack_a = arm_a_pack(task, repo, local_only=True)
+            items_ranked = retrieval_items(task, repo, expand=True, local_only=True)
         findings: list[Finding] = []
         citation_errors = 0
         kept: tuple[Finding, ...] = ()
@@ -452,11 +608,19 @@ def run_research_pack_bench(
         if researchers is None and not fixture_mode:
             raise ResearchBenchError("researchers are required for a live run")
         if researchers is not None:
-            raw = researchers(task, researcher_call_cap, researcher_token_cap)
+            call_cap, token_cap = ledger.bound_caps(researcher_call_cap, researcher_token_cap)
+            held_research = ledger.admit(
+                "researchers", calls=call_cap if live else 1, tokens=token_cap if live else 0
+            )
+            raw = researchers(task, call_cap, token_cap)
             raw_findings: list[Mapping[str, Any]]
             if isinstance(raw, Mapping):
-                research_free = int(raw.get("free_tokens") or 0)
-                research_calls = int(raw.get("calls") or 1)
+                research_free = _require_non_negative_int(
+                    raw.get("free_tokens") or 0, "researcher free_tokens"
+                )
+                research_calls = _require_non_negative_int(
+                    raw.get("calls") or 1, "researcher calls"
+                )
                 payload = raw.get("findings") or []
                 raw_findings = list(payload) if isinstance(payload, list) else []
             else:
@@ -470,10 +634,17 @@ def run_research_pack_bench(
                 grant_researcher_tool(tool)
                 granted.append(item)
             findings = list(drop_uncited(granted))
-            _account_usage(research_calls, research_free)
+            ledger.settle(held_research, calls=research_calls, tokens=research_free)
             if synthesizer is not None:
+                held_synth = ledger.admit(
+                    "synthesizer", calls=1, tokens=worker_budget if live else 0
+                )
                 synth = synthesizer(task, findings, repo, worker_budget)
-                synth_frontier = int(synth.get("frontier_tokens") or 0)
+                if not isinstance(synth, Mapping):
+                    raise ResearchBenchError("synthesizer result must be an object")
+                synth_frontier = _require_non_negative_int(
+                    synth.get("frontier_tokens") or 0, "synthesizer frontier_tokens"
+                )
                 synth_calls = 1
                 claimed = synth.get("kept") or findings
                 verified: list[Finding] = []
@@ -497,14 +668,20 @@ def run_research_pack_bench(
                 kept = tuple(verified)
                 pack_b, _ignored, kept = synthesize_pack(task, kept, repo, worker_budget)
                 del _ignored
+                ledger.settle(held_synth, calls=synth_calls, tokens=synth_frontier)
             else:
                 pack_b, citation_errors, kept = synthesize_pack(task, findings, repo, worker_budget)
-                synth_calls = 1
-            _account_usage(synth_calls, synth_frontier)
+                synth_calls = 0 if live else 1
+                ledger.settle(
+                    BudgetReservation("synthesis:local", calls=0, tokens=0),
+                    calls=synth_calls,
+                    tokens=synth_frontier,
+                )
         pack_c, size_ok = pad_arm_c(items_ranked, estimate_tokens(pack_b) if pack_b else 0)
         repeated, _share = _repeated_share(kept, pack_a)
 
         def _run(current: BenchTask, pack: str, arm: str) -> ArmResult:
+            held = ledger.admit(f"worker:{arm}", calls=1, tokens=worker_budget if live else 0)
             row = run_arm(
                 current,
                 arm=arm,
@@ -513,7 +690,7 @@ def run_research_pack_bench(
                 worker_budget=worker_budget,
                 worker=worker,
             )
-            _account(row)
+            ledger.settle(held, calls=1, tokens=row.frontier_tokens + row.free_tokens)
             return row
 
         row_a = _run(task, pack_a, "A")

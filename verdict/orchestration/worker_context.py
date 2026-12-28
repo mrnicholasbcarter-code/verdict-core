@@ -722,6 +722,31 @@ def _provide_hindsight(node: WorkNode, repo: Path, _symbols: tuple[str, ...]) ->
     return "\n".join(hit.content_l1 for hit in outcome.hits)
 
 
+#: Hard ceiling on the estimated pack budget, whatever the byte allowance says.
+MAX_PACK_TOKEN_BUDGET = 4096
+
+#: Provider ids proven to stay on this machine. Local-only retrieval keeps
+#: exactly these and drops every other id, including unknown ones: an
+#: unrecognised provider is never assumed local.
+_LOCAL_PROVIDER_IDS = frozenset({"docs", "adrs", "code", "research"})
+
+
+def local_only_providers() -> tuple[Any, ...]:
+    """Default providers that cannot leave this machine.
+
+    Fail-closed: anything not named in ``_LOCAL_PROVIDER_IDS`` is dropped, so a
+    newly added network-backed provider is excluded by default. Production
+    callers keep the full default set: this is only used when ``local_only=True``.
+    """
+    from verdict.providers.collect import default_providers
+
+    return tuple(
+        provider
+        for provider in default_providers()
+        if str(getattr(provider, "provider_id", "")) in _LOCAL_PROVIDER_IDS
+    )
+
+
 def build_worker_context(
     node: WorkNode,
     *,
@@ -729,6 +754,7 @@ def build_worker_context(
     max_context_bytes: int = 60_000,
     context_plan: ContextPlan | None = None,
     mandatory_prompt_tokens: int = 0,
+    local_only: bool = False,
 ) -> WorkerContext:
     """Build a narrow pack, or explicit empty context if the allowance cannot fit.
 
@@ -740,7 +766,7 @@ def build_worker_context(
         if context_plan is not None and context_plan.candidate_context_window is not None
         else "conservative_unknown_candidate"
     )
-    budget = min(4096, max(0, max_context_bytes // 4))
+    budget = min(MAX_PACK_TOKEN_BUDGET, max(0, max_context_bytes // 4))
     if context_plan is not None:
         ceiling = context_plan.input_token_budget
         if context_plan.candidate_context_window is not None:
@@ -874,6 +900,7 @@ def build_worker_context(
         symbols=symbols,
         depends_on=node.depends_on,
         timeout_seconds=0.6,
+        providers=local_only_providers() if local_only else None,
     )
     units.extend(provider_units)
     omissions.extend(provider_omissions)
@@ -1128,7 +1155,7 @@ def project_research_pack(
         if context_plan and context_plan.candidate_context_window is not None
         else research.context.budget_source
     )
-    budget = min(4096, max(0, max_context_bytes // 4))
+    budget = min(MAX_PACK_TOKEN_BUDGET, max(0, max_context_bytes // 4))
     if context_plan is not None:
         ceiling = context_plan.input_token_budget
         if context_plan.candidate_context_window is not None:
@@ -1253,7 +1280,7 @@ def merge_coordinator_context(
         existing.add(item.unit_id)
     omissions = list(dict.fromkeys((*context.omissions, *extra_omissions)))
     budget_source = context.budget_source
-    budget = min(4096, max(0, max_context_bytes // 4))
+    budget = min(MAX_PACK_TOKEN_BUDGET, max(0, max_context_bytes // 4))
     if context_plan is not None:
         ceiling = context_plan.input_token_budget
         if context_plan.candidate_context_window is not None:

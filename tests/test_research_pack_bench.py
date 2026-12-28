@@ -368,3 +368,353 @@ def test_stop_rule_records_early_break(tmp_path: Path) -> None:
     assert report["checkpoint_triggered"] == 1
     assert report["stop_action"] == "stop now"
     assert len(report["per_task"]) == 1
+
+
+def _stop_after_one(tmp_path: Path) -> Path:
+    rule = tmp_path / "stop-after-one.yaml"
+    rule.write_text(
+        "options: [drop]\nexpected_result: x\ndecided_by: operator\n"
+        "checkpoints:\n  - after_tasks: 1\n"
+        "    continue_if: B.first_attempt_pass > 1\n"
+        "    else: stop now\n",
+        encoding="utf-8",
+    )
+    return rule
+
+
+def _quiet_worker(task, pack, route, budget):
+    return {"passed": True, "frontier_tokens": 0, "free_tokens": 0}
+
+
+def test_researcher_caps_are_bounded_by_remaining_tokens() -> None:
+    seen: list[tuple[int, int]] = []
+
+    def researchers(task, call_cap, token_cap):
+        seen.append((call_cap, token_cap))
+        return [{"claim": "return value + 1", "source": "widget.py"}]
+
+    report = run_research_pack_bench(
+        task_set=LABELLED_TASKS,
+        stop_rule=STOP,
+        repo=LABELLED_REPO,
+        worker_route="fixture/worker",
+        worker_budget=512,
+        worker=_quiet_worker,
+        researchers=researchers,
+        researcher_call_cap=4,
+        researcher_token_cap=8_000,
+        max_tokens=100,
+        fixture_mode=True,
+    )
+    assert report["per_task"]
+    assert seen == [(4, 100), (4, 100)]
+
+
+def test_researcher_caps_are_bounded_by_remaining_calls() -> None:
+    seen: list[tuple[int, int]] = []
+
+    def researchers(task, call_cap, token_cap):
+        seen.append((call_cap, token_cap))
+        return [{"claim": "return value + 1", "source": "widget.py"}]
+
+    with pytest.raises(ResearchBenchError, match="call budget exhausted"):
+        run_research_pack_bench(
+            task_set=LABELLED_TASKS,
+            stop_rule=STOP,
+            repo=LABELLED_REPO,
+            worker_route="fixture/worker",
+            worker_budget=512,
+            worker=_quiet_worker,
+            researchers=researchers,
+            researcher_call_cap=4,
+            researcher_token_cap=8_000,
+            max_calls=2,
+            fixture_mode=True,
+        )
+    assert seen == [(2, 8_000)]
+
+
+def test_exhausted_budget_refuses_before_the_next_invocation() -> None:
+    def run_once() -> tuple[str, int, int]:
+        research_calls = {"n": 0}
+        worker_calls = {"n": 0}
+
+        def researchers(task, call_cap, token_cap):
+            research_calls["n"] += 1
+            return [{"claim": "return value + 1", "source": "widget.py"}]
+
+        def worker(task, pack, route, budget):
+            worker_calls["n"] += 1
+            return {"passed": True, "frontier_tokens": 0, "free_tokens": 0}
+
+        with pytest.raises(ResearchBenchError) as excinfo:
+            run_research_pack_bench(
+                task_set=LABELLED_TASKS,
+                stop_rule=STOP,
+                repo=LABELLED_REPO,
+                worker_route="fixture/worker",
+                worker_budget=512,
+                worker=worker,
+                researchers=researchers,
+                max_calls=5,
+                fixture_mode=True,
+            )
+        return str(excinfo.value), research_calls["n"], worker_calls["n"]
+
+    first = run_once()
+    second = run_once()
+    assert first == second
+    assert first == ("call budget exhausted", 1, 3)
+
+
+def test_exhausted_token_budget_refusal_is_deterministic() -> None:
+    def run_once() -> tuple[str, int]:
+        research_calls = {"n": 0}
+
+        def researchers(task, call_cap, token_cap):
+            research_calls["n"] += 1
+            return {
+                "findings": [{"claim": "return value + 1", "source": "widget.py"}],
+                "free_tokens": 50,
+                "calls": 1,
+            }
+
+        with pytest.raises(ResearchBenchError) as excinfo:
+            run_research_pack_bench(
+                task_set=LABELLED_TASKS,
+                stop_rule=STOP,
+                repo=LABELLED_REPO,
+                worker_route="fixture/worker",
+                worker_budget=512,
+                worker=_quiet_worker,
+                researchers=researchers,
+                max_tokens=10,
+                fixture_mode=True,
+            )
+        return str(excinfo.value), research_calls["n"]
+
+    first = run_once()
+    second = run_once()
+    assert first == second
+    assert first == ("token budget exhausted", 1)
+
+
+def test_live_run_without_a_reservation_refuses_before_any_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "verdict.orchestration.worker_context.collect_provider_units",
+        lambda **kwargs: ((), (), "unknown"),
+    )
+    invoked = {"n": 0}
+
+    def researchers(task, call_cap, token_cap):
+        invoked["n"] += 1
+        return []
+
+    def worker(task, pack, route, budget):
+        invoked["n"] += 1
+        return {"passed": True, "frontier_tokens": 0, "free_tokens": 0}
+
+    with pytest.raises(ResearchBenchError, match="no provable reservation"):
+        run_research_pack_bench(
+            task_set=LABELLED_TASKS,
+            stop_rule=STOP,
+            repo=LABELLED_REPO,
+            worker_route="live/worker",
+            worker_budget=512,
+            worker=worker,
+            researchers=researchers,
+            allow_live=True,
+            max_calls=10,
+            max_tokens=10_000,
+            fixture_mode=False,
+        )
+    assert invoked["n"] == 0
+
+
+def test_live_reservation_must_cover_every_invocation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from verdict.research_pack_bench import LiveReservation
+
+    monkeypatch.setattr(
+        "verdict.orchestration.worker_context.collect_provider_units",
+        lambda **kwargs: ((), (), "unknown"),
+    )
+    invoked = {"n": 0}
+
+    def researchers(task, call_cap, token_cap):
+        invoked["n"] += 1
+        return []
+
+    def worker(task, pack, route, budget):
+        invoked["n"] += 1
+        return {"passed": True, "frontier_tokens": 0, "free_tokens": 0}
+
+    with pytest.raises(ResearchBenchError, match="reservation cannot cover"):
+        run_research_pack_bench(
+            task_set=LABELLED_TASKS,
+            stop_rule=STOP,
+            repo=LABELLED_REPO,
+            worker_route="live/worker",
+            worker_budget=512,
+            worker=worker,
+            researchers=researchers,
+            allow_live=True,
+            max_calls=10,
+            max_tokens=10_000,
+            reservation=LiveReservation("res-small", calls=1, tokens=20_000),
+            fixture_mode=False,
+        )
+    assert invoked["n"] == 0
+
+
+def test_live_run_with_a_provable_reservation_bounds_caps_and_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.research_pack_bench import LiveReservation
+
+    monkeypatch.setattr(
+        "verdict.orchestration.worker_context.collect_provider_units",
+        lambda **kwargs: ((), (), "unknown"),
+    )
+    seen: list[tuple[int, int]] = []
+
+    def researchers(task, call_cap, token_cap):
+        seen.append((call_cap, token_cap))
+        return [{"claim": "return value + 1", "source": "widget.py"}]
+
+    report = run_research_pack_bench(
+        task_set=LABELLED_TASKS,
+        stop_rule=_stop_after_one(tmp_path),
+        repo=LABELLED_REPO,
+        worker_route="live/worker",
+        worker_budget=512,
+        worker=_quiet_worker,
+        researchers=researchers,
+        researcher_call_cap=4,
+        researcher_token_cap=8_000,
+        allow_live=True,
+        max_calls=10,
+        max_tokens=5_000,
+        reservation=LiveReservation("res-1", calls=10, tokens=20_000),
+        fixture_mode=False,
+    )
+    assert report["fixture_mode"] is False
+    assert seen == [(4, 5_000)]
+
+
+def test_live_run_never_accounts_a_synthesis_call_it_did_not_make(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.research_pack_bench import LiveReservation
+
+    monkeypatch.setattr(
+        "verdict.orchestration.worker_context.collect_provider_units",
+        lambda **kwargs: ((), (), "unknown"),
+    )
+    report = run_research_pack_bench(
+        task_set=LABELLED_TASKS,
+        stop_rule=_stop_after_one(tmp_path),
+        repo=LABELLED_REPO,
+        worker_route="live/worker",
+        worker_budget=512,
+        worker=_quiet_worker,
+        researchers=lambda task, call_cap, token_cap: [
+            {"claim": "return value + 1", "source": "widget.py"}
+        ],
+        researcher_call_cap=1,
+        researcher_token_cap=1_000,
+        allow_live=True,
+        max_calls=6,
+        max_tokens=10_000,
+        reservation=LiveReservation("res-exact", calls=6, tokens=20_000),
+        fixture_mode=False,
+    )
+    assert report["per_task"]
+
+
+def test_local_only_providers_exclude_network_backed_providers() -> None:
+    from verdict.orchestration.worker_context import local_only_providers
+    from verdict.providers.collect import default_providers
+
+    providers = local_only_providers()
+    ids = tuple(str(getattr(p, "provider_id", "")) for p in providers)
+    assert ids
+    assert "hindsight" not in ids
+    assert all(pid for pid in ids)
+    assert len(providers) < len(default_providers())
+
+
+def test_local_only_context_build_makes_no_network_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    from verdict.orchestration.contracts import WorkNode
+    from verdict.orchestration.worker_context import build_worker_context
+
+    def explode(*args, **kwargs):
+        raise AssertionError("network egress during local-only retrieval")
+
+    monkeypatch.setattr("verdict.providers.hindsight._default_transport", explode)
+    monkeypatch.setattr("verdict.providers.hindsight.open_no_redirect", explode)
+    captured: dict[str, object] = {}
+
+    def fake_collect(**kwargs):
+        captured.update(kwargs)
+        return ((), (), "unknown")
+
+    monkeypatch.setattr("verdict.orchestration.worker_context.collect_provider_units", fake_collect)
+    task = load_task_set(LABELLED_TASKS)[0]
+    node = WorkNode(
+        task.task_id,
+        task.objective,
+        owned_files=task.owned_files,
+        required_context=task.required_context,
+        verification_command=task.verification_command,
+    )
+    context = build_worker_context(node, repo=LABELLED_REPO, local_only=True)
+    assert context.text is not None
+    providers = captured["providers"]
+    assert providers is not None
+    assert "hindsight" not in {str(getattr(p, "provider_id", "")) for p in providers}
+
+
+def test_default_context_still_uses_the_full_provider_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    from verdict.orchestration.contracts import WorkNode
+    from verdict.orchestration.worker_context import build_worker_context
+
+    captured: dict[str, object] = {}
+
+    def fake_collect(**kwargs):
+        captured.update(kwargs)
+        return ((), (), "unknown")
+
+    monkeypatch.setattr("verdict.orchestration.worker_context.collect_provider_units", fake_collect)
+    task = load_task_set(LABELLED_TASKS)[0]
+    node = WorkNode(
+        task.task_id,
+        task.objective,
+        owned_files=task.owned_files,
+        required_context=task.required_context,
+        verification_command=task.verification_command,
+    )
+    build_worker_context(node, repo=LABELLED_REPO)
+    assert captured["providers"] is None
+
+
+def test_fixture_bench_run_makes_no_network_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    def explode(*args, **kwargs):
+        raise AssertionError("network egress during fixture bench")
+
+    monkeypatch.setattr("verdict.providers.hindsight._default_transport", explode)
+    monkeypatch.setattr("verdict.providers.hindsight.open_no_redirect", explode)
+    report = run_research_pack_bench(
+        task_set=LABELLED_TASKS,
+        stop_rule=STOP,
+        repo=LABELLED_REPO,
+        worker_route="fixture/worker",
+        worker_budget=512,
+        worker=_quiet_worker,
+        researchers=lambda task, call_cap, token_cap: [
+            {"claim": "return value + 1", "source": "widget.py"}
+        ],
+        fixture_mode=True,
+    )
+    assert report["fixture_mode"] is True
