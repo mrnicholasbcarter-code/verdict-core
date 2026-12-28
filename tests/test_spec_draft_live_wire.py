@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -14,6 +15,7 @@ from verdict.orchestration.contracts import (
     CapacityClass,
     EligibilityStage,
     RouteVerdict,
+    WorkerTerminal,
     route_family,
 )
 from verdict.repository_identity import RepositoryIdentity
@@ -35,7 +37,7 @@ def _verdict(route_id: str, capacity: CapacityClass) -> RouteVerdict:
 
 
 @pytest.fixture(autouse=True)
-def _ratings(monkeypatch):
+def _ratings(monkeypatch: pytest.MonkeyPatch) -> None:
     from tests.test_planner_band import _record, _score, _snapshot
 
     routes = ["pa/claude-alpha", "pb/gpt-beta", "pc/gemini-gamma", "pa/claude-paid"]
@@ -48,14 +50,17 @@ class _FakeSelector:
         self.frontier = frontier
         self.worker = worker
         self.calls: list[Any] = []
+        self.band: Any = None
 
-    def inventory_route_ids(self):
+    def inventory_route_ids(self) -> list[str]:
         return [v.route_id for v in self.frontier + self.worker]
 
-    def set_planner_band(self, band):
+    def set_planner_band(self, band: Any) -> None:
         self.band = band
 
-    def select(self, requirements, *, now):
+    def select(
+        self, requirements: Any, *, now: Any
+    ) -> tuple[RouteVerdict | None, tuple[RouteVerdict, ...]]:
         from dataclasses import replace
 
         choices = sorted(
@@ -66,7 +71,7 @@ class _FakeSelector:
                 and v.capacity_class
                 in (CapacityClass.FREE, CapacityClass.SUBSCRIPTION, CapacityClass.UNKNOWN)
             ),
-            key=lambda v: v.rank,
+            key=lambda v: int(v.rank or 0),
         )
         return (replace(choices[0], reached=EligibilityStage.SELECTED) if choices else None), tuple(
             self.frontier
@@ -146,6 +151,145 @@ def test_live_deps_assembly_and_cross_family_routes(tmp_path: Path) -> None:
     assert candidates
     assert all(route_family(route) not in excluded for route in candidates)
     assert "pm/claude-paid" not in candidates
+
+
+def test_drafter_429_fails_over_and_draft_proceeds(tmp_path: Path) -> None:
+    import json
+
+    from tests.test_spec_draft_gates import _valid_texts
+    from tests.test_spec_draft_orchestration import _base_kwargs, _entry, _repo
+    from verdict.orchestration.contracts import WorkerTerminal
+
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    executor = _FakeExecutor(
+        [
+            WorkerTerminal(ok=False, error="slow down", status_code=429),
+            WorkerTerminal(ok=True, output=json.dumps(_valid_texts())),
+            SimpleNamespace(ok=True, output='{"blocking": []}'),
+            SimpleNamespace(ok=True, output='{"status":"PASS","findings":[],"detail":"clean"}'),
+        ]
+    )
+    deps = _deps(tmp_path, executor)
+    deps["publish"] = False
+    outcome = sd._draft_spec(
+        root=repo, home=home, issue=42, live_factory=lambda _goal: deps, **_base_kwargs(_entry())
+    )
+
+    assert outcome.status is sd._DraftStatus.AWAITING_APPROVAL
+    assert [call["route_id"] for call in executor.calls[:2]] == [
+        "pa/claude-alpha:free",
+        "pb/gpt-beta:free",
+    ]
+    state = sd._read_draft_state(sd._issue_state_dir(home, "acme/widgets", 42, "c" * 64))
+    assert state is not None
+    assert [call["route"] for call in state.calls] == ["pa/claude-alpha:free", "pb/gpt-beta:free"]
+
+
+def test_drafter_all_eligible_routes_429_has_truthful_detail(tmp_path: Path) -> None:
+    from tests.test_spec_draft_orchestration import _base_kwargs, _entry, _repo
+    from verdict.orchestration.contracts import WorkerTerminal
+
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    executor = _FakeExecutor(
+        [
+            WorkerTerminal(ok=False, error="slow down", status_code=429),
+            WorkerTerminal(ok=False, error="slow down", status_code=429),
+        ]
+    )
+    deps = _deps(tmp_path, executor)
+    deps["publish"] = False
+    outcome = sd._draft_spec(
+        root=repo, home=home, issue=42, live_factory=lambda _goal: deps, **_base_kwargs(_entry())
+    )
+
+    assert outcome.status is sd._DraftStatus.ROUTE_UNAVAILABLE
+    assert "drafter_rate_limited status=429" in outcome.detail
+    assert "pa/claude-alpha:free" in outcome.detail
+    assert "pb/gpt-beta:free" in outcome.detail
+    assert len(executor.calls) == 2
+
+
+def test_malformed_drafter_output_does_not_fail_over(tmp_path: Path) -> None:
+    from tests.test_spec_draft_orchestration import _base_kwargs, _entry, _repo
+
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    executor = _FakeExecutor([SimpleNamespace(ok=True, output="{malformed") for _ in range(3)])
+    deps = _deps(tmp_path, executor)
+    deps["publish"] = False
+    outcome = sd._draft_spec(
+        root=repo, home=home, issue=42, live_factory=lambda _goal: deps, **_base_kwargs(_entry())
+    )
+
+    assert outcome.status is sd._DraftStatus.DRAFT_UNPARSEABLE
+    assert len(executor.calls) == 3  # Revisions may repeat the selected route, never fail over.
+    assert {call["route_id"] for call in executor.calls} == {"pa/claude-alpha:free"}
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        WorkerTerminal(ok=False, error="provider unavailable", status_code=503),
+        WorkerTerminal(ok=False, error="transport: connection refused"),
+        WorkerTerminal(ok=False, error="rate limit exceeded"),
+        ConnectionError("private connection detail"),
+    ],
+)
+def test_transport_and_provider_5xx_fail_over(tmp_path: Path, failure: Any) -> None:
+    import json
+
+    from tests.test_spec_draft_gates import _valid_texts
+
+    executor = _FakeExecutor([failure, SimpleNamespace(ok=True, output=json.dumps(_valid_texts()))])
+    budget = sd._RevisionBudget(max_calls=8)
+    budget.calls = 1  # The revision loop has already charged for the first route.
+    bundle, problem = sd._run_drafter_call(
+        executor=executor,
+        selection="pa/claude-alpha:free",
+        prompt="prompt",
+        cwd=tmp_path,
+        budget=budget,
+        next_route=lambda _attempted, _families: "pb/gpt-beta:free",
+    )
+
+    assert bundle is not None and problem is None
+    assert [call["route_id"] for call in executor.calls] == [
+        "pa/claude-alpha:free",
+        "pb/gpt-beta:free",
+    ]
+    assert budget.calls == 2
+
+
+def test_drafter_failover_attempt_cap_is_respected(tmp_path: Path) -> None:
+    from verdict.orchestration.contracts import WorkerTerminal
+
+    routes = iter(["pb/gpt-beta:free", "pc/gemini-gamma:free", "pd/other-delta:free"])
+    selected: list[frozenset[str]] = []
+
+    def next_route(attempted: frozenset[str], _families: frozenset[str]) -> str | None:
+        selected.append(attempted)
+        return next(routes, None)
+
+    executor = _FakeExecutor(
+        [WorkerTerminal(ok=False, error="slow down", status_code=429) for _ in range(3)]
+    )
+    budget = sd._RevisionBudget(max_calls=8)
+    budget.calls = 1  # The revision loop has already charged for the first route.
+    _bundle, outcome = sd._run_drafter_call(
+        executor=executor,
+        selection="pa/claude-alpha:free",
+        prompt="prompt",
+        cwd=tmp_path,
+        budget=budget,
+        next_route=next_route,
+    )
+
+    assert outcome is not None and outcome.status is sd._DraftStatus.ROUTE_UNAVAILABLE
+    assert len(executor.calls) == sd._DRAFTER_ROUTE_ATTEMPTS
+    assert budget.calls == sd._DRAFTER_ROUTE_ATTEMPTS
+    assert len(selected) == sd._DRAFTER_ROUTE_ATTEMPTS - 1
 
 
 def test_live_deps_refuse_metered_only_or_missing_cross_family(tmp_path: Path) -> None:
@@ -251,7 +395,7 @@ def test_publish_runner_uses_extended_timeout(
         seen.append({"argv": argv, **kwargs})
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
-    monkeypatch.setattr(sd.subprocess, "run", _run)
+    monkeypatch.setattr(subprocess, "run", _run)
     deps = _deps(tmp_path, _FakeExecutor([]))
     deps["publish_runner"](["custom-tool", "push"], tmp_path)
     assert seen[0]["argv"] == ["custom-tool", "push"]
@@ -262,7 +406,7 @@ def test_publish_runner_uses_extended_timeout(
 def test_approval_poll_port_fails_closed_and_approves_only_verified(tmp_path: Path) -> None:
     calls: list[dict[str, Any]] = []
     approval = SimpleNamespace(merge_sha="a" * 40, pr_url="https://github.com/o/r/pull/1")
-    outcome = [approval, None, None]
+    outcome: list[Any] = [approval, None, None]
 
     def _checker(**kwargs: Any) -> tuple[Any, Any]:
         calls.append(kwargs)
@@ -278,7 +422,7 @@ def test_approval_poll_port_fails_closed_and_approves_only_verified(tmp_path: Pa
         change_id_resolver=lambda: "issue-9-demo",
         design_checker=_checker,
     )
-    ctx = SimpleNamespace()
+    ctx = cast(Any, SimpleNamespace())
     result = port(ctx)
     assert result is not None
     assert result.event is StoryEvent.DESIGN_APPROVED
@@ -321,7 +465,7 @@ def test_approval_poll_port_default_change_id_from_intake(
     port = sd._make_approval_poll_port(
         root=tmp_path, home=tmp_path, issue=12, design_checker=_checker
     )
-    assert port(SimpleNamespace()) is not None
+    assert port(cast(Any, SimpleNamespace())) is not None
     assert seen == ["issue-12-add-live-wire"]
 
 
@@ -437,7 +581,7 @@ def test_missing_band_is_bounded_after_reservation(tmp_path: Path) -> None:
     root = _repo(tmp_path)
     goals = []
 
-    def unavailable(goal):
+    def unavailable(goal: str) -> Any:
         goals.append(goal)
         raise PlannerBandError("private metadata path")
 

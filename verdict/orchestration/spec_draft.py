@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -393,6 +394,7 @@ def _reserve_draft_attempt(
     issue: int,
     content_digest: str,
     run: Callable[[], _DraftOutcome],
+    call_records: Sequence[dict[str, Any]] = (),
     clock: Callable[[], float] = time.time,
 ) -> _DraftOutcome:
     """Durably record a started attempt before ``run``; bound to 3 per content digest."""
@@ -430,8 +432,10 @@ def _reserve_draft_attempt(
         if not isinstance(outcome, _DraftOutcome):
             raise TypeError("attempt callback must return _DraftOutcome")
         status = _DraftStatus(outcome.status)
+        base_state = state if outcome.charge_budget else previous_state
         state = replace(
-            state if outcome.charge_budget else previous_state,
+            base_state,
+            calls=tuple([*base_state.calls, *(dict(call) for call in call_records)]),
             outcome={"status": status.value, "detail": outcome.detail, "pr_url": outcome.pr_url},
         )
         _write_draft_state(state_dir, state)
@@ -1645,6 +1649,7 @@ _DRAFTER_CATEGORY_RE = re.compile(r"[a-z][a-z0-9_]{0,40}")
 _DRAFTER_FAILURES = FailureIntelligence()
 _HTTP_STATUS_MIN = 100
 _HTTP_STATUS_MAX = 599
+_DRAFTER_ROUTE_ATTEMPTS = 3
 
 
 def _http_status_code(value: Any) -> int | None:
@@ -1677,6 +1682,13 @@ def _classify_failed_drafter_call(terminal: Any) -> _DraftOutcome:
     category = (
         classified.category if _DRAFTER_CATEGORY_RE.fullmatch(classified.category) else "unknown"
     )
+    if category == "unknown" and re.search(
+        r"(?i)\b(?:connection(?:error|failed|failure|refused|reset)?|connect(?:ion)?|transport)\b",
+        observed.error,
+    ):
+        category = "transport_temporary"
+    if category == "unknown" and re.search(r"(?i)\brate[\s_-]?limit(?:ed|ing)?\b", observed.error):
+        category = "rate_limited"
     # Direct-gateway names some failures in ``error``; the shared classifier
     # currently leaves the exact token ``empty_output`` as unknown.
     if observed.error == "empty_output" or (
@@ -1691,10 +1703,53 @@ def _classify_failed_drafter_call(terminal: Any) -> _DraftOutcome:
     return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, detail)
 
 
+def _is_transport_exception(exc: Exception) -> bool:
+    """Recognize common transport exceptions without retaining their message text."""
+    name = type(exc).__name__.lower()
+    if "timeout" in name:
+        return False
+    if any(token in name for token in ("connection", "connect", "transport", "network")):
+        return True
+    network_errnos = {
+        errno.ECONNABORTED,
+        errno.ECONNREFUSED,
+        errno.ECONNRESET,
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.EPIPE,
+    }
+    return isinstance(exc, OSError) and exc.errno in network_errnos
+
+
+def _is_transient_drafter_failure(terminal: Any, outcome: _DraftOutcome) -> bool:
+    """Allow only rate limits, transport failures and provider 5xx to try another route."""
+    status = _http_status_code(getattr(terminal, "status_code", None))
+    if status == 429 or outcome.detail.startswith("drafter_rate_limited"):
+        return True
+    if outcome.detail.startswith("drafter_upstream_temporary"):
+        return True
+    return outcome.detail == "drafter_transport_temporary"
+
+
+def _drafter_attempt_detail(outcome: _DraftOutcome, routes: Sequence[str]) -> _DraftOutcome:
+    """Append bounded route evidence to an exhausted transient drafter failure."""
+    attempted = ",".join(route[:100] for route in routes)[:240]
+    return replace(outcome, detail=f"{outcome.detail} attempted_routes={attempted}")
+
+
 def _run_drafter_call(
-    *, executor: Any, selection: str | None, prompt: str, cwd: Path, timeout_seconds: float = 600.0
+    *,
+    executor: Any,
+    selection: str | None,
+    prompt: str,
+    cwd: Path,
+    timeout_seconds: float = 600.0,
+    budget: _RevisionBudget | None = None,
+    next_route: Callable[[frozenset[str], frozenset[str]], str | None] | None = None,
+    independent_families: frozenset[str] = frozenset(),
+    on_call: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
-    """Run one tool-free drafter call on a selected route and parse strict output JSON."""
+    """Run bounded tool-free drafter attempts, failing over only for transient transport errors."""
     if not isinstance(selection, str) or not selection.strip():
         return None, _DraftOutcome(
             _DraftStatus.ROUTE_UNAVAILABLE, "no frontier drafter route", charge_budget=False
@@ -1705,17 +1760,69 @@ def _run_drafter_call(
         return None, _DraftOutcome(
             _DraftStatus.ROUTE_UNAVAILABLE, "answer-only executor required", charge_budget=False
         )
-    try:
-        terminal = asyncio.run(
-            wrapped.run(prompt, route_id=selection, cwd=Path(cwd), timeout_seconds=timeout_seconds)
-        )
-    except TimeoutError:
-        return None, _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "drafter timeout")
-    except OrchestrationError:
-        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter refused")
-    if not getattr(terminal, "ok", False):
-        return None, _classify_failed_drafter_call(terminal)
-    return _parse_draft_output(getattr(terminal, "output", ""))
+
+    route = selection
+    attempted: list[str] = []
+    for attempt in range(_DRAFTER_ROUTE_ATTEMPTS):
+        if attempt and budget is not None and not budget.charge_call():
+            return None, _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "call or wall ceiling")
+        started = time.monotonic()
+        terminal: Any = None
+        bundle: _DraftBundle | None
+        problem: _DraftOutcome | None
+        try:
+            terminal = asyncio.run(
+                wrapped.run(prompt, route_id=route, cwd=Path(cwd), timeout_seconds=timeout_seconds)
+            )
+            if not getattr(terminal, "ok", False):
+                bundle, problem = None, _classify_failed_drafter_call(terminal)
+            else:
+                bundle, problem = _parse_draft_output(getattr(terminal, "output", ""))
+        except TimeoutError:
+            bundle, problem = None, _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "drafter timeout")
+        except OrchestrationError:
+            bundle, problem = None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter refused")
+        except Exception as exc:
+            if not _is_transport_exception(exc):
+                raise
+            terminal = WorkerTerminal(ok=False, error=f"transport: {type(exc).__name__}")
+            bundle, problem = None, _classify_failed_drafter_call(terminal)
+
+        attempted.append(route)
+        if on_call is not None:
+            on_call(
+                {
+                    "kind": "spec_drafting",
+                    "route": route,
+                    "family": route_family(route) or "unrecorded",
+                    "status": problem.detail[:120] if problem is not None else "ok",
+                    "seconds": round(max(0.0, time.monotonic() - started), 3),
+                }
+            )
+        if bundle is not None or problem is None:
+            return bundle, problem
+        if (
+            terminal is None
+            or _DraftStatus(problem.status) is not _DraftStatus.ROUTE_UNAVAILABLE
+            or not _is_transient_drafter_failure(terminal, problem)
+        ):
+            return None, problem
+
+        if attempt + 1 >= _DRAFTER_ROUTE_ATTEMPTS:
+            return None, _drafter_attempt_detail(problem, attempted)
+        if next_route is None:
+            return None, problem
+        try:
+            following = next_route(frozenset(attempted), independent_families)
+        except (OSError, RuntimeError, ValueError):
+            following = None
+        if not isinstance(following, str) or not following.strip() or following in attempted:
+            return None, _drafter_attempt_detail(problem, attempted)
+        route = following
+
+    if problem is None:
+        return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter attempt missing")
+    return None, _drafter_attempt_detail(problem, attempted)
 
 
 def _default_validator_runner(argv: list[str], cwd: Path) -> Any:
@@ -2722,6 +2829,8 @@ def _draft_spec(
     def _local_change_check() -> bool:
         return _has_existing_change(Path(root), base_sha, change_id)
 
+    call_records: list[dict[str, Any]] = []
+
     _exists, guard_problem = _guard_intake_action(
         repository=entry.repository,
         issue=issue,
@@ -2778,6 +2887,7 @@ def _draft_spec(
         reviewer_call: Callable[[str, _DraftBundle], Any] | None = reviewer_call,
         reviewer_candidates: Sequence[str] = reviewer_candidates,
         builder_route: str = builder_route,
+        next_drafter_route: Callable[[frozenset[str], frozenset[str]], str | None] | None = None,
         publish: bool = publish,
         base_plan: Any = base_plan,
         publish_runner: Callable[[list[str], Path], Any] | None = publish_runner,
@@ -2790,10 +2900,21 @@ def _draft_spec(
         if effective_draft is None:
 
             def effective_draft(
-                prompt: str, _budget: _RevisionBudget
+                prompt: str, budget: _RevisionBudget
             ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
                 return _run_drafter_call(
-                    executor=executor, selection=selection, prompt=prompt, cwd=Path(root)
+                    executor=executor,
+                    selection=selection,
+                    prompt=prompt,
+                    cwd=Path(root),
+                    budget=budget,
+                    next_route=next_drafter_route,
+                    independent_families=frozenset(
+                        {reviewer_family}
+                        if (reviewer_family := route_family(rev_route or ""))
+                        else set()
+                    ),
+                    on_call=call_records.append,
                 )
 
         families = frozenset(route_family(r) for r in (selection or "", builder_route) if r)
@@ -2932,6 +3053,7 @@ def _draft_spec(
         issue=issue,
         content_digest=content_digest,
         run=_attempt,
+        call_records=call_records,
         clock=clock,
     )
 
@@ -3362,9 +3484,10 @@ def _build_live_specify_draft_deps(
     band, _, excluded = _prepare_planner_band(selector, now)
     inventory = frozenset(selector.inventory_route_ids())
     excluded = excluded.union(r for r in inventory if not _usable_model_route(r))
+    task_family = fingerprint_task(goal).task_family
     choice, _, _ = _select_planner_candidate(
         selector,
-        task_family=fingerprint_task(goal).task_family,
+        task_family=task_family,
         exclude_routes=excluded,
         exclude_pools=frozenset(),
         now=now,
@@ -3399,6 +3522,41 @@ def _build_live_specify_draft_deps(
             reviewer_pool.append(route_id)
     if not reviewer_pool:
         raise RuntimeError("no_cross_family_reviewer")
+
+    def _next_drafter_route(
+        attempted: frozenset[str], independent_families: frozenset[str]
+    ) -> str | None:
+        """Re-select only from the current admitted planner band and preserve reviewer family."""
+        current_now = datetime.now(timezone.utc)
+        try:
+            current_band, _, current_excluded = _prepare_planner_band(selector, current_now)
+            current_inventory = frozenset(selector.inventory_route_ids())
+            disallowed = current_excluded.union(attempted).union(
+                route_id
+                for route_id in current_inventory
+                if not _usable_model_route(route_id)
+                or route_family(route_id) in independent_families
+            )
+            next_choice, _, _ = _select_planner_candidate(
+                selector,
+                task_family=task_family,
+                exclude_routes=disallowed,
+                exclude_pools=frozenset(),
+                now=current_now,
+            )
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if (
+            next_choice is None
+            or next_choice.reached is not EligibilityStage.SELECTED
+            or not _frontier_eligible(next_choice)
+            or next_choice.route_id not in current_inventory
+            or next_choice.route_id in disallowed
+            or _strip_suffix(next_choice.route_id)
+            not in current_band.frontier_model_keys | current_band.fallback_model_keys
+        ):
+            return None
+        return next_choice.route_id
 
     live_executor = executor
     if live_executor is None:
@@ -3557,6 +3715,7 @@ def _build_live_specify_draft_deps(
         "draft_call": None,
         "executor": live_executor,
         "selection": selection,
+        "next_drafter_route": _next_drafter_route,
         "builder_route": builder_route,
         "reviewer_candidates": reviewer_pool,
         "builder_call": _builder_call,
