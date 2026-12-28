@@ -888,8 +888,8 @@ class OpenCodeReviewer:
                     # Constant detail: provider recovery matches on error text,
                     # and the offending name is never logged.
                     return self._error(route_id, str(raw_path), "unrepresentable diff name")
-            written_rule = _write_ocr_changed_test_include_rule(self._out_dir, include_paths)
             try:
+                written_rule = _write_ocr_changed_test_include_rule(self._out_dir, include_paths)
                 rule_path = authorize_write(
                     "reviewer", written_rule, output_dir=self._out_dir.resolve()
                 )

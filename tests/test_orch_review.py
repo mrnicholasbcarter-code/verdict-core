@@ -1553,3 +1553,20 @@ def test_rule_file_symlink_outside_out_dir_is_blocked_before_write(tmp_path: Pat
     with pytest.raises(IsolationError, match="escapes"):
         _write_ocr_changed_test_include_rule(out, ["tests/test_widget.py"])
     assert outside.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_review_returns_error_when_rule_file_symlink_escapes_out_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_OCR_KEY", "sk-secret-value")
+    out = tmp_path / "out"
+    out.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep-me", encoding="utf-8")
+    (out / "verdict-ocr-changed-test-include.json").symlink_to(outside)
+    runner = FakeRunner(OcrRun(exit_code=0, stdout="{}"))
+    result = _run(_reviewer(tmp_path, FakeSelector(_verdict()), runner))
+    assert result.status == "ERROR"
+    assert "review isolation refused" in result.detail
+    assert outside.read_text(encoding="utf-8") == "keep-me"
+    assert runner.calls == []

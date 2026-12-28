@@ -238,6 +238,15 @@ def _expand_commands(command: Sequence[str] | str | None) -> list[list[str]]:
             return _split_token_chain(tokens)
     if not tokens:
         return []
+    binary = Path(tokens[0]).name.lower()
+    if binary in _SHELL_BINARIES:
+        if "-c" not in tokens:
+            return []
+        index = tokens.index("-c")
+        if index + 1 >= len(tokens):
+            return []
+        # Recurse on the raw -c string so unspaced ; / && / & stay visible.
+        return _expand_commands(tokens[index + 1])
     unwrapped = _unwrap_tokens(tokens)
     if unwrapped is None:
         return []
@@ -247,7 +256,7 @@ def _expand_commands(command: Sequence[str] | str | None) -> list[list[str]]:
 
 
 def _has_unquoted_chain(command: str) -> bool:
-    return any(marker in command for marker in ("&&", "||", ";", "|"))
+    return any(marker in command for marker in ("&&", "||", ";", "|", "&"))
 
 
 def _split_shell_chain(command: str) -> list[str] | None:
@@ -273,7 +282,7 @@ def _split_shell_chain(command: str) -> list[str] | None:
             buf = []
             index += 2
             continue
-        if char in {";", "|"}:
+        if char in {";", "|", "&"}:
             parts.append("".join(buf).strip())
             buf = []
             index += 1
@@ -311,13 +320,6 @@ def _unwrap_tokens(tokens: Sequence[str]) -> list[str] | None:
         rest = [stripped, *words[1:]] if stripped else list(words[1:])
         return rest
     binary = Path(first).name.lower()
-    if binary in _SHELL_BINARIES:
-        if "-c" not in words:
-            return None
-        index = words.index("-c")
-        if index + 1 >= len(words):
-            return None
-        return _tokens(words[index + 1])
     if binary == "env":
         index = 1
         while index < len(words) and (
@@ -409,6 +411,8 @@ def _gh_api_mutates(tokens: Sequence[str]) -> bool:
         if token in _GH_API_BODY_FLAGS or token.startswith("--input="):
             saw_body = True
         if any(token.startswith(f"{flag}=") for flag in ("--field", "--raw-field", "--input")):
+            saw_body = True
+        if (token.startswith("-f") and token != "-f") or (token.startswith("-F") and token != "-F"):
             saw_body = True
         index += 1
     if method not in _HTTP_READ_METHODS:
