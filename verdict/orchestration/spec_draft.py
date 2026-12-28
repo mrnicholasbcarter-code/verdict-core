@@ -2511,6 +2511,7 @@ def _draft_spec(
     builder_route: str = "",
     validator_runner: Callable[[list[str], Path], Any] | None = None,
     publisher: Callable[..., _DraftOutcome] | None = None,
+    publish_gate: Callable[[str, Callable[[], _DraftOutcome]], _DraftOutcome] | None = None,
     publish: bool = False,
     base_plan: Any = None,
     publish_runner: Callable[[list[str], Path], Any] | None = None,
@@ -2743,17 +2744,23 @@ def _draft_spec(
         def _do_publish(change_dir: Path, _rels: tuple[Path, ...]) -> _DraftOutcome:
             from verdict.orchestration.spec_publish import _wip_push_runner
 
-            out = pub(
-                base_plan=base_plan,
-                worktree=change_dir.parents[2],
-                change_id=change_id,
-                branch=branch,
-                title=data.title,
-                body=body,
-                repository=entry.repository,
-                runner=publish_runner or _default_validator_runner,
-                push_runner=_wip_push_runner,
-            )
+            def _invoke_pub() -> _DraftOutcome:
+                result = pub(
+                    base_plan=base_plan,
+                    worktree=change_dir.parents[2],
+                    change_id=change_id,
+                    branch=branch,
+                    title=data.title,
+                    body=body,
+                    repository=entry.repository,
+                    runner=publish_runner or _default_validator_runner,
+                    push_runner=_wip_push_runner,
+                )
+                if not isinstance(result, _DraftOutcome):
+                    raise TypeError("publisher must return _DraftOutcome")
+                return result
+
+            out = publish_gate(branch, _invoke_pub) if publish_gate is not None else _invoke_pub()
             if not isinstance(out, _DraftOutcome):
                 raise TypeError("publisher must return _DraftOutcome")
             pub_box.append(out)
@@ -2809,27 +2816,6 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
         try:
             from verdict.story_lifecycle.effects import Effect, run_gated_effect
 
-            branch = f"verdict/issue-{ctx.issue}-design"
-            effect = Effect(
-                "SPECIFY",
-                "design_pr",
-                branch,
-                0,
-                {"branch": branch, "base": "main", "issue": ctx.issue},
-                "none",
-            )
-
-            def _dispatch(_identity: dict[str, Any]) -> Any:
-                drafted = _draft_spec(
-                    root=Path(ctx.repository), home=Path(home), issue=ctx.issue, **payload
-                )
-                return {
-                    "status": str(getattr(drafted.status, "value", drafted.status)),
-                    "detail": drafted.detail,
-                    "pr_url": drafted.pr_url,
-                    "charge_budget": drafted.charge_budget,
-                }
-
             def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
                 finder = payload.get("find_design_pr")
                 if not callable(finder):
@@ -2839,31 +2825,65 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                     return None
                 return {"identity": identity, "state": found.get("state") or "OPEN", **dict(found)}
 
-            gated = run_gated_effect(
-                ctx.lease,
-                repository=ctx.identity.repository,
+            def _publish_gate(
+                branch: str, invoke: Callable[[], _DraftOutcome]
+            ) -> _DraftOutcome:
+                effect = Effect(
+                    "SPECIFY",
+                    "design_pr",
+                    branch,
+                    0,
+                    {"branch": branch, "base": "main", "issue": ctx.issue},
+                    "none",
+                )
+
+                def _dispatch(_identity: dict[str, Any]) -> dict[str, Any]:
+                    drafted = invoke()
+                    return {
+                        "status": str(getattr(drafted.status, "value", drafted.status)),
+                        "detail": drafted.detail,
+                        "pr_url": drafted.pr_url,
+                        "charge_budget": drafted.charge_budget,
+                    }
+
+                gated = run_gated_effect(
+                    ctx.lease,
+                    repository=ctx.identity.repository,
+                    issue=ctx.issue,
+                    effect=effect,
+                    dispatch=_dispatch,
+                    read_only=_reconcile,
+                )
+                if gated is None:
+                    return _DraftOutcome(
+                        _DraftStatus.CREATION_UNCONFIRMED,
+                        "effect_unconfirmed",
+                    )
+                if isinstance(gated, Mapping) and gated.get("status"):
+                    return _DraftOutcome(
+                        str(gated.get("status")),
+                        str(gated.get("detail") or ""),
+                        pr_url=str(gated.get("pr_url") or ""),
+                        charge_budget=bool(gated.get("charge_budget", True)),
+                    )
+                if isinstance(gated, Mapping) and gated.get("pr_url"):
+                    return _DraftOutcome(
+                        _DraftStatus.AWAITING_APPROVAL,
+                        str(gated.get("detail") or "adopted design PR"),
+                        pr_url=str(gated["pr_url"]),
+                    )
+                return _DraftOutcome(
+                    _DraftStatus.CREATION_UNCONFIRMED,
+                    "effect_unconfirmed",
+                )
+
+            outcome = _draft_spec(
+                root=Path(ctx.repository),
+                home=Path(home),
                 issue=ctx.issue,
-                effect=effect,
-                dispatch=_dispatch,
-                read_only=_reconcile,
+                publish_gate=_publish_gate,
+                **payload,
             )
-            if gated is None:
-                return StageResult(StoryEvent.BLOCK, {"reason": "effect_unconfirmed"})
-            if isinstance(gated, Mapping) and gated.get("status"):
-                outcome = _DraftOutcome(
-                    str(gated.get("status")),
-                    str(gated.get("detail") or ""),
-                    pr_url=str(gated.get("pr_url") or ""),
-                    charge_budget=bool(gated.get("charge_budget", True)),
-                )
-            elif isinstance(gated, Mapping) and gated.get("pr_url"):
-                outcome = _DraftOutcome(
-                    _DraftStatus.AWAITING_APPROVAL,
-                    str(gated.get("detail") or "adopted design PR"),
-                    pr_url=str(gated["pr_url"]),
-                )
-            else:
-                outcome = gated
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             return StageResult(
                 StoryEvent.BLOCK,

@@ -608,3 +608,72 @@ def test_boundary_port_size_failure_is_not_charged(tmp_path: Path) -> None:
     assert result and result.event is StoryEvent.BLOCK
     assert result.evidence["draft_status"] == "size_not_drafted"
     assert not result.charge_budget
+
+
+def test_specify_port_builder_blocked_does_not_cache_design_pr_effect(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    entry = _entry()
+    calls = 0
+
+    def draft_call(*_args: Any) -> tuple[Any, Any]:
+        nonlocal calls
+        calls += 1
+        return _bundle(), None
+
+    deps = _base_kwargs(entry)
+    deps["draft_call"] = draft_call
+    deps["builder_call"] = lambda _b: '{"blocking": ["missing fixture"]}'
+    deps["reviewer_call"] = _pass_review
+    deps["publish"] = True
+    ctx = _ctx(repo)
+    port = sd._make_specify_draft_port(home=home, deps=deps)
+
+    first = port(ctx)
+    assert first and first.event is StoryEvent.BLOCK
+    assert first.evidence["draft_status"] == "builder_blocked"
+    first_calls = calls
+    assert first_calls > 0
+    assert not any(
+        e.kind == "intent" and e.fields.get("effect_kind") == "design_pr"
+        for e in ctx.lease.ledger.fold()
+    )
+
+    second = port(ctx)
+    assert second and second.event is StoryEvent.BLOCK
+    assert second.evidence["draft_status"] == "builder_blocked"
+    assert calls > first_calls
+
+
+def test_specify_port_ambiguous_publish_does_not_replay(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    home = tmp_path / "home"
+    entry = _entry()
+    pub_calls = 0
+
+    def flaky_publisher(**_kwargs: Any) -> sd._DraftOutcome:
+        nonlocal pub_calls
+        pub_calls += 1
+        raise RuntimeError("network lost after PR create")
+
+    deps = _base_kwargs(entry)
+    deps["draft_call"] = lambda *_: (_bundle(), None)
+    deps["builder_call"] = lambda _b: '{"blocking": []}'
+    deps["reviewer_call"] = _pass_review
+    deps["publish"] = True
+    deps["publisher"] = flaky_publisher
+    ctx = _ctx(repo)
+    port = sd._make_specify_draft_port(home=home, deps=deps)
+
+    first = port(ctx)
+    assert first and first.event is StoryEvent.BLOCK
+    assert pub_calls == 1
+    assert any(
+        e.kind == "intent" and e.fields.get("effect_kind") == "design_pr"
+        for e in ctx.lease.ledger.fold()
+    )
+
+    second = port(ctx)
+    assert second and second.event is StoryEvent.BLOCK
+    assert second.evidence["reason"] == "creation_unconfirmed:effect_unconfirmed"
+    assert pub_calls == 1
