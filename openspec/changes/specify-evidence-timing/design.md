@@ -19,13 +19,14 @@ Non-Goals:
 
 ## Decisions
 
-1. **Shared generic instruction**: Define `_EVIDENCE_TIMING_POLICY` next to `_INSTRUCTIONS` in `verdict/orchestration/spec_draft.py` and include it in `_INSTRUCTIONS`, `_builder_call`, and `_reviewer_call` so all three roles share the same boundary without drift.
+1. **Shared generic instruction**: Define `_EVIDENCE_TIMING_POLICY` and `_EVIDENCE_TIMING_GATE_POLICY` next to `_INSTRUCTIONS` in `verdict/orchestration/spec_draft.py`, reusing them across `_INSTRUCTIONS`, `_builder_call`, and `_reviewer_call` so all three roles share the same boundary without duplicated gate prose.
 2. **Concrete future-check contract**: Require pending acceptance tasks for unavailable volatile, installed, or external verification to specify owner, source, timing, pass criteria, and fail-closed stop, never invented or copied live values.
+   Keep build work and prerequisites pre-merge; only live checks that depend on merged `main` may use `(post-merge)`.
 3. **Preserve strict gate semantics**: Update only prompt text; keep `_evaluate_builder_payload`, `_evaluate_review_result`, `_run_revision_loop`, `_with_verbatim_acceptance`, and fencing helpers unchanged so every actual negative verdict still blocks.
 
 ## Risks / Trade-offs
 
-- Slightly longer prompts add a small fixed token overhead to drafter, builder, and reviewer calls, outweighed by fewer false rejections caused by conflating future verification with present evidence.
+- Slightly longer prompts add a small fixed token overhead to drafter, builder, and reviewer calls. Hypothesis: clearer timing guidance reduces false rejections caused by conflating future verification with present evidence; this remains unverified until live provider runs are evaluated.
 - Prompt guidance alone cannot replace live validation on provider routes; post-merge verification tracks real-model behavior.
 
 ## Security / trust implications
