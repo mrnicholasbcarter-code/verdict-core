@@ -73,3 +73,19 @@ def test_the_drafter_is_told_what_a_verification_task_must_name() -> None:
         "Every verification task names its owner, source of evidence, timing, pass criteria "
         "and fail-closed stop." in sd._INSTRUCTIONS
     )
+
+
+def test_one_oversized_finding_is_cut_and_hides_no_other() -> None:
+    outcome = sd._evaluate_builder_payload(json.dumps({"blocking": ["a" * 13_000, "short one"]}))
+    assert outcome is not None
+    first, second = outcome.feedback.splitlines()
+    assert first.startswith("- aaaa") and first.endswith(" [cut]")
+    assert len(first) <= sd._FINDING_LIMIT + len("- ")
+    assert second == "- short one"
+
+
+def test_a_later_finding_that_fits_is_kept() -> None:
+    findings = ["x" * 1900] * 7 + ["short one"]
+    outcome = sd._evaluate_builder_payload(json.dumps({"blocking": findings}))
+    assert outcome is not None and len(outcome.feedback) <= sd._FEEDBACK_LIMIT
+    assert outcome.feedback.splitlines()[-2:] == ["- short one", "- 1 more finding(s) not shown"]

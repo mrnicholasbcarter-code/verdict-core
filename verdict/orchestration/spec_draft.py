@@ -62,6 +62,8 @@ _CAP = 32
 _DETAIL_LIMIT = 500
 #: Gate findings one revision prompt may carry, so a draft can answer all of them.
 _FEEDBACK_LIMIT = 12_000
+#: One finding may not crowd out the others.
+_FINDING_LIMIT = 2_000
 
 
 def _publish_spec_draft_via_delivery(**kwargs: Any) -> _DraftOutcome:
@@ -127,18 +129,22 @@ class _DraftOutcome:
 
 
 def _bounded_feedback(findings: Sequence[str]) -> str:
-    """Whole findings, one per line, up to the limit, then how many were left out."""
-    # Redact before bounding: a partial credential may no longer match the detector.
-    lines = [f"- {' '.join(redact_text(item).split())}" for item in findings]
+    """One finding per line, each cut at its own limit, then how many did not fit."""
+    lines: list[str] = []
+    for item in findings:
+        # Redact before cutting: a partial credential may no longer match the detector.
+        text = " ".join(redact_text(item).split())
+        if len(text) > _FINDING_LIMIT:
+            text = text[: _FINDING_LIMIT - len(" [cut]")] + " [cut]"
+        lines.append(f"- {text}")
     if len("\n".join(lines)) <= _FEEDBACK_LIMIT:
         return "\n".join(lines)
     kept: list[str] = []
-    room = _FEEDBACK_LIMIT - 40
+    room = _FEEDBACK_LIMIT - len("- 9999 more finding(s) not shown")
     for line in lines:
-        if len(line) + 1 > room:
-            break
-        kept.append(line)
-        room -= len(line) + 1
+        if len(line) + 1 <= room:
+            kept.append(line)
+            room -= len(line) + 1
     return "\n".join([*kept, f"- {len(lines) - len(kept)} more finding(s) not shown"])
 
 
