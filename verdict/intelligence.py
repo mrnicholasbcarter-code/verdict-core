@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from verdict.admit_prove_confirm import gate_admit_prove_confirm
-from verdict.availability import is_opaque_route_id
 from verdict.candidate_pool import (
     HEALTH_OK,
     CandidatePoolError,
@@ -58,6 +57,7 @@ from verdict.free_tier_admit import (
     build_cheap_path_context_pack,
     execute_offload_chat,
     expand_admit_for_worthiness,
+    is_opaque_candidate,
     load_omniroute_admit_snapshot,
     normalize_omniroute_origin,
     omniroute_endpoint_from_env,
@@ -2047,7 +2047,7 @@ class IntelligenceService:
         existing = next((drop for drop in receipt.exclusions if drop.model_id == pinned), None)
         added: tuple[NamedDrop, ...] = ()
         if existing is None:
-            if is_opaque_route_id(pinned):
+            if is_opaque_candidate(pinned):
                 drop = NamedDrop(
                     pinned, REASON_OPAQUE_ROUTE_DISALLOWED, "opaque route is not auditable"
                 )

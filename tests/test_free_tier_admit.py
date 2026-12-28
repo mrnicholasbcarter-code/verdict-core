@@ -1333,3 +1333,181 @@ def test_unknown_price_still_requires_active_provider_and_fresh_proof(active, pr
         assert decision.admit_receipt is not None
         reasons = {row["reason"] for row in decision.admit_receipt["exclusions"]}
         assert (REASON_PROVIDER_INACTIVE if not active else "no_passport") in reasons
+
+
+def test_nested_opaque_routes_dropped_while_concrete_and_legacy_preserved() -> None:
+    nested_opaque = (
+        "kilocode/kilo-auto/free",
+        "kilocode/kilo-auto/small",
+        "kilocode/openrouter/free",
+        "openrouter/openrouter/free",
+        "openrouter/free",
+        "omniroute/openrouter/free",
+        "openrouter/free:free",
+        "omniroute/kilocode/kilo-auto/free",
+        "x/combo/y",
+    )
+    legacy_opaque = (
+        "combo/anything",
+        "kr/auto-thinking",
+        "router/x",
+        "virtual/y",
+        "bzl/auto:free",
+        "default",
+    )
+    concrete = (
+        "kilocode/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "openrouter/meta-llama/llama-3-8b:free",
+        "x/autocoder-7b",
+        "x/gpt-auto-instruct",
+        "ovhfree/Qwen3.6-27B",
+        "claude/claude-fable-5-2",
+        "a/best",
+    )
+    all_ids = nested_opaque + legacy_opaque + concrete
+    providers = sorted(
+        {
+            *(item.split("/", 1)[0] for item in all_ids if "/" in item),
+            "kilocode",
+            "openrouter",
+            "combo",
+            "router",
+            "virtual",
+            "default",
+        }
+    )
+    snapshot = _snapshot(
+        catalog=[
+            _catalog_row(
+                item,
+                owned_by=(
+                    item.split("/", 2)[1]
+                    if item.startswith("omniroute/") and item.count("/") >= 2
+                    else item.split("/", 1)[0]
+                ),
+            )
+            for item in all_ids
+        ],
+        free_tier=[
+            {"modelId": "kilo-auto/free", "provider": "kilocode", "freeType": "keyless"},
+            {"modelId": "openrouter/free", "provider": "kilocode", "freeType": "keyless"},
+            {"modelId": "free", "provider": "openrouter", "freeType": "keyless"},
+            {
+                "modelId": "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "provider": "kilocode",
+                "freeType": "keyless",
+            },
+            {
+                "modelId": "meta-llama/llama-3-8b:free",
+                "provider": "openrouter",
+                "freeType": "keyless",
+            },
+        ],
+        providers=[{"provider": p, "isActive": True, "testStatus": "active"} for p in providers],
+    )
+    receipt = admit_free_tier_active(snapshot)
+    reasons = {drop.model_id: drop.reason for drop in receipt.exclusions}
+
+    for route in nested_opaque + legacy_opaque:
+        assert route not in receipt.admitted, f"opaque route leaked into admitted: {route}"
+        assert route not in receipt.free_admitted, (
+            f"opaque route leaked into free_admitted: {route}"
+        )
+        assert reasons.get(route) == REASON_OPAQUE_ROUTE_DISALLOWED, (
+            f"expected opaque exclusion for {route}, got {reasons.get(route)!r}"
+        )
+
+    for route in concrete:
+        assert route in receipt.admitted, f"concrete route wrongly dropped: {route}"
+    assert set(receipt.free_admitted) == {
+        "kilocode/nvidia/nemotron-3-ultra-550b-a55b:free",
+        "openrouter/meta-llama/llama-3-8b:free",
+    }
+
+
+def test_serve_route_excludes_nested_opaque_with_fresh_passports() -> None:
+    opaque_routes = ("kilocode/kilo-auto/free", "kilocode/openrouter/free")
+    concrete = "kilocode/nvidia/nemotron-3-ultra-550b-a55b:free"
+    snapshot = _snapshot(
+        catalog=[
+            _catalog_row("kilocode/kilo-auto/free", "kilocode"),
+            _catalog_row("kilocode/openrouter/free", "kilocode"),
+            _catalog_row(concrete, "kilocode"),
+        ],
+        free_tier=[
+            {"modelId": "kilo-auto/free", "provider": "kilocode", "freeType": "keyless"},
+            {"modelId": "openrouter/free", "provider": "kilocode", "freeType": "keyless"},
+            {
+                "modelId": "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "provider": "kilocode",
+                "freeType": "keyless",
+            },
+        ],
+        providers=[{"provider": "kilocode", "isActive": True, "testStatus": "active"}],
+    )
+    passports = {route: _fresh_passport(route) for route in (*opaque_routes, concrete)}
+    service = _service(snapshot, passports=passports)
+    decision = asyncio.run(service.route("summarize this paragraph", criticality="low"))
+
+    assert decision.model == concrete
+    assert decision.admit_receipt is not None
+    assert decision.admit_receipt["admitted"] == [concrete]
+    reasons = {row["model"]: row["reason"] for row in decision.admit_receipt["exclusions"]}
+    for route in opaque_routes:
+        assert route not in decision.admit_receipt["admitted"]
+        assert reasons.get(route) == REASON_OPAQUE_ROUTE_DISALLOWED
+
+
+def test_serve_route_fails_closed_when_only_nested_opaque_have_passports() -> None:
+    opaque_routes = ("kilocode/kilo-auto/free", "kilocode/openrouter/free")
+    snapshot = _snapshot(
+        catalog=[_catalog_row(route, "kilocode") for route in opaque_routes],
+        free_tier=[
+            {"modelId": "kilo-auto/free", "provider": "kilocode", "freeType": "keyless"},
+            {"modelId": "openrouter/free", "provider": "kilocode", "freeType": "keyless"},
+        ],
+        providers=[{"provider": "kilocode", "isActive": True, "testStatus": "active"}],
+    )
+    passports = {route: _fresh_passport(route) for route in opaque_routes}
+    service = _service(snapshot, passports=passports)
+    decision = asyncio.run(service.route("summarize this paragraph", criticality="low"))
+
+    assert decision.model == NO_ELIGIBLE_TARGET
+    assert decision.decision == "denied"
+    assert decision.admit_receipt is not None
+    assert decision.admit_receipt["admitted"] == []
+    reasons = {row["model"]: row["reason"] for row in decision.admit_receipt["exclusions"]}
+    for route in opaque_routes:
+        assert reasons.get(route) == REASON_OPAQUE_ROUTE_DISALLOWED
+
+
+@pytest.mark.parametrize(
+    "pinned", ["kilocode/kilo-auto/free", "kilocode/openrouter/free", "openrouter/free"]
+)
+def test_narrow_to_assignment_rejects_missing_nested_opaque_as_opaque(pinned: str) -> None:
+    from tests import worker_assignment_helpers as sign
+    from tests.relay_proof_helpers import ASSIGNMENT_KEY
+    from verdict.worker_assignment import verify_assignment
+
+    snapshot = _snapshot(
+        catalog=[_catalog_row("kr/claude-opus-4", "kr")],
+        free_tier=[],
+        providers=[{"provider": "kr", "isActive": True, "testStatus": "active"}],
+    )
+    receipt = admit_free_tier_active(snapshot)
+    now = datetime(2026, 9, 17, 18, 0, tzinfo=timezone.utc)
+    token = sign.assignment(
+        ASSIGNMENT_KEY,
+        route_id=pinned,
+        run_id="run-1",
+        node_id="node-1",
+        exp=int(now.timestamp()) + 600,
+        iat=int(now.timestamp()),
+    )
+    assignment = verify_assignment(token, ASSIGNMENT_KEY, now=now)
+
+    narrowed = IntelligenceService._narrow_to_assignment(receipt, assignment, ())
+    assert narrowed.empty_intersection is True
+    assert narrowed.admitted == ()
+    reasons = {drop.model_id: drop.reason for drop in narrowed.exclusions}
+    assert reasons.get(pinned) == REASON_OPAQUE_ROUTE_DISALLOWED
