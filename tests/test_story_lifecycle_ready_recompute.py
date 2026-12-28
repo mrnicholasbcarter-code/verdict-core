@@ -116,7 +116,12 @@ def test_coverage_adapter_does_not_read_review_result_attributes() -> None:
 def test_github_surface_allows_wip_and_forbids_merge_and_issues() -> None:
     assert command_is_allowed(["gh", "pr", "create", "--title", "x"])
     assert command_is_allowed(["gh", "pr", "edit", "1", "--add-label", "wip"])
+    assert command_is_allowed(["gh", "pr", "edit", "1", "--add-label=wip"])
     assert not command_is_allowed(["gh", "pr", "merge", "1"])
+    assert not command_is_allowed(["/usr/bin/gh", "pr", "merge", "1"])
+    assert not command_is_allowed(["gh", "api", "-X", "PUT", "repos/acme/widgets/pulls/99/merge"])
+    assert not command_is_allowed(["gh", "pr", "edit", "99", "--add-label=foo"])
+    assert not command_is_allowed(["gh", "pr", "edit", "99", "--remove-label=wip"])
     assert not command_is_allowed(["gh", "issue", "create", "--title", "x"])
     assert not command_is_allowed(["gh", "pr", "edit", "1", "--add-label", "acceptance-red"])
     with pytest.raises(ValueError, match="github_surface_violation"):
@@ -172,16 +177,58 @@ def test_repair_lineage_walks_observed_links(tmp_path: Path) -> None:
     _write_repair([delivery_rec, intended_rec, observed_rec])
     assert walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired)
     assert walk_repair_lineage(tmp_path, delivery_head=delivery, target_head="3" * 40) is None
-    # Negative: misplaced intended after observed (record residual if walker ignores order).
+    # Negative: first repair edge without synthetic delivery node succeeds only with intended.
+    _write_repair([intended_rec, observed_rec])
+    assert walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired)
+    # Negative: missing intended before observed must return None.
+    _write_repair([delivery_rec, observed_rec])
+    assert walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired) is None
+    # Negative: misplaced intended after observed must return None.
     _write_repair([delivery_rec, observed_rec, intended_rec])
-    result_misplaced = walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired)
-    assert result_misplaced is None or result_misplaced == f"sha256:{delivery}:{repaired}"
-    # Negative: mismatched intended tree_digest (record residual if walker ignores digest).
+    assert walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired) is None
+    # Negative: mismatched intended tree_digest must return None.
     _write_repair(
         [delivery_rec, {**intended_rec, "tree_digest": "sha256:" + ("f" * 64)}, observed_rec]
     )
-    result_mismatch = walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired)
-    assert result_mismatch is None or result_mismatch == f"sha256:{delivery}:{repaired}"
+    assert walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired) is None
+
+
+def test_review_coverage_rejects_contradictory_heads_and_duplicates(tmp_path: Path) -> None:
+    adapter = ReviewCoverageAdapter()
+    other = "e" * 40
+    contradictory = {
+        "head": HEAD,
+        "manifest": {"head_sha": other, "coverage": {"selected": ["a.py"], "completed": ["a.py"]}},
+    }
+    raw_bad = json.dumps(contradictory).encode("utf-8")
+    p_bad = tmp_path / "bad_head.json"
+    p_bad.write_bytes(raw_bad)
+    assert (
+        adapter.read(
+            str(p_bad),
+            expected_digest="sha256:" + hashlib.sha256(raw_bad).hexdigest(),
+            expected_head=HEAD,
+        )
+        is None
+    )
+
+    duped = {
+        "head": HEAD,
+        "manifest": {
+            "coverage": {"selected": ["a.py", "a.py", "b.py"], "completed": ["a.py", "b.py"]}
+        },
+    }
+    raw_dup = json.dumps(duped).encode("utf-8")
+    p_dup = tmp_path / "dup.json"
+    p_dup.write_bytes(raw_dup)
+    assert (
+        adapter.read(
+            str(p_dup),
+            expected_digest="sha256:" + hashlib.sha256(raw_dup).hexdigest(),
+            expected_head=HEAD,
+        )
+        is None
+    )
 
 
 def test_recompute_ready_requires_coverage_and_pass(tmp_path: Path) -> None:

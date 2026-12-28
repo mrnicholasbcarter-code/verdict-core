@@ -87,12 +87,10 @@ def read_pr(
     if callable(reader):
         observed = reader(pr_url)
         return dict(observed) if isinstance(observed, Mapping) else None
-    snapshot = read_pr_snapshot(
-        deps.get("runner") or run_command,
-        pr_url,
-        repository=ctx.identity.repository,
-        cwd=Path(root),
-    )
+    runner = deps.get("runner", run_command)
+    if not callable(runner):
+        return None
+    snapshot = read_pr_snapshot(runner, pr_url, repository=ctx.identity.repository, cwd=Path(root))
     if snapshot is None:
         return None
     return {

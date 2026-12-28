@@ -2859,7 +2859,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                         str(gated.get("status")),
                         str(gated.get("detail") or ""),
                         pr_url=str(gated.get("pr_url") or ""),
-                        charge_budget=bool(gated.get("charge_budget", True)),
+                        charge_budget=bool(gated.get("charge_budget", False)),
                     )
                 if isinstance(gated, Mapping) and gated.get("pr_url"):
                     return _DraftOutcome(

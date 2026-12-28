@@ -40,7 +40,7 @@ class ReviewCoverageAdapter:
             return None
         try:
             payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeError, ValueError):
+        except (UnicodeError, ValueError, RecursionError):
             return None
         if not isinstance(payload, Mapping):
             return None
@@ -48,9 +48,14 @@ class ReviewCoverageAdapter:
         if parsed is None:
             return None
         selected, completed, head = parsed
-        if head.lower() != expected_head.lower() or len(expected_head) != 40:
+        if not _is_sha40(expected_head) or head.lower() != expected_head.lower():
             return None
-        if not selected or set(completed) != set(selected):
+        if (
+            not selected
+            or len(set(selected)) != len(selected)
+            or len(set(completed)) != len(completed)
+            or set(completed) != set(selected)
+        ):
             return None
         return ReviewCoverage(tuple(selected), tuple(completed), head.lower())
 
@@ -72,6 +77,16 @@ def _as_files(value: Any) -> list[str] | None:
     return files
 
 
+def _is_sha40(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 40:
+        return False
+    try:
+        int(value, 16)
+    except ValueError:
+        return False
+    return True
+
+
 def _parse_supported(payload: Mapping[str, Any]) -> tuple[list[str], list[str], str] | None:
     """Accept only the OCR manifest coverage shape used by the review gate."""
     manifest = payload.get("manifest")
@@ -82,13 +97,18 @@ def _parse_supported(payload: Mapping[str, Any]) -> tuple[list[str], list[str], 
         return None
     selected = _as_files(coverage.get("selected"))
     completed = _as_files(coverage.get("completed"))
-    head = (
-        payload.get("head")
-        or payload.get("head_sha")
-        or manifest.get("head")
-        or manifest.get("head_sha")
-        or coverage.get("head")
-    )
-    if selected is None or completed is None or not isinstance(head, str):
+    candidates = [
+        value
+        for container in (payload, manifest, coverage)
+        for key in ("head", "head_sha")
+        if key in container and (value := container[key]) is not None
+    ]
+    if not candidates or not all(_is_sha40(value) for value in candidates):
+        return None
+    lowered = {value.lower() for value in candidates}
+    if len(lowered) != 1:
+        return None
+    head = next(iter(lowered))
+    if selected is None or completed is None:
         return None
     return selected, completed, head

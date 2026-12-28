@@ -28,6 +28,7 @@ def walk_repair_lineage(run_dir: Path, *, delivery_head: str, target_head: str) 
         return None
     current = delivery
     digest_parts: list[str] = []
+    intended: dict[tuple[str, str], str] = {}
     for item in links:
         if not isinstance(item, Mapping):
             return None
@@ -35,13 +36,17 @@ def walk_repair_lineage(run_dir: Path, *, delivery_head: str, target_head: str) 
         parent = str(item.get("parent") or "").lower()
         origin = str(item.get("origin") or "")
         state = str(item.get("state") or "")
+        tree_digest = str(item.get("tree_digest") or "")
         if origin == "pipeline_autofix":
             return None
+        if state == "intended":
+            if len(head) != 40 or (parent and len(parent) != 40):
+                return None
+            intended[(parent, head)] = tree_digest
+            continue
         if state != "observed":
             continue
-        if not digest_parts:
-            if head != delivery:
-                return None
+        if not digest_parts and head == delivery and not parent:
             digest_parts.append(head)
             current = head
             if current == target:
@@ -49,6 +54,10 @@ def walk_repair_lineage(run_dir: Path, *, delivery_head: str, target_head: str) 
             continue
         if parent != current or len(head) != 40:
             return None
+        if (parent, head) not in intended or intended[(parent, head)] != tree_digest:
+            return None
+        if not digest_parts:
+            digest_parts.append(delivery)
         digest_parts.append(head)
         current = head
         if current == target:
