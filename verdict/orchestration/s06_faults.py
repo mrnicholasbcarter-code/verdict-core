@@ -307,7 +307,9 @@ def _tcp_open(host: str, port: int) -> bool:
         probe.close()
 
 
-def apply_fault_to_receipt(receipt: dict[str, Any], record: FaultRecord) -> dict[str, Any]:
+def apply_fault_to_receipt(
+    receipt: Mapping[str, Any], record: Mapping[str, Any] | FaultRecord
+) -> dict[str, Any]:
     """Copy a receipt and stamp S06 fault labels onto it. Never mutates the input."""
     labeled = dict(receipt)
     labeled.update(receipt_fault_fields(record))

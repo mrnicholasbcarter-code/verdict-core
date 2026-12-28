@@ -23,6 +23,7 @@ from verdict.orchestration.s06_faults import (
     FAULT_TYPES,
     FaultHarness,
     S06FaultError,
+    apply_fault_to_receipt,
     receipt_fault_fields,
     spawn_sleeper,
 )
@@ -210,6 +211,8 @@ class SelfBuildProof:
         }
         if fault_evidence is not None:
             record.update(receipt_fault_fields(fault_evidence))
+            if isinstance(receipt, Mapping):
+                record["labeled_receipt"] = apply_fault_to_receipt(receipt, fault_evidence)
         return record
 
     def _run_fault_drill(self, fault_type: str) -> dict[str, Any]:

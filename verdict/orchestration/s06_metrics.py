@@ -15,6 +15,8 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
+from verdict.orchestration.s06_faults import exclude_injected_failures
+
 METRIC_NAMES: tuple[str, ...] = (
     "issue_to_ready_seconds",
     "issue_to_merge_seconds",
@@ -184,7 +186,7 @@ def compute_s06_metrics(run: Mapping[str, Any]) -> dict[str, Any]:
     for node in _nodes(receipt):
         kind = str(node.get("kind") or "")
         attempts = [a for a in _attempts(node) if _is_model_attempt(a)]
-        real_attempts = [a for a in attempts if a.get("fault_injected") is not True]
+        real_attempts = exclude_injected_failures(attempts)
         if len(real_attempts) > 1:
             retried = True
         node_failed = str(node.get("final_state") or "") in {"FAILED", "BLOCKED"}
