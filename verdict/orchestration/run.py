@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import email.message
 import functools
 import hashlib
 import json
@@ -192,11 +193,89 @@ def _get_json(url: str, *, api_key: str | None, timeout: float) -> Any:
         return json.loads(response.read(64 * 1024 * 1024))
 
 
+def _get_json_retry(
+    url: str,
+    *,
+    api_key: str | None,
+    timeout: float,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Any:
+    deadline = clock() + 90
+    last: BaseException | None = None
+    kind = "connection dropped"
+    attempts = 0
+    for attempt in range(1, 4):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        attempts = attempt
+        try:
+            return _get_json(url, api_key=api_key, timeout=min(timeout, remaining))
+        except urllib.error.HTTPError as exc:
+            last, kind = exc, f"HTTP {exc.code}"
+            if exc.code not in {502, 503, 504}:
+                raise
+        except urllib.error.URLError as exc:
+            last = exc
+            if isinstance(exc.reason, TimeoutError):
+                kind = "timeout"
+            elif isinstance(exc.reason, ConnectionRefusedError):
+                kind = "connection refused"
+            elif isinstance(
+                exc.reason, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
+            ):
+                kind = "connection dropped"
+            else:
+                raise
+        except TimeoutError as exc:
+            last, kind = exc, "timeout"
+        except (
+            ConnectionRefusedError,
+            ConnectionResetError,
+            BrokenPipeError,
+            ConnectionAbortedError,
+        ) as exc:
+            last = exc
+            kind = (
+                "connection refused"
+                if isinstance(exc, ConnectionRefusedError)
+                else "connection dropped"
+            )
+        if attempt == 3:
+            break
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min((1, 3)[attempt - 1], remaining))
+    if last is None:
+        raise OrchestrationError("gateway GET deadline expired (0 attempts)")
+    message = f"gateway GET failed ({kind}; {attempts} attempts)"
+    if isinstance(last, urllib.error.HTTPError):
+        raise urllib.error.HTTPError(
+            "", last.code, message, email.message.Message(), None
+        ) from None
+    if isinstance(last, urllib.error.URLError):
+        raise urllib.error.URLError(message) from None
+    raise type(last)(message) from None
+
+
 def fetch_inventory(
-    gateway: str, *, api_key: str | None, timeout: float = 30
+    gateway: str,
+    *,
+    api_key: str | None,
+    timeout: float = 30,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
     """DISCOVERED: live OmniRoute /v1/models rows (discovery only, not availability)."""
-    raw = _get_json(gateway.rstrip("/") + "/v1/models", api_key=api_key, timeout=timeout)
+    raw = _get_json_retry(
+        gateway.rstrip("/") + "/v1/models",
+        api_key=api_key,
+        timeout=timeout,
+        clock=clock,
+        sleep=sleep,
+    )
     data = raw.get("data") if isinstance(raw, Mapping) else None
     if not isinstance(data, list):
         raise OrchestrationError("OmniRoute /v1/models returned no data array")
@@ -257,7 +336,13 @@ def sanitize_connections(raw: Any) -> list[dict[str, Any]]:
 
 
 def fetch_connections(
-    gateway: str, *, api_key: str | None, timeout: float = 30, include_quota: bool = False
+    gateway: str,
+    *,
+    api_key: str | None,
+    timeout: float = 30,
+    include_quota: bool = False,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
     if "VERDICT_CONNECTIONS_SNAPSHOT" in os.environ:
         from verdict.orchestration.connections_snapshot import read_connections_snapshot
@@ -270,7 +355,9 @@ def fetch_connections(
     providers_key = (
         resolve_management_token() if origin == "http://127.0.0.1:20128" else None
     ) or api_key
-    raw = _get_json(origin + "/api/providers", api_key=providers_key, timeout=timeout)
+    raw = _get_json_retry(
+        origin + "/api/providers", api_key=providers_key, timeout=timeout, clock=clock, sleep=sleep
+    )
     rows = raw.get("connections") if isinstance(raw, Mapping) else raw
     if include_quota and isinstance(rows, list):
         attach_quota(rows, gateway, api_key=api_key, timeout=min(timeout, 10))
