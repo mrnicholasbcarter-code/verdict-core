@@ -46,7 +46,7 @@ from verdict.story_lifecycle.machine import (
 )
 from verdict.story_lifecycle.recovery import recover_takeover
 from verdict.story_lifecycle.repository import repository_state_dir
-from verdict.story_lifecycle.research import ResearchBasis
+from verdict.story_lifecycle.research import ResearchBasis, record_design_approval
 
 
 @dataclass(frozen=True, slots=True)
@@ -360,21 +360,7 @@ def _dispatch(
 
     def apply(event: StoryEvent, evidence: Mapping[str, Any]) -> StoryState:
         if event is StoryEvent.DESIGN_APPROVED:
-            declared = evidence.get("risk_tier")
-            risk = declared if declared in {"low", "medium", "high"} else "risk_undeclared"
-            lease.append(
-                "design_approved",
-                {
-                    "design_digest": evidence.get("design_digest") or "",
-                    "spec_revision_digest": evidence.get("spec_revision_digest") or "",
-                    "tasks_fingerprint": [
-                        list(item) if isinstance(item, tuple) else item
-                        for item in (evidence.get("tasks_fingerprint") or [])
-                    ],
-                    "risk": risk,
-                    "merge_sha": evidence.get("merge_sha") or "",
-                },
-            )
+            record_design_approval(lease, evidence)
         return transition(state, event, evidence, ledger=ledger, fence=lease.fence, lease=lease)
 
     def block(reason: str) -> StoryState:

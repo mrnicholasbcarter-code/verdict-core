@@ -54,12 +54,9 @@ def make_ready_port(
         expected_head = (record.integration_commit or "").lower()
         if len(expected_head) != 40:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        snapshot = read_pr(record.pr_url, ctx=ctx, root=root, deps=injected)
-        if snapshot is None and not callable(injected.get("pr_reader")):
-            runner(
-                ["gh", "pr", "view", record.pr_url, "--repo", ctx.identity.repository], Path(root)
-            )
-            snapshot = read_pr(record.pr_url, ctx=ctx, root=root, deps=injected)
+        observe = dict(injected)
+        observe["runner"] = runner
+        snapshot = read_pr(record.pr_url, ctx=ctx, root=root, deps=observe)
         try:
             assert_lifecycle_surface(recorder.commands)
         except ValueError:
@@ -87,7 +84,7 @@ def make_ready_port(
                 return StageResult(StoryEvent.BLOCK, {"reason": reason_code})
             else:
                 return StageResult(StoryEvent.BLOCK, {"reason": "head_moved_unrecorded"})
-        observed = read_checks(live_head, ctx=ctx, root=root, deps=injected)
+        observed = read_checks(live_head, ctx=ctx, root=root, deps=observe)
         if not isinstance(observed, Mapping):
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
         if str(observed.get("head_sha") or "").lower() != live_head:

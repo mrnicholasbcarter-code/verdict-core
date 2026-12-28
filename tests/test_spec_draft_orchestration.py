@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -390,7 +391,15 @@ def test_publish_true_delegates_to_publisher_for_draft_pr_only(
 
 
 def _ctx(repo: Path) -> Any:
-    return SimpleNamespace(identity=SimpleNamespace(repository=REPO), repository=repo, issue=ISSUE)
+    from verdict.story_lifecycle.lease import StoryLease
+    from verdict.story_lifecycle.ledger import StageLedger
+
+    home = repo.parent / f"lease-{time.time_ns()}"
+    ledger = StageLedger(home, "story-spec-draft")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    return SimpleNamespace(
+        identity=SimpleNamespace(repository=REPO), repository=repo, issue=ISSUE, lease=lease
+    )
 
 
 def test_build_ports_default_and_boundary_unchanged_and_wired_port(tmp_path: Path) -> None:

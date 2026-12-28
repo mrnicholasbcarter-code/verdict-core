@@ -13,6 +13,24 @@ from verdict.story_lifecycle.ledger import StageLedger
 Runner = Callable[..., Any]
 
 
+def record_design_approval(lease: StoryLease, evidence: Mapping[str, Any]) -> None:
+    declared = evidence.get("risk_tier")
+    risk = declared if declared in {"low", "medium", "high"} else "risk_undeclared"
+    fingerprint = evidence.get("tasks_fingerprint") or []
+    lease.append(
+        "design_approved",
+        {
+            "design_digest": evidence.get("design_digest") or "",
+            "spec_revision_digest": evidence.get("spec_revision_digest") or "",
+            "tasks_fingerprint": [
+                list(item) if isinstance(item, tuple) else item for item in fingerprint
+            ],
+            "risk": risk,
+            "merge_sha": evidence.get("merge_sha") or "",
+        },
+    )
+
+
 class ResearchBasis:
     def __init__(
         self,

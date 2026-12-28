@@ -2820,9 +2820,15 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
             )
 
             def _dispatch(_identity: dict[str, Any]) -> Any:
-                return _draft_spec(
+                drafted = _draft_spec(
                     root=Path(ctx.repository), home=Path(home), issue=ctx.issue, **payload
                 )
+                return {
+                    "status": str(getattr(drafted.status, "value", drafted.status)),
+                    "detail": drafted.detail,
+                    "pr_url": drafted.pr_url,
+                    "charge_budget": drafted.charge_budget,
+                }
 
             def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
                 finder = payload.get("find_design_pr")
@@ -2843,7 +2849,14 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
             )
             if gated is None:
                 return StageResult(StoryEvent.BLOCK, {"reason": "effect_unconfirmed"})
-            if isinstance(gated, Mapping) and gated.get("pr_url"):
+            if isinstance(gated, Mapping) and gated.get("status"):
+                outcome = _DraftOutcome(
+                    str(gated.get("status")),
+                    str(gated.get("detail") or ""),
+                    pr_url=str(gated.get("pr_url") or ""),
+                    charge_budget=bool(gated.get("charge_budget", True)),
+                )
+            elif isinstance(gated, Mapping) and gated.get("pr_url"):
                 outcome = _DraftOutcome(
                     _DraftStatus.AWAITING_APPROVAL,
                     str(gated.get("detail") or "adopted design PR"),

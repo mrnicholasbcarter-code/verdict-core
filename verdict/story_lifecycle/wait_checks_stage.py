@@ -88,7 +88,10 @@ def read_pr(
         observed = reader(pr_url)
         return dict(observed) if isinstance(observed, Mapping) else None
     snapshot = read_pr_snapshot(
-        run_command, pr_url, repository=ctx.identity.repository, cwd=Path(root)
+        deps.get("runner") or run_command,
+        pr_url,
+        repository=ctx.identity.repository,
+        cwd=Path(root),
     )
     if snapshot is None:
         return None

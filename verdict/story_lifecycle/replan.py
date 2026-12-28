@@ -197,7 +197,6 @@ def _run_proof(
     graph_raw = _read_bytes_nofollow(run_dir / "graph.json")
     payload = _json(graph_raw)
     graph = WorkGraph.from_dict(payload, allow_merge_only_owned_files=True)
-    # run_golden_path rewrites the planner file. Approval and base live in the ledger.
     _require(payload["run_id"] == run_id and graph.digest() == plan["graph_digest"])
     for key, expected in (("repository", store.repository), ("issue", store.issue_number)):
         _require(key not in payload or payload[key] == expected)
@@ -305,6 +304,7 @@ def _history(
                     "debit_void",
                     "plan_recorded",
                     "checkpoint",
+                    "design_approved",
                 }
             )
     _require(
