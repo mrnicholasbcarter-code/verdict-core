@@ -152,32 +152,32 @@ def test_guard_5_a_cooldown_only_dispatch_blocker_sees_is_reported(
 ) -> None:
     """``_assess`` keys the provider cooldown by the connection's raw name.
 
-    A route owned by ``codex-app-server`` aliases to ``codex``, but its only
-    connection is named ``codex-app-server``. ``_assess`` falls back to that raw
-    name; ``dispatch_blocker`` keeps the alias. A ``provider:codex`` cooldown is
-    therefore visible to the blocker alone.
+    A route owned by ``devin-cli-agentic`` aliases to ``devin-cli``, but its only
+    connection is named ``devin-cli-agentic``. ``_assess`` falls back to that raw
+    name; ``dispatch_blocker`` keeps the alias. A ``provider:devin-cli`` cooldown
+    is therefore visible to the blocker alone.
     """
-    billing_overlay_subscription([("codex-app-server", "oauth")])
+    billing_overlay_subscription([("devin-cli-agentic", "oauth")])
     sent: list[str] = []
-    owners = {"cx/r0": "codex-app-server", "cx/r1": "codex-app-server"}
-    ladder = _ladder(tmp_path, ["cx/r0", "cx/r1"], owners=owners, first_pass=_first_pass_fails)
+    owners = {"dv/r0": "devin-cli-agentic", "dv/r1": "devin-cli-agentic"}
+    ladder = _ladder(tmp_path, ["dv/r0", "dv/r1"], owners=owners, first_pass=_first_pass_fails)
     batch = _recording_batch(tmp_path, sent)
 
     def cool_the_alias() -> None:
-        ladder._state["cooldowns"]["provider:codex"] = {
+        ladder._state["cooldowns"]["provider:devin-cli"] = {
             "until": "2999-01-01T00:00:00Z",
             "category": "rate_limited",
         }
 
     _between_passes(ladder, cool_the_alias)
-    assert ladder._assess("cx/r1", REQ, NOW).failed_stage is None
+    assert ladder._assess("dv/r1", REQ, NOW).failed_stage is None
     cool_the_alias()
-    assert ladder._assess("cx/r1", REQ, NOW).failed_stage is None, "_assess cannot see it"
-    assert ladder.dispatch_blocker("cx/r1", now=NOW) == "provider:codex"
+    assert ladder._assess("dv/r1", REQ, NOW).failed_stage is None, "_assess cannot see it"
+    assert ladder.dispatch_blocker("dv/r1", now=NOW) == "provider:devin-cli"
     chosen, verdicts = ladder.select_with_reroute(REQ, now=NOW, reroute=batch)
     assert chosen is None
     assert sent == [] and batch.requests == 0
-    verdict = _verdict(verdicts, "cx/r1")
+    verdict = _verdict(verdicts, "dv/r1")
     assert verdict.reason == "cooldown"
     assert verdict.failed_stage is EligibilityStage.AVAILABLE
 

@@ -51,6 +51,7 @@ def test_select_returns_two_tuple(eligibility_ladder):
     mock_assessment.failed_stage = None
     mock_assessment.capacity = CapacityClass.SUBSCRIPTION
     mock_assessment.plan_label = ""
+    mock_assessment.codex_paths = None
     mock_assessment.verdict = Mock(
         return_value=Mock(
             route_id="kr/claude-opus", reached=EligibilityStage.TASK_ELIGIBLE, health="healthy"
@@ -80,6 +81,7 @@ def test_last_select_stats_populated_after_select(eligibility_ladder):
     mock_assessment.failed_stage = None
     mock_assessment.capacity = CapacityClass.SUBSCRIPTION
     mock_assessment.plan_label = ""
+    mock_assessment.codex_paths = None
     mock_assessment.verdict = Mock(
         return_value=Mock(
             route_id="kr/claude-opus", reached=EligibilityStage.TASK_ELIGIBLE, health="healthy"
@@ -114,6 +116,7 @@ def test_last_select_stats_is_copy(eligibility_ladder):
     mock_assessment.failed_stage = None
     mock_assessment.capacity = CapacityClass.SUBSCRIPTION
     mock_assessment.plan_label = ""
+    mock_assessment.codex_paths = None
     mock_assessment.verdict = Mock(
         return_value=Mock(
             route_id="kr/claude-opus", reached=EligibilityStage.TASK_ELIGIBLE, health="healthy"
@@ -143,6 +146,7 @@ def test_parity_select_return_vs_main(eligibility_ladder):
     mock_assessment.failed_stage = None
     mock_assessment.capacity = CapacityClass.SUBSCRIPTION
     mock_assessment.plan_label = ""
+    mock_assessment.codex_paths = None
 
     selected_verdict = Mock(
         route_id="kr/claude-opus", reached=EligibilityStage.SELECTED, health="healthy"
