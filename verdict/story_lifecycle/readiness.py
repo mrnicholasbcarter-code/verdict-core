@@ -79,7 +79,11 @@ def recompute_ready(
     if start != head or end != head:
         return False, "review_not_passed"
     recorded_diff = str(diff_digest or evidence.get("diff_digest") or "")
-    live_diff = str(recomputed_diff_digest or recorded_diff)
+    live_diff = str(
+        recomputed_diff_digest
+        or (diff_digest_for(str(record.base_branch or "main"), head) if recorded_diff else "")
+        or recorded_diff
+    )
     if recorded_diff and live_diff and recorded_diff != live_diff:
         return False, "review_not_passed"
     family = str(reviewer_family or evidence.get("reviewer_family") or "")

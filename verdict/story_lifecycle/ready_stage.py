@@ -13,7 +13,7 @@ from verdict.orchestration.deliver_service import (
     ready_evidence_matches,
 )
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
-from verdict.story_lifecycle.github_surface import command_is_allowed
+from verdict.story_lifecycle.github_surface import assert_lifecycle_surface
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
 from verdict.story_lifecycle.readiness import recompute_ready
@@ -28,7 +28,9 @@ def make_ready_port(
     injected = dict(deps or {})
 
     def _port(ctx: StageContext) -> StageResult | None:
-        if not command_is_allowed(["verdict", "story", "ready"]):
+        try:
+            assert_lifecycle_surface([["verdict", "story", "ready"]])
+        except ValueError:
             return StageResult(StoryEvent.BLOCK, {"reason": "github_surface_violation"})
         approval, reason = _fresh_approval(ctx, root=root, home=home, issue=issue, deps=injected)
         if approval is None:
@@ -56,10 +58,17 @@ def make_ready_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "merge_observed_early"})
         live_head = str(snapshot.get("head_sha") or "").lower()
         if live_head != expected_head:
-            from verdict.story_lifecycle.repair_lineage import walk_repair_lineage
+            from verdict.story_lifecycle.repair_lineage import (
+                lookalike_without_intent,
+                walk_repair_lineage,
+            )
 
             if walk_repair_lineage(run_dir, delivery_head=expected_head, target_head=live_head):
                 expected_head = live_head
+            elif (run_dir / "ci_repair.json").is_file() and lookalike_without_intent(
+                run_dir, head=live_head
+            ):
+                return StageResult(StoryEvent.BLOCK, {"reason": "repair_chain_unverified"})
             elif (run_dir / "ci_repair.json").is_file():
                 return StageResult(StoryEvent.BLOCK, {"reason": "head_moved_unrecorded"})
             else:
