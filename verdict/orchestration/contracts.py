@@ -632,6 +632,8 @@ EVENT_TYPES = frozenset(
         "plan_repair_started",  # planner asked the same route to fix an invalid plan
         "plan_repair_terminal",
         "hydrate",
+        "pack_miss",
+        "pack_withdraw",
         "topology",
         "eligibility",
         "node_state",

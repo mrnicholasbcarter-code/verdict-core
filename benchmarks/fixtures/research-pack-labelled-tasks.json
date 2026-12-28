@@ -1,0 +1,26 @@
+{
+  "schema_version": "1",
+  "label": "Labelled fixture tasks for RS1 unit tests. Not a live closed-story run.",
+  "tasks": [
+    {
+      "task_id": "labelled-widget",
+      "story": "fixture",
+      "pre_fix_commit": "fixture",
+      "objective": "Keep the widget contract widget(value) == value + 1.",
+      "owned_files": ["widget.py"],
+      "required_context": ["README.md"],
+      "verification_command": ["python", "-c", "from widget import widget; assert widget(1) == 2"],
+      "plan_nodes": 2
+    },
+    {
+      "task_id": "labelled-readme",
+      "story": "fixture",
+      "pre_fix_commit": "fixture",
+      "objective": "Keep the labelled fixture README describing the widget contract.",
+      "owned_files": ["README.md"],
+      "required_context": ["widget.py"],
+      "verification_command": ["python", "-c", "print('ok')"],
+      "plan_nodes": 2
+    }
+  ]
+}

@@ -84,7 +84,7 @@ def collect_provider_outcomes(
         futures = [(provider, pool.submit(_invoke, provider, query)) for provider in selected]
         for provider, future in futures:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 and not future.done():
                 outcomes.append(
                     ProviderOutcome(
                         provider_id=provider.provider_id,
@@ -95,7 +95,7 @@ def collect_provider_outcomes(
                 )
                 continue
             try:
-                outcomes.append(future.result(timeout=remaining))
+                outcomes.append(future.result(timeout=0 if future.done() else remaining))
             except FuturesTimeout:
                 outcomes.append(
                     ProviderOutcome(

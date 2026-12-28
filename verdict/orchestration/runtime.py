@@ -94,6 +94,15 @@ from verdict.orchestration.effort import (
 )
 from verdict.orchestration.explain import missing_proof_hint
 from verdict.orchestration.forwarding import write_validated_results
+from verdict.orchestration.global_pack import (
+    GlobalPackError,
+    attribute_misses,
+    extract_facts,
+    load_global_pack,
+    load_slice_sidecar,
+    save_global_pack,
+    withdraw_contradicted,
+)
 from verdict.orchestration.health_cache import (
     PERMIT_PROOF_MAX_VALIDITY_SECONDS,
     DispatchPermit,
@@ -2565,6 +2574,9 @@ class DagRuntime:
                     return False
                 self._set(run, NodeState.TERMINAL_SUCCESS)
                 verdict = await self._validate(run, worktree, base)
+                self._update_global_pack_after_validate(
+                    node, terminal.output, verdict, failed=verdict is not None
+                )
                 if verdict is not None:
                     failed = WorkerTerminal(
                         ok=False, model=run.route_id, error=verdict, harness=terminal.harness
@@ -2775,6 +2787,56 @@ class DagRuntime:
             (directory / f"{node_id}-a{attempt}.json").write_text(json.dumps(record, indent=1))
         except OSError:
             pass
+
+    def _update_global_pack_after_validate(
+        self, node: WorkNode, verified_text: str, verdict: str | None, *, failed: bool
+    ) -> None:
+        """Withdraw contradicted items, or attribute misses after a failed check."""
+        try:
+            pack = load_global_pack(self.run_dir)
+        except (GlobalPackError, OSError, ValueError):
+            return
+        if not failed:
+            updated = withdraw_contradicted(pack, verified_text, node_id=node.node_id)
+            if updated.pack_id != pack.pack_id:
+                save_global_pack(self.run_dir, updated)
+                withdrawn = [
+                    item.item_id
+                    for item in updated.items
+                    if item.withdrawn
+                    and not any(old.item_id == item.item_id and old.withdrawn for old in pack.items)
+                ]
+                self.events.emit(
+                    "pack_withdraw",
+                    node.node_id,
+                    item_ids=withdrawn,
+                    reason="contradicted_by_verified_result",
+                )
+            return
+        facts = extract_facts(f"{verified_text}\n{verdict or ''}")
+        if not facts:
+            self.events.emit(
+                "pack_miss",
+                node.node_id,
+                slicing_miss=0,
+                research_miss=0,
+                slicing_facts=[],
+                research_facts=[],
+            )
+            return
+        try:
+            node_slice = load_slice_sidecar(self.run_dir, node.node_id, pack)
+        except (GlobalPackError, OSError, ValueError, json.JSONDecodeError):
+            return
+        misses = attribute_misses(pack, node_slice, facts)
+        self.events.emit(
+            "pack_miss",
+            node.node_id,
+            slicing_miss=misses.slicing_miss,
+            research_miss=misses.research_miss,
+            slicing_facts=list(misses.slicing_facts),
+            research_facts=list(misses.research_facts),
+        )
 
     def _persist_research_pack(
         self,

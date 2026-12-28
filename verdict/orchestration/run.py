@@ -60,6 +60,16 @@ from verdict.orchestration.contracts import (
 from verdict.orchestration.credential_pools import POOL_COOLDOWN_CATEGORIES, backend_model, pool_of
 from verdict.orchestration.explain import missing_proof_hint
 from verdict.orchestration.forwarding import build_shared_core_unit, build_upstream_units
+from verdict.orchestration.global_pack import (
+    GlobalPackError,
+    load_or_build_global_pack,
+    observe_repo_revision,
+    pad_to_budget,
+    record_slice_sidecar,
+    refresh_stale_items,
+    save_global_pack,
+    slice_for_node,
+)
 from verdict.orchestration.harness import DEFAULT_REGISTRY
 from verdict.orchestration.planner import FrontierPlanner, PlanValidationError, hydrate_node_prompt
 from verdict.orchestration.worker_context import (
@@ -86,6 +96,33 @@ from verdict.orchestration.receipt import (
     write_run_receipt,
 )
 from verdict.orchestration.runtime import DagRuntime, DispatchAuthority, RuntimePolicy
+
+
+def _clean_repo_revision(repo: Path) -> str | None:
+    """Return HEAD only for a clean worktree eligible for global-pack reuse."""
+    try:
+        status = subprocess.run(
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--",
+                ".",
+                ":(exclude).verdict/runs",
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        if status.stdout.strip():
+            return None
+        return observe_repo_revision(repo)
+    except (OSError, subprocess.SubprocessError, GlobalPackError):
+        return None
+
 
 # OpenSpec spec_changed marker
 SPEC_CHANGED = "spec_changed"
@@ -1501,7 +1538,58 @@ async def run_golden_path(
         """
         pack_path = run_dir / "context_artifacts" / f"{node.node_id}.json"
         prepared = None
-        if pack_path.exists():
+        repo_revision = _clean_repo_revision(cwd) or ""
+        if repo_revision:
+            try:
+                global_pack = load_or_build_global_pack(run_dir, graph, repo=cwd, goal=goal)
+                global_pack = refresh_stale_items(global_pack, cwd)
+                save_global_pack(run_dir, global_pack)
+                node_slice = slice_for_node(
+                    global_pack,
+                    node,
+                    repo=cwd,
+                    max_context_bytes=context_budget_bytes,
+                    context_plan=context_plan,
+                    mandatory_prompt_tokens=estimate_tokens(mandatory_suffix) + 1,
+                )
+                record_slice_sidecar(run_dir, node_slice)
+                core_items = tuple(item for item in node_slice.items if item.scope.shared_core)
+                if not core_items:
+                    core_items = node_slice.items[:1]
+                core_text = "\n".join(item.content for item in core_items)
+                core_slice = node_slice.__class__(
+                    node.node_id,
+                    node_slice.pack_id,
+                    tuple(item.item_id for item in core_items),
+                    core_items,
+                    node_slice.omitted_item_ids,
+                    node_slice.context.__class__(
+                        core_text, None, node_slice.context.budget_source, ()
+                    ),
+                )
+                control = pad_to_budget(core_slice, node_slice, global_pack.items)
+                control_path = run_dir / "context_artifacts" / f"{node.node_id}.control.json"
+                control_path.write_text(
+                    json.dumps(
+                        {
+                            "node_id": node.node_id,
+                            "pack_id": control.pack_id,
+                            "item_ids": list(control.item_ids),
+                            "tokens": estimate_tokens(control.context.text),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                prepared = node_slice.context
+            except GlobalPackError:
+                # A bound pack that cannot be rebuilt is not replaced by a silent fallback.
+                raise
+            except (OSError, ValueError, json.JSONDecodeError):
+                prepared = None
+        if prepared is None and pack_path.exists():
             try:
                 research = ResearchPack.from_dict(json.loads(pack_path.read_text()))
                 repo_revision = _git_head(cwd)

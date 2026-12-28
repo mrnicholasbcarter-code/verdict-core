@@ -285,6 +285,16 @@ LAUNCH: dict[str, LaunchSpec] = {
         entry="verdict.fusion_plan_bench:run_fusion_plan_bench",
         section="Development",
     ),
+    "bench.research-pack": LaunchSpec(
+        reason=(
+            "_cmd_bench_research_pack (run_research_pack_bench): RS1 three-arm "
+            "research-stage bench comparing a retrieval pack, free researchers "
+            "plus synthesis, and a size-matched control; writes a JSON report; "
+            "long-running benchmark tool"
+        ),
+        entry="verdict.research_pack_bench:run_research_pack_bench",
+        section="Development",
+    ),
     "benchmark": LaunchSpec(
         reason=(
             "cmd_benchmark (run_reproducible_benchmarks/run_savings_bench): "

@@ -311,3 +311,55 @@ def test_code_provider_reads_worktree_relative_python(tmp_path: Path) -> None:
     )
     assert outcome.hits
     assert any("compute_widget" in hit.content_l0 for hit in outcome.hits)
+
+
+def test_collect_preserves_finished_provider_behind_slow_first(tmp_path: Path) -> None:
+    import threading
+
+    from verdict.providers.collect import collect_provider_outcomes
+    from verdict.providers.protocol import ProviderOutcome
+
+    release_slow = threading.Event()
+    fast_done = threading.Event()
+
+    class SlowFirst:
+        provider_id = "slow"
+
+        def retrieve(self, query: ProviderQuery) -> ProviderOutcome:
+            release_slow.wait(timeout=2.0)
+            return ProviderOutcome(provider_id=self.provider_id, source_sha=query.source_sha)
+
+    class FastSecond:
+        provider_id = "fast"
+
+        def retrieve(self, query: ProviderQuery) -> ProviderOutcome:
+            hit = ProviderHit(
+                provider_id=self.provider_id,
+                key="fast:1",
+                source_uri="fast://1",
+                source_sha=query.source_sha,
+                content_l0="fast hit",
+                content_l1="fast hit",
+                content_l2="fast hit",
+                trust="trusted",
+                authority="repo",
+            )
+            fast_done.set()
+            return ProviderOutcome(
+                provider_id=self.provider_id, hits=(hit,), source_sha=query.source_sha
+            )
+
+    try:
+        outcomes = collect_provider_outcomes(
+            _query(tmp_path, timeout_seconds=0.05), providers=(SlowFirst(), FastSecond())
+        )
+    finally:
+        release_slow.set()
+
+    assert fast_done.is_set()
+    by_id = {outcome.provider_id: outcome for outcome in outcomes}
+    assert by_id["slow"].timed_out is True
+    assert by_id["slow"].omission == "slow:timeout"
+    assert by_id["fast"].timed_out is False
+    assert by_id["fast"].omission is None
+    assert len(by_id["fast"].hits) == 1
