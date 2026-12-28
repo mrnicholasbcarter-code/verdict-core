@@ -15,7 +15,9 @@ never route authority. The production path is `run.prompt_for` ->
 - `verdict/providers/` adds docs, ADR, live Hindsight, code intelligence and
   research hits. Each hit is tagged with `source_sha`. Hindsight queries are
   redacted before egress. Provider timeouts fail open. L0/L1/L2 disclosure
-  stays inside the worker token budget.
+  stays inside the worker token budget. Live Hindsight reads
+  `VERDICT_HINDSIGHT_BACKEND`, the matching URL, `VERDICT_HINDSIGHT_BANK` and
+  optional `VERDICT_HINDSIGHT_TOKEN`; see [configuration](../CONFIGURATION.md).
 - Target symbols come from the node objective/acceptance or local source.
   Retrieval is for that node only: no sibling node contracts, no transcripts.
 - Citations carry excerpt digest, exact span when verified, observation time,

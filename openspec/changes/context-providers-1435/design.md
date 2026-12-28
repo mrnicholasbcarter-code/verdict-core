@@ -30,7 +30,8 @@ Issue reference: #1435. Related: #1227 forwarding, ADR-050 Hindsight.
   worker path.
 - Hindsight backends are `local` (default `http://127.0.0.1:8888`), `gcp`
   (`VERDICT_HINDSIGHT_GCP_URL`) and `cloudflare`
-  (`VERDICT_HINDSIGHT_CLOUDFLARE_URL`).
+  (`VERDICT_HINDSIGHT_CLOUDFLARE_URL`). Optional auth uses
+  `VERDICT_HINDSIGHT_TOKEN`, registered in the credential registry.
 - Queries are passed through `redact_text` before egress.
 - Disclosure starts at L0 and upgrades to L1/L2 while the token budget remains.
 - `ResearchBasis.node_pack()` is the story-lifecycle compiler for the same
