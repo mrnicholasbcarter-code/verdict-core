@@ -697,7 +697,13 @@ def _cmd_bench_research_pack(args: argparse.Namespace) -> None:
             except ValueError:
                 continue
             if path.is_file():
-                text = path.read_text(encoding="utf-8")[:excerpt]
+                try:
+                    if path.stat().st_size > 262_144:
+                        continue
+                    with path.open("r", encoding="utf-8") as handle:
+                        text = handle.read(excerpt)
+                except (OSError, UnicodeDecodeError):
+                    continue
                 findings.append(
                     {
                         "claim": text.splitlines()[0] if text else str(rel),
@@ -713,7 +719,9 @@ def _cmd_bench_research_pack(args: argparse.Namespace) -> None:
             stop_rule=stop_rule,
             repo=repo,
             worker_route=str(getattr(args, "worker_route", None) or "fixture/worker"),
-            worker_budget=int(getattr(args, "worker_budget", 4096) or 4096),
+            worker_budget=4096
+            if getattr(args, "worker_budget", None) is None
+            else int(args.worker_budget),
             worker=_fixture_worker,
             researchers=_fixture_researchers,
             allow_live=False,

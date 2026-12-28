@@ -61,7 +61,9 @@ class BenchTask:
             raise BenchHarnessError("owned_files are required")
         if not isinstance(command, list) or not command:
             raise BenchHarnessError("verification_command is required")
-        plan_nodes = data.get("plan_nodes", 2)
+        if "plan_nodes" not in data:
+            raise BenchHarnessError("plan_nodes is required")
+        plan_nodes = data["plan_nodes"]
         if isinstance(plan_nodes, bool) or not isinstance(plan_nodes, int) or plan_nodes < 1:
             raise BenchHarnessError("plan_nodes must be a positive integer")
         required = data.get("required_context") or []

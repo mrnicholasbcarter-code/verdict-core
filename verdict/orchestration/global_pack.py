@@ -69,7 +69,10 @@ def _require_str_tuple(value: Any, name: str) -> tuple[str, ...]:
 
 
 def _norm_path(path: str) -> str:
-    return path.replace("\\", "/").lstrip("./")
+    normalized = path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -292,11 +295,16 @@ def _file_revision(repo: Path, rel: str) -> str | None:
         return None
     if not path.is_file():
         return None
+    digest = hashlib.sha256()
     try:
-        data = path.read_bytes()
+        if path.stat().st_size > 262_144:
+            return None
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65_536), b""):
+                digest.update(chunk)
     except OSError:
         return None
-    return "sha256:" + hashlib.sha256(data).hexdigest()
+    return "sha256:" + digest.hexdigest()
 
 
 def _source_rel(source: str) -> str | None:
@@ -803,7 +811,7 @@ def pad_to_budget(
     """Same-budget control: pad the control slice with next-ranked items (N25)."""
     target = estimate_tokens(treatment.context.text)
     items = list(control.items)
-    seen = {item.item_id for item in items}
+    seen = {item.item_id for item in items} | set(treatment.item_ids)
     text = control.context.text
     for item in extra_items:
         if item.item_id in seen or item.withdrawn:
@@ -843,8 +851,14 @@ def load_slice_sidecar(run_dir: Path, node_id: str, pack: GlobalPack) -> NodeSli
     if not path.is_file():
         raise GlobalPackError("node slice is missing")
     data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("pack_id") != pack.pack_id:
+        raise GlobalPackError("node slice pack_id mismatch")
     item_ids = tuple(_require_str_tuple(data.get("item_ids"), "item_ids"))
     omitted = tuple(_require_str_tuple(data.get("omitted_item_ids"), "omitted_item_ids"))
-    items = tuple(item for item in pack.items if item.item_id in set(item_ids))
+    by_id = {item.item_id: item for item in pack.items}
+    missing = [item_id for item_id in item_ids if item_id not in by_id]
+    if missing:
+        raise GlobalPackError(f"node slice references missing pack items: {missing}")
+    items = tuple(by_id[item_id] for item_id in item_ids)
     context = WorkerContext("", None, "sidecar", ())
     return NodeSlice(node_id, pack.pack_id, item_ids, items, omitted, context)
