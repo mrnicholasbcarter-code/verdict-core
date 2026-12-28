@@ -19,6 +19,7 @@ from verdict.orchestration.deliver_service import read_delivery_record
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
+from verdict.story_lifecycle.repair_lineage import repair_head_from_ledger, walk_repair_lineage
 from verdict.story_lifecycle.wait_checks_stage import read_checks, read_pr
 
 
@@ -41,13 +42,19 @@ def make_ci_repair_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        expected_head = (record.integration_commit or "").lower()
+        delivery_head = (record.integration_commit or "").lower()
+        expected_head = repair_head_from_ledger(ctx.ledger, delivery_head=delivery_head)
+        if expected_head is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "repair_chain_unverified"})
         snapshot = read_pr(record.pr_url, ctx=ctx, root=root, deps=injected)
         if snapshot is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
         live_head = str(snapshot.get("head_sha") or "").lower()
         if live_head != expected_head:
-            return StageResult(StoryEvent.BLOCK, {"reason": "head_moved"})
+            if walk_repair_lineage(run_dir, delivery_head=delivery_head, target_head=live_head):
+                expected_head = live_head
+            else:
+                return StageResult(StoryEvent.BLOCK, {"reason": "head_moved"})
         observed = read_checks(live_head, ctx=ctx, root=root, deps=injected)
         if not isinstance(observed, Mapping):
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
@@ -225,6 +232,7 @@ def make_ci_repair_port(
         ):
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_malformed"})
         repair_evidence = {
+            "parent_head": expected_head,
             "new_head": new_head,
             "head_sha": new_head,
             "pushed": True,

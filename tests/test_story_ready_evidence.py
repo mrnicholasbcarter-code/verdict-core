@@ -185,6 +185,8 @@ def test_ready_consumes_finalized_ocr_review(
                         checks=tuple(original_evidence["checks"]),
                         collected_at=original_evidence["collected_at"],
                         ci_polls=1,
+                        producer_families=tuple(original_evidence["producer_families"]),
+                        fixer_families=tuple(original_evidence["fixer_families"]),
                         review_fields=review_fields,
                     ),
                 )

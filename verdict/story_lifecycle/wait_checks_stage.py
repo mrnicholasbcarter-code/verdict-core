@@ -18,6 +18,7 @@ from verdict.orchestration.ready_gate import (
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
+from verdict.story_lifecycle.repair_lineage import repair_head_from_ledger, walk_repair_lineage
 
 
 def make_wait_checks_port(
@@ -39,9 +40,12 @@ def make_wait_checks_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        expected_head = (record.integration_commit or "").lower()
-        if len(expected_head) != 40:
+        delivery_head = (record.integration_commit or "").lower()
+        if len(delivery_head) != 40:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        expected_head = repair_head_from_ledger(ctx.ledger, delivery_head=delivery_head)
+        if expected_head is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "repair_chain_unverified"})
         snapshot = read_pr(record.pr_url, ctx=ctx, root=root, deps=injected)
         if snapshot is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
@@ -52,12 +56,15 @@ def make_wait_checks_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "merge_observed_early"})
         live_head = str(snapshot.get("head_sha") or "").lower()
         if live_head != expected_head:
-            return StageResult(StoryEvent.BLOCK, {"reason": "head_moved"})
+            if walk_repair_lineage(run_dir, delivery_head=delivery_head, target_head=live_head):
+                expected_head = live_head
+            else:
+                return StageResult(StoryEvent.BLOCK, {"reason": "head_moved"})
         observed = read_checks(live_head, ctx=ctx, root=root, deps=injected)
         if not isinstance(observed, Mapping):
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
         check_head = str(observed.get("head_sha") or "").lower()
-        if check_head != expected_head:
+        if check_head != live_head:
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_stale"})
         check_state = str(observed.get("state") or "")
         if check_state == "pending":

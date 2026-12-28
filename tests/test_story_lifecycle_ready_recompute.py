@@ -10,6 +10,12 @@ from typing import Any
 import pytest
 
 from verdict.orchestration.contracts import ReviewResult
+from verdict.orchestration.deliver_service import (
+    DeliveryRecord,
+    _DeliveryEvidence,
+    _write_delivery_evidence,
+    write_delivery_record,
+)
 from verdict.story_lifecycle.github_surface import assert_lifecycle_surface, command_is_allowed
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.readiness import recompute_ready
@@ -346,13 +352,117 @@ def test_review_coverage_rejects_contradictory_heads_and_duplicates(tmp_path: Pa
     )
 
 
-def test_recompute_ready_accepts_sealed_root_descendant(tmp_path: Path) -> None:
-    root, head = "f" * 40, "1" * 40
+def _repair_ready_inputs(
+    tmp_path: Path, *, live_head: str, repair_head: str
+) -> tuple[StageLedger, Path, str]:
+    root = "f" * 40
     run_dir = tmp_path / "run"
     run_dir.mkdir()
-    # Existing helper coverage/evidence is intentionally not fabricated here: the invariant
-    # under test is that receipt identity remains rooted at the sealed head.
+    receipt_digest = "sha256:" + ("c" * 64)
+    events_digest = "sha256:" + ("d" * 64)
+    ledger = StageLedger(tmp_path / "ledger", "story-ready")
+    ledger.append(
+        "run_sealed",
+        {
+            "integration_commit": root,
+            "receipt_digest": receipt_digest,
+            "events_digest": events_digest,
+        },
+        fence=1,
+    )
+    ledger.append(
+        "transition",
+        {
+            "event": "repair_completed",
+            "evidence": {
+                "parent_head": root,
+                "new_head": repair_head,
+                "head_sha": repair_head,
+                "pushed": True,
+            },
+        },
+        fence=1,
+    )
+    write_delivery_record(
+        run_dir,
+        DeliveryRecord(
+            run_id="story-ready",
+            issue_number=42,
+            pr_url="https://github.com/acme/widgets/pull/99",
+            branch="verdict/issue-42",
+            base_branch="main",
+            integration_commit=root,
+            receipt_digest=receipt_digest,
+            events_digest=events_digest,
+            delivered_at="2026-12-28T00:00:00Z",
+            created=True,
+            repository="acme/widgets",
+        ),
+    )
+    raw_ref = "review-raw.json"
+    review_digest = _raw(run_dir / raw_ref, head=repair_head)
+    diff_digest = "sha256:" + ("e" * 64)
+    _write_delivery_evidence(
+        run_dir,
+        _DeliveryEvidence(
+            repository="acme/widgets",
+            pr_url="https://github.com/acme/widgets/pull/99",
+            head_sha=repair_head,
+            reviewer_route="review/model",
+            reviewer_family="review",
+            review_status="PASS",
+            review_digest=review_digest,
+            checks=({"name": "lint", "status": "completed", "conclusion": "success"},),
+            collected_at="2026-12-28T00:00:00Z",
+            ci_polls=1,
+            producer_families=("producer",),
+            fixer_families=(),
+            review_fields={
+                "raw_ref": raw_ref,
+                "head_at_start": repair_head,
+                "head_at_end": repair_head,
+                "diff_digest": diff_digest,
+                "findings_lost": 0,
+                "unresolved_findings": 0,
+            },
+        ),
+    )
+    return ledger, run_dir, diff_digest
+
+
+def test_recompute_ready_accepts_sealed_root_descendant(tmp_path: Path) -> None:
+    root, head = "f" * 40, "1" * 40
+    ledger, run_dir, diff_digest = _repair_ready_inputs(tmp_path, live_head=head, repair_head=head)
+    ready, reason = recompute_ready(
+        ledger=ledger,
+        run_dir=run_dir,
+        repository="acme/widgets",
+        live_head=head,
+        checks={"state": "green", "head_sha": head},
+        coverage_adapter=ReviewCoverageAdapter(root=run_dir),
+        recomputed_diff_digest=diff_digest,
+    )
+    assert ready is True
+    assert reason == ""
     assert root != head
+
+
+def test_recompute_ready_rejects_non_descendant_head(tmp_path: Path) -> None:
+    head, unrelated = "1" * 40, "2" * 40
+    ledger, run_dir, diff_digest = _repair_ready_inputs(
+        tmp_path, live_head=unrelated, repair_head=head
+    )
+    ready, reason = recompute_ready(
+        ledger=ledger,
+        run_dir=run_dir,
+        repository="acme/widgets",
+        live_head=unrelated,
+        checks={"state": "green", "head_sha": unrelated},
+        coverage_adapter=ReviewCoverageAdapter(root=run_dir),
+        recomputed_diff_digest=diff_digest,
+    )
+    assert ready is False
+    assert reason == "head_moved_unrecorded"
 
 
 def test_recompute_ready_requires_coverage_and_pass(tmp_path: Path) -> None:

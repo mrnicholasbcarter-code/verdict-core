@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.repair_lineage import walk_repair_lineage
+from verdict.story_lifecycle.repair_lineage import walk_ledger_repair_lineage, walk_repair_lineage
 from verdict.story_lifecycle.review_coverage import ReviewCoverageAdapter, _is_sha40
 
 DiffRunner = Callable[..., Any]
@@ -85,6 +85,10 @@ def recompute_ready(
     head = live_head.lower()
     if head != delivery_head:
         lineage = walk_repair_lineage(run_dir, delivery_head=delivery_head, target_head=head)
+        if lineage is None:
+            lineage = walk_ledger_repair_lineage(
+                ledger, delivery_head=delivery_head, target_head=head
+            )
         if lineage is None:
             return False, "head_moved_unrecorded"
     if not isinstance(checks, Mapping) or str(checks.get("state") or "") != "green":

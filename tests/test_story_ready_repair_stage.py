@@ -288,6 +288,23 @@ def test_ci_repair_success_pushes_and_returns_repair_completed(tmp_path: Path) -
     record = read_delivery_record(home / "repos" / identity.key / "runs" / result.story_id)
     assert record is not None and record.integration_commit == HEAD
 
+    live_checks = [{"name": "lint", "status": "completed", "conclusion": "success"}]
+    wait_port = make_wait_checks_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_wait_deps(
+            pr_reader=lambda _url: {"state": "OPEN", "head_sha": new_head},
+            check_reader=lambda _head: {
+                "state": "green",
+                "head_sha": new_head,
+                "checks": live_checks,
+            },
+        ),
+    )
+    checked, _identity = _resume(repo, home, StoryState.WAIT_CHECKS, wait_port)
+    assert checked.state is StoryState.READY
+
 
 def test_ci_repair_third_attempt_stops_before_running(tmp_path: Path) -> None:
     repo = tmp_path / "repo"

@@ -21,7 +21,11 @@ from verdict.story_lifecycle.github_surface import RecordingRunner, assert_lifec
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
 from verdict.story_lifecycle.readiness import git_diff_digest, recompute_ready
-from verdict.story_lifecycle.repair_lineage import lookalike_without_intent, walk_repair_lineage
+from verdict.story_lifecycle.repair_lineage import (
+    lookalike_without_intent,
+    walk_ledger_repair_lineage,
+    walk_repair_lineage,
+)
 from verdict.story_lifecycle.review_coverage import (
     ReviewCoverage,
     ReviewCoverageAdapter,
@@ -129,7 +133,11 @@ def make_ready_port(
         live_head = str(snapshot["head_sha"]).lower()
         delivery_head = expected_head
         if live_head != expected_head:
-            if walk_repair_lineage(run_dir, delivery_head=delivery_head, target_head=live_head):
+            if walk_repair_lineage(
+                run_dir, delivery_head=delivery_head, target_head=live_head
+            ) or walk_ledger_repair_lineage(
+                ctx.ledger, delivery_head=delivery_head, target_head=live_head
+            ):
                 expected_head = live_head
             elif lookalike_without_intent(
                 run_dir, delivery_head=delivery_head, target_head=live_head
