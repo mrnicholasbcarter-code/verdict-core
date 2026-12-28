@@ -3058,7 +3058,7 @@ def _require_approved_design(
     return _require_approved_decision(sval, out.approval, latest_cd)
 
 
-#: Buildability calls one attempt may make, revisions and failover included.
+#: Route attempts allowed per builder-gate evaluation.
 _BUILDER_CALL_LIMIT = 3
 _ATTEMPT_WALL_SECONDS = 2400.0
 _monotonic = time.monotonic
@@ -3193,7 +3193,6 @@ def _build_live_specify_draft_deps(
     # A failed call may move to another route, but only within the families the reviewer
     # pool already excludes, so the review stays independent of whichever route answered.
     builder_routes = [r for r in builder_pool if route_family(r) in excluded_families]
-    builder_calls = 0
     attempt_deadline = _monotonic() + _ATTEMPT_WALL_SECONDS
     reviewer_pool: list[str] = []
     for route_id in _ordered_ids([*worker_verdicts, *frontier_verdicts]):
@@ -3235,15 +3234,15 @@ def _build_live_specify_draft_deps(
             + "\n\n"
             + serialized
         )
-        nonlocal builder_calls
         failures: list[str] = []
+        route_attempts = 0
         while builder_routes:
             remaining = attempt_deadline - _monotonic()
-            if builder_calls >= _BUILDER_CALL_LIMIT or remaining <= 0:
+            if route_attempts >= _BUILDER_CALL_LIMIT or remaining <= 0:
                 spent = "time" if remaining <= 0 else "call"
                 failures.append(f"{spent} limit reached")
                 break
-            builder_calls += 1
+            route_attempts += 1
             route = builder_routes[0]
             try:
                 terminal = asyncio.run(
