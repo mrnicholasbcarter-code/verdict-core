@@ -1,3 +1,5 @@
+# Spec Delta: Story lifecycle
+
 ## ADDED Requirements
 
 ### Requirement: Explicit clearance may authorize one pre-worker replan

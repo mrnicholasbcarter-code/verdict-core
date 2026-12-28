@@ -6,12 +6,14 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from verdict.orchestration.contracts import (
     NO_ROUTE_CATEGORIES,
     EligibilityStage,
+    OrchestrationError,
     WorkGraph,
     canonical_digest,
 )
@@ -25,7 +27,7 @@ from verdict.story_lifecycle.budget import fold_budget
 from verdict.story_lifecycle.checkpoint import SupervisorState, _snapshot, restore_checkpoint
 from verdict.story_lifecycle.effects import Effect, EffectGate
 from verdict.story_lifecycle.lease import StoryLease
-from verdict.story_lifecycle.ledger import StageEntry, _reject_constant, _unique_object
+from verdict.story_lifecycle.ledger import StageEntry, StageLedger, _reject_constant, _unique_object
 from verdict.story_lifecycle.machine import TRANSITIONS, StoryEvent, StoryState
 from verdict.story_lifecycle.repository import _fsync_dir
 
@@ -612,36 +614,7 @@ def replace_plan(
     _require(
         events.startswith(_read_bytes_nofollow(archive / "events.jsonl")) and events.endswith(b"\n")
     )
-    suffix = events[auth["events_bytes"] :]
-    _require(suffix)
-    attempt = 0
-    for seq, line in enumerate(suffix.splitlines(), auth["event_count"] + 1):
-        row = _json(line)
-        if row["type"] == "plan_started":
-            attempt += 1
-            data = row["data"]
-            _require(
-                type(data["attempt"]) is int
-                and data["attempt"] == attempt
-                and isinstance(data["route_id"], str)
-                and data["route_id"].strip()
-            )
-        _require(
-            attempt > 0
-            and type(row["seq"]) is int
-            and row["seq"] == seq
-            and not row.get("node_id")
-            and row["type"]
-            in {
-                "plan_started",
-                "plan_context",
-                "plan_repair_started",
-                "plan_repair_terminal",
-                "controller",
-                "decision_signals",
-                "cooldown",
-            }
-        )
+    _planner_events(events[auth["events_bytes"] :], auth["event_count"])
     link = {
         **identity,
         "graph_digest": graph.digest(),
@@ -671,3 +644,216 @@ def replace_plan(
         )
         ctx.lease.append("plan_replaced", link)
     return graph
+
+
+def _planner_events(suffix: bytes, prior_count: int) -> None:
+    _require(suffix and suffix.endswith(b"\n"))
+    attempt = 0
+    for seq, line in enumerate(suffix.splitlines(), prior_count + 1):
+        row = _json(line)
+        if row["type"] == "plan_started":
+            attempt += 1
+            data = row["data"]
+            _require(
+                type(data["attempt"]) is int
+                and data["attempt"] == attempt
+                and isinstance(data["route_id"], str)
+                and data["route_id"].strip()
+            )
+        _require(
+            attempt > 0
+            and type(row["seq"]) is int
+            and row["seq"] == seq
+            and not row.get("node_id")
+            and row["type"]
+            in {
+                "plan_started",
+                "plan_context",
+                "plan_repair_started",
+                "plan_repair_terminal",
+                "controller",
+                "decision_signals",
+                "cooldown",
+            }
+        )
+
+
+@dataclass(frozen=True)
+class PlanGeneration:
+    publication_seq: int
+    prior_event_count: int
+    graph: WorkGraph
+    link_digest: str
+    execution_base: str
+    design_digest: str
+    merge_sha: str
+    content_digest: str
+
+
+def current_generation(
+    run_dir: Path, *, entries: list[StageEntry] | None = None, events_digest: str | None = None
+) -> PlanGeneration | None:
+    """Resolve a replacement from the story ledger, never from an archive marker alone."""
+    archive = run_dir / "prior-plan"
+    try:
+        if entries is None:
+            if run_dir.parent.name != "runs" or not run_dir.name.startswith("story-"):
+                _require(not archive.exists() and not archive.is_symlink())
+                return None
+            ledger = StageLedger(
+                run_dir.parent.parent / "lifecycle", run_dir.name, reject_symlinks=True
+            )
+            entries = ledger.fold()
+        markers = [
+            e for e in entries if e.kind in {"replan_started", "replan_staged", "plan_replaced"}
+        ]
+        if not markers and not archive.exists() and not archive.is_symlink():
+            # Before replacement PLAN, B2 still verifies the original receipt in place.
+            # Once another plan was committed, dropping the link is not a legacy run.
+            for entry in entries:
+                if entry.kind == "transition" and "replan" in entry.fields:
+                    _require(
+                        not any(
+                            e.kind == "transition" and e.fields["event"] == "plan_created"
+                            for e in entries[entry.seq :]
+                        )
+                    )
+            return None
+        _require(run_dir.resolve() == run_dir and archive.is_dir() and not archive.is_symlink())
+        started, staged, published = markers
+        _require([e.kind for e in markers] == ["replan_started", "replan_staged", "plan_replaced"])
+        (request,) = [e for e in entries if e.kind == "transition" and "replan" in e.fields]
+        auth = request.fields["replan"]
+        link = published.fields
+        _require(request.seq < started.seq < staged.seq < published.seq)
+        created = next(e for e in entries[published.seq :] if e.kind == "transition")
+        fence = None
+        for entry in entries[: created.seq]:
+            if entry.kind == "lease":
+                fence = None if entry.fields["action"] == "release" else entry.fence
+            elif entry.seq >= request.seq:
+                _require(entry.fence == fence)
+        _require(
+            created.fields["event"] == "plan_created"
+            and created.fields["from"] == "PLAN"
+            and created.fields["to"] == "EXECUTE"
+        )
+        dispatch = replan_dispatch(entries[: created.seq - 1], run_dir.name)
+        _require(dispatch == (link["dispatch_id"], True))
+        (checkpoint,) = [e for e in entries[: published.seq] if e.kind == "checkpoint"]
+        _require(checkpoint.seq < request.seq and checkpoint.sha256 == auth["checkpoint_digest"])
+        _require(
+            started.fields
+            == {
+                "request_digest": request.sha256,
+                "dispatch_id": link["dispatch_id"],
+                "run_id": run_dir.name,
+                "execution_base": auth["execution_base"],
+                "prior_graph_digest": auth["graph_digest"],
+                "events_bytes": auth["events_bytes"],
+                "events_digest": auth["events_digest"],
+                "checkpoint_digest": checkpoint.sha256,
+            }
+        )
+        payload = staged.fields["graph"]
+        graph = WorkGraph.from_dict(payload)
+        _require(
+            staged.fields == {**link, "graph": payload} and started.fields.items() <= link.items()
+        )
+        _require(
+            link["graph_digest"] == graph.digest()
+            and link["graph_file_digest"]
+            == _digest(json.dumps(payload, sort_keys=True, indent=2).encode())
+        )
+        active = _json(_read_bytes_nofollow(run_dir / "graph.json"))
+        _require(active["run_id"] == run_dir.name and WorkGraph.from_dict(active) == graph)
+        for key in ("repository", "issue"):
+            _require(key not in active or active[key] == payload[key])
+        evidence = created.fields["evidence"]
+        _require(
+            evidence["design_reverified"] is True
+            and evidence["reused"] is False
+            and evidence["graph_digest"] == link["graph_digest"]
+        )
+        for key in ("run_id", "execution_base", "merge_sha", "design_digest", "content_digest"):
+            _require(
+                payload[key] == evidence[key] == auth[key]
+                and active.get(key, payload[key]) == payload[key]
+            )
+        store = BindingStore(
+            run_dir.parent.parent / "lifecycle",
+            payload["repository"],
+            payload["issue"],
+            auth["content_digest"],
+        )
+        _require(store.path.resolve() == store.path)
+        binding = store.read()
+        _require(
+            binding
+            and binding["self_digest"] == auth["binding_digest"]
+            and binding["run_id"] == run_dir.name
+            and binding["intake_seq"] == auth["intake_seq"]
+            and binding["intake_decision_sha256"] == auth["intake_decision_sha256"]
+        )
+        blocked = next(e for e in reversed(entries[: request.seq - 1]) if e.kind == "transition")
+        _require(blocked.fields["from"] == "EXECUTE" and blocked.fields["to"] == "BLOCKED")
+        _archive_proof(archive, store, auth, blocked.fields["reason"])
+        events = _read_bytes_nofollow(run_dir / "events.jsonl")
+        boundary = link["planner_events_bytes"]
+        _require(type(boundary) is int and auth["events_bytes"] < boundary <= len(events))
+        _require(
+            events.startswith(_read_bytes_nofollow(archive / "events.jsonl"))
+            and events.endswith(b"\n")
+            and _digest(events[:boundary]) == link["planner_events_digest"]
+        )
+        _planner_events(events[auth["events_bytes"] : boundary], auth["event_count"])
+        keys = {node.node_id for node in graph.nodes}
+        next_seq = events.count(b"\n", 0, boundary) + 1
+        for seq, line in enumerate(events[boundary:].splitlines(), next_seq):
+            row = _json(line)
+            _require(type(row["seq"]) is int and row["seq"] == seq)
+            if seq == next_seq:
+                _require(row["type"] == "run_started")
+            if row["type"] == "plan_ready":
+                _require(
+                    canonical_digest(row["data"]["nodes"])
+                    == canonical_digest(graph.to_dict()["nodes"])
+                    and row["data"]["topology"] == graph.topology.value
+                    and row["data"]["layers"] == [list(layer) for layer in graph.layers()]
+                )
+            if row["type"] == "run_started":
+                _require(
+                    row["data"]["run_id"] == run_dir.name and row["data"]["goal"] == graph.goal
+                )
+            if row["type"] in {
+                "node_state",
+                "eligibility",
+                "dispatch",
+                "terminal",
+                "failure",
+                "verify",
+            }:
+                _require(row["node_id"] in keys)
+        if events_digest is not None:
+            _require(_digest(events) == events_digest)
+        return PlanGeneration(
+            published.seq,
+            auth["event_count"],
+            graph,
+            published.sha256,
+            auth["execution_base"],
+            auth["design_digest"],
+            auth["merge_sha"],
+            auth["content_digest"],
+        )
+    except (
+        ValueError,
+        OSError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        IndexError,
+        StopIteration,
+        OverflowError,
+    ) as exc:
+        raise OrchestrationError("replan_generation_unverifiable") from exc

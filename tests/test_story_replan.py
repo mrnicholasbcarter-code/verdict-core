@@ -16,8 +16,15 @@ from verdict.orchestration.contracts import EligibilityStage, RouteVerdict, Work
 from verdict.orchestration.receipt import EventLog, verify_run_receipt, write_run_receipt
 from verdict.orchestration.recovery import FailureIntelligence
 from verdict.orchestration.run import run_golden_path
+from verdict.orchestration.runtime import NodeRun
 from verdict.repository_identity import resolve_repository
 from verdict.story_lifecycle.budget import DEFAULT_BUDGET_CEILINGS, restore_budget
+from verdict.story_lifecycle.checkpoint import (
+    CheckpointUnrestorableError,
+    SupervisorState,
+    checkpoint,
+    restore_checkpoint,
+)
 from verdict.story_lifecycle.controller import Ports, StageResult, advance, clear_block
 from verdict.story_lifecycle.lease import StoryBusyError, StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
@@ -78,6 +85,16 @@ def preflight_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BlockedR
     def execute(**kwargs: Any) -> Any:
         calls.append("execute")
         kwargs.pop("execution_base")
+        save = kwargs["checkpoint_save"]
+
+        def save_globals(nodes: Any, ids: set[str], supervisor: Any, counters: Any) -> None:
+            if calls.count("execute") == 1:
+                ids.add("control-before-replan")
+                supervisor.restart_count = 2
+                counters["prior_counter"] = 7
+            save(nodes, ids, supervisor, counters)
+
+        kwargs["checkpoint_save"] = save_globals
         return asyncio.run(
             run_golden_path(
                 **kwargs,
@@ -844,6 +861,242 @@ def test_replan_rechecks_stream_at_publication(
     assert not any(e.kind == "plan_replaced" for e in run.ledger.fold())
     if boundary == "staged":
         assert (run.run_dir / "graph.json").read_bytes() == original
+
+
+def _published(run: BlockedRun, *, reused: bool = False) -> WorkGraph:
+    def replacement(ctx: Any, graph: WorkGraph) -> WorkGraph:
+        return (
+            replace(graph, nodes=(replace(graph.nodes[0], node_id="widget"),)) if reused else graph
+        )
+
+    graph = _request_replacement(run, planner=replacement)
+    assert advance(run.repo, 42, ports=run.ports).state is StoryState.EXECUTE
+    return replacement(None, graph)
+
+
+@pytest.mark.parametrize("reused", [False, True])
+def test_replanned_checkpoint_and_receipt_isolation(
+    preflight_block: BlockedRun, reused: bool
+) -> None:
+    run = preflight_block
+    graph = _published(run, reused=reused)
+    key = graph.nodes[0].node_id
+    nodes = {key: NodeRun(graph.nodes[0])}
+    controls: set[str] = set()
+    supervisor = SupervisorState(0, 0)
+    before = restore_budget(run.ledger)
+    counts = restore_checkpoint(run.ledger, nodes, controls, supervisor)
+    assert controls == {"control-before-replan"}
+    assert supervisor == SupervisorState(2, before.deadline)
+    assert counts["prior_counter"] == 7 and counts["plan"] == 2 and counts["execute"] == 1
+    assert nodes[key].attempt == 0 and not nodes[key].failures
+    assert advance(run.repo, 42, ports=run.ports).state is StoryState.BLOCKED
+    assert not verify_run_receipt(run.run_dir, repair=False)
+    assert not verify_run_receipt(run.run_dir / "prior-plan", repair=False)
+    receipt = json.loads((run.run_dir / "receipt.json").read_bytes())
+    events = (run.run_dir / "events.jsonl").read_bytes()
+    assert receipt["event_count"] == len(events.splitlines())
+    assert receipt["events_digest"] == "sha256:" + hashlib.sha256(events).hexdigest()
+    assert [row["node_id"] for row in receipt["nodes"]] == [key]
+    assert len(receipt["nodes"][0]["attempts"]) == 1
+    assert (
+        sum(e["route_id"] == "cc/replan" for e in receipt["planner_attempts"] if "route_id" in e)
+        == 1
+    )
+    assert restore_budget(run.ledger).spent["execute"] == 2
+    assert restore_budget(run.ledger).deadline == before.deadline
+    # A later restore uses the new checkpoint, not another empty generation.
+    nodes[key].attempt = 2
+    nodes[key].excluded_routes.add("cc/tried")
+    with StoryLease.acquire(run.ledger, ttl_seconds=30) as lease:
+        checkpoint(lease, nodes, controls | {"control-after"}, supervisor, counts)
+    resumed = {key: NodeRun(graph.nodes[0])}
+    ids: set[str] = set()
+    counts = restore_checkpoint(run.ledger, resumed, ids, supervisor)
+    assert resumed[key].attempt == 2 and resumed[key].excluded_routes == {"cc/tried"}
+    assert ids == {"control-before-replan", "control-after"}
+    assert counts["execute"] == 2 and counts["prior_counter"] == 7
+    with pytest.raises(CheckpointUnrestorableError):
+        restore_checkpoint(run.ledger, {"foreign": NodeRun(graph.nodes[0])}, set(), supervisor)
+
+
+def test_replanned_receipt_does_not_inherit_reused_node_failure(
+    preflight_block: BlockedRun,
+) -> None:
+    run = preflight_block
+    graph = _published(run, reused=True)
+    events = EventLog(run.run_dir / "events.jsonl")
+    events.emit("run_started", run_id=run.run_dir.name, goal=graph.goal)
+    events.emit("node_state", "widget", state="BLOCKED", reason="cancelled")
+    events.emit("run_finished", outcome="BLOCKED", reason="cancelled")
+    receipt = json.loads(write_run_receipt(run.run_dir).read_bytes())
+    assert receipt["nodes"][0]["attempts"] == []
+    assert receipt["route_identity_summary"]["attempts"] == 0
+    assert not verify_run_receipt(run.run_dir, repair=False)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "archive_graph",
+        "archive_receipt",
+        "archive_events",
+        "missing_archive",
+        "prefix",
+        "planner_suffix",
+        "active_graph",
+        "link",
+        "missing_link",
+        "duplicate_link",
+        "missing_transition",
+        "missing_ledger",
+        "foreign_identity",
+        "foreign_start",
+        "foreign_node",
+        "stale_fence",
+        "orphan_request",
+    ],
+)
+def test_replanned_proof_tampering_blocks_execution_and_verification(
+    preflight_block: BlockedRun, case: str
+) -> None:
+    run = preflight_block
+    graph = _published(run, reused=True)
+    archive = run.run_dir / "prior-plan"
+    events = EventLog(run.run_dir / "events.jsonl")
+    events.emit("run_started", run_id=run.run_dir.name, goal=graph.goal)
+    events.emit("run_finished", outcome="BLOCKED", reason="cancelled")
+    write_run_receipt(run.run_dir)
+    assert not verify_run_receipt(run.run_dir, repair=False)
+    if case.startswith("archive_"):
+        name = case.removeprefix("archive_")
+        path = archive / ("events.jsonl" if name == "events" else f"{name}.json")
+        path.write_bytes(path.read_bytes() + b" ")
+    elif case == "missing_archive":
+        archive.rename(run.repo / "removed")
+    elif case in ("prefix", "planner_suffix"):
+        path = run.run_dir / "events.jsonl"
+        raw = path.read_bytes()
+        prior = b"cc/planner" if case == "prefix" else b"cc/replan"
+        assert prior in raw
+        path.write_bytes(raw.replace(prior, b"cc/forged"))
+    elif case == "active_graph":
+        path = run.run_dir / "graph.json"
+        path.write_text(json.dumps(json.loads(path.read_bytes()) | {"goal": "different"}))
+    elif case == "foreign_identity":
+        path = run.run_dir / "graph.json"
+        path.write_text(json.dumps(json.loads(path.read_bytes()) | {"repository": "other/repo"}))
+    elif case == "foreign_start":
+        events.emit("run_started", run_id="other", goal=graph.goal)
+    elif case == "foreign_node":
+        events.emit("dispatch", "client", route_id="cc/unexpected", attempt=1)
+    elif case == "missing_ledger":
+        run.ledger.path.unlink()
+    else:
+        entries = run.ledger.fold()
+        run.ledger.path.unlink()
+        if case == "orphan_request":
+            archive.rename(run.repo / "removed")
+        for e in entries:
+            if case == "orphan_request" and e.kind in {
+                "replan_started",
+                "replan_staged",
+                "plan_replaced",
+            }:
+                continue
+            if e.kind == "plan_replaced":
+                if case == "stale_fence":
+                    e = replace(e, fence=e.fence - 1)
+                if case == "missing_link":
+                    continue
+                if case == "link":
+                    e.fields["events_bytes"] += 1
+                if case == "duplicate_link":
+                    run.ledger.append(e.kind, e.fields, fence=e.fence)
+            if (
+                case == "missing_transition"
+                and e.fields.get("event") == "plan_created"
+                and e.fields["evidence"]["graph_digest"] != run.graph.digest()
+            ):
+                continue
+            run.ledger.append(e.kind, e.fields, fence=e.fence)
+    assert verify_run_receipt(run.run_dir, repair=False)
+    if case == "missing_ledger":
+        return
+    with pytest.raises(CheckpointUnrestorableError):
+        restore_checkpoint(
+            run.ledger, {"widget": NodeRun(graph.nodes[0])}, set(), SupervisorState(0, 0)
+        )
+    if case != "missing_transition":
+        before = run.calls.copy()
+        assert advance(run.repo, 42, ports=run.ports).state is StoryState.BLOCKED
+        assert run.calls == before
+
+
+@pytest.mark.parametrize("case", ["base", "forged_current_plan", "sequence_gap"])
+def test_replanned_run_rechecks_effective_inputs(preflight_block: BlockedRun, case: str) -> None:
+    run = preflight_block
+    graph = _published(run)
+    if case == "base":
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-qm",
+                "drift",
+                "--allow-empty",
+            ],
+            cwd=run.repo,
+            check=True,
+        )
+    else:
+        path = run.run_dir / "events.jsonl"
+        log = EventLog(path)
+        log.emit("run_started", run_id=run.run_dir.name, goal=graph.goal)
+        if case == "forged_current_plan":
+            log.emit("plan_ready", nodes=run.graph.to_dict()["nodes"])
+        else:
+            last = json.loads(path.read_bytes().splitlines()[-1])
+            last["seq"] += 2
+            with path.open("a") as stream:
+                stream.write(json.dumps(last) + "\n")
+    before = run.calls.copy()
+    assert advance(run.repo, 42, ports=run.ports).state is StoryState.BLOCKED
+    assert run.calls == before
+
+
+def test_replanned_execute_resumes_after_checkpoint(
+    preflight_block: BlockedRun, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = preflight_block
+    graph = _published(run, reused=True)
+    append = StoryLease.append
+
+    def interrupt(self: StoryLease, kind: str, fields: dict[str, Any]) -> None:
+        if kind == "transition" and fields.get("event") == "block":
+            raise Interrupted
+        append(self, kind, fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StoryLease, "append", interrupt)
+        with pytest.raises(Interrupted):
+            advance(run.repo, 42, ports=run.ports)
+    assert advance(run.repo, 42, ports=run.ports).state is StoryState.BLOCKED
+    assert run.calls == ["plan", "execute", "replacement", "execute", "execute"]
+    controls: set[str] = set()
+    supervisor = SupervisorState(0, 0)
+    counts = restore_checkpoint(
+        run.ledger, {"widget": NodeRun(graph.nodes[0])}, controls, supervisor
+    )
+    assert counts["prior_counter"] == 7 and counts["execute"] == 3
+    assert supervisor == SupervisorState(2, restore_budget(run.ledger).deadline)
+    assert controls == {"control-before-replan"}
+    assert not verify_run_receipt(run.run_dir, repair=False)
+    assert not verify_run_receipt(run.run_dir / "prior-plan", repair=False)
 
 
 def test_plain_clear_reuses_plan_without_authorization(preflight_block: BlockedRun) -> None:

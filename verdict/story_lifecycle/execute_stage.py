@@ -12,9 +12,10 @@ from typing import Any
 
 from verdict.credentials_store import resolve_api_key
 from verdict.orchestration.contracts import WorkGraph
+from verdict.orchestration.deliver_publish import run_command
 from verdict.orchestration.eligibility_report import GatewayDiscoveryError, build_selector
 from verdict.orchestration.executors import DirectGatewayExecutor
-from verdict.orchestration.receipt import completion_verdict
+from verdict.orchestration.receipt import completion_verdict, verify_run_receipt
 from verdict.orchestration.recovery import FailureIntelligence
 from verdict.orchestration.review import OpenCodeReviewer
 from verdict.orchestration.run import DEFAULT_GATEWAY, GoldenRunResult, run_golden_path
@@ -34,6 +35,7 @@ from verdict.story_lifecycle.plan_stage import (
     _load_persisted_graph,
     _reserved_run_dir,
 )
+from verdict.story_lifecycle.replan import current_generation
 
 
 def make_execute_port(
@@ -57,9 +59,35 @@ def make_execute_port(
                 StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
             )
         graph = loaded
+        try:
+            generation = current_generation(run_dir, entries=ctx.ledger.fold())
+        except ValueError:
+            return StageResult(
+                StoryEvent.BLOCK, {"reason": "replan_generation_unverifiable"}, charge_budget=False
+            )
+        if generation and (
+            graph != generation.graph
+            or ctx.execution_base != generation.execution_base
+            or approval.merge_sha != generation.merge_sha
+            or approval.design_digest != generation.design_digest
+            or getattr(approval, "content_digest", None) != generation.content_digest
+        ):
+            return StageResult(
+                StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
+            )
         completed = _completed_receipt(run_dir, injected)
         if completed is not None:
+            if generation and verify_run_receipt(run_dir, repair=False):
+                return StageResult(
+                    StoryEvent.BLOCK, {"reason": "receipt_mismatch"}, charge_budget=False
+                )
             return _completed(ctx, run_dir, graph, completed, reused=True)
+        if generation:
+            head = run_command(["git", "rev-parse", "HEAD"], root)
+            if head.returncode != 0 or head.stdout.strip() != generation.execution_base:
+                return StageResult(
+                    StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
+                )
         try:
             result = _invoke_run(
                 ctx, root=root, home=home, run_dir=run_dir, graph=graph, deps=injected

@@ -125,16 +125,36 @@ def restore_checkpoint(
     Raises CheckpointUnrestorableError when no checkpoint exists yet (first run);
     callers must skip restore until at least one checkpoint entry was written.
     """
+    from verdict.story_lifecycle.replan import current_generation
+
     entries = ledger.fold()
     try:
+        run_dir = ledger.directory.parents[2] / "runs" / ledger.directory.name
+        generation = current_generation(run_dir, entries=entries)
         latest = next(e for e in reversed(entries) if e.kind == "checkpoint")
         data = latest.fields
         budget = fold_budget(entries)
-        if data["nodes"].keys() != nodes.keys() or any(
-            key != run.node.node_id for key, run in nodes.items()
-        ):
+        if generation and {n.node_id: n for n in generation.graph.nodes} != {
+            k: r.node for k, r in nodes.items()
+        }:
             raise CheckpointUnrestorableError()
-        updates = {key: _decode(raw) for key, raw in data["nodes"].items()}
+        if generation and latest.seq < generation.publication_seq:
+            # Only supervisor/control state survives the pre-worker plan. Do not
+            # overwrite runtime fields already recovered from current dispatches.
+            updates: dict[str, dict[str, Any]] = {
+                key: {
+                    "attempt": run.attempt,
+                    "excluded_routes": run.excluded_routes.copy(),
+                    "excluded_pools": run.excluded_pools.copy(),
+                }
+                for key, run in nodes.items()
+            }
+        else:
+            if data["nodes"].keys() != nodes.keys() or any(
+                key != run.node.node_id for key, run in nodes.items()
+            ):
+                raise CheckpointUnrestorableError()
+            updates = {key: _decode(raw) for key, raw in data["nodes"].items()}
         ids = _strings(data["processed_control_ids"])
         deadline = _duration(data["deadline"])
         counts = {key: _count(value) for key, value in data["counters"].items()}
