@@ -33,4 +33,7 @@ def register(subparsers: Any) -> None:
         "number", type=int, help="Issue number in the current GitHub repository"
     )
     clear_parser.add_argument("--reason", default=None, help="Operator reason for clearing BLOCKED")
+    clear_parser.add_argument(
+        "--replan", action="store_true", help="Authorize one replacement of a proven unused plan"
+    )
     clear_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")

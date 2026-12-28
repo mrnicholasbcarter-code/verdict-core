@@ -38,6 +38,7 @@ from verdict.story_lifecycle.controller import (
     StageResult,
 )
 from verdict.story_lifecycle.machine import StoryEvent
+from verdict.story_lifecycle.replan import pending_replan, replace_plan
 from verdict.story_lifecycle.repository import checked_state_path, write_state_file
 
 _GRAPH_FILE = "graph.json"
@@ -56,6 +57,25 @@ def make_plan_port(
         run_dir = _reserved_run_dir(home, ctx)
         if run_dir is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "run_missing"}, charge_budget=False)
+        request = pending_replan(ctx.ledger.fold())
+        if request is not None:
+            try:
+                replacement = replace_plan(
+                    ctx,
+                    run_dir,
+                    request,
+                    approval,
+                    lambda: _fresh_approval(ctx, root=root, home=home, issue=issue, deps=injected)[
+                        0
+                    ],
+                    lambda: _invoke_planner(
+                        ctx, root=root, home=home, issue=issue, approval=approval, deps=injected
+                    ),
+                    lambda graph: _graph_bytes(ctx, graph, approval),
+                )
+            except (ValueError, OSError, KeyError, TypeError, AttributeError, IndexError):
+                return StageResult(StoryEvent.BLOCK, {"reason": "replan_not_proven"})
+            return _planned(ctx, approval, replacement, reused=False)
         existing = _load_persisted_graph(run_dir, ctx.story_id)
         if isinstance(existing, WorkGraph):
             return _planned(ctx, approval, existing, reused=True)
@@ -274,9 +294,7 @@ def _live_plan(
     )
 
 
-def _persist_graph(
-    home: Path, run_dir: Path, ctx: StageContext, graph: WorkGraph, approval: Any
-) -> None:
+def _graph_bytes(ctx: StageContext, graph: WorkGraph, approval: Any) -> bytes:
     payload = {
         **graph.to_dict(),
         "run_id": ctx.story_id,
@@ -287,14 +305,20 @@ def _persist_graph(
         "repository": ctx.identity.repository,
         "issue": ctx.issue,
     }
+    return json.dumps(payload, sort_keys=True, indent=2).encode()
+
+
+def _persist_graph(
+    home: Path, run_dir: Path, ctx: StageContext, graph: WorkGraph, approval: Any
+) -> None:
     relative = (run_dir / _GRAPH_FILE).relative_to(home)
-    write_state_file(home, relative, json.dumps(payload, sort_keys=True, indent=2).encode())
+    write_state_file(home, relative, _graph_bytes(ctx, graph, approval))
     ctx.lease.append(
         "plan_recorded",
         {
             "run_id": ctx.story_id,
             "graph_digest": graph.digest(),
-            "design_digest": payload["design_digest"],
+            "design_digest": approval.design_digest,
             "execution_base": ctx.execution_base,
         },
     )

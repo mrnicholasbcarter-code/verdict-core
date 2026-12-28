@@ -1490,6 +1490,8 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
             action, payload = "story-run", {"number": args.number}
         elif args.story_command == "clear-block":
             action, payload = "story-clear-block", {"number": args.number, "reason": args.reason}
+            if args.replan:
+                payload["replan"] = True
         else:
             raise SystemExit(f"unknown story command: {args.story_command}")
         result = run_action(action, payload)

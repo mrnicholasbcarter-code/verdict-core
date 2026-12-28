@@ -261,6 +261,7 @@ def test_write_and_verify_receipt_roundtrip(tmp_path: Path) -> None:
     assert verify_run_receipt(run_dir) == []
     assert not list(run_dir.glob(".receipt-*"))
     assert "no_change_nodes" not in json.loads(path.read_text())
+    assert "plan_replacement_digest" not in json.loads(path.read_bytes())
 
 
 def test_tampered_events_detected(tmp_path: Path) -> None:
