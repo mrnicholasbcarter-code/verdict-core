@@ -244,6 +244,8 @@ async def subprocess_runner(argv: Sequence[str], cwd: Path, timeout: float) -> t
     try:
         child_env = dict(os.environ)
         scrub_fencing_env(child_env)
+        if child_env.get("VERDICT_S06_CI_FAILURE") == "1":
+            return 1, "s06 ci_failure injected"
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),

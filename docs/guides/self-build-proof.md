@@ -3,8 +3,8 @@
 `verdict self-build-proof` is the S06 runner for [#1438](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1438). It checks doctor, advances stories through `verdict story run`, reads closeout status, records the ten S06 metrics, and can inject one labeled fault drill.
 
 ```bash
-verdict self-build-proof --issue 1438 --consecutive 1 --output /tmp/s06-proof
-verdict self-build-proof --consecutive 3 --fault worker_crash --json
+verdict self-build-proof --issue 1438 --consecutive 1 --interventions-manual 0 --interventions-authorized 0 --output /tmp/s06-proof
+verdict self-build-proof --consecutive 3 --fault worker_crash --interventions-manual 0 --interventions-authorized 0 --json
 ```
 
 The runner never merges. Unauthorized merge is refused.

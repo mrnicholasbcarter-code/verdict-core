@@ -243,3 +243,53 @@ def test_aggregate_three_runs() -> None:
 def test_aggregate_empty_fails_closed() -> None:
     with pytest.raises(S06MetricsError, match="empty"):
         aggregate_s06_metrics([])
+
+
+def test_missing_receipt_failed_tokens_are_null() -> None:
+    result = compute_s06_metrics(_run(receipt=None))
+    assert result["metrics"]["failed_attempt_tokens"] is None
+    assert result["metrics"]["first_pass_rate"] is None
+    assert result["reasons"]["failed_attempt_tokens"] == "receipt missing"
+
+
+def test_injected_success_then_real_success_not_counted_as_failure() -> None:
+    receipt = _receipt(
+        nodes=[
+            {
+                "node_id": "impl",
+                "kind": "implement",
+                "final_state": "VALIDATED",
+                "attempts": [
+                    {
+                        "attempt": 1,
+                        "route_id": "paid/model",
+                        "capacity_class": "subscription",
+                        "outcome": "success",
+                        "fault_injected": False,
+                        "usage": {"input_tokens": 4, "output_tokens": 1},
+                    },
+                    {
+                        "attempt": 2,
+                        "route_id": "paid/model",
+                        "capacity_class": "subscription",
+                        "outcome": "failure",
+                        "fault_injected": True,
+                        "fault_type": "worker_crash",
+                        "usage": {"input_tokens": 9, "output_tokens": 9},
+                    },
+                ],
+            }
+        ]
+    )
+    metrics = compute_s06_metrics(_run(receipt=receipt))["metrics"]
+    assert metrics["failed_attempt_tokens"] == 0
+    assert metrics["accepted_work_per_paid_quota"] == 5.0
+
+
+def test_aggregate_reports_null_run_counts() -> None:
+    runs = [_run(), _run(ready_at=None)]
+    for run in runs:
+        run["claim"] = "autonomous"
+    aggregate = aggregate_s06_metrics(runs)
+    assert aggregate["null_run_counts"]["issue_to_ready_seconds"] == 1
+    assert aggregate["metrics"]["issue_to_ready_seconds"] == 3600

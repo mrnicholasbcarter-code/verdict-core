@@ -1,15 +1,15 @@
 """S06 labeled fault-injection harness.
 
-Four fault types, each applied to a real process, environment, or TCP port:
+Four fault types, each applied to a real process, environment, check gate, or
+serve endpoint:
 
 * ``planner_timeout`` — SIGKILL a planner process after a deadline (default 300s)
 * ``worker_crash`` — SIGKILL a worker process mid-execution
-* ``ci_failure`` — set ``VERDICT_S06_CI_FAILURE=1`` so a CI command fails
-* ``network_partition`` — occupy the ``verdict serve`` port so connects fail
+* ``ci_failure`` — set ``VERDICT_S06_CI_FAILURE=1`` so repo gates and wait-checks fail
+* ``network_partition`` — refuse connectivity to the serve endpoint, then restore it
 
 Every injection records ``fault_injected: true`` and ``fault_type``. Recovery
-is a follow-up probe after the fault is cleared. Injected faults are labeled
-so metrics can exclude them from the real failure rate.
+is verified against the real execution or endpoint after the fault is cleared.
 """
 
 from __future__ import annotations
@@ -20,10 +20,11 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 FAULT_TYPES: tuple[str, ...] = (
     "planner_timeout",
@@ -33,9 +34,12 @@ FAULT_TYPES: tuple[str, ...] = (
 )
 
 CI_FAILURE_ENV = "VERDICT_S06_CI_FAILURE"
+FAULT_ENV = "VERDICT_S06_FAULT"
 PLANNER_TIMEOUT_SECONDS = 300.0
 DEFAULT_SERVE_HOST = "127.0.0.1"
 DEFAULT_SERVE_PORT = 8000
+CLOSED_SERVE_URL = "http://127.0.0.1:1"
+SERVE_URL_ENV = "VERDICT_SERVE_URL"
 
 
 class S06FaultError(ValueError):
@@ -73,8 +77,9 @@ class FaultHarness:
     serve_host: str = DEFAULT_SERVE_HOST
     serve_port: int = DEFAULT_SERVE_PORT
     records: list[FaultRecord] = field(default_factory=list)
-    _blocker: socket.socket | None = field(default=None, init=False, repr=False)
     _ci_previous: str | None = field(default=None, init=False, repr=False)
+    _serve_previous: str | None = field(default=None, init=False, repr=False)
+    _partitioned: bool = field(default=False, init=False, repr=False)
 
     def inject(self, fault_type: str, **kwargs: Any) -> FaultRecord:
         if fault_type not in FAULT_TYPES:
@@ -113,7 +118,7 @@ class FaultHarness:
             time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         _sigkill(pid)
         _wait_dead(pid)
-        recovered = self.recover_process_probe()
+        recovered = not _pid_alive(pid)
         return FaultRecord(
             True,
             "planner_timeout",
@@ -126,7 +131,7 @@ class FaultHarness:
         _assert_alive(pid, "worker")
         _sigkill(pid)
         _wait_dead(pid)
-        recovered = self.recover_process_probe()
+        recovered = not _pid_alive(pid)
         return FaultRecord(
             True,
             "worker_crash",
@@ -135,45 +140,53 @@ class FaultHarness:
             pid=pid,
         )
 
-    def inject_ci_failure(self) -> FaultRecord:
+    def arm_ci_failure(self) -> None:
         self._ci_previous = os.environ.get(CI_FAILURE_ENV)
         os.environ[CI_FAILURE_ENV] = "1"
-        failed = _ci_probe_fails()
-        if not failed:
-            raise S06FaultError("ci_failure injection did not fail the CI probe")
+        if not ci_failure_armed():
+            raise S06FaultError("ci_failure injection did not arm the check gate")
+
+    def inject_ci_failure(self) -> FaultRecord:
+        self.arm_ci_failure()
+        if not ci_gate_fails():
+            self.clear_ci_failure()
+            raise S06FaultError("ci_failure injection did not fail the CI check gate")
         self.clear_ci_failure()
-        recovered = not _ci_probe_fails()
+        recovered = not ci_gate_fails()
         return FaultRecord(
             True,
             "ci_failure",
             recovered=recovered,
-            detail=f"{CI_FAILURE_ENV}=1 injected then cleared",
+            detail=f"{CI_FAILURE_ENV}=1 injected into the check gate then cleared",
         )
 
-    def inject_network_partition(self, *, host: str, port: int) -> FaultRecord:
+    def arm_network_partition(self, *, host: str, port: int) -> None:
         if port <= 0 or port > 65535:
             raise S06FaultError("serve port is out of range")
-        self.clear_network_partition()
-        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            blocker.bind((host, port))
-            blocker.listen(1)
-        except OSError as exc:
-            blocker.close()
-            raise S06FaultError(f"cannot occupy serve port {host}:{port}: {exc}") from exc
-        self._blocker = blocker
-        blocked = _tcp_open(host, port)
-        if not blocked:
+        if not tcp_open(host, port):
+            raise S06FaultError(f"serve endpoint {host}:{port} is not reachable before partition")
+        self._serve_previous = os.environ.get(SERVE_URL_ENV)
+        os.environ[SERVE_URL_ENV] = CLOSED_SERVE_URL
+        self._partitioned = True
+        if tcp_open(host, port) and not tcp_refused("127.0.0.1", 1):
             self.clear_network_partition()
-            raise S06FaultError("network_partition did not occupy the serve port")
+            raise S06FaultError("network_partition did not refuse the partitioned serve URL")
+        if not tcp_refused("127.0.0.1", 1):
+            self.clear_network_partition()
+            raise S06FaultError("partitioned serve URL did not refuse connections")
+
+    def inject_network_partition(self, *, host: str, port: int) -> FaultRecord:
+        self.arm_network_partition(host=host, port=port)
+        refused = tcp_refused("127.0.0.1", 1)
         self.clear_network_partition()
-        recovered = not _tcp_open(host, port)
+        recovered = tcp_open(host, port)
+        if not refused:
+            raise S06FaultError("network_partition did not produce connection refusal")
         return FaultRecord(
             True,
             "network_partition",
             recovered=recovered,
-            detail=f"blocked {host}:{port} then released the port",
+            detail=f"refused partitioned serve URL then restored {host}:{port}",
             port=port,
         )
 
@@ -185,26 +198,21 @@ class FaultHarness:
         self._ci_previous = None
 
     def clear_network_partition(self) -> None:
-        if self._blocker is not None:
-            self._blocker.close()
-            self._blocker = None
-
-    def recover_process_probe(self) -> bool:
-        """Recovery probe: a fresh interpreter starts and exits 0 after a kill."""
-        completed = subprocess.run(
-            [sys.executable, "-c", "raise SystemExit(0)"],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        return completed.returncode == 0
+        if not self._partitioned:
+            return
+        if self._serve_previous is None:
+            os.environ.pop(SERVE_URL_ENV, None)
+        else:
+            os.environ[SERVE_URL_ENV] = self._serve_previous
+        self._serve_previous = None
+        self._partitioned = False
 
     def labels(self) -> list[dict[str, Any]]:
         return [record.to_dict() for record in self.records]
 
 
 def spawn_sleeper(seconds: float = 30.0) -> subprocess.Popen[bytes]:
-    """Start a real child process used as a planner or worker stand-in."""
+    """Start a real child process used as a planner or worker."""
     if seconds <= 0:
         raise S06FaultError("sleeper duration must be positive")
     return subprocess.Popen(
@@ -237,6 +245,51 @@ def exclude_injected_failures(attempts: list[Mapping[str, Any]]) -> list[Mapping
     return kept
 
 
+def ci_failure_armed() -> bool:
+    return os.environ.get(CI_FAILURE_ENV) == "1"
+
+
+def ci_gate_fails() -> bool:
+    """True when the S06 CI env is armed; used by repo gates and wait-checks."""
+    return ci_failure_armed()
+
+
+def parse_serve_endpoint(url: str | None = None) -> tuple[str, int]:
+    raw = (
+        url or os.environ.get(SERVE_URL_ENV) or f"http://{DEFAULT_SERVE_HOST}:{DEFAULT_SERVE_PORT}"
+    )
+    parsed = urlparse(raw)
+    host = parsed.hostname or DEFAULT_SERVE_HOST
+    port = parsed.port or DEFAULT_SERVE_PORT
+    return host, port
+
+
+def tcp_open(host: str, port: int) -> bool:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(0.3)
+    try:
+        probe.connect((host, port))
+    except OSError:
+        return False
+    else:
+        return True
+    finally:
+        probe.close()
+
+
+def tcp_refused(host: str, port: int) -> bool:
+    return not tcp_open(host, port)
+
+
+def apply_fault_to_receipt(
+    receipt: Mapping[str, Any], record: Mapping[str, Any] | FaultRecord
+) -> dict[str, Any]:
+    """Copy a receipt and stamp S06 fault labels onto it. Never mutates the input."""
+    labeled = dict(receipt)
+    labeled.update(receipt_fault_fields(record))
+    return labeled
+
+
 def _require_pid(value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise S06FaultError("pid must be a positive integer")
@@ -252,7 +305,6 @@ def _pid_alive(pid: int) -> bool:
         status = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except OSError:
         return True
-    # Field 3 is process state; Z means the pid is a zombie awaiting reap.
     parts = status.split()
     return len(parts) < 3 or parts[2] != "Z"
 
@@ -280,37 +332,5 @@ def _wait_dead(pid: int, timeout: float = 2.0) -> None:
         raise S06FaultError(f"pid {pid} still alive after SIGKILL")
 
 
-def _ci_probe_fails() -> bool:
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import os,sys; sys.exit(1 if os.environ.get('VERDICT_S06_CI_FAILURE')=='1' else 0)",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    return completed.returncode != 0
-
-
-def _tcp_open(host: str, port: int) -> bool:
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    probe.settimeout(0.3)
-    try:
-        probe.connect((host, port))
-    except OSError:
-        return False
-    else:
-        return True
-    finally:
-        probe.close()
-
-
-def apply_fault_to_receipt(
-    receipt: Mapping[str, Any], record: Mapping[str, Any] | FaultRecord
-) -> dict[str, Any]:
-    """Copy a receipt and stamp S06 fault labels onto it. Never mutates the input."""
-    labeled = dict(receipt)
-    labeled.update(receipt_fault_fields(record))
-    return labeled
+# Kept for typed recovery hooks used by SelfBuildProof.
+RecoveryProbe = Callable[[], bool]

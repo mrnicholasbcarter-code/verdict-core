@@ -34,9 +34,9 @@ FORMULAS: dict[str, str] = {
     "issue_to_ready_seconds": "ready_at - issue_created_at (seconds)",
     "issue_to_merge_seconds": "merged_at - issue_created_at (seconds); null when merge is not authorized or not recorded",
     "issue_to_done_seconds": "done_at - issue_created_at (seconds); null when closeout is not DONE",
-    "accepted_work_per_paid_quota": "paid_route_tokens / accepted_work_units; paid routes are subscription and metered",
+    "accepted_work_per_paid_quota": "non-injected paid-route tokens / accepted_work_units; paid routes are subscription and metered",
     "free_worker_contribution_pct": "100 * free_work_units / total_work_units",
-    "failed_attempt_tokens": "sum of tokens on non-injected attempts whose node ultimately failed",
+    "failed_attempt_tokens": "sum of tokens on non-injected attempts whose own outcome is failure",
     "first_pass_rate": "stories completing without retry / total stories, excluding injected-fault attempts from retry detection",
     "repeated_research_bytes": "sum of context_bytes on hydrate events after the first fetch of the same identity",
     "interventions_manual": "count of manual implementation or coordination interventions",
@@ -189,7 +189,6 @@ def compute_s06_metrics(run: Mapping[str, Any]) -> dict[str, Any]:
         real_attempts = exclude_injected_failures(attempts)
         if len(real_attempts) > 1:
             retried = True
-        node_failed = str(node.get("final_state") or "") in {"FAILED", "BLOCKED"}
         if complete and kind in _GATED_KINDS and str(node.get("final_state") or "") == "VALIDATED":
             accepted_units += 1
         for attempt in attempts:
@@ -203,25 +202,34 @@ def compute_s06_metrics(run: Mapping[str, Any]) -> dict[str, Any]:
             elif capacity in _PAID:
                 if not injected:
                     total_units += 1
-                paid_attempts += 1
-                if tokens is None:
-                    paid_tokens_known = False
-                else:
-                    paid_tokens += tokens
+                    paid_attempts += 1
+                    if tokens is None:
+                        paid_tokens_known = False
+                    else:
+                        paid_tokens += tokens
             else:
                 unknown_capacity = True
                 if not injected:
                     total_units += 1
             if injected:
                 continue
-            if attempt.get("outcome") == "failure" or node_failed:
+            if attempt.get("outcome") == "failure":
                 real_failures += 1
                 if tokens is None:
                     failed_tokens_known = False
                 else:
                     failed_tokens += tokens
 
-    if accepted_units <= 0:
+    if receipt_raw is None:
+        metrics["accepted_work_per_paid_quota"] = None
+        reasons["accepted_work_per_paid_quota"] = "receipt missing"
+        metrics["free_worker_contribution_pct"] = None
+        reasons["free_worker_contribution_pct"] = "receipt missing"
+        metrics["failed_attempt_tokens"] = None
+        reasons["failed_attempt_tokens"] = "receipt missing"
+        metrics["first_pass_rate"] = None
+        reasons["first_pass_rate"] = "receipt missing"
+    elif accepted_units <= 0:
         metrics["accepted_work_per_paid_quota"] = None
         reasons["accepted_work_per_paid_quota"] = "accepted_work_units is zero or unknown"
     elif not paid_tokens_known:
@@ -232,25 +240,23 @@ def compute_s06_metrics(run: Mapping[str, Any]) -> dict[str, Any]:
     else:
         metrics["accepted_work_per_paid_quota"] = paid_tokens / accepted_units
 
-    if unknown_capacity:
-        metrics["free_worker_contribution_pct"] = None
-        reasons["free_worker_contribution_pct"] = "capacity_class unknown on a counted attempt"
-    elif total_units <= 0:
-        metrics["free_worker_contribution_pct"] = None
-        reasons["free_worker_contribution_pct"] = "no counted work units"
-    else:
-        metrics["free_worker_contribution_pct"] = 100.0 * free_units / total_units
+    if receipt_raw is not None:
+        if unknown_capacity:
+            metrics["free_worker_contribution_pct"] = None
+            reasons["free_worker_contribution_pct"] = "capacity_class unknown on a counted attempt"
+        elif total_units <= 0:
+            metrics["free_worker_contribution_pct"] = None
+            reasons["free_worker_contribution_pct"] = "no counted work units"
+        else:
+            metrics["free_worker_contribution_pct"] = 100.0 * free_units / total_units
 
-    if not failed_tokens_known:
-        metrics["failed_attempt_tokens"] = None
-        reasons["failed_attempt_tokens"] = "failed attempt tokens missing"
-    else:
-        metrics["failed_attempt_tokens"] = failed_tokens
-
-    metrics["first_pass_rate"] = 0.0 if retried or real_failures else 1.0
-    if not receipt:
-        metrics["first_pass_rate"] = None
-        reasons["first_pass_rate"] = "receipt missing"
+    if receipt_raw is not None:
+        if not failed_tokens_known:
+            metrics["failed_attempt_tokens"] = None
+            reasons["failed_attempt_tokens"] = "failed attempt tokens missing"
+        else:
+            metrics["failed_attempt_tokens"] = failed_tokens
+        metrics["first_pass_rate"] = 0.0 if retried or real_failures else 1.0
 
     research = payload.get("research_fetches")
     if research is None:
@@ -308,7 +314,10 @@ def _repeated_research_from_receipt(receipt: Mapping[str, Any]) -> int | None:
         for attempt in _attempts(node):
             raw = attempt.get("research_fetches")
             if raw is None:
+                pack = attempt.get("context_pack")
                 context_bytes = attempt.get("context_bytes")
+                if context_bytes is None and isinstance(pack, Mapping):
+                    context_bytes = pack.get("context_bytes")
                 if isinstance(context_bytes, int) and not isinstance(context_bytes, bool):
                     found = True
                     fetches.append(
@@ -354,6 +363,13 @@ def aggregate_s06_metrics(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     done_values: list[float] = []
     paid_values: list[float] = []
     free_values: list[float] = []
+    null_counts = {
+        "issue_to_ready_seconds": 0,
+        "issue_to_merge_seconds": 0,
+        "issue_to_done_seconds": 0,
+        "accepted_work_per_paid_quota": 0,
+        "free_worker_contribution_pct": 0,
+    }
 
     for run, payload in zip(runs, computed, strict=True):
         metrics = payload["metrics"]
@@ -386,6 +402,8 @@ def aggregate_s06_metrics(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             value = metrics.get(key)
             if isinstance(value, int | float):
                 bucket.append(float(value))
+            else:
+                null_counts[key] += 1
 
     def _mean(values: list[float]) -> float | None:
         if not values:
@@ -408,6 +426,7 @@ def aggregate_s06_metrics(runs: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "interventions_authorized": authorized,
         },
         "formulas": dict(FORMULAS),
+        "null_run_counts": null_counts,
     }
 
 
@@ -419,4 +438,13 @@ def require_complete_metrics(payload: Mapping[str, Any]) -> dict[str, Any]:
     missing = [name for name in METRIC_NAMES if name not in metrics]
     if missing:
         raise S06MetricsError("missing metric fields: " + ", ".join(missing))
+    return dict(metrics)
+
+
+def require_non_null_counts(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail closed unless intervention counts are present non-negative integers."""
+    for name in ("interventions_manual", "interventions_authorized"):
+        value = metrics.get(name)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise S06MetricsError(f"{name} must be a non-negative integer")
     return dict(metrics)

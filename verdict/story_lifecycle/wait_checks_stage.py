@@ -103,6 +103,14 @@ def read_pr(
 def read_checks(
     head: str, *, ctx: StageContext, root: Path, deps: Mapping[str, Any]
 ) -> dict[str, Any] | None:
+    from verdict.orchestration.s06_faults import ci_gate_fails
+
+    if ci_gate_fails():
+        return {
+            "state": "red",
+            "head_sha": head,
+            "checks": [{"name": "s06-ci-failure", "state": "red"}],
+        }
     reader = deps.get("check_reader")
     if callable(reader):
         observed = reader(head)

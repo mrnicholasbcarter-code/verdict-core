@@ -4,15 +4,18 @@ Production path on current main:
 
 1. ``verdict doctor`` must be green (fail closed otherwise)
 2. ``verdict story run <issue>`` advances the durable lifecycle
-3. Closeout status is read; this runner never merges
-4. S06 metrics and labeled fault evidence are written to the output directory
+3. Receipt, ready_at and research fetches are loaded from the story run on disk
+4. Closeout status is read; this runner never merges
+5. S06 metrics and labeled fault evidence are written to the output directory
 
 Unauthorized merge is refused. Manual interventions label the run ``assisted``.
+Failed or blocked stories cannot be autonomous proof.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,12 +23,13 @@ from pathlib import Path
 from typing import Any
 
 from verdict.orchestration.s06_faults import (
+    FAULT_ENV,
     FAULT_TYPES,
     FaultHarness,
     S06FaultError,
     apply_fault_to_receipt,
+    parse_serve_endpoint,
     receipt_fault_fields,
-    spawn_sleeper,
 )
 from verdict.orchestration.s06_metrics import (
     FORMULAS,
@@ -39,6 +43,18 @@ from verdict.security import redact_text
 
 ELIGIBLE_LABELS = frozenset({"type/story", "horizon:next"})
 SIZE_LABELS = frozenset({"size:S", "size:M"})
+SUCCESS_STATES = frozenset(
+    {
+        "ready",
+        "done",
+        "wait_merge",
+        "wait_checks",
+        "closeout",
+        "wait_freshness",
+        "wait_confirmation",
+    }
+)
+FAILED_STATES = frozenset({"blocked", "failed", "cancelled"})
 
 
 class SelfBuildProofError(RuntimeError):
@@ -65,8 +81,8 @@ class SelfBuildProof:
     consecutive: int = 1
     fault: str | None = None
     merge_authorized: bool = False
-    interventions_manual: int = 0
-    interventions_authorized: int = 0
+    interventions_manual: int | None = None
+    interventions_authorized: int | None = None
     supplied_graph: bool = False
     supplied_scope: bool = False
 
@@ -75,27 +91,29 @@ class SelfBuildProof:
             raise SelfBuildProofError("consecutive must be a positive integer")
         if self.fault is not None and self.fault not in FAULT_TYPES:
             raise SelfBuildProofError(f"unknown fault type: {self.fault}")
+        if self.interventions_manual is None or self.interventions_authorized is None:
+            raise SelfBuildProofError("intervention counts are required")
         if self.interventions_manual < 0 or self.interventions_authorized < 0:
             raise SelfBuildProofError("intervention counts must be non-negative")
 
         doctor = dict(self.ports.doctor())
-        if doctor.get("ok") is not True and doctor.get("status") != "ok":
+        if doctor.get("ok") is not True:
             raise SelfBuildProofError("doctor is not green; proof run refused")
 
         issues = self._select_issues(issue_number)
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
-        fault_evidence: dict[str, Any] | None = None
-        if self.fault is not None:
-            fault_evidence = self._run_fault_drill(self.fault)
-
         runs: list[dict[str, Any]] = []
         streak_broken = False
+        proof_ok = True
+        fault_evidence: dict[str, Any] | None = None
         for issue in issues:
-            record = self._run_one(issue, fault_evidence)
+            record, fault_evidence = self._run_one(issue)
             runs.append(record)
-            if record["claim"] != "autonomous":
+            if record["claim"] != "autonomous" or record.get("proof_ok") is not True:
                 streak_broken = True
+            if record.get("proof_ok") is not True:
+                proof_ok = False
 
         aggregate = aggregate_s06_metrics(runs)
         report = {
@@ -107,12 +125,15 @@ class SelfBuildProof:
             "aggregate": aggregate,
             "fault": fault_evidence,
             "repeatability": (not streak_broken) and len(runs) == self.consecutive,
+            "proof_ok": proof_ok,
             "merge_authorized": self.merge_authorized,
             "limitations": _limitations(),
             "recovery": _recovery_procedures(),
             "commands": [run["command"] for run in runs],
         }
         self._write_outputs(report)
+        if not proof_ok:
+            raise SelfBuildProofError("proof run failed or blocked")
         return report
 
     def refuse_unauthorized_merge(self, issue_number: int) -> dict[str, Any]:
@@ -132,31 +153,50 @@ class SelfBuildProof:
         if issue_number is not None:
             if issue_number <= 0:
                 raise SelfBuildProofError("issue number must be positive")
-            first = dict(self.ports.load_issue(issue_number))
-            _require_issue_fields(first)
+            first = _require_eligible_issue(dict(self.ports.load_issue(issue_number)))
             selected = [first]
             if self.consecutive == 1:
                 return selected
-            eligible = [_require_issue_fields(dict(item)) for item in self.ports.list_eligible()]
+            eligible = [_require_eligible_issue(dict(item)) for item in self.ports.list_eligible()]
             later = [item for item in eligible if int(item["number"]) > issue_number]
             selected.extend(later[: self.consecutive - 1])
             if len(selected) < self.consecutive:
                 raise SelfBuildProofError("not enough eligible stories for --consecutive")
             return selected
 
-        eligible = [_require_issue_fields(dict(item)) for item in self.ports.list_eligible()]
+        eligible = [_require_eligible_issue(dict(item)) for item in self.ports.list_eligible()]
         eligible.sort(key=lambda item: int(item["number"]))
         if len(eligible) < self.consecutive:
             raise SelfBuildProofError("not enough eligible stories for --consecutive")
         return eligible[: self.consecutive]
 
-    def _run_one(
-        self, issue: Mapping[str, Any], fault_evidence: Mapping[str, Any] | None
-    ) -> dict[str, Any]:
+    def _run_one(self, issue: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
         number = int(issue["number"])
-        story = dict(self.ports.story_run(number))
-        if not story:
-            raise SelfBuildProofError(f"story run for #{number} returned empty evidence")
+        harness = FaultHarness()
+        fault_evidence: dict[str, Any] | None = None
+        previous_fault = os.environ.get(FAULT_ENV)
+        try:
+            if self.fault is not None:
+                fault_evidence = self._arm_execution_fault(harness, self.fault)
+            story = dict(self.ports.story_run(number))
+            if not story:
+                raise SelfBuildProofError(f"story run for #{number} returned empty evidence")
+            if self.fault is not None:
+                recovered_story = self._recover_after_fault(harness, number, story)
+                if fault_evidence is not None:
+                    fault_evidence["recovered"] = _story_recovered(recovered_story)
+                    fault_evidence["recovery_state"] = recovered_story.get("state")
+                    if fault_evidence["recovered"] is not True:
+                        raise SelfBuildProofError("fault recovery failed closed")
+                story = recovered_story
+        finally:
+            harness.clear_ci_failure()
+            harness.clear_network_partition()
+            if previous_fault is None:
+                os.environ.pop(FAULT_ENV, None)
+            else:
+                os.environ[FAULT_ENV] = previous_fault
+
         closeout = dict(self.ports.closeout_status(number))
         merge = self.refuse_unauthorized_merge(number)
 
@@ -185,13 +225,20 @@ class SelfBuildProof:
         except S06MetricsError as exc:
             raise SelfBuildProofError(f"metrics failed closed: {exc}") from exc
 
+        story_ok = story.get("ok") is True
+        story_state = str(story.get("state") or "")
+        proof_ok = story_ok or story_state in SUCCESS_STATES
+        if story_state in FAILED_STATES:
+            proof_ok = False
         claim = classify_claim(
-            interventions_manual=self.interventions_manual,
+            interventions_manual=int(self.interventions_manual or 0),
             supplied_graph=self.supplied_graph,
             supplied_scope=self.supplied_scope,
             fault=self.fault,
             fault_evidence=fault_evidence,
             authorized_approvals_recorded=bool(issue.get("authorized_approvals_recorded")),
+            story_ok=story_ok,
+            story_state=story_state,
         )
         command = f"verdict self-build-proof --issue {number} --consecutive 1"
         if self.fault:
@@ -206,6 +253,7 @@ class SelfBuildProof:
             "metric_reasons": measured["reasons"],
             "formulas": measured["formulas"],
             "claim": claim,
+            "proof_ok": proof_ok,
             "fault_injected": bool(fault_evidence),
             "fault_type": None if fault_evidence is None else fault_evidence.get("fault_type"),
         }
@@ -213,35 +261,37 @@ class SelfBuildProof:
             record.update(receipt_fault_fields(fault_evidence))
             if isinstance(receipt, Mapping):
                 record["labeled_receipt"] = apply_fault_to_receipt(receipt, fault_evidence)
-        return record
+        return record, fault_evidence
 
-    def _run_fault_drill(self, fault_type: str) -> dict[str, Any]:
-        harness = FaultHarness()
-        child = None
+    def _arm_execution_fault(self, harness: FaultHarness, fault_type: str) -> dict[str, Any]:
+        os.environ[FAULT_ENV] = fault_type
         try:
-            if fault_type in {"planner_timeout", "worker_crash"}:
-                child = spawn_sleeper(30.0)
-                kwargs: dict[str, Any] = {"pid": child.pid}
-                if fault_type == "planner_timeout":
-                    kwargs["timeout_seconds"] = 0.2
-                record = harness.inject(fault_type, **kwargs)
+            if fault_type == "ci_failure":
+                harness.arm_ci_failure()
             elif fault_type == "network_partition":
-                port = _free_port()
-                record = harness.inject(fault_type, host="127.0.0.1", port=port)
-            else:
-                record = harness.inject(fault_type)
+                host, port = parse_serve_endpoint()
+                harness.arm_network_partition(host=host, port=port)
         except S06FaultError as exc:
             raise SelfBuildProofError(f"fault injection failed closed: {exc}") from exc
-        finally:
-            if child is not None and child.poll() is None:
-                child.kill()
-                child.wait(timeout=2)
-            harness.clear_ci_failure()
-            harness.clear_network_partition()
-        payload = record.to_dict()
-        if payload.get("fault_injected") is not True or payload.get("fault_type") != fault_type:
-            raise SelfBuildProofError("fault evidence missing required labels")
-        return payload
+        return {
+            "fault_injected": True,
+            "fault_type": fault_type,
+            "recovered": False,
+            "detail": f"{fault_type} armed on the story execution path",
+        }
+
+    def _recover_after_fault(
+        self, harness: FaultHarness, number: int, first: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        harness.clear_ci_failure()
+        harness.clear_network_partition()
+        os.environ.pop(FAULT_ENV, None)
+        recovered = dict(self.ports.story_run(number))
+        if not recovered:
+            raise SelfBuildProofError(f"recovery story run for #{number} returned empty evidence")
+        recovered["first_fault_state"] = first.get("state")
+        recovered["first_fault_ok"] = first.get("ok")
+        return recovered
 
     def _write_outputs(self, report: Mapping[str, Any]) -> None:
         output = self.output_dir
@@ -274,13 +324,19 @@ def classify_claim(
     fault: str | None,
     fault_evidence: Mapping[str, Any] | None,
     authorized_approvals_recorded: bool,
+    story_ok: bool = False,
+    story_state: str = "",
 ) -> str:
     if interventions_manual > 0 or supplied_graph or supplied_scope:
+        return "assisted"
+    if story_state in FAILED_STATES or (not story_ok and story_state not in SUCCESS_STATES):
         return "assisted"
     if fault is not None:
         if not fault_evidence or fault_evidence.get("fault_injected") is not True:
             return "assisted"
         if fault_evidence.get("fault_type") != fault:
+            return "assisted"
+        if fault_evidence.get("recovered") is not True:
             return "assisted"
     if not authorized_approvals_recorded:
         return "assisted"
@@ -309,6 +365,12 @@ def render_report(report: Mapping[str, Any]) -> str:
         )
         for name in METRIC_NAMES:
             lines.append(f"  - {name}: {run['metrics'][name]}")
+    aggregate = report.get("aggregate") or {}
+    null_counts = aggregate.get("null_run_counts") if isinstance(aggregate, Mapping) else None
+    if isinstance(null_counts, Mapping):
+        lines.extend(["", "## Aggregate null-run counts", ""])
+        for name, count in null_counts.items():
+            lines.append(f"- `{name}`: {count}")
     lines.extend(["", "## Limitations", ""])
     for item in report.get("limitations") or []:
         lines.append(f"- {item}")
@@ -321,6 +383,27 @@ def render_report(report: Mapping[str, Any]) -> str:
         ["", "## Independent reviewer sign-off", "", "Reviewer:", "Verdict:", "Head SHA:", ""]
     )
     return "\n".join(lines)
+
+
+def run_proof_entry(
+    issue_number: int | None = None,
+    *,
+    output_dir: Path,
+    consecutive: int = 1,
+    fault: str | None = None,
+    interventions_manual: int,
+    interventions_authorized: int,
+) -> dict[str, Any]:
+    """Production entry used by ``verdict self-build-proof``."""
+    runner = SelfBuildProof(
+        ports=production_ports(),
+        output_dir=output_dir,
+        consecutive=consecutive,
+        fault=fault,
+        interventions_manual=interventions_manual,
+        interventions_authorized=interventions_authorized,
+    )
+    return runner.run_proof(issue_number)
 
 
 def production_ports(*, repo: Path | None = None) -> ProofPorts:
@@ -337,11 +420,15 @@ def production_ports(*, repo: Path | None = None) -> ProofPorts:
 
     def story_run(issue: int) -> Mapping[str, Any]:
         from verdict.actions.registry import run_action
+        from verdict.paths import verdict_home
 
         result = run_action("story-run", {"number": issue})
         data = dict(result.data)
         data["ok"] = bool(result.ok)
         data["state"] = data.get("state") or data.get("status")
+        story_id = data.get("story_id")
+        if isinstance(story_id, str) and story_id:
+            data.update(load_story_evidence(story_id, home=verdict_home(), root=root))
         return data
 
     def closeout_status(issue: int) -> Mapping[str, Any]:
@@ -351,9 +438,7 @@ def production_ports(*, repo: Path | None = None) -> ProofPorts:
 
         ctx = production_context()
         captured = io.StringIO()
-        previous = ctx.out
         ctx = type(ctx)(ctx.runtime, ctx.clock, captured, ctx.err, ctx.decl_dir)
-        del previous
         code = status_command(ctx, as_json=True)
         payload: dict[str, Any] = {"ok": code == 0, "issue": issue, "exit_code": code}
         try:
@@ -363,10 +448,17 @@ def production_ports(*, repo: Path | None = None) -> ProofPorts:
         if isinstance(parsed, dict):
             payload["stories"] = parsed.get("stories")
             for row in parsed.get("stories") or []:
-                if isinstance(row, Mapping) and str(issue) in str(row.get("story") or ""):
+                if not isinstance(row, Mapping):
+                    continue
+                story_name = str(row.get("story") or "")
+                if story_name in {str(issue), f"#{issue}"} or story_name.startswith(
+                    f"story-{issue}-"
+                ):
                     payload["state"] = row.get("state")
                     if row.get("state") == "done":
-                        payload["done_at"] = row.get("until")
+                        done_at = row.get("done_at")
+                        if isinstance(done_at, str) and done_at:
+                            payload["done_at"] = done_at
         return payload
 
     def load_issue(issue: int) -> Mapping[str, Any]:
@@ -385,6 +477,74 @@ def production_ports(*, repo: Path | None = None) -> ProofPorts:
     )
 
 
+def load_story_evidence(story_id: str, *, home: Path, root: Path) -> dict[str, Any]:
+    """Load receipt, ready_at and research fetches from the story run on disk."""
+    from verdict.repository_identity import resolve_repository
+
+    evidence: dict[str, Any] = {}
+    try:
+        identity = resolve_repository(root)
+    except (OSError, ValueError):
+        return evidence
+    run_dir = home / "repos" / identity.key / "runs" / story_id
+    receipt_path = run_dir / "receipt.json"
+    if receipt_path.is_file():
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            receipt = None
+        if isinstance(receipt, dict):
+            evidence["receipt"] = receipt
+            evidence["outcome"] = receipt.get("outcome")
+            fetches = _research_from_receipt(receipt)
+            if fetches is not None:
+                evidence["research_fetches"] = fetches
+    delivery_path = run_dir / "delivery.json"
+    if delivery_path.is_file():
+        try:
+            delivery = json.loads(delivery_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            delivery = None
+        if isinstance(delivery, dict):
+            delivered = delivery.get("delivered_at")
+            if isinstance(delivered, str) and delivered:
+                evidence["ready_at"] = delivered
+            if delivery.get("ready") is True and not evidence.get("ready_at"):
+                evidence["ready_at"] = delivery.get("delivered_at")
+    return evidence
+
+
+def _research_from_receipt(receipt: Mapping[str, Any]) -> list[dict[str, Any]] | None:
+    fetches: list[dict[str, Any]] = []
+    found = False
+    for node in receipt.get("nodes") or []:
+        if not isinstance(node, Mapping):
+            continue
+        for attempt in node.get("attempts") or []:
+            if not isinstance(attempt, Mapping):
+                continue
+            pack = attempt.get("context_pack")
+            size = None
+            if isinstance(pack, Mapping):
+                size = pack.get("context_bytes")
+            if size is None:
+                size = attempt.get("context_bytes")
+            if isinstance(size, int) and not isinstance(size, bool):
+                found = True
+                fetches.append(
+                    {
+                        "identity": f"{node.get('node_id')}:{attempt.get('attempt')}",
+                        "context_bytes": size,
+                    }
+                )
+    return fetches if found else None
+
+
+def _story_recovered(story: Mapping[str, Any]) -> bool:
+    state = str(story.get("state") or "")
+    return story.get("ok") is True or state in SUCCESS_STATES
+
+
 def _require_issue_fields(issue: Mapping[str, Any]) -> dict[str, Any]:
     number = issue.get("number")
     created = issue.get("created_at")
@@ -396,6 +556,16 @@ def _require_issue_fields(issue: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(labels, list):
         raise SelfBuildProofError("issue.labels must be a list")
     return dict(issue)
+
+
+def _require_eligible_issue(issue: Mapping[str, Any]) -> dict[str, Any]:
+    checked = _require_issue_fields(issue)
+    labels = {str(item) for item in checked.get("labels") or []}
+    if not ELIGIBLE_LABELS.issubset(labels):
+        raise SelfBuildProofError("issue is missing required eligibility labels")
+    if not (SIZE_LABELS & labels):
+        raise SelfBuildProofError("issue is missing size:S or size:M")
+    return checked
 
 
 def _gh_issue(repo: Path, number: int) -> dict[str, Any]:
@@ -466,16 +636,6 @@ def _gh_json(repo: Path, args: list[str]) -> Any:
         raise SelfBuildProofError("GitHub response was not JSON") from exc
 
 
-def _free_port() -> int:
-    import socket
-
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    port = int(sock.getsockname()[1])
-    sock.close()
-    return port
-
-
 def _limitations() -> list[str]:
     return [
         "Live autonomous completion still requires installed main, GitHub, and admitted routes.",
@@ -491,5 +651,5 @@ def _recovery_procedures() -> dict[str, str]:
         "planner_timeout": "Kill the hung planner at 300s, label the fault, resume from durable story state.",
         "worker_crash": "SIGKILL is isolated; resume or reassign the worker from the lease and checkpoint.",
         "ci_failure": "Clear VERDICT_S06_CI_FAILURE, re-run checks, and keep the injected failure out of the real failure rate.",
-        "network_partition": "Release the serve port block, confirm verdict serve accepts connections, then resume.",
+        "network_partition": "Restore VERDICT_SERVE_URL, confirm the serve endpoint accepts connections, then resume.",
     }

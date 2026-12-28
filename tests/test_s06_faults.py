@@ -1,10 +1,12 @@
-"""Real S06 fault injection: process kill, CI env, and serve-port block."""
+"""Real S06 fault injection: process kill, CI env, and serve-port refusal."""
 
 from __future__ import annotations
 
 import asyncio
 import os
 import socket
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -16,9 +18,12 @@ from verdict.orchestration.s06_faults import (
     FaultHarness,
     S06FaultError,
     apply_fault_to_receipt,
+    ci_gate_fails,
     exclude_injected_failures,
     receipt_fault_fields,
     spawn_sleeper,
+    tcp_open,
+    tcp_refused,
 )
 
 
@@ -63,31 +68,34 @@ def test_ci_failure_sets_env_and_recovers() -> None:
     assert record.fault_type == "ci_failure"
     assert record.recovered is True
     assert os.environ.get(CI_FAILURE_ENV) != "1"
+    assert ci_gate_fails() is False
 
 
-def test_network_partition_blocks_and_releases_port() -> None:
+def test_network_partition_refuses_then_recovers() -> None:
+    server = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        assert tcp_open("127.0.0.1", port) is True
+        record = FaultHarness().inject_network_partition(host="127.0.0.1", port=port)
+        assert record.fault_type == "network_partition"
+        assert record.fault_injected is True
+        assert record.recovered is True
+        assert tcp_open("127.0.0.1", port) is True
+        assert tcp_refused("127.0.0.1", 1) is True
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_network_partition_requires_running_serve() -> None:
     holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     holder.bind(("127.0.0.1", 0))
     port = int(holder.getsockname()[1])
     holder.close()
-    harness = FaultHarness()
-    blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    blocker.bind(("127.0.0.1", port))
-    blocker.listen(1)
-    harness._blocker = blocker
-    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    probe.settimeout(0.3)
-    probe.connect(("127.0.0.1", port))
-    probe.close()
-    harness.clear_network_partition()
-    record = harness.inject_network_partition(host="127.0.0.1", port=port)
-    assert record.fault_type == "network_partition"
-    assert record.fault_injected is True
-    assert record.recovered is True
-    free = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    free.bind(("127.0.0.1", port))
-    free.close()
+    with pytest.raises(S06FaultError, match="not reachable"):
+        FaultHarness().inject_network_partition(host="127.0.0.1", port=port)
 
 
 def test_receipt_labels_required() -> None:
@@ -151,8 +159,9 @@ def test_labeled_executor_worker_crash_then_recovers(tmp_path: Path) -> None:
     assert first.ok is False
     assert first.fault_type == "worker_crash"
     assert first.executor_kind == "fault-injected"
+    assert wrapped.fault_fired is True
     assert second.ok is True
-    assert inner.calls == 1
+    assert inner.calls == 2
 
 
 def test_labeled_executor_planner_timeout(tmp_path: Path) -> None:
@@ -165,6 +174,20 @@ def test_labeled_executor_planner_timeout(tmp_path: Path) -> None:
     assert terminal.ok is False
     assert terminal.fault_type == "planner_timeout"
     assert terminal.executor_kind == "fault-injected"
+    assert wrapped.fault_fired is True
+
+
+def test_labeled_executor_planner_timeout_miss_fails_closed(tmp_path: Path) -> None:
+    wrapped = S06LabeledExecutor(_Ok(), "planner_timeout", planner_timeout_seconds=2.0)
+
+    async def _run() -> WorkerTerminal:
+        return await wrapped.run("p", route_id="r", cwd=tmp_path, timeout_seconds=5)
+
+    terminal = asyncio.run(_run())
+    assert terminal.ok is False
+    assert terminal.fault_type == "planner_timeout"
+    assert "did not fire" in terminal.error
+    assert wrapped.fault_fired is False
 
 
 def _alive(pid: int) -> bool:

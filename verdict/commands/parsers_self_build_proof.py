@@ -35,4 +35,16 @@ def register(subparsers: Any) -> None:
         default=None,
         help="Directory for the proof report, measurements and fault evidence",
     )
+    parser.add_argument(
+        "--interventions-manual",
+        type=int,
+        required=True,
+        help="Count of manual implementation or coordination interventions",
+    )
+    parser.add_argument(
+        "--interventions-authorized",
+        type=int,
+        required=True,
+        help="Count of authorized approvals (ADR-052, risk tier, opt-in)",
+    )
     parser.add_argument("--json", action="store_true", help="Print the proof result as JSON")

@@ -173,6 +173,15 @@ LAUNCH: dict[str, LaunchSpec] = {
         entry="verdict.orchestration.deliver_service:deliver_run",
         section="Orchestration",
     ),
+    "self-build-proof": LaunchSpec(
+        reason=(
+            "main (SelfBuildProof.run_proof): runs doctor, story lifecycle, S06 "
+            "metrics and labeled fault recovery, writing a proof report; "
+            "long-running proof pipeline"
+        ),
+        entry="verdict.orchestration.self_build_proof:run_proof_entry",
+        section="Health",
+    ),
     "closeout.run": LaunchSpec(
         reason=(
             "run_command (cycle.run_story): takes the closeout lock, then runs each declared "

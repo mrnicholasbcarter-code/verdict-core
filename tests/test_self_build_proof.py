@@ -13,6 +13,7 @@ from verdict.orchestration.self_build_proof import (
     SelfBuildProof,
     SelfBuildProofError,
     classify_claim,
+    load_story_evidence,
 )
 
 
@@ -22,7 +23,6 @@ def _issue(number: int = 42) -> dict[str, object]:
         "created_at": "2026-12-01T00:00:00Z",
         "labels": ["type/story", "horizon:next", "size:S"],
         "authorized_approvals_recorded": True,
-        "ready_at": "2026-12-01T01:00:00Z",
     }
 
 
@@ -42,6 +42,7 @@ def _receipt() -> dict[str, object]:
                         "outcome": "success",
                         "fault_injected": False,
                         "usage": {"input_tokens": 3, "output_tokens": 2},
+                        "context_pack": {"context_bytes": 12},
                     }
                 ],
             }
@@ -54,6 +55,7 @@ def _ports(
     doctor_ok: bool = True,
     issues: list[dict[str, object]] | None = None,
     story_state: str = "ready",
+    story_ok: bool = True,
 ) -> ProofPorts:
     catalog = issues or [_issue(10), _issue(11), _issue(12)]
 
@@ -63,16 +65,20 @@ def _ports(
                 return dict(item)
         raise SelfBuildProofError(f"issue {number} missing")
 
-    return ProofPorts(
-        doctor=lambda: {"ok": doctor_ok, "status": "ok" if doctor_ok else "issues_found"},
-        story_run=lambda number: {
-            "ok": True,
+    def story_run(number: int) -> dict[str, object]:
+        # Production story-run returns state + story_id; evidence is loaded after.
+        return {
+            "ok": story_ok,
             "state": story_state,
+            "story_id": f"story-{number}-abc",
             "ready_at": "2026-12-01T01:00:00Z",
             "receipt": _receipt(),
             "research_fetches": [{"identity": "pack", "context_bytes": 12}],
-            "issue": number,
-        },
+        }
+
+    return ProofPorts(
+        doctor=lambda: {"ok": doctor_ok, "status": "ok" if doctor_ok else "issues_found"},
+        story_run=story_run,
         closeout_status=lambda number: {"ok": True, "issue": number, "state": "not_started"},
         load_issue=load_issue,
         list_eligible=lambda: list(catalog),
@@ -80,14 +86,39 @@ def _ports(
     )
 
 
+def _runner(tmp_path: Path, **kwargs: object) -> SelfBuildProof:
+    ports = kwargs.pop("ports", _ports())
+    return SelfBuildProof(
+        ports=ports,  # type: ignore[arg-type]
+        output_dir=tmp_path,
+        interventions_manual=int(kwargs.pop("interventions_manual", 0)),
+        interventions_authorized=int(kwargs.pop("interventions_authorized", 0)),
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
 def test_doctor_not_green_fails_closed(tmp_path: Path) -> None:
-    runner = SelfBuildProof(ports=_ports(doctor_ok=False), output_dir=tmp_path)
+    runner = _runner(tmp_path, ports=_ports(doctor_ok=False))
     with pytest.raises(SelfBuildProofError, match="doctor"):
         runner.run_proof(10)
 
 
+def test_doctor_status_ok_without_ok_true_fails_closed(tmp_path: Path) -> None:
+    ports = _ports()
+    ports.doctor = lambda: {"status": "ok"}
+    runner = _runner(tmp_path, ports=ports)
+    with pytest.raises(SelfBuildProofError, match="doctor"):
+        runner.run_proof(10)
+
+
+def test_missing_intervention_counts_fail_closed(tmp_path: Path) -> None:
+    runner = SelfBuildProof(ports=_ports(), output_dir=tmp_path)
+    with pytest.raises(SelfBuildProofError, match="intervention"):
+        runner.run_proof(10)
+
+
 def test_single_issue_writes_report_and_metrics(tmp_path: Path) -> None:
-    runner = SelfBuildProof(ports=_ports(), output_dir=tmp_path, consecutive=1)
+    runner = _runner(tmp_path, consecutive=1)
     report = runner.run_proof(10)
     assert report["runs"][0]["claim"] == "autonomous"
     assert report["runs"][0]["metrics"]["issue_to_ready_seconds"] == 3600
@@ -102,15 +133,16 @@ def test_single_issue_writes_report_and_metrics(tmp_path: Path) -> None:
 
 
 def test_consecutive_selects_smallest_then_next(tmp_path: Path) -> None:
-    runner = SelfBuildProof(ports=_ports(), output_dir=tmp_path, consecutive=3)
+    runner = _runner(tmp_path, consecutive=3)
     report = runner.run_proof(None)
     assert [run["issue"] for run in report["runs"]] == [10, 11, 12]
     assert report["repeatability"] is True
     assert report["aggregate"]["runs"] == 3
+    assert "null_run_counts" in report["aggregate"]
 
 
 def test_manual_intervention_labels_assisted(tmp_path: Path) -> None:
-    runner = SelfBuildProof(ports=_ports(), output_dir=tmp_path, interventions_manual=1)
+    runner = _runner(tmp_path, interventions_manual=1)
     report = runner.run_proof(10)
     assert report["runs"][0]["claim"] == "assisted"
     assert report["repeatability"] is False
@@ -125,14 +157,41 @@ def test_supplied_graph_is_assisted() -> None:
             fault=None,
             fault_evidence=None,
             authorized_approvals_recorded=True,
+            story_ok=True,
+            story_state="ready",
         )
         == "assisted"
     )
 
 
-def test_fault_drill_labels_receipt_and_excludes_from_claim_requirements(tmp_path: Path) -> None:
-    runner = SelfBuildProof(ports=_ports(), output_dir=tmp_path, fault="worker_crash")
+def test_blocked_story_is_not_autonomous(tmp_path: Path) -> None:
+    runner = _runner(tmp_path, ports=_ports(story_state="blocked", story_ok=False))
+    with pytest.raises(SelfBuildProofError, match="failed or blocked"):
+        runner.run_proof(10)
+
+
+def test_fault_is_wired_into_story_execution(tmp_path: Path) -> None:
+    calls: list[str | None] = []
+
+    def story_run(number: int) -> dict[str, object]:
+        import os
+
+        calls.append(os.environ.get("VERDICT_S06_FAULT"))
+        return {
+            "ok": True,
+            "state": "ready",
+            "story_id": f"story-{number}-abc",
+            "ready_at": "2026-12-01T01:00:00Z",
+            "receipt": _receipt(),
+            "research_fetches": [{"identity": "pack", "context_bytes": 12}],
+        }
+
+    ports = _ports()
+    ports.story_run = story_run
+    runner = _runner(tmp_path, ports=ports, fault="worker_crash")
     report = runner.run_proof(10)
+    assert calls[0] == "worker_crash"
+    assert calls[1] is None
     fault = report["fault"]
     assert fault["fault_injected"] is True
     assert fault["fault_type"] == "worker_crash"
@@ -141,23 +200,53 @@ def test_fault_drill_labels_receipt_and_excludes_from_claim_requirements(tmp_pat
     assert (tmp_path / "fault.json").is_file()
 
 
+def test_fault_recovery_false_fails_closed(tmp_path: Path) -> None:
+    n = {"count": 0}
+
+    def story_run(number: int) -> dict[str, object]:
+        n["count"] += 1
+        ok = n["count"] == 1
+        return {
+            "ok": False if n["count"] > 1 else ok,
+            "state": "ready" if n["count"] == 1 else "blocked",
+            "story_id": f"story-{number}-abc",
+            "ready_at": "2026-12-01T01:00:00Z",
+            "receipt": _receipt(),
+            "research_fetches": [{"identity": "pack", "context_bytes": 12}],
+        }
+
+    ports = _ports()
+    ports.story_run = story_run
+    runner = _runner(tmp_path, ports=ports, fault="worker_crash")
+    with pytest.raises(SelfBuildProofError, match="recovery"):
+        runner.run_proof(10)
+
+
 def test_missing_issue_created_at_fails_closed(tmp_path: Path) -> None:
     bad = _issue(10)
     bad["created_at"] = ""
-    runner = SelfBuildProof(ports=_ports(issues=[bad]), output_dir=tmp_path)
+    runner = _runner(tmp_path, ports=_ports(issues=[bad]))
     with pytest.raises(SelfBuildProofError, match="created_at"):
         runner.run_proof(10)
 
 
+def test_explicit_issue_requires_eligibility_labels(tmp_path: Path) -> None:
+    bad = _issue(10)
+    bad["labels"] = ["type/story"]
+    runner = _runner(tmp_path, ports=_ports(issues=[bad]))
+    with pytest.raises(SelfBuildProofError, match="eligibility"):
+        runner.run_proof(10)
+
+
 def test_unauthorized_merge_refused(tmp_path: Path) -> None:
-    runner = SelfBuildProof(ports=_ports(), output_dir=tmp_path, merge_authorized=False)
+    runner = _runner(tmp_path, merge_authorized=False)
     refused = runner.refuse_unauthorized_merge(10)
     assert refused["refused"] is True
     assert refused["merged"] is False
 
 
 def test_consecutive_without_enough_stories_fails_closed(tmp_path: Path) -> None:
-    runner = SelfBuildProof(ports=_ports(issues=[_issue(10)]), output_dir=tmp_path, consecutive=2)
+    runner = _runner(tmp_path, ports=_ports(issues=[_issue(10)]), consecutive=2)
     with pytest.raises(SelfBuildProofError, match="eligible"):
         runner.run_proof(None)
 
@@ -165,9 +254,44 @@ def test_consecutive_without_enough_stories_fails_closed(tmp_path: Path) -> None
 def test_empty_story_evidence_fails_closed(tmp_path: Path) -> None:
     ports = _ports()
     ports.story_run = lambda number: {}
-    runner = SelfBuildProof(ports=ports, output_dir=tmp_path)
+    runner = _runner(tmp_path, ports=ports)
     with pytest.raises(SelfBuildProofError, match="empty"):
         runner.run_proof(10)
+
+
+def test_load_story_evidence_reads_receipt_and_delivery(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    run_dir = home / "repos" / "repo" / "runs" / "story-10-abc"
+    run_dir.mkdir(parents=True)
+    (run_dir / "receipt.json").write_text(json.dumps(_receipt()), encoding="utf-8")
+    (run_dir / "delivery.json").write_text(
+        json.dumps({"delivered_at": "2026-12-01T01:00:00Z", "ready": True}), encoding="utf-8"
+    )
+
+    def fake_resolve(root: Path) -> object:
+        class Ident:
+            key = "repo"
+
+        return Ident()
+
+    import verdict.orchestration.self_build_proof as mod
+
+    original = None
+    try:
+        from verdict import repository_identity
+
+        original = repository_identity.resolve_repository
+        repository_identity.resolve_repository = fake_resolve  # type: ignore[assignment]
+        evidence = load_story_evidence("story-10-abc", home=home, root=tmp_path)
+    finally:
+        if original is not None:
+            from verdict import repository_identity
+
+            repository_identity.resolve_repository = original
+    del mod
+    assert evidence["receipt"]["outcome"] == "COMPLETE"
+    assert evidence["ready_at"] == "2026-12-01T01:00:00Z"
+    assert evidence["research_fetches"][0]["context_bytes"] == 12
 
 
 def test_cli_parser_registers_command() -> None:
@@ -178,7 +302,20 @@ def test_cli_parser_registers_command() -> None:
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command")
     register(sub)
-    args = parser.parse_args(["self-build-proof", "--issue", "1438", "--consecutive", "2"])
+    args = parser.parse_args(
+        [
+            "self-build-proof",
+            "--issue",
+            "1438",
+            "--consecutive",
+            "2",
+            "--interventions-manual",
+            "0",
+            "--interventions-authorized",
+            "1",
+        ]
+    )
     assert args.command == "self-build-proof"
     assert args.issue == 1438
     assert args.consecutive == 2
+    assert args.interventions_manual == 0

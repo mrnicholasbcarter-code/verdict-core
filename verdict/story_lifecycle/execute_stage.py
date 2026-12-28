@@ -225,6 +225,12 @@ def _save_callback(ctx: StageContext) -> Any:
     return _save
 
 
+def _s06_wrap(executor: Any, *, role: str) -> Any:
+    from verdict.orchestration.s06_executor import wrap_from_env
+
+    return wrap_from_env(executor, role=role)
+
+
 def _live_run(
     *,
     home: Path,
@@ -258,9 +264,13 @@ def _live_run(
             repo=repo,
             runs_root=runs_root,
             selector=selector,
-            executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
+            executor=_s06_wrap(
+                DirectGatewayExecutor(base_url=gateway, api_key=api_key), role="worker"
+            ),
             classifier=FailureIntelligence(),
-            planner_executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
+            planner_executor=_s06_wrap(
+                DirectGatewayExecutor(base_url=gateway, api_key=api_key), role="planner"
+            ),
             reviewer=reviewer,
             graph=graph,
             run_id=run_id,

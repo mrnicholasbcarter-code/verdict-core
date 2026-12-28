@@ -41,3 +41,12 @@ def test_closeout_proof_mode_rejects_missing_metric(tmp_path: Path) -> None:
     path.write_text(json.dumps({"metrics": {"issue_to_ready_seconds": 1}}), encoding="utf-8")
     args = argparse.Namespace(proof_mode=True, measurement_output=str(path))
     assert _proof_mode_measurements(args) == EXIT_OTHER
+
+
+def test_closeout_proof_mode_rejects_null_intervention_counts(tmp_path: Path) -> None:
+    path = tmp_path / "measurements.json"
+    metrics = {name: 0 for name in METRIC_NAMES}
+    metrics["interventions_manual"] = None
+    path.write_text(json.dumps({"metrics": metrics}), encoding="utf-8")
+    args = argparse.Namespace(proof_mode=True, measurement_output=str(path))
+    assert _proof_mode_measurements(args) == EXIT_OTHER
