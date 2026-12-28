@@ -7,7 +7,7 @@
 ## Goals / Non-Goals
 
 Goals:
-- Ground drafter, builder-check, and independent-review prompts in one deterministic snapshot pinned to `base_sha` (`max_bytes=24_000`).
+- Ground drafter, builder-check, and independent-review prompts in one deterministic snapshot pinned to `base_sha` (24,000 bytes for the general snapshot, 96,000 in total with the code a story names).
 - Prevent context crowding and silent doc loss via a strict allowlist, round-robin `tracked_inventory`, and water-filled `entry_point_docs` (10 KB cap with explicit truncation marker).
 - Sanitize and redact full file contents before slicing/excerpting so multi-line secrets and hidden injection markers are eliminated prior to truncation.
 - Match keywords across `title`, `goal`, `outcome`, and `acceptance_check` (up to 24 keywords) only under `verdict` and `openspec/specs`.
@@ -20,7 +20,7 @@ Non-Goals:
 ## Decisions
 
 1. **Verdict-collected pinned snapshot**: `_collect_repo_grounding` verifies `base_sha` via `git rev-parse --verify` and reads only committed regular blobs (`100644`/`100755`, `<= 262_144` bytes, non-binary UTF-8) via `git ls-tree` and `git show`. Any failure or invalid ref returns `""` cleanly.
-2. **Strict path allowlist**: Only `CLAUDE.md`, `ETHOS.md`, `AGENTS.md`, non-vendor `verdict/**/*.py`, and `openspec/specs/**/*.md` are permitted. Excluded prefixes (`.internal/`, `.claude/`, `.prime/`, `docs/proof/`, `docs/plan/`, `tests/fixtures/`, `verdict/openspec_vendor/`, `openspec/changes/`) are rejected before inventory, doc loading, and excerpting, and `git grep` is scoped to `-- verdict openspec/specs`.
+2. **Strict path allowlist**: Only `CLAUDE.md`, `ETHOS.md`, `AGENTS.md`, non-vendor `verdict/**/*.py`, and `openspec/specs/**/*.md` are permitted for general context. Non-fixture `tests/**/*.py` are permitted only for named-code evidence. Excluded prefixes (`.internal/`, `.claude/`, `.prime/`, `docs/proof/`, `docs/plan/`, `tests/fixtures/`, `verdict/openspec_vendor/`, `openspec/changes/`) are rejected before inventory, doc loading, and excerpting. The general-context `git grep` is scoped to `-- verdict openspec/specs`; named-code searches use `-- verdict tests ':(exclude)tests/fixtures/**'`.
 3. **Sanitize and redact before slicing**: `_clean_repo_text` runs `_sanitize_draft_text` (HTML comments, zero-width, bidi, `Cf`, control chars) followed by `_redact_repo_text` (`verdict.security.redact_text` plus explicit `gh[opusr]_`/`github_pat_`/`sk-`/`Bearer ` patterns) on full file text before line selection or truncation, and again when fencing `REPO-CONTEXT`.
 4. **Water-filled `entry_point_docs` with truncation marker**: Present entry-point docs receive up to `min(10_000, max(0, max_bytes - used))` bytes, sorted ascending by byte size so small docs fit completely and surplus bytes redistribute to larger docs. Clipped docs end with `\n[... truncated at N bytes ...]`.
 5. **Round-robin `tracked_inventory` and distinct-keyword excerpts**: Inventory allocates round-robin across top-level entry docs, `verdict/story_lifecycle/`, `verdict/commands/`, `verdict/actions/`, `verdict/orchestration/`, other `verdict/*.py`, and `openspec/specs/`. Keywords include `data.outcome` (up to 24), omit ultra-generic repo stopwords (`verdict`, `none`, `parent`, `scope`, `related`), and score excerpts by distinct matched keywords with `def`/`class` and lifecycle/spec priority.

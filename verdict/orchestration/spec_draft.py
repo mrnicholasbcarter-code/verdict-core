@@ -25,7 +25,7 @@ import tempfile
 import time
 import unicodedata
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -49,6 +49,7 @@ from verdict.orchestration.contracts import (
 from verdict.orchestration.deliver import slugify_title as _slugify_title
 from verdict.orchestration.deliver_publish import CommandRunner as _CmdRunner
 from verdict.orchestration.recovery import FailureIntelligence
+from verdict.orchestration.spec_evidence import named_code_evidence
 from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.security import redact_text
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
@@ -678,6 +679,9 @@ _INVENTORY_CORE_GROUPS = (
 )
 _REPO_MAX_BLOB_BYTES = 262_144
 _REPO_ENTRY_DOC_BUDGET = 10_000
+#: The general snapshot; the rest of the total is for the code a story names.
+_REPO_GENERAL_BUDGET = 24_000
+_REPO_SNAPSHOT_BUDGET = 96_000
 _REPO_KEYWORD_CAP = 24
 _REPO_STOPWORDS = frozenset(
     {
@@ -920,9 +924,11 @@ def _extract_module_excerpt(
 
 
 def _collect_repo_grounding(
-    repo_root: Path, base_sha: str, data: _DraftInput, *, max_bytes: int = 24_000
+    repo_root: Path, base_sha: str, data: _DraftInput, *, max_bytes: int = _REPO_SNAPSHOT_BUDGET
 ) -> str:
     """Build a bounded, secret-redacted repository snapshot strictly from git at ``base_sha``."""
+    total_bytes = min(max_bytes, _REPO_SNAPSHOT_BUDGET)
+    max_bytes = min(max_bytes, _REPO_GENERAL_BUDGET)
     if (
         max_bytes <= 0
         or not base_sha
@@ -1196,7 +1202,53 @@ def _collect_repo_grounding(
         if len(excerpt_chunks) > 1:
             _add_section("\n".join(excerpt_chunks))
 
-    return _truncate_utf8("\n\n".join(sections), max_bytes)
+    general = _truncate_utf8("\n\n".join(sections), max_bytes)
+    named = named_code_evidence(
+        "\n".join((data.title, data.goal, data.outcome or "", data.acceptance_check)),
+        find=lambda names: _named_code_paths(repo_root, pinned_sha, names),
+        find_definitions=lambda names: _named_code_paths(
+            repo_root, pinned_sha, names, definitions_only=True
+        ),
+        read=lambda path: _git_show_text(repo_root, pinned_sha, path),
+        clean=_clean_repo_text,
+        max_bytes=total_bytes - len(general.encode("utf-8")) - 2,
+    )
+    return f"{general}\n\n{named}" if named else general
+
+
+def _named_code_paths(
+    repo: Path, pinned_sha: str, names: Iterable[str], *, definitions_only: bool = False
+) -> list[str]:
+    """Find allowed source paths mentioning names, or defining them when requested."""
+    names = list(names)
+    if definitions_only:
+        patterns = [
+            rf"^[[:space:]]*{prefix}{kind}[[:space:]]+{name}([^[:alnum:]_]|$)"
+            for name in names
+            for prefix, kind in (("", "def"), ("async[[:space:]]+", "def"), ("", "class"))
+        ]
+        args = [
+            "grep",
+            "-l",
+            "-z",
+            "-E",
+            *(part for pattern in patterns for part in ("-e", pattern)),
+        ]
+    else:
+        args = ["grep", "-l", "-z", "-w", "-F", *(part for name in names for part in ("-e", name))]
+    raw = _git_run_bytes(
+        repo, *args, pinned_sha, "--", "verdict", "tests", ":(exclude)tests/fixtures/**"
+    )
+    paths = [
+        entry.split(":", 1)[1]
+        for entry in (raw or b"").decode("utf-8", errors="ignore").split("\0")
+        if ":" in entry
+    ]
+    return sorted(
+        path
+        for path in paths
+        if _is_allowed_repo_path(path) or re.fullmatch(r"tests/(?!fixtures/)[\w/]+\.py", path)
+    )
 
 
 def _draw_fence_nonce(forbidden: str, *, nonce_factory: Callable[[], str] | None = None) -> str:
