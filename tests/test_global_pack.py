@@ -8,11 +8,12 @@ from pathlib import Path
 
 import pytest
 
-from verdict.context_pack import ContextPlan
+from verdict.context_pack import ContextPlan, estimate_tokens
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.global_pack import (
     GlobalPack,
     GlobalPackError,
+    NodeSlice,
     PackItem,
     ScopeTags,
     attribute_misses,
@@ -20,6 +21,7 @@ from verdict.orchestration.global_pack import (
     contradicted_item_ids,
     item_identity,
     load_global_pack,
+    load_or_build_global_pack,
     pad_to_budget,
     refresh_stale_items,
     save_global_pack,
@@ -27,6 +29,8 @@ from verdict.orchestration.global_pack import (
     withdraw_contradicted,
 )
 from verdict.orchestration.receipt import EventLog, build_run_receipt
+from verdict.orchestration.runtime import DagRuntime
+from verdict.orchestration.worker_context import WorkerContext
 
 
 def _git_repo(tmp_path: Path) -> Path:
@@ -174,6 +178,7 @@ def test_contradiction_withdraws_item_for_remaining_nodes(tmp_path: Path) -> Non
     remaining = slice_for_node(withdrawn, _graph().nodes[1], repo=repo)
     assert victim.item_id not in remaining.item_ids
     assert contradicted_item_ids(pack, f"WITHDRAW_PACK_ITEM:{victim.item_id}") == (victim.item_id,)
+    assert withdrawn.pack_id != pack.pack_id
 
 
 def test_miss_attribution_slicing_vs_research(tmp_path: Path) -> None:
@@ -238,9 +243,131 @@ def test_same_budget_control_pads_without_exceeding_treatment(tmp_path: Path) ->
     treatment = slice_for_node(pack, _graph().nodes[0], repo=repo)
     control = slice_for_node(pack, _graph().nodes[1], repo=repo)
     padded = pad_to_budget(control, treatment, pack.items)
+    assert estimate_tokens(padded.context.text) <= estimate_tokens(treatment.context.text)
     assert len(padded.context.text) >= len(control.context.text)
 
 
 def test_item_identity_changes_when_content_changes() -> None:
     scope = ScopeTags(owned_files=("a.py",))
     assert item_identity("one", "a.py", scope) != item_identity("two", "a.py", scope)
+
+
+class _Events:
+    def __init__(self) -> None:
+        self.rows: list[dict[str, object]] = []
+
+    def emit(self, type: str, node_id: str = "", **data: object) -> None:
+        self.rows.append({"type": type, "node_id": node_id, **data})
+
+
+def test_withdraw_persists_and_emits_pack_withdraw(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    pack = build_global_pack(_graph(), repo=repo)
+    run_dir = tmp_path / "run"
+    save_global_pack(run_dir, pack)
+    victim = next(item for item in pack.items if not item.scope.shared_core)
+    events = _Events()
+    runtime = DagRuntime(
+        repo=repo,
+        run_dir=run_dir,
+        graph=_graph(),
+        selector=object(),  # type: ignore[arg-type]
+        executor=object(),  # type: ignore[arg-type]
+        classifier=object(),  # type: ignore[arg-type]
+        events=events,  # type: ignore[arg-type]
+        prompt_for=lambda *_args, **_kwargs: "",
+    )
+    runtime._update_global_pack_after_validate(
+        _graph().nodes[0], f"WITHDRAW_PACK_ITEM:{victim.item_id}", None, failed=False
+    )
+    loaded = load_global_pack(run_dir)
+    withdrawn = next(item for item in loaded.items if item.item_id == victim.item_id)
+    assert withdrawn.withdrawn is True
+    assert withdrawn.withdrawn_reason == "contradicted_by:alpha"
+    assert any(row["type"] == "pack_withdraw" for row in events.rows)
+
+
+def test_budget_dropped_item_is_slicing_miss(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    pack = build_global_pack(_graph(), repo=repo)
+    alpha = _graph().nodes[0]
+    full = slice_for_node(pack, alpha, repo=repo, max_context_bytes=60_000)
+    tight = slice_for_node(pack, alpha, repo=repo, max_context_bytes=600)
+    dropped = [item_id for item_id in full.item_ids if item_id not in tight.item_ids]
+    assert dropped, "tight budget must drop at least one selected item"
+    dropped_item = next(item for item in pack.items if item.item_id == dropped[0])
+    fact = dropped_item.claim.split()[0]
+    misses = attribute_misses(pack, tight, (fact,))
+    if fact.lower() not in " ".join(item.content.lower() for item in tight.items) and any(
+        fact.lower() in item.content.lower() for item in pack.items
+    ):
+        assert misses.slicing_miss >= 1
+        assert fact in misses.slicing_facts
+
+
+def test_refresh_redacts_hashes_bytes_and_prunes_deleted_sources(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    pack = build_global_pack(_graph(), repo=repo)
+    secret = "api_key = 'sk-abcdefghijklmnopqrstuvwxyz123456'"
+    (repo / "alpha.py").write_bytes(
+        b"def alpha_token():\n    return 'ALPHA_REFRESHED'\n" + secret.encode() + b"\n"
+    )
+    refreshed = refresh_stale_items(pack, repo)
+    served = [item for item in refreshed.items if "alpha.py" in item.source]
+    assert served
+    assert all("sk-abcdefghijklmnopqrstuvwxyz123456" not in item.content for item in served)
+    raw = (repo / "alpha.py").read_bytes()
+    expected = "sha256:" + __import__("hashlib").sha256(raw).hexdigest()
+    assert any(item.source_revision == expected for item in served)
+    (repo / "alpha.py").unlink()
+    dropped = refresh_stale_items(refreshed, repo)
+    assert all("alpha.py" not in key for key in dropped.source_revisions)
+
+
+def test_head_advance_rebuilds_pack(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    run_dir = tmp_path / "run"
+    first = load_or_build_global_pack(run_dir, _graph(), repo=repo, goal=_graph().goal)
+    (repo / "alpha.py").write_text("def alpha_token():\n    return 'NEXT'\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "advance"], cwd=repo, check=True, capture_output=True)
+    rebuilt = load_or_build_global_pack(run_dir, _graph(), repo=repo, goal=_graph().goal)
+    assert rebuilt.repo_revision != first.repo_revision
+
+
+def test_pad_to_budget_uses_accumulated_text() -> None:
+    scope = ScopeTags(owned_files=("a.py",))
+    control_item = PackItem(
+        item_id=item_identity("core", "a.py", scope),
+        content="core",
+        source="a.py",
+        source_revision="rev",
+        claim="core",
+        scope=scope,
+    )
+    extra = PackItem(
+        item_id=item_identity("extra-item-content-xxxx", "b.py", scope),
+        content="extra-item-content-xxxx",
+        source="b.py",
+        source_revision="rev",
+        claim="extra",
+        scope=scope,
+    )
+    control = NodeSlice(
+        "n",
+        "p",
+        (control_item.item_id,),
+        (control_item,),
+        (),
+        WorkerContext("core", None, "test", ()),
+    )
+    treatment = NodeSlice(
+        "n",
+        "p",
+        (control_item.item_id,),
+        (control_item,),
+        (),
+        WorkerContext("core plus enough room for extra-item-content-xxxx", None, "test", ()),
+    )
+    padded = pad_to_budget(control, treatment, (extra,))
+    assert estimate_tokens(padded.context.text) <= estimate_tokens(treatment.context.text)

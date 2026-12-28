@@ -1408,7 +1408,21 @@ async def run_golden_path(
                     mandatory_prompt_tokens=estimate_tokens(mandatory_suffix) + 1,
                 )
                 record_slice_sidecar(run_dir, node_slice)
-                control = pad_to_budget(node_slice, node_slice, global_pack.items)
+                core_items = tuple(item for item in node_slice.items if item.scope.shared_core)
+                if not core_items:
+                    core_items = node_slice.items[:1]
+                core_text = "\n".join(item.content for item in core_items)
+                core_slice = node_slice.__class__(
+                    node.node_id,
+                    node_slice.pack_id,
+                    tuple(item.item_id for item in core_items),
+                    core_items,
+                    node_slice.omitted_item_ids,
+                    node_slice.context.__class__(
+                        core_text, None, node_slice.context.budget_source, ()
+                    ),
+                )
+                control = pad_to_budget(core_slice, node_slice, global_pack.items)
                 control_path = run_dir / "context_artifacts" / f"{node.node_id}.control.json"
                 control_path.write_text(
                     json.dumps(
@@ -1425,7 +1439,10 @@ async def run_golden_path(
                     encoding="utf-8",
                 )
                 prepared = node_slice.context
-            except (GlobalPackError, OSError, ValueError, json.JSONDecodeError):
+            except GlobalPackError:
+                # A bound pack that cannot be rebuilt is not replaced by a silent fallback.
+                raise
+            except (OSError, ValueError, json.JSONDecodeError):
                 prepared = None
         if prepared is not None:
             try:

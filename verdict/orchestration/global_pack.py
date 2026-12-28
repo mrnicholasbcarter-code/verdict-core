@@ -249,7 +249,21 @@ def item_identity(content: str, source: str, scope: ScopeTags) -> str:
 def pack_identity(
     repo_revision: str, source_revisions: Mapping[str, str], items: Sequence[PackItem], goal: str
 ) -> str:
-    return _digest([repo_revision, dict(source_revisions), [item.item_id for item in items], goal])
+    return _digest(
+        [
+            repo_revision,
+            dict(source_revisions),
+            [
+                {
+                    "item_id": item.item_id,
+                    "withdrawn": item.withdrawn,
+                    "withdrawn_reason": item.withdrawn_reason,
+                }
+                for item in items
+            ],
+            goal,
+        ]
+    )
 
 
 def observe_repo_revision(repo: Path) -> str:
@@ -285,13 +299,18 @@ def _file_revision(repo: Path, rel: str) -> str | None:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _read_source(repo: Path, source: str) -> str | None:
-    rel = source
-    if source.startswith("file:"):
-        rel = source[5:]
+def _source_rel(source: str) -> str | None:
+    rel = source[5:] if source.startswith("file:") else source
     if "://" in rel or rel.startswith("urn:"):
         return None
-    path = (repo / _norm_path(rel)).resolve()
+    return _norm_path(rel)
+
+
+def _read_source_bytes(repo: Path, source: str) -> bytes | None:
+    rel = _source_rel(source)
+    if rel is None:
+        return None
+    path = (repo / rel).resolve()
     try:
         path.relative_to(repo.resolve())
     except ValueError:
@@ -301,8 +320,8 @@ def _read_source(repo: Path, source: str) -> str | None:
     try:
         if path.stat().st_size > 262_144:
             return None
-        return path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        return path.read_bytes()
+    except OSError:
         return None
 
 
@@ -315,7 +334,33 @@ def _claim_of(content: str) -> str:
 
 def _topics_from(text: str) -> tuple[str, ...]:
     words = re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", text.lower())
-    stop = {"that", "this", "with", "from", "into", "node", "file", "test"}
+    stop = {
+        "that",
+        "this",
+        "with",
+        "from",
+        "into",
+        "node",
+        "file",
+        "test",
+        "update",
+        "keep",
+        "change",
+        "changing",
+        "should",
+        "must",
+        "when",
+        "then",
+        "only",
+        "each",
+        "every",
+        "their",
+        "have",
+        "been",
+        "will",
+        "make",
+        "made",
+    }
     return tuple(dict.fromkeys(w for w in words if w not in stop))[:8]
 
 
@@ -465,8 +510,10 @@ def load_or_build_global_pack(
     if path.is_file():
         pack = load_global_pack(run_dir)
         current = observe_repo_revision(repo)
-        if pack.repo_revision != current:
-            raise GlobalPackError("stale repo revision")
+        if pack.repo_revision == current:
+            return pack
+        pack = build_global_pack(graph, repo=repo, repo_revision=current, goal=goal)
+        save_global_pack(run_dir, pack)
         return pack
     pack = build_global_pack(graph, repo=repo, goal=goal)
     save_global_pack(run_dir, pack)
@@ -481,19 +528,27 @@ def refresh_stale_items(pack: GlobalPack, repo: Path) -> GlobalPack:
         if item.withdrawn:
             kept.append(item)
             continue
-        current_text = _read_source(repo, item.source)
-        if current_text is None:
+        raw = _read_source_bytes(repo, item.source)
+        if raw is None:
             # Non-file sources stay bound to the stored revision.
-            if "://" in item.source or item.source.startswith("urn:"):
+            if _source_rel(item.source) is None:
                 kept.append(item)
                 continue
+            revisions.pop(item.source, None)
+            rel = _source_rel(item.source)
+            if rel:
+                revisions.pop(rel, None)
             continue
-        current_rev = "sha256:" + hashlib.sha256(current_text.encode()).hexdigest()
+        current_rev = "sha256:" + hashlib.sha256(raw).hexdigest()
         revisions[item.source] = current_rev
         if current_rev == item.source_revision:
             kept.append(item)
             continue
-        refreshed = current_text.strip()[:_MAX_ITEM_BYTES]
+        try:
+            decoded = raw.decode("utf-8")
+        except UnicodeError:
+            continue
+        refreshed = sanitize_injection_patterns(redact_text(decoded)).strip()[:_MAX_ITEM_BYTES]
         if not refreshed:
             continue
         new_item = PackItem(
@@ -507,6 +562,8 @@ def refresh_stale_items(pack: GlobalPack, repo: Path) -> GlobalPack:
         kept.append(new_item)
     if not kept:
         raise GlobalPackError("every pack item was dropped as stale")
+    if not revisions:
+        raise GlobalPackError("source revisions are required")
     ordered = tuple(sorted(kept, key=lambda item: (not item.scope.shared_core, item.item_id)))
     updated = GlobalPack(
         pack_id=pack_identity(pack.repo_revision, revisions, ordered, pack.goal),
@@ -601,9 +658,6 @@ def slice_for_node(
     symbols = _symbols(node, repo)
     selected = [item for item in pack.items if _matches(item, node, symbols)]
     selected.sort(key=lambda item: (not item.scope.shared_core, item.item_id))
-    omitted = tuple(
-        item.item_id for item in pack.items if item.item_id not in {s.item_id for s in selected}
-    )
     budget, budget_source = _budget(
         max_context_bytes=max_context_bytes,
         context_plan=context_plan,
@@ -614,6 +668,7 @@ def slice_for_node(
         context = WorkerContext(
             note if budget < 128 else "", None, budget_source, ("budget_exhausted",)
         )
+        omitted = tuple(item.item_id for item in pack.items)
         return NodeSlice(node.node_id, pack.pack_id, (), (), omitted, context)
     units = list(_units_for(selected))
     plan = ContextPlan(
@@ -639,11 +694,15 @@ def slice_for_node(
         f"{compiled.compiled_prompt}"
     )
     context = WorkerContext(text, compiled, budget_source, ())
+    kept_unit_ids = {unit.unit_id for unit in compiled.units}
+    kept_items = tuple(item for item in selected if item.item_id[:24] in kept_unit_ids)
+    kept_ids = {item.item_id for item in kept_items}
+    omitted = tuple(item.item_id for item in pack.items if item.item_id not in kept_ids)
     return NodeSlice(
         node.node_id,
         pack.pack_id,
-        tuple(item.item_id for item in selected),
-        tuple(selected),
+        tuple(item.item_id for item in kept_items),
+        kept_items,
         omitted,
         context,
     )
@@ -745,17 +804,16 @@ def pad_to_budget(
     target = estimate_tokens(treatment.context.text)
     items = list(control.items)
     seen = {item.item_id for item in items}
+    text = control.context.text
     for item in extra_items:
         if item.item_id in seen or item.withdrawn:
             continue
-        candidate_text = control.context.text + "\n" + item.content
+        candidate_text = text + "\n" + item.content
         if estimate_tokens(candidate_text) > target:
             break
         items.append(item)
         seen.add(item.item_id)
-    text = control.context.text
-    for item in items[len(control.items) :]:
-        text += "\n" + item.content
+        text = candidate_text
     context = WorkerContext(text, control.context.pack, control.context.budget_source, ())
     return NodeSlice(
         control.node_id,

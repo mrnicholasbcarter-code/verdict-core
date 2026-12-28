@@ -655,12 +655,21 @@ def _cmd_bench_research_pack(args: argparse.Namespace) -> None:
         findings: list[dict[str, str]] = []
         owned = getattr(task, "owned_files", ())
         excerpt = max(1, min(200, token_cap * 4))
+        repo_root = repo.resolve()
         for rel in list(owned)[: max(0, call_cap)]:
-            path = repo / str(rel)
+            path = (repo / str(rel)).resolve()
+            try:
+                path.relative_to(repo_root)
+            except ValueError:
+                continue
             if path.is_file():
                 text = path.read_text(encoding="utf-8")[:excerpt]
                 findings.append(
-                    {"claim": text.splitlines()[0] if text else str(rel), "source": str(rel)}
+                    {
+                        "claim": text.splitlines()[0] if text else str(rel),
+                        "source": str(rel),
+                        "tool": "read_file",
+                    }
                 )
         return findings
 

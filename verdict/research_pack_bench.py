@@ -33,13 +33,14 @@ _METRIC_NAMES = (
     "citation_errors",
     "repeated_research_share",
 )
+_METRIC = r"[ABC]\.(?:" + "|".join(_METRIC_NAMES) + r")"
+_NUM = r"[0-9]+(?:\.[0-9]+)?"
 _COND = re.compile(
-    r"^\s*([ABC])\.(" + "|".join(_METRIC_NAMES) + r")\s*(==|!=|>=|<=|>|<)\s*"
-    r"(max|min)?\(?\s*"
-    r"(?:([ABC])\.(" + "|".join(_METRIC_NAMES) + r")|([0-9]+(?:\.[0-9]+)?))"
-    r"(?:\s*,\s*([ABC])\.(" + "|".join(_METRIC_NAMES) + r"))?"
-    r"\)?\s*$"
+    rf"^\s*({_METRIC})\s*(==|!=|>=|<=|>|<)\s*"
+    rf"(?:({_METRIC})|({_NUM})|(max|min)\(({_METRIC}),\s*({_METRIC})\))\s*$"
 )
+_MAX_SOURCE_BYTES = 262_144
+_CITATION_STOP = frozenset({"that", "this", "with", "from", "returns", "return"})
 
 
 class ResearchBenchError(ValueError):
@@ -65,7 +66,7 @@ class StopRule:
     raw: bytes
 
 
-ResearcherFn = Callable[[BenchTask, int, int], Sequence[Mapping[str, Any]]]
+ResearcherFn = Callable[[BenchTask, int, int], Sequence[Mapping[str, Any]] | Mapping[str, Any]]
 SynthFn = Callable[[BenchTask, Sequence[Finding], Path, int], Mapping[str, Any]]
 SourceReader = Callable[[str, Path], str | None]
 
@@ -139,6 +140,8 @@ def _metric_value(report: Mapping[str, Any], arm: str, name: str) -> float:
     if not isinstance(arms, Mapping) or arm not in arms:
         raise ResearchBenchError(f"report missing arm {arm}")
     value = arms[arm].get(name)
+    if value is None:
+        raise ResearchBenchError(f"metric {arm}.{name} is undefined")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ResearchBenchError(f"metric {arm}.{name} is missing")
     return float(value)
@@ -148,21 +151,21 @@ def evaluate_condition(condition: str, report: Mapping[str, Any]) -> bool:
     match = _COND.match(condition)
     if match is None:
         raise ResearchBenchError("checkpoint condition cannot be parsed")
-    left_arm, left_name, op, func, right_arm, right_name, literal, right_arm_b, right_name_b = (
-        match.groups()
-    )
+    left_ref, op, right_ref, literal, func, max_left, max_right = match.groups()
+    left_arm, left_name = left_ref.split(".", 1)
     left = _metric_value(report, left_arm, left_name)
     if literal is not None:
         right = float(literal)
     elif func in {"max", "min"}:
-        if not right_arm or not right_name or not right_arm_b or not right_name_b:
-            raise ResearchBenchError("checkpoint condition cannot be parsed")
-        a = _metric_value(report, right_arm, right_name)
-        b = _metric_value(report, right_arm_b, right_name_b)
+        a_arm, a_name = max_left.split(".", 1)
+        b_arm, b_name = max_right.split(".", 1)
+        a = _metric_value(report, a_arm, a_name)
+        b = _metric_value(report, b_arm, b_name)
         right = max(a, b) if func == "max" else min(a, b)
     else:
-        if not right_arm or not right_name:
+        if not right_ref:
             raise ResearchBenchError("checkpoint condition cannot be parsed")
+        right_arm, right_name = right_ref.split(".", 1)
         right = _metric_value(report, right_arm, right_name)
     if op == ">":
         return left > right
@@ -211,6 +214,8 @@ def default_read_source(source: str, repo: Path) -> str | None:
     if not path.is_file():
         return None
     try:
+        if path.stat().st_size > _MAX_SOURCE_BYTES:
+            return None
         return path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return None
@@ -222,15 +227,21 @@ def citation_holds(
     text = reader(finding.source, repo)
     if text is None:
         return False
+    haystack = " ".join(text.lower().split())
+    claim = " ".join(finding.claim.lower().split())
+    if claim and claim in haystack:
+        return True
+    numbers = re.findall(r"\d+(?:\.\d+)?", finding.claim)
+    if any(number not in text for number in numbers):
+        return False
     tokens = [
         tok
-        for tok in re.findall(r"[A-Za-z0-9_]{4,}", finding.claim)
-        if tok.lower() not in {"that", "this", "with", "from"}
+        for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", finding.claim)
+        if tok.lower() not in _CITATION_STOP
     ]
     if not tokens:
-        return finding.claim.lower() in text.lower()
-    hits = sum(1 for tok in tokens if tok.lower() in text.lower())
-    return hits >= max(1, (len(tokens) + 1) // 2)
+        return bool(claim) and claim in haystack
+    return all(tok.lower() in haystack for tok in tokens)
 
 
 def synthesize_pack(
@@ -261,7 +272,7 @@ def synthesize_pack(
     return text, errors, tuple(kept)
 
 
-def retrieval_items(task: BenchTask, repo: Path) -> tuple[str, ...]:
+def retrieval_items(task: BenchTask, repo: Path, *, expand: bool = False) -> tuple[str, ...]:
     node = WorkNode(
         task.task_id,
         task.objective,
@@ -269,11 +280,23 @@ def retrieval_items(task: BenchTask, repo: Path) -> tuple[str, ...]:
         required_context=task.required_context,
         verification_command=task.verification_command,
     )
-    context = build_worker_context(node, repo=repo)
-    if context.pack is None:
-        return (context.text,) if context.text else ()
-    items = [unit.content for unit in context.pack.units]
-    return tuple(items) if items else ((context.text,) if context.text else ())
+    context = build_worker_context(
+        node, repo=repo, max_context_bytes=1_000_000 if expand else 60_000
+    )
+    ranked: list[str] = []
+    if context.pack is not None:
+        ranked.extend(unit.content for unit in context.pack.units)
+        seen = set(ranked)
+        for decision in context.pack.decisions:
+            if decision.action != "exclude":
+                continue
+            unit = next((u for u in context.pack.units if u.unit_id == decision.unit_id), None)
+            if unit is not None and unit.content not in seen:
+                ranked.append(unit.content)
+                seen.add(unit.content)
+    if not ranked and context.text:
+        ranked.append(context.text)
+    return tuple(ranked)
 
 
 def arm_a_pack(task: BenchTask, repo: Path) -> str:
@@ -299,14 +322,11 @@ def pad_arm_c(arm_a_items: Sequence[str], target_tokens: int) -> tuple[str, bool
         chosen.append(item)
     text = "\n".join(chosen)
     size = estimate_tokens(text) if text else 0
-    ran_out = len(chosen) == len(arm_a_items)
     if target_tokens <= 0:
         return text, False
     if size > target_tokens:
         return text, False
     if size >= 0.95 * target_tokens:
-        return text, True
-    if ran_out:
         return text, True
     return text, False
 
@@ -330,7 +350,7 @@ def _arm_metrics(rows: Sequence[ArmResult]) -> dict[str, Any]:
         "first_attempt_pass": (sum(1 for row in usable if row.passed) / len(usable))
         if usable
         else 0.0,
-        "frontier_tokens_per_accepted": (frontier / len(accepted)) if accepted else 0.0,
+        "frontier_tokens_per_accepted": (frontier / len(accepted)) if accepted else None,
         "free_tokens": free,
         "citation_errors": citations,
         "repeated_research_share": (repeated / kept) if kept else 0.0,
@@ -401,42 +421,87 @@ def run_research_pack_bench(
     tokens = 0
 
     def _account(row: ArmResult) -> None:
+        _account_usage(1, row.frontier_tokens + row.free_tokens)
+
+    def _account_usage(call_count: int, token_count: int) -> None:
         nonlocal calls, tokens
-        calls += 1
-        tokens += row.frontier_tokens + row.free_tokens
+        calls += call_count
+        tokens += token_count
         if max_calls is not None and calls > max_calls:
             raise ResearchBenchError("call budget exhausted")
         if max_tokens is not None and tokens > max_tokens:
             raise ResearchBenchError("token budget exhausted")
 
+    stopped_early = False
+    checkpoint_triggered: int | None = None
+    stop_action: str | None = None
+
     for task in tasks:
         if task.plan_nodes < 2:
             continue
         pack_a = arm_a_pack(task, repo)
-        items_a = retrieval_items(task, repo)
+        items_ranked = retrieval_items(task, repo, expand=True)
         findings: list[Finding] = []
         citation_errors = 0
         kept: tuple[Finding, ...] = ()
         pack_b = pack_a
         research_free = 0
+        research_calls = 0
         synth_frontier = 0
+        synth_calls = 0
         if researchers is None and not fixture_mode:
             raise ResearchBenchError("researchers are required for a live run")
         if researchers is not None:
-            raw_findings: list[Mapping[str, Any]] = []
-            for _ in range(DEFAULT_MAX_RESEARCHERS):
-                raw_findings.extend(researchers(task, researcher_call_cap, researcher_token_cap))
-                research_free += researcher_token_cap
-            findings = list(drop_uncited(raw_findings))
+            raw = researchers(task, researcher_call_cap, researcher_token_cap)
+            raw_findings: list[Mapping[str, Any]]
+            if isinstance(raw, Mapping):
+                research_free = int(raw.get("free_tokens") or 0)
+                research_calls = int(raw.get("calls") or 1)
+                payload = raw.get("findings") or []
+                raw_findings = list(payload) if isinstance(payload, list) else []
+            else:
+                raw_findings = list(raw)
+                research_calls = 1
+            granted: list[Mapping[str, Any]] = []
+            for item in raw_findings:
+                tool = "read_file"
+                if isinstance(item, Mapping) and item.get("tool"):
+                    tool = str(item["tool"])
+                grant_researcher_tool(tool)
+                granted.append(item)
+            findings = list(drop_uncited(granted))
+            _account_usage(research_calls, research_free)
             if synthesizer is not None:
                 synth = synthesizer(task, findings, repo, worker_budget)
-                pack_b = str(synth.get("pack") or "")
-                citation_errors = int(synth.get("citation_errors") or 0)
-                kept = tuple(synth.get("kept") or ())
                 synth_frontier = int(synth.get("frontier_tokens") or 0)
+                synth_calls = 1
+                claimed = synth.get("kept") or findings
+                verified: list[Finding] = []
+                citation_errors = 0
+                for kept_item in claimed:
+                    checked: Finding | None
+                    if isinstance(kept_item, Finding):
+                        checked = kept_item
+                    elif isinstance(kept_item, Mapping):
+                        dropped = drop_uncited((kept_item,))
+                        checked = dropped[0] if dropped else None
+                    else:
+                        checked = None
+                    if checked is None:
+                        citation_errors += 1
+                        continue
+                    if citation_holds(checked, repo):
+                        verified.append(checked)
+                    else:
+                        citation_errors += 1
+                kept = tuple(verified)
+                pack_b, _ignored, kept = synthesize_pack(task, kept, repo, worker_budget)
+                del _ignored
             else:
                 pack_b, citation_errors, kept = synthesize_pack(task, findings, repo, worker_budget)
-        pack_c, size_ok = pad_arm_c(items_a, estimate_tokens(pack_b) if pack_b else 0)
+                synth_calls = 1
+            _account_usage(synth_calls, synth_frontier)
+        pack_c, size_ok = pad_arm_c(items_ranked, estimate_tokens(pack_b) if pack_b else 0)
         repeated, _share = _repeated_share(kept, pack_a)
 
         def _run(current: BenchTask, pack: str, arm: str) -> ArmResult:
@@ -512,6 +577,9 @@ def run_research_pack_bench(
             if done == checkpoint["after_tasks"] and not evaluate_condition(
                 checkpoint["continue_if"], report_so_far
             ):
+                stopped_early = True
+                checkpoint_triggered = int(checkpoint["after_tasks"])
+                stop_action = str(checkpoint["else"])
                 break
         else:
             continue
@@ -532,6 +600,9 @@ def run_research_pack_bench(
         "per_task": per_task,
         "comparison": compare_arms(results),
         "fixture_mode": fixture_mode,
+        "stopped_early": stopped_early,
+        "checkpoint_triggered": checkpoint_triggered,
+        "stop_action": stop_action,
     }
     report["markdown"] = render_markdown(report)
     return report
