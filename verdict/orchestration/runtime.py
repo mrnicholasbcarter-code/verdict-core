@@ -2768,12 +2768,26 @@ class DagRuntime:
         """
         if not isinstance(hydrated, WorkerPrompt):
             return
+        node_id = node.node_id
+        if (
+            not isinstance(node_id, str)
+            or not node_id
+            or node_id in {".", ".."}
+            or "/" in node_id
+            or "\\" in node_id
+            or Path(node_id).name != node_id
+        ):
+            raise IsolationError(f"invalid research pack node_id: {node_id!r}")
         pack_dir = self.run_dir / "context_artifacts"
-        pack_path = pack_dir / f"{node.node_id}.json"
         try:
             from verdict.orchestration.worker_isolation import authorize_write
 
-            pack_path = authorize_write("researcher", pack_path, output_dir=self.run_dir.resolve())
+            trusted_pack_dir = authorize_write(
+                "researcher", pack_dir, output_dir=self.run_dir.resolve()
+            )
+            pack_path = authorize_write(
+                "researcher", trusted_pack_dir / f"{node_id}.json", output_dir=trusted_pack_dir
+            )
         except IsolationError:
             raise
         except Exception:

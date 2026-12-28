@@ -85,6 +85,10 @@ _CURL_BODY_FLAGS = frozenset(
         "--form-string",
         "-T",
         "--upload-file",
+        "--post-data",
+        "--post-file",
+        "--body-data",
+        "--body-file",
     }
 )
 _GITHUB_WRITE_PATH_PARTS = frozenset({"merge", "reviews", "labels"})
@@ -223,6 +227,8 @@ def _tokens(command: Sequence[str] | str | None) -> list[str]:
 
 def _expand_commands(command: Sequence[str] | str | None) -> list[list[str]]:
     if isinstance(command, str):
+        if "$(" in command or "`" in command:
+            return []
         if _has_unquoted_chain(command):
             parts = _split_shell_chain(command)
             if parts is None:
@@ -257,7 +263,7 @@ def _expand_commands(command: Sequence[str] | str | None) -> list[list[str]]:
 
 
 def _has_unquoted_chain(command: str) -> bool:
-    return any(marker in command for marker in ("&&", "||", ";", "|", "&"))
+    return any(marker in command for marker in ("&&", "||", ";", "|", "&", "\n", "\r"))
 
 
 def _split_shell_chain(command: str) -> list[str] | None:
@@ -283,7 +289,7 @@ def _split_shell_chain(command: str) -> list[str] | None:
             buf = []
             index += 2
             continue
-        if char in {";", "|", "&"}:
+        if char in {";", "|", "&", "\n", "\r"}:
             parts.append("".join(buf).strip())
             buf = []
             index += 1
@@ -345,6 +351,14 @@ def _unwrap_tokens(tokens: Sequence[str]) -> list[str] | None:
         if index < len(words):
             index += 1
         return words[index:]
+    if binary == "nice":
+        index = 1
+        while index < len(words) and words[index].startswith("-"):
+            if words[index] in {"-n", "--adjustment"}:
+                index += 2
+                continue
+            index += 1
+        return words[index:]
     if binary in _WRAPPER_BINARIES:
         index = 1
         while index < len(words) and words[index].startswith("-"):
@@ -356,12 +370,17 @@ def _unwrap_tokens(tokens: Sequence[str]) -> list[str] | None:
 def _simple_command_mutates(tokens: Sequence[str]) -> bool:
     if not tokens:
         return True
-    binary = Path(tokens[0]).name.lower()
-    if binary in {"gh", "gh.exe"}:
+    raw_binary = Path(tokens[0]).name.lower()
+    try:
+        resolved_binary = Path(tokens[0]).resolve().name.lower()
+    except OSError:
+        resolved_binary = raw_binary
+    binaries = {raw_binary, resolved_binary}
+    if binaries & {"gh", "gh.exe"}:
         return _gh_mutates(tokens[1:])
-    if binary in {"git", "git.exe"}:
+    if binaries & {"git", "git.exe"}:
         return _git_mutates(tokens[1:])
-    if binary in {"curl", "curl.exe", "wget"}:
+    if binaries & {"curl", "curl.exe", "wget"}:
         return _http_mutates(tokens)
     if _github_urls(tokens):
         return _http_mutates(tokens)
@@ -446,6 +465,11 @@ def _git_subcommand(tokens: Sequence[str]) -> str:
 
 
 def _git_mutates(tokens: Sequence[str]) -> bool:
+    for idx, token in enumerate(tokens):
+        if token == "-c" and idx + 1 < len(tokens) and tokens[idx + 1].startswith("alias."):
+            return True
+        if token.startswith("-calias.") or token.startswith("--config-env=alias."):
+            return True
     verb = _git_subcommand(tokens)
     if not verb:
         return True

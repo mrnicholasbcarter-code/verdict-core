@@ -32,13 +32,27 @@ def triage_ci_failures(
     """Return infra/flake/code/stop for the failing jobs on one exact head."""
     if not jobs:
         return TriageResult("stop", "stop", "missing_jobs")
-    if touched is None:
+    if (
+        touched is None
+        or isinstance(touched, (str, bytes))
+        or not isinstance(touched, Sequence)
+        or not all(isinstance(item, str) for item in touched)
+    ):
         return TriageResult("stop", "stop", "missing_touched")
     checked: list[FailureJob] = []
     for job in jobs:
         if not isinstance(job, FailureJob):
             return TriageResult("stop", "stop", "malformed_job")
-        if not str(job.name or "").strip() or not str(job.conclusion or "").strip():
+        if (
+            not isinstance(job.name, str)
+            or not job.name.strip()
+            or not isinstance(job.conclusion, str)
+            or not job.conclusion.strip()
+            or not isinstance(job.log, str)
+            or isinstance(job.failed_steps, (str, bytes))
+            or not isinstance(job.failed_steps, Sequence)
+            or not all(isinstance(step, str) for step in job.failed_steps)
+        ):
             return TriageResult("stop", "stop", "missing_job_fields")
         checked.append(job)
     verdict: ClassifyResult = classify_failures(

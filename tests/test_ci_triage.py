@@ -63,3 +63,17 @@ def test_secret_class_stops_rather_than_repair() -> None:
     )
     assert result.category == "stop"
     assert result.action == "stop"
+
+
+def test_triage_rejects_malformed_log_failed_steps_and_touched() -> None:
+    bad_log = triage_ci_failures([FailureJob("lint", "failure", None, ())], touched=("a.py",))  # type: ignore[arg-type]
+    assert bad_log.category == "stop"
+    assert bad_log.reason == "missing_job_fields"
+
+    bad_steps = triage_ci_failures([FailureJob("lint", "failure", "log", "step")], touched=("a.py",))  # type: ignore[arg-type]
+    assert bad_steps.category == "stop"
+    assert bad_steps.reason == "missing_job_fields"
+
+    bad_touched = triage_ci_failures([FailureJob("lint", "failure", "log", ())], touched="a.py")  # type: ignore[arg-type]
+    assert bad_touched.category == "stop"
+    assert bad_touched.reason == "missing_touched"

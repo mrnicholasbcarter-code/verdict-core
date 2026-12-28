@@ -258,3 +258,21 @@ def test_wrapped_shell_regression_cases_are_refused(command: list[str] | str) ->
 def test_wrapped_shell_allowed_cases_remain_allowed(command: list[str] | str) -> None:
     assert command_mutates_github(command) is False
     authorize_command("reviewer", command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo ok\ngh pr merge 1",
+        "sh -c 'echo $(gh pr merge 1)'",
+        "sh -c 'echo `gh pr merge 1`'",
+        ["nice", "-n", "5", "gh", "pr", "merge", "1"],
+        ["nice", "--adjustment", "5", "gh", "pr", "merge", "1"],
+        ["git", "-c", "alias.pwn=!gh pr merge 1", "pwn"],
+        ["wget", "--post-data", "x=1", "https://api.github.com/repos/o/r/issues"],
+    ],
+)
+def test_command_detector_fails_closed_on_review_bypasses(command: list[str] | str) -> None:
+    assert command_mutates_github(command) is True
+    with pytest.raises(IsolationError, match="mutation"):
+        authorize_command("reviewer", command)
