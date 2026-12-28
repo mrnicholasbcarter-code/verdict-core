@@ -20,6 +20,7 @@ import contextlib
 import email.message
 import functools
 import hashlib
+import http.client
 import json
 import os
 import signal
@@ -198,10 +199,11 @@ def _get_json_retry(
     *,
     api_key: str | None,
     timeout: float,
+    budget: float = 90,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Any:
-    deadline = clock() + 90
+    deadline = clock() + budget
     last: BaseException | None = None
     kind = "connection dropped"
     attempts = 0
@@ -230,6 +232,8 @@ def _get_json_retry(
                 raise
         except TimeoutError as exc:
             last, kind = exc, "timeout"
+        except (http.client.IncompleteRead, http.client.BadStatusLine) as exc:
+            last, kind = exc, "connection dropped"
         except (
             ConnectionRefusedError,
             ConnectionResetError,
@@ -255,7 +259,7 @@ def _get_json_retry(
         raise urllib.error.HTTPError(
             "", last.code, message, email.message.Message(), None
         ) from None
-    if isinstance(last, urllib.error.URLError):
+    if isinstance(last, (urllib.error.URLError, http.client.HTTPException)):
         raise urllib.error.URLError(message) from None
     raise type(last)(message) from None
 
@@ -264,15 +268,24 @@ def fetch_inventory(
     gateway: str,
     *,
     api_key: str | None,
-    timeout: float = 30,
+    timeout: float | None = None,
+    budget: float | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
     """DISCOVERED: live OmniRoute /v1/models rows (discovery only, not availability)."""
+    effective_timeout = 30 if timeout is None else timeout
+    if budget is not None:
+        effective_budget = budget
+    elif timeout is not None:
+        effective_budget = float(timeout)
+    else:
+        effective_budget = 90.0
     raw = _get_json_retry(
         gateway.rstrip("/") + "/v1/models",
         api_key=api_key,
-        timeout=timeout,
+        timeout=effective_timeout,
+        budget=effective_budget,
         clock=clock,
         sleep=sleep,
     )
@@ -339,8 +352,9 @@ def fetch_connections(
     gateway: str,
     *,
     api_key: str | None,
-    timeout: float = 30,
+    timeout: float | None = None,
     include_quota: bool = False,
+    budget: float | None = None,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
@@ -355,12 +369,24 @@ def fetch_connections(
     providers_key = (
         resolve_management_token() if origin == "http://127.0.0.1:20128" else None
     ) or api_key
+    effective_timeout = 30 if timeout is None else timeout
+    if budget is not None:
+        effective_budget = budget
+    elif timeout is not None:
+        effective_budget = float(timeout)
+    else:
+        effective_budget = 90.0
     raw = _get_json_retry(
-        origin + "/api/providers", api_key=providers_key, timeout=timeout, clock=clock, sleep=sleep
+        origin + "/api/providers",
+        api_key=providers_key,
+        timeout=effective_timeout,
+        budget=effective_budget,
+        clock=clock,
+        sleep=sleep,
     )
     rows = raw.get("connections") if isinstance(raw, Mapping) else raw
     if include_quota and isinstance(rows, list):
-        attach_quota(rows, gateway, api_key=api_key, timeout=min(timeout, 10))
+        attach_quota(rows, gateway, api_key=api_key, timeout=min(effective_timeout, 10))
     return sanitize_connections(raw)
 
 
