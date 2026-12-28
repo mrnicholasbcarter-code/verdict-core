@@ -34,14 +34,14 @@ SelectorSource = Callable[[], ModelSelector]
 ReviewerFactory = Callable[[ModelSelector], Reviewer]
 
 
-def _gateway_selector_source(gateway: str) -> SelectorSource:
+def _gateway_selector_source(gateway: str, *, capacity: tuple[str, ...] = ()) -> SelectorSource:
     def source() -> ModelSelector:
         from verdict.credentials_store import resolve_api_key
         from verdict.orchestration.eligibility_report import build_selector
 
         if resolve_api_key() is None:
             raise RuntimeError("set VERDICT_OMNIROUTE_API_KEY for the OmniRoute gateway")
-        selector: ModelSelector = build_selector(gateway, scope="", prefer="")
+        selector: ModelSelector = build_selector(gateway, scope="", prefer="", capacity=capacity)
         return selector
 
     return source
@@ -81,6 +81,7 @@ def make_cross_family_reviewer(
     gateway: str = DEFAULT_GATEWAY,
     selector_source: SelectorSource | None = None,
     reviewer_factory: ReviewerFactory | None = None,
+    capacity: tuple[str, ...] = (),
 ) -> CrossFamilyReviewer:
     """Build the production reviewer the ready gate calls for a route-level run.
 
@@ -89,7 +90,7 @@ def make_cross_family_reviewer(
     runner over that selector (production: :class:`OpenCodeReviewer`). Both are
     called lazily, only when the gate actually asks for a review.
     """
-    source = selector_source or _gateway_selector_source(gateway)
+    source = selector_source or _gateway_selector_source(gateway, capacity=capacity)
     factory = reviewer_factory or _open_code_reviewer_factory(gateway, Path(out_dir))
 
     def review(request: CrossFamilyReviewRequest) -> ReviewResult:

@@ -480,3 +480,57 @@ def test_live_factory_runs_only_after_verified_reservation(tmp_path: Path) -> No
             assert result.status is expected
             assert len(executor.calls) == 1
             assert executor.calls[0]["route_id"] == "pa/claude-alpha:free"
+
+
+def test_live_deps_threads_and_enforces_capacity_filter(tmp_path: Path) -> None:
+    frontier, worker = _routes()
+    seen_capacities: list[tuple[str, ...] | None] = []
+
+    def capture_factory(*_args: Any, **kwargs: Any) -> _FakeSelector:
+        seen_capacities.append(kwargs.get("capacity"))
+        return _FakeSelector(frontier, worker)
+
+    # Default omits capacity -> keeps ("free", "subscription", "unknown")
+    sd._build_live_specify_draft_deps(
+        root=tmp_path,
+        home=tmp_path / "home-default",
+        issue=1,
+        selector_factory=capture_factory,
+        executor=_FakeExecutor([]),
+    )
+    assert seen_capacities[-1] == ("free", "subscription", "unknown")
+
+    # Narrowing to ("subscription",) passes it through AND excludes free routes
+    # even when the selector returns mixed capacities.
+    mixed = [
+        _verdict("pa/claude-alpha:free", CapacityClass.FREE),
+        _verdict("pb/gpt-beta:free", CapacityClass.FREE),
+        _verdict("pc/gemini-gamma:free", CapacityClass.FREE),
+    ]
+    with pytest.raises(RuntimeError, match="route_unavailable"):
+        sd._build_live_specify_draft_deps(
+            root=tmp_path,
+            home=tmp_path / "home-sub-only",
+            issue=2,
+            capacity=("subscription",),
+            selector_factory=lambda *_a, **kw: (
+                seen_capacities.append(kw.get("capacity")) or _FakeSelector(mixed, mixed)
+            ),
+            executor=_FakeExecutor([]),
+        )
+    assert seen_capacities[-1] == ("subscription",)
+
+    # Requesting metered fails closed at SPECIFY (non-metered invariant) while
+    # still passing ("metered",) to selector_factory.
+    with pytest.raises(RuntimeError, match="route_unavailable"):
+        sd._build_live_specify_draft_deps(
+            root=tmp_path,
+            home=tmp_path / "home-metered",
+            issue=3,
+            capacity=("metered",),
+            selector_factory=lambda *_a, **kw: (
+                seen_capacities.append(kw.get("capacity")) or _FakeSelector(frontier, worker)
+            ),
+            executor=_FakeExecutor([]),
+        )
+    assert seen_capacities[-1] == ("metered",)

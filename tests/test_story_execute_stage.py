@@ -458,3 +458,33 @@ def test_execute_gateway_discovery_failure_voids_preflight_debit(
         e.kind == "debit_void" and e.fields["reason"] == "execute_unavailable"
         for e in ledger.fold()
     )
+
+
+@pytest.mark.parametrize("capacity", [(), ("subscription",)])
+def test_execute_stage_threads_capacity_to_build_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: tuple[str, ...]
+) -> None:
+    from verdict.orchestration.eligibility_report import GatewayDiscoveryError
+    from verdict.story_lifecycle import execute_stage as execute_stage_module
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    deps = _execute_deps(runner_calls=[])
+    del deps["runner"]
+    seen: list[dict[str, Any]] = []
+
+    def fake_selector(*args: Any, **kwargs: Any) -> Any:
+        seen.append({"args": args, "kwargs": kwargs})
+        raise GatewayDiscoveryError("http://gateway", None)
+
+    monkeypatch.setattr(execute_stage_module, "resolve_api_key", lambda: "test-key")
+    monkeypatch.setattr(execute_stage_module, "build_selector", fake_selector)
+    plan = make_plan_port(root=repo, home=home, issue=42, deps=_plan_deps([]))
+    port_kwargs: dict[str, Any] = {"root": repo, "home": home, "issue": 42, "deps": deps}
+    if capacity:
+        port_kwargs["capacity"] = capacity
+    port = make_execute_port(**port_kwargs)
+    _drive(repo, home, plan_port=plan, execute_port=port, stop_at=StoryState.BLOCKED)
+    assert len(seen) == 1
+    assert seen[0]["kwargs"].get("capacity") == capacity

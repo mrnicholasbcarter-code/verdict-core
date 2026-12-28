@@ -577,3 +577,61 @@ def test_deliver_cancelled_outcome_cancels_story(tmp_path: Path) -> None:
     result, _ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.CANCELLED)
     assert result.state is StoryState.CANCELLED
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("capacity", [(), ("subscription",)])
+def test_deliver_stage_threads_capacity_to_reviewer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: tuple[str, ...]
+) -> None:
+    from verdict.orchestration.deliver import DeliverPlan, ReviewEvidence
+    from verdict.story_lifecycle import deliver_stage as deliver_stage_module
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    calls: list[dict[str, Any]] = []
+    reviewer_calls: list[dict[str, Any]] = []
+
+    def fake_plan_delivery(request: Any) -> DeliverPlan:
+        return DeliverPlan(
+            run_id=Path(request.run_dir).name,
+            goal="Ship",
+            issue_number=42,
+            base_branch="main",
+            head_branch="verdict/issue-42",
+            integration_commit="f" * 40,
+            receipt_path=Path(request.run_dir) / "receipt.json",
+            receipt_digest="sha256:receipt",
+            events_digest="sha256:events",
+            openspec_change=None,
+            nodes=(),
+            review=ReviewEvidence(
+                status="PASS",
+                reviewer="open-code-review",
+                route_id="cx/gpt-5",
+                blocking=0,
+                level="route",
+                implementer_families=("claude",),
+                reviewer_family="claude",
+            ),
+            repository=request.repository,
+        )
+
+    def fake_make_reviewer(**kwargs: Any) -> Any:
+        reviewer_calls.append(kwargs)
+        return lambda _req: None
+
+    monkeypatch.setattr(deliver_stage_module, "plan_delivery", fake_plan_delivery)
+    monkeypatch.setattr(deliver_stage_module, "make_cross_family_reviewer", fake_make_reviewer)
+    port_kwargs: dict[str, Any] = {
+        "root": repo,
+        "home": home,
+        "issue": 42,
+        "deps": _deliver_deps(calls),
+    }
+    if capacity:
+        port_kwargs["capacity"] = capacity
+    deliver_port = make_deliver_port(**port_kwargs)
+    _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.WAIT_CHECKS)
+    assert len(reviewer_calls) == 1
+    assert reviewer_calls[0].get("capacity") == capacity

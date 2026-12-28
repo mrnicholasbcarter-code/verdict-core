@@ -446,3 +446,61 @@ def test_plan_gateway_discovery_failure_voids_preflight_debit(
         e.kind == "debit_void" and e.fields["reason"] == "planner_unavailable"
         for e in ledger.fold()
     )
+
+
+@pytest.mark.parametrize("capacity", [(), ("subscription",)])
+def test_plan_stage_threads_capacity_to_build_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: tuple[str, ...]
+) -> None:
+    from verdict.orchestration.eligibility_report import GatewayDiscoveryError
+    from verdict.story_lifecycle import plan_stage as plan_stage_module
+
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    deps = _plan_deps(planner_calls=[])
+    del deps["planner"]
+    seen: list[dict[str, Any]] = []
+
+    def fake_selector(*args: Any, **kwargs: Any) -> Any:
+        seen.append({"args": args, "kwargs": kwargs})
+        raise GatewayDiscoveryError("http://gateway", None)
+
+    from verdict.intake_record import VerifiedIntake
+
+    approval = deps["design_checker"]()[0]
+    monkeypatch.setattr(
+        plan_stage_module, "_change_id_for", lambda _issue, _title: approval.change_id
+    )
+    entry = VerifiedIntake(
+        seq=7,
+        repository="acme/widgets",
+        issue_number=42,
+        status="accepted",
+        decision_digest="a" * 64,
+        decision={
+            "title": "Widget",
+            "labels": ["size:S"],
+            "sections": {
+                "goal": "Ship the approved widget",
+                "outcome": "done",
+                "acceptance_check": "pytest passes",
+            },
+            "content_digest": approval.content_digest,
+        },
+    )
+    monkeypatch.setattr(
+        plan_stage_module, "_load_verified_intake", lambda *_args, **_kwargs: (entry, None)
+    )
+    monkeypatch.setattr(
+        plan_stage_module, "_approved_planner_spec", lambda *_args, **_kwargs: "spec"
+    )
+    monkeypatch.setattr(plan_stage_module, "resolve_api_key", lambda: "test-key")
+    monkeypatch.setattr(plan_stage_module, "build_selector", fake_selector)
+    port_kwargs: dict[str, Any] = {"root": repo, "home": home, "issue": 42, "deps": deps}
+    if capacity:
+        port_kwargs["capacity"] = capacity
+    port = make_plan_port(**port_kwargs)
+    _drive_to_plan(repo, home, port)
+    assert len(seen) == 1
+    assert seen[0]["kwargs"].get("capacity") == capacity

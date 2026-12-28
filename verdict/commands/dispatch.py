@@ -1488,6 +1488,8 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 
         if args.story_command == "run":
             action, payload = "story-run", {"number": args.number}
+            if getattr(args, "capacity", ""):
+                payload["capacity"] = args.capacity
         elif args.story_command == "clear-block":
             action, payload = "story-clear-block", {"number": args.number, "reason": args.reason}
             if args.replan:

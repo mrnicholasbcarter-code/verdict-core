@@ -3029,6 +3029,17 @@ def _action_story_run(**kwargs: Any) -> ActionResult:
             exit_code=3,
         )
 
+    from verdict.orchestration.eligibility_report import parse_capacity_filter
+
+    try:
+        capacity = parse_capacity_filter(kwargs.get("capacity", ""))
+    except ValueError:
+        return ActionResult(
+            data={"status": "refused", "reason": "invalid_request", "reasons": ["invalid_request"]},
+            ok=False,
+            exit_code=3,
+        )
+
     from verdict.story_lifecycle.controller import advance
     from verdict.story_lifecycle.machine import StoryState
     from verdict.story_run import build_ports
@@ -3036,10 +3047,12 @@ def _action_story_run(**kwargs: Any) -> ActionResult:
     root = Path.cwd()
     try:
         try:
-            ports = build_ports(issue, home=verdict_home(), root=root, live_specify=True)
+            ports = build_ports(
+                issue, home=verdict_home(), root=root, live_specify=True, capacity=capacity
+            )
         except (RuntimeError, ValueError, OSError):
             # Live drafting routes unavailable in this environment: run truthful default NotInstalled SPECIFY.
-            ports = build_ports(issue, home=verdict_home(), root=root)
+            ports = build_ports(issue, home=verdict_home(), root=root, capacity=capacity)
         for _ in range(100):
             result = advance(root, issue, ports=ports)
             state = result.state
