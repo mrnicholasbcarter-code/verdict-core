@@ -27,3 +27,17 @@ Verdict SHALL sanitize HTML comments, zero-width, bidirectional-control, and oth
 
 - **WHEN** Verdict sends the fenced `REPO-CONTEXT` block to the drafter, builder check, or independent reviewer
 - **THEN** the call remains answer-only with no tools, shell, git, or disk access, no model names an output path, and no Hindsight memory, other issue text, or prior draft is included
+
+### Requirement: The snapshot includes the code a story names
+
+When the title, goal, outcome or acceptance check names a function, class or test, the snapshot SHALL include that code from the same pinned commit, then the functions that use it, then the project types they depend on. A test module SHALL be read only to show a test the story names or a definition it names, and files under `tests/fixtures/` SHALL never be read. The general snapshot SHALL stay within 24,000 bytes and the whole snapshot within 96,000. Code too long to show whole SHALL be shown as an outline that says lines were omitted.
+
+#### Scenario: A story names a function and a test
+
+- **WHEN** the goal names a function in `verdict/` and the acceptance check names an existing test
+- **THEN** the snapshot shows both, with path and line numbers, and the functions in `verdict/` that call the named function
+
+#### Scenario: A story names no code
+
+- **WHEN** the story contains no identifier that is defined in the repository
+- **THEN** the snapshot is the general snapshot alone

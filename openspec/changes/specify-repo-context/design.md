@@ -7,7 +7,7 @@
 ## Goals / Non-Goals
 
 Goals:
-- Ground drafter, builder-check, and independent-review prompts in one deterministic snapshot pinned to `base_sha` (`max_bytes=24_000`).
+- Ground drafter, builder-check, and independent-review prompts in one deterministic snapshot pinned to `base_sha` (24,000 bytes for the general snapshot, 96,000 in total with the code a story names).
 - Prevent context crowding and silent doc loss via a strict allowlist, round-robin `tracked_inventory`, and water-filled `entry_point_docs` (10 KB cap with explicit truncation marker).
 - Sanitize and redact full file contents before slicing/excerpting so multi-line secrets and hidden injection markers are eliminated prior to truncation.
 - Match keywords across `title`, `goal`, `outcome`, and `acceptance_check` (up to 24 keywords) only under `verdict` and `openspec/specs`.
