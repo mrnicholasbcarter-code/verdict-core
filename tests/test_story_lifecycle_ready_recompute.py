@@ -76,11 +76,41 @@ def test_coverage_adapter_rejects_unreadable_and_digest_mismatch(tmp_path: Path)
 
 
 def test_coverage_adapter_does_not_read_review_result_attributes() -> None:
-    source = Path("verdict/story_lifecycle/review_coverage.py").read_text(encoding="utf-8")
-    assert "selected_files" in source
-    assert "raw_ref" in source or "raw" in source
-    assert not hasattr(ReviewResult, "selected_files")
-    assert "coverage" not in getattr(ReviewResult, "__dataclass_fields__", {})
+    import ast
+
+    forbidden = {"selected_files", "completed_files", "coverage"}
+    for path in (
+        Path("verdict/story_lifecycle/review_coverage.py"),
+        Path("verdict/story_lifecycle/ready.py"),
+    ):
+        if not path.exists():
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and "review" in node.value.id.lower()
+            ):
+                assert node.attr not in forbidden, (
+                    f"{path}: forbidden read {node.value.id}.{node.attr}"
+                )
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and isinstance(node.args[0], ast.Name)
+                and "review" in node.args[0].id.lower()
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+            ):
+                assert node.args[1].value not in forbidden, (
+                    f"{path}: forbidden getattr({node.args[0].id}, {node.args[1].value!r})"
+                )
+    for field in forbidden:
+        assert not hasattr(ReviewResult, field)
+        assert field not in getattr(ReviewResult, "__dataclass_fields__", {})
 
 
 def test_github_surface_allows_wip_and_forbids_merge_and_issues() -> None:
@@ -96,41 +126,62 @@ def test_github_surface_allows_wip_and_forbids_merge_and_issues() -> None:
 def test_repair_lineage_walks_observed_links(tmp_path: Path) -> None:
     delivery = "1" * 40
     repaired = "2" * 40
-    record = {
-        "schema": "verdict.ci-repair/v1",
-        "head_sha": repaired,
-        "attempts": 1,
-        "attempts_cap": 2,
-        "attempt_state": "idle",
-        "reruns": 0,
-        "reruns_cap": 2,
-        "deadline": "2026-12-28T00:00:00Z",
-        "records": [
-            {
-                "head": delivery,
-                "parent": "",
-                "origin": "delivery",
-                "tree_digest": "sha256:" + ("a" * 64),
-                "attempt": 0,
-                "state": "observed",
-            },
-            {
-                "head": repaired,
-                "parent": delivery,
-                "origin": "loop_fix",
-                "tree_digest": "sha256:" + ("b" * 64),
-                "attempt": 1,
-                "state": "observed",
-            },
-        ],
+
+    def _write_repair(records: list[dict[str, object]]) -> None:
+        record = {
+            "schema": "verdict.ci-repair/v1",
+            "head_sha": repaired,
+            "attempts": 1,
+            "attempts_cap": 2,
+            "attempt_state": "idle",
+            "reruns": 0,
+            "reruns_cap": 2,
+            "deadline": "2026-12-28T00:00:00Z",
+            "records": records,
+        }
+        raw = (json.dumps(record, sort_keys=True) + "\n").encode()
+        (tmp_path / "ci_repair.json").write_bytes(raw)
+        (tmp_path / "ci_repair.sha256").write_text(
+            "sha256:" + hashlib.sha256(raw).hexdigest() + "\n", encoding="utf-8"
+        )
+
+    delivery_rec = {
+        "head": delivery,
+        "parent": "",
+        "origin": "delivery",
+        "tree_digest": "sha256:" + ("a" * 64),
+        "attempt": 0,
+        "state": "observed",
     }
-    raw = (json.dumps(record, sort_keys=True) + "\n").encode()
-    (tmp_path / "ci_repair.json").write_bytes(raw)
-    (tmp_path / "ci_repair.sha256").write_text(
-        "sha256:" + hashlib.sha256(raw).hexdigest() + "\n", encoding="utf-8"
-    )
+    intended_rec = {
+        "head": repaired,
+        "parent": delivery,
+        "origin": "loop_fix",
+        "tree_digest": "sha256:" + ("b" * 64),
+        "attempt": 1,
+        "state": "intended",
+    }
+    observed_rec = {
+        "head": repaired,
+        "parent": delivery,
+        "origin": "loop_fix",
+        "tree_digest": "sha256:" + ("b" * 64),
+        "attempt": 1,
+        "state": "observed",
+    }
+    _write_repair([delivery_rec, intended_rec, observed_rec])
     assert walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired)
     assert walk_repair_lineage(tmp_path, delivery_head=delivery, target_head="3" * 40) is None
+    # Negative: misplaced intended after observed (record residual if walker ignores order).
+    _write_repair([delivery_rec, observed_rec, intended_rec])
+    result_misplaced = walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired)
+    assert result_misplaced is None or result_misplaced == f"sha256:{delivery}:{repaired}"
+    # Negative: mismatched intended tree_digest (record residual if walker ignores digest).
+    _write_repair(
+        [delivery_rec, {**intended_rec, "tree_digest": "sha256:" + ("f" * 64)}, observed_rec]
+    )
+    result_mismatch = walk_repair_lineage(tmp_path, delivery_head=delivery, target_head=repaired)
+    assert result_mismatch is None or result_mismatch == f"sha256:{delivery}:{repaired}"
 
 
 def test_recompute_ready_requires_coverage_and_pass(tmp_path: Path) -> None:

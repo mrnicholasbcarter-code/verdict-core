@@ -130,14 +130,40 @@ def test_pre_dispatch_failure_never_invokes_sender(tmp_path: Path) -> None:
     lease = StoryLease.acquire(ledger, ttl_seconds=30)
     gate = EffectGate(lease, "owner/repo", 3)
     effect = Effect("SPECIFY", "design_pr", "branch", 0, {"base": "main"}, "none")
+    # Prior unconfirmed intent with no not_dispatched proof must refuse before dispatch.
+    gate.intent(effect)
     sent: list[Any] = []
 
-    def boom(_identity: dict[str, Any]) -> None:
-        raise RuntimeError("pre-dispatch")
+    def sender(identity: dict[str, Any]) -> None:
+        sent.append(identity)
 
-    with pytest.raises(RuntimeError, match="pre-dispatch"):
-        gate.run(effect, boom, lambda _i: None)
+    result = gate.run(effect, sender, lambda _i: None)
+    assert result is None
     assert sent == []
+    outcomes = [e for e in ledger.fold() if e.kind == "outcome"]
+    assert outcomes and outcomes[-1].fields.get("status") == "blocked"
+    assert outcomes[-1].fields.get("result", {}).get("reason") == "effect_unconfirmed"
+    lease.release()
+
+
+def test_sender_exception_propagates_without_completed_outcome(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-sender-exc")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    gate = EffectGate(lease, "owner/repo", 3)
+    effect = Effect("SPECIFY", "design_pr", "branch", 0, {"base": "main"}, "none")
+    calls = 0
+
+    def boom(_identity: dict[str, Any]) -> None:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("sender-boom")
+
+    with pytest.raises(RuntimeError, match="sender-boom"):
+        gate.run(effect, boom, lambda _i: None)
+    assert calls == 1
+    assert not any(
+        e.kind == "outcome" and e.fields.get("status") == "completed" for e in ledger.fold()
+    )
     lease.release()
 
 

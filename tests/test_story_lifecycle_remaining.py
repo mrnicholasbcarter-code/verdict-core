@@ -347,7 +347,15 @@ def _drive_ready_block(tmp_path: Path, mutate) -> tuple[Any, StageLedger]:
 
 
 def test_hand_readied_pr_after_failed_checks(tmp_path: Path) -> None:
+    from verdict.story_lifecycle.github_surface import assert_lifecycle_surface
+
     repo, home, _run_dir, identity = _ready_fixture(tmp_path)
+    recorded: list[list[str]] = []
+
+    def _recording_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="c" * 40 + "\n", stderr="")
+
     shared = _production_deps(repo, home, tmp_path / "closeout.md")
     shared["pr_reader"] = lambda _url: {
         "state": "OPEN",
@@ -363,12 +371,19 @@ def test_hand_readied_pr_after_failed_checks(tmp_path: Path) -> None:
         lambda _s: (_ for _ in ()).throw(AssertionError("resume")),
         resolver=resolve_repository,
         stages={StoryState.READY: ready_port},
+        runner=_recording_runner,
     )
     result = advance(repo, 42, ports=ports)
     ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert result.state is StoryState.BLOCKED
     assert block.fields["reason"] == "checks_not_green"
+    assert_lifecycle_surface(recorded)
+    assert not any(argv[:2] == ["gh", "issue"] for argv in recorded)
+    assert not any(
+        argv[:3] == ["gh", "pr", "edit"] and "--add-label" in argv and "wip" not in argv
+        for argv in recorded
+    )
 
 
 def test_receipt_substitution_blocks(tmp_path: Path) -> None:
@@ -448,10 +463,9 @@ def test_intake_replaced_by_refusal_blocks(tmp_path: Path) -> None:
         assert "intake" in str(exc) or "superseded" in str(exc) or "not_accepted" in str(exc)
     else:
         ledger = StageLedger(home / "repos" / identity.key / "lifecycle", first.story_id)
-        assert any(
-            entry.kind == "transition" and entry.fields.get("to") == "BLOCKED"
-            for entry in ledger.fold()
-        )
+        latest = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+        assert latest.fields.get("to") == "BLOCKED"
+        assert "intake" in str(latest.fields.get("reason") or "")
 
 
 def test_same_content_newer_acceptance_blocks(tmp_path: Path) -> None:
@@ -481,10 +495,9 @@ def test_same_content_newer_acceptance_blocks(tmp_path: Path) -> None:
         assert "superseded" in str(exc) or "newer" in str(exc)
     else:
         ledger = StageLedger(home / "repos" / identity.key / "lifecycle", first.story_id)
-        assert any(
-            entry.kind == "transition" and "intake" in str(entry.fields.get("reason") or "")
-            for entry in ledger.fold()
-        )
+        latest = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+        assert latest.fields.get("to") == "BLOCKED"
+        assert "intake" in str(latest.fields.get("reason") or "")
 
 
 def test_recompute_ready_requires_coverage_and_pass(tmp_path: Path) -> None:

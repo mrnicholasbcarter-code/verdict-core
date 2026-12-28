@@ -108,9 +108,9 @@ def test_unsupported_schema_writes_nothing(tmp_path: Path) -> None:
     ledger.path.write_text(raw, encoding="utf-8")
     before = ledger.path.read_bytes()
     try:
-        ledger.fold()
+        ledger.append("transition", {"to": "PLAN"}, fence=2)
     except (SchemaVersionUnsupportedError, LedgerCorruptError):
         pass
     else:
-        raise AssertionError("unsupported schema must refuse")
+        raise AssertionError("unsupported schema must refuse writes")
     assert ledger.path.read_bytes() == before
