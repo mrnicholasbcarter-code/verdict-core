@@ -2456,6 +2456,8 @@ def _connection_dropped(exc: Exception) -> bool:
     A lost request is one failed probe. An unreachable gateway is evidence about no
     route, so the caller stops instead of recording a failure for every one.
     """
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+        return False
     cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     return isinstance(
         cause,
@@ -2480,8 +2482,11 @@ def live_agentic_transport(
     if endpoint.endswith("/v1"):
         endpoint = endpoint[: -len("/v1")]
     endpoint = endpoint + "/v1/chat/completions"
+    consecutive_drops = 0
+    drop_lock = threading.Lock()
 
     def transport(route_id: str, payload: dict[str, Any], timeout_seconds: float) -> ProbeExchange:
+        nonlocal consecutive_drops
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -2496,6 +2501,8 @@ def live_agentic_transport(
         try:
             with open_no_redirect(request, timeout=timeout_seconds) as response:
                 raw = response.read(1_048_576)
+                with drop_lock:
+                    consecutive_drops = 0
                 elapsed = (time.monotonic() - started) * 1000.0
                 parsed = json.loads(raw) if raw else {}
                 body = parsed if isinstance(parsed, Mapping) else {}
@@ -2512,10 +2519,17 @@ def live_agentic_transport(
                     reported_model=str(body.get("model") or ""),
                 )
         except urllib.error.HTTPError as exc:
+            with drop_lock:
+                consecutive_drops = 0
             return _http_error_exchange(exc, (time.monotonic() - started) * 1000.0)
         except (OSError, http.client.IncompleteRead) as exc:
             if not _connection_dropped(exc):
                 raise
+            if not isinstance(exc, TimeoutError):
+                with drop_lock:
+                    consecutive_drops += 1
+                    if consecutive_drops >= 3:
+                        raise
             return ProbeExchange(http_status=None, ok=False, error_category="timeout")
 
     return transport
