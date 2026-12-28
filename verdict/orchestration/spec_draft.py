@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -828,7 +829,30 @@ def _extract_module_excerpt(
     lines = cleaned_full.splitlines()
     picked: list[str] = []
     if rel_path.endswith(".py"):
-        # Include short top docstring and def/class signatures (with matching ones first).
+        # Show matching implementation lines before boilerplate can consume the budget.
+        matches = []
+        for idx, line in enumerate(lines):
+            lower = line.lower()
+            hits = sum(kw in lower for kw in keywords)
+            if hits and not lower.lstrip().startswith(("import ", "from ")):
+                matches.append(
+                    (
+                        hits
+                        + 6 * ("/api/" in lower)
+                        + 3 * (".get(" in lower)
+                        - 2 * ("config.get(" in lower),
+                        idx,
+                    )
+                )
+        selected: set[int] = set()
+        for _, idx in sorted(matches, key=lambda item: -item[0])[:4]:
+            field = ".get(" in lines[idx]
+            start = max(0, idx - (6 if field else 1))
+            window = range(start, min(len(lines), idx + (1 if field else 6)))
+            for pos in window:
+                if pos not in selected and lines[pos].strip():
+                    picked.append(f"L{pos + 1}: {lines[pos].rstrip()}")
+                    selected.add(pos)
         for line in lines[:8]:
             if line.strip():
                 picked.append(line.rstrip())
@@ -1030,11 +1054,22 @@ def _collect_repo_grounding(
     if keywords and remaining > 120:
         scores: dict[str, int] = {}
         doc_set = set(_ENTRY_POINT_DOCS)
+
+        def stem(word: str) -> str:
+            return re.sub(r"(?<=\w{4})(?:ed|ing|s)$", "", word.removesuffix("s"))
+
+        stems = {stem(kw) for kw in keywords}
+        name_hits = {
+            path: stems.intersection(map(stem, re.split(r"[_-]", Path(path).stem.lower())))
+            for path in regular_files
+        }
+        name_frequency = Counter(word for words in name_hits.values() for word in words)
         for rel_path in regular_files:
             if rel_path in doc_set:
                 continue
             low_path = rel_path.lower()
             score = sum(5 for kw in keywords if kw in low_path)
+            score += sum(40 // name_frequency[word] for word in name_hits[rel_path])
             if score > 0:
                 if rel_path.startswith("verdict/story_lifecycle/"):
                     score += 5
@@ -1052,6 +1087,7 @@ def _collect_repo_grounding(
         if grep_raw is not None:
             matched_kws: dict[str, set[str]] = {}
             def_hits: dict[str, int] = {}
+            endpoints: set[str] = set()
             for raw_line in grep_raw.decode("utf-8", errors="ignore").splitlines():
                 parts = raw_line.split(":", 3)
                 if len(parts) < 4:
@@ -1060,18 +1096,26 @@ def _collect_repo_grounding(
                 if rel_path not in regular_files or rel_path in doc_set:
                     continue
                 low_line = parts[3].lower()
+                if "/api/" in low_line:
+                    endpoints.add(rel_path)
                 hits = matched_kws.setdefault(rel_path, set())
                 for kw in keywords:
                     if kw in low_line:
                         hits.add(kw)
                 if re.match(r"^\s*(?:async\s+def|def|class)\s+", parts[3]):
                     def_hits[rel_path] = min(3, def_hits.get(rel_path, 0) + 1)
+            frequency = Counter(kw for words in matched_kws.values() for kw in words)
             for rel_path, hits in matched_kws.items():
                 bonus = (
                     3 if rel_path.startswith(("verdict/story_lifecycle/", "openspec/specs/")) else 0
                 )
+                relevance = sum(1 + 24 // frequency[kw] for kw in hits)
                 scores[rel_path] = (
-                    scores.get(rel_path, 0) + len(hits) * 2 + def_hits.get(rel_path, 0) + bonus
+                    scores.get(rel_path, 0)
+                    + relevance
+                    + def_hits.get(rel_path, 0)
+                    + bonus
+                    + (16 if rel_path in endpoints and name_hits[rel_path] else 0)
                 )
 
         ranked = sorted(
@@ -1086,6 +1130,18 @@ def _collect_repo_grounding(
                 p,
             ),
         )
+        # Cover distinct filename topics before repeating an already represented one.
+        covered: set[str] = set()
+        deferred: list[str] = []
+        diverse: list[str] = []
+        for path in ranked:
+            topics = name_hits[path]
+            if topics and topics <= covered:
+                deferred.append(path)
+            else:
+                diverse.append(path)
+                covered.update(topics)
+        ranked = diverse + deferred
         excerpt_chunks: list[str] = ["matched_excerpts:"]
         excerpt_used = len(excerpt_chunks[0].encode("utf-8"))
         for rel_path in ranked[:10]:

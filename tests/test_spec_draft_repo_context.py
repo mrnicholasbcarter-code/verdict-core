@@ -541,3 +541,46 @@ def test_excluded_paths_and_sanitization_before_excerpting_in_base_fixture(tmp_p
         "excluded_vendor_budget",
     ):
         assert excluded not in out, f"leaked {excluded!r}"
+
+
+def test_distinctive_contract_survives_common_modules(tmp_path: Path) -> None:
+    repo, _ = _init_grounded_repo(tmp_path)
+    for index in range(12):
+        (repo / f"verdict/noise{index}.py").write_text(
+            'def catalog_report():\n    return "models"\n', encoding="utf-8"
+        )
+    contract = repo / "verdict/adapter.py"
+    contract.write_text(
+        "# boilerplate\n" * 120 + "def read(payload):\n"
+        '    return payload["quasar"]  # ghp_secretfixture\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "source contract")
+    sha = _git(repo, "rev-parse", "HEAD")
+    contract.write_text('dirty_only = "quasar"\n', encoding="utf-8")
+    data = sd._DraftInput("Catalog report", "size:S", "quasar", "", "models")
+    snapshot = sd._collect_repo_grounding(repo, sha, data)
+    excerpts = snapshot.split("matched_excerpts:")[-1]
+    assert 'return payload["quasar"]' in excerpts
+    assert "dirty_only" not in snapshot and "ghp_secretfixture" not in snapshot
+    assert len(snapshot.encode()) <= 24_000
+    assert snapshot == sd._collect_repo_grounding(repo, sha, data)
+
+
+def test_inflected_module_and_endpoint_survive_boilerplate(tmp_path: Path) -> None:
+    repo, _ = _init_grounded_repo(tmp_path)
+    for index in range(12):
+        (repo / f"verdict/data{index}.py").write_text(
+            'def catalog_report():\n    return "models"\n'
+        )
+    (repo / "verdict/exports.py").write_text(
+        "# catalog report models\n" * 100
+        + 'url = "/api/catalog-export"\nflags = {"activeOnly": True}\n'
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "exports")
+    data = sd._DraftInput("Catalog report", "size:S", "exported", "", "models")
+    snapshot = sd._collect_repo_grounding(repo, _git(repo, "rev-parse", "HEAD"), data)
+    assert "/api/catalog-export" in snapshot
+    assert "activeOnly" in snapshot
