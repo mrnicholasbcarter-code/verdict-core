@@ -237,11 +237,18 @@ def test_store_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
         load_global_pack(run_dir)
 
 
-def test_same_budget_control_pads_without_exceeding_treatment(tmp_path: Path) -> None:
+def test_same_budget_control_pads_without_exceeding_treatment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "verdict.orchestration.worker_context.collect_provider_units",
+        lambda **kwargs: ((), (), "a" * 40),
+    )
     repo = _git_repo(tmp_path)
-    pack = build_global_pack(_graph(), repo=repo)
-    treatment = slice_for_node(pack, _graph().nodes[0], repo=repo)
-    control = slice_for_node(pack, _graph().nodes[1], repo=repo)
+    graph = _graph()
+    pack = build_global_pack(graph, repo=repo)
+    treatment = slice_for_node(pack, graph.nodes[0], repo=repo)
+    control = slice_for_node(pack, graph.nodes[0], repo=repo, max_context_bytes=200)
     padded = pad_to_budget(control, treatment, pack.items)
     assert estimate_tokens(padded.context.text) <= estimate_tokens(treatment.context.text)
     assert len(padded.context.text) >= len(control.context.text)
