@@ -215,11 +215,6 @@ def make_ci_repair_port(
                     "worktree": str(worktree),
                 },
             )
-        if new_head != expected_head and _SHA.fullmatch(new_head) and record.branch:
-            with __import__("contextlib").suppress(OSError, ValueError):
-                write_delivery_record(
-                    run_dir, dataclasses.replace(record, integration_commit=new_head)
-                )
         return StageResult(
             StoryEvent.REPAIR_COMPLETED,
             {

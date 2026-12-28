@@ -271,6 +271,9 @@ def test_ci_repair_success_pushes_and_returns_repair_completed(tmp_path: Path) -
     assert done.fields["evidence"]["pushed"] is True
     assert done.fields["evidence"]["new_head"] == new_head
     assert any(cmd[:2] == ("git", "push") for cmd in commands)
+    from verdict.orchestration.deliver_service import read_delivery_record
+    record = read_delivery_record(home / "repos" / identity.key / "runs" / result.story_id)
+    assert record is not None and record.integration_commit == HEAD
 
 
 def test_ci_repair_third_attempt_stops_before_running(tmp_path: Path) -> None:
