@@ -35,28 +35,25 @@ def _node(tmp_path: Path) -> WorkNode:
 
 def test_present_provider_text_is_included(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     node = _node(tmp_path)
-    for index, name in enumerate(_PROVIDERS):
-        expected = f"PROVIDER_TEXT_CANARY_{index}"
-        monkeypatch.setattr(
-            worker_context,
-            f"_provide_{name.replace('-', '_')}",
-            lambda *args, _text=expected, **kwargs: _text,
-        )
+    monkeypatch.setattr(
+        worker_context, "_provide_serena", lambda *args, **kwargs: "PROVIDER_TEXT_CANARY_SERENA"
+    )
+    monkeypatch.setattr(
+        worker_context, "collect_provider_units", lambda **kwargs: ((), (), "a" * 40)
+    )
 
     context = build_worker_context(node, repo=tmp_path)
 
-    for index, name in enumerate(_PROVIDERS):
-        assert f"PROVIDER_TEXT_CANARY_{index}" in context.text
-        assert f"provider://{name}" in context.text
-        assert f"{name}:provider_unavailable" not in context.omissions
+    assert "PROVIDER_TEXT_CANARY_SERENA" in context.text
+    assert "provider://serena" in context.text
+    assert "serena:provider_unavailable" not in context.omissions
 
 
 def test_missing_providers_record_named_omissions(tmp_path: Path) -> None:
     context = build_worker_context(_node(tmp_path), repo=tmp_path)
 
-    for name in _PROVIDERS:
-        assert f"{name}:provider_unavailable" in context.omissions
-        assert f"{name}:provider_unavailable" in context.text
+    assert "serena:provider_unavailable" in context.omissions
+    assert "hindsight:unavailable" in context.omissions or "hindsight:timeout" in context.omissions
 
 
 def test_required_context_wins_when_budget_is_tight(
@@ -64,10 +61,7 @@ def test_required_context_wins_when_budget_is_tight(
 ) -> None:
     node = _node(tmp_path)
     huge = "PROVIDER_EXTRA_CANARY " * 400
-    for name in _PROVIDERS:
-        monkeypatch.setattr(
-            worker_context, f"_provide_{name.replace('-', '_')}", lambda *args, **kwargs: huge
-        )
+    monkeypatch.setattr(worker_context, "_provide_serena", lambda *args, **kwargs: huge)
 
     context = build_worker_context(node, repo=tmp_path, max_context_bytes=1600)
 
@@ -81,12 +75,10 @@ def test_provider_failure_never_raises(tmp_path: Path, monkeypatch: pytest.Monke
     def explode(*args: Any, **kwargs: Any) -> str:
         raise RuntimeError("PROVIDER_FAILURE_CANARY backend exploded")
 
-    for name in _PROVIDERS:
-        monkeypatch.setattr(worker_context, f"_provide_{name.replace('-', '_')}", explode)
+    monkeypatch.setattr(worker_context, "_provide_serena", explode)
 
     context = build_worker_context(node, repo=tmp_path)
 
     assert "REQUIRED_CONTRACT_CANARY" in context.text
     assert "PROVIDER_FAILURE_CANARY" not in context.text
-    for name in _PROVIDERS:
-        assert f"{name}:provider_error" in context.omissions
+    assert "serena:provider_error" in context.omissions

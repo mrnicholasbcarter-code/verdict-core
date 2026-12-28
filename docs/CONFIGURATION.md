@@ -740,6 +740,12 @@ comes from models.dev + LiteLLM (`verdict/metadata/`). See [ADR-032](adr/ADR-032
 | `VERDICT_PLANNER_FRONTIER_TOP` | ADR-051 planner band: fraction of distinct rated models (by `aa_intelligence`) that form the frontier band. Must be a float in `(0, 1]`; must be ≤ `VERDICT_PLANNER_FALLBACK_TOP`. Default `0.20` (top 20 %, rounded up). |
 | `VERDICT_PLANNER_FALLBACK_TOP` | ADR-051 planner band: fraction of distinct rated models that form the fallback band, used when the frontier band is empty at runtime. Must be a float in `(0, 1]`; must be ≥ `VERDICT_PLANNER_FRONTIER_TOP`. Default `0.30` (top 30 %, rounded up). |
 | `VERDICT_RUNS_DIR` | Absolute path to the runs directory read by `GET /v1/runs` and related trace endpoints. Default `<VERDICT_HOME>/runs`. Must be an existing directory; a missing directory returns an empty list rather than an error |
+| `VERDICT_HINDSIGHT_BACKEND` | Hindsight backend for worker context packs: `local` (default), `gcp`, or `cloudflare` |
+| `VERDICT_HINDSIGHT_URL` | Local Hindsight base URL. Default `http://127.0.0.1:8888`. Also used as the fallback URL for `gcp` and `cloudflare` |
+| `VERDICT_HINDSIGHT_GCP_URL` | GCP Hindsight base URL when `VERDICT_HINDSIGHT_BACKEND=gcp` |
+| `VERDICT_HINDSIGHT_CLOUDFLARE_URL` | Cloudflare Hindsight base URL when `VERDICT_HINDSIGHT_BACKEND=cloudflare` |
+| `VERDICT_HINDSIGHT_BANK` | Hindsight memory bank name. Default `verdict` |
+| `VERDICT_HINDSIGHT_TOKEN` | Optional bearer token for live Hindsight recall. Registered in `verdict/credentials_registry.py`; omit it when the backend does not require auth |
 
 #### Serve authentication and receipts
 
