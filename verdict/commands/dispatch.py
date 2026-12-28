@@ -647,15 +647,18 @@ def _cmd_bench_research_pack(args: argparse.Namespace) -> None:
         raise SystemExit(2)
 
     def _fixture_worker(task: object, pack: str, route: str, budget: int) -> dict[str, object]:
-        return {"passed": bool(pack.strip()), "frontier_tokens": 0, "free_tokens": 0}
+        del task, route
+        clipped = pack[: max(0, budget * 4)]
+        return {"passed": bool(clipped.strip()), "frontier_tokens": 0, "free_tokens": 0}
 
     def _fixture_researchers(task: object, call_cap: int, token_cap: int) -> list[dict[str, str]]:
         findings: list[dict[str, str]] = []
         owned = getattr(task, "owned_files", ())
-        for rel in owned:
+        excerpt = max(1, min(200, token_cap * 4))
+        for rel in list(owned)[: max(0, call_cap)]:
             path = repo / str(rel)
             if path.is_file():
-                text = path.read_text(encoding="utf-8")[:200]
+                text = path.read_text(encoding="utf-8")[:excerpt]
                 findings.append(
                     {"claim": text.splitlines()[0] if text else str(rel), "source": str(rel)}
                 )
