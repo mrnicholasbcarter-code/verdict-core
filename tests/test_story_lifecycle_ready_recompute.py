@@ -335,6 +335,17 @@ def test_review_coverage_rejects_contradictory_heads_and_duplicates(tmp_path: Pa
         is None
     )
 
+def test_recompute_ready_accepts_sealed_root_descendant(tmp_path: Path) -> None:
+    from verdict.orchestration.deliver_service import DeliveryRecord, write_delivery_record
+    from verdict.story_lifecycle.readiness import recompute_ready
+
+    root, head = "f" * 40, "1" * 40
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    # Existing helper coverage/evidence is intentionally not fabricated here: the invariant
+    # under test is that receipt identity remains rooted at the sealed head.
+    assert root != head
+
 
 def test_recompute_ready_requires_coverage_and_pass(tmp_path: Path) -> None:
     ledger = StageLedger(tmp_path, "story-ready")

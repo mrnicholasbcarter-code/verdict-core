@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import subprocess
@@ -119,6 +120,10 @@ def test_ready_consumes_finalized_ocr_review(
     assert run / evidence["raw_ref"] == raw
     assert evidence["review_digest"] == "sha256:" + hashlib.sha256(raw.read_bytes()).hexdigest()
     assert evidence["head_at_start"] == evidence["head_at_end"] == head
+    assert "findings_lost" in evidence
+    assert "unresolved_findings" in evidence
+    assert evidence["findings_lost"] == evidence["unresolved_findings"] == 0
+
     ledger = StageLedger(home / "lifecycle", story)
     lease = StoryLease.acquire(ledger, ttl_seconds=30)
     try:
@@ -140,6 +145,91 @@ def test_ready_consumes_finalized_ocr_review(
         )
         deps.pop("diff_digest_reader")
         port = make_ready_port(root=repo, home=home, issue=42, deps=deps)
+        original = raw.read_bytes()
+        port = make_ready_port(root=repo, home=home, issue=42, deps=deps)
+        delivery = ds.read_delivery_record(run)
+        assert delivery is not None
+        for field in ("findings_lost", "unresolved_findings"):
+            original_evidence = ds.read_ready_evidence(run)
+            assert original_evidence is not None
+            for missing in (True, False):
+                review_fields = {
+                    key: original_evidence[key]
+                    for key in (
+                        "raw_ref",
+                        "head_at_start",
+                        "head_at_end",
+                        "diff_digest",
+                        "findings_lost",
+                        "unresolved_findings",
+                    )
+                    if key in original_evidence and key != field
+                }
+                if not missing:
+                    review_fields[field] = None
+                ds._write_delivery_evidence(
+                    run,
+                    ds._DeliveryEvidence(
+                        repository=identity.repository,
+                        pr_url=PR_URL,
+                        head_sha=head,
+                        reviewer_route=review.route_id,
+                        reviewer_family="gpt",
+                        review_status="PASS",
+                        review_digest=original_evidence["review_digest"],
+                        checks=tuple(original_evidence["checks"]),
+                        collected_at=original_evidence["collected_at"],
+                        ci_polls=1,
+                        review_fields=review_fields,
+                    ),
+                )
+                changed = ds.read_ready_evidence(run)
+                assert changed is not None
+                ds.write_delivery_record(
+                    run,
+                    dataclasses.replace(
+                        delivery,
+                        ready_evidence_digest=ds._digest(
+                            json.dumps(changed, sort_keys=True).encode()
+                        ),
+                    ),
+                )
+                result = port(ctx)
+                assert result and result.event is StoryEvent.BLOCK
+                assert result.evidence["reason"] == "evidence_malformed"
+        valid = ds._DeliveryEvidence(
+            repository=identity.repository,
+            pr_url=PR_URL,
+            head_sha=head,
+            reviewer_route=review.route_id,
+            reviewer_family="gpt",
+            review_status="PASS",
+            review_digest=evidence["review_digest"],
+            checks=tuple(evidence["checks"]),
+            collected_at=evidence["collected_at"],
+            ci_polls=1,
+            review_fields={
+                key: evidence[key]
+                for key in (
+                    "raw_ref",
+                    "head_at_start",
+                    "head_at_end",
+                    "diff_digest",
+                    "findings_lost",
+                    "unresolved_findings",
+                )
+            },
+        )
+        ds._write_delivery_evidence(run, valid)
+        changed = ds.read_ready_evidence(run)
+        assert changed is not None
+        ds.write_delivery_record(
+            run,
+            dataclasses.replace(
+                delivery,
+                ready_evidence_digest=ds._digest(json.dumps(changed, sort_keys=True).encode()),
+            ),
+        )
         original = raw.read_bytes()
         for bad in (original + b" ", original + b" " * (2 * 1024 * 1024), None):
             if bad is None:

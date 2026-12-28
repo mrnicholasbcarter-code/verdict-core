@@ -266,16 +266,18 @@ def make_ready_port(
 
 
 def _resolve_count(*values: Any) -> int | None:
-    """Validate every present count; return the first nonzero valid int or 0."""
+    """Require at least one valid, explicitly persisted count."""
     selected = 0
+    present = False
     for value in values:
         if value is None:
             continue
+        present = True
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             return None
         if selected == 0 and value:
             selected = value
-    return selected
+    return selected if present else None
 
 
 def _mark_ready(

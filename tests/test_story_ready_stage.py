@@ -453,6 +453,16 @@ def test_ready_closed_pr_blocks(tmp_path: Path) -> None:
     assert block.fields["reason"] == "pr_closed_unmerged"
 
 
+def test_ready_count_resolver_requires_explicit_count() -> None:
+    from verdict.story_lifecycle.ready_stage import _resolve_count
+
+    assert _resolve_count(None, None) is None
+    assert _resolve_count(0, None) == 0
+    assert _resolve_count(None, 0) == 0
+    assert _resolve_count(0, 0) == 0
+    assert _resolve_count(1, 2) == 1
+
+
 def test_ready_red_checks_block(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
