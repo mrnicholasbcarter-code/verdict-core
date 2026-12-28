@@ -104,6 +104,29 @@ def _init_grounded_repo(tmp_path: Path) -> tuple[Path, str]:
     # Symlink committed in git must be skipped.
     (repo / "secret_link.py").symlink_to("CLAUDE.md")
 
+    # Add verdict/commands and verdict/actions modules for round-robin tests.
+    cmd_dir = repo / "verdict" / "commands"
+    cmd_dir.mkdir(parents=True)
+    (cmd_dir / "story_cmd.py").write_text("def cmd_story() -> None:\n    pass\n", encoding="utf-8")
+    act_dir = repo / "verdict" / "actions"
+    act_dir.mkdir(parents=True)
+    (act_dir / "story_act.py").write_text("def act_story() -> None:\n    pass\n", encoding="utf-8")
+
+    # Excluded paths that MUST NEVER appear in repo context.
+    for rel, body in (
+        (".claude/secret.md", "EXCLUDED_CLAUDE_SENTINEL budget replan\n"),
+        (".internal/priv.md", "EXCLUDED_INTERNAL_SENTINEL budget replan\n"),
+        (".prime/state.md", "EXCLUDED_PRIME_SENTINEL budget replan\n"),
+        ("docs/proof/old.md", "EXCLUDED_PROOF_SENTINEL budget replan\n"),
+        ("docs/plan/roadmap.md", "EXCLUDED_PLAN_SENTINEL budget replan\n"),
+        ("tests/fixtures/bad.py", "def excluded_fixture_budget():\n    pass\n"),
+        ("verdict/openspec_vendor/check.py", "def excluded_vendor_budget():\n    pass\n"),
+        ("openspec/changes/draft/spec.md", "# EXCLUDED_CHANGE_SENTINEL budget replan\n"),
+    ):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
     _git(repo, "add", "-A")
     _git(repo, "commit", "-m", "base snapshot")
     base_sha = _git(repo, "rev-parse", "HEAD")
@@ -368,3 +391,153 @@ def test_draft_spec_wires_repo_context_to_drafter_and_live_gate_setter(tmp_path:
     assert len(seen_setter) == 1
     assert base_sha in seen_setter[0]
     assert "story-lifecycle-core" in seen_setter[0]
+
+
+def test_real_proportion_water_fill_round_robin_allowlist_and_sanitization(tmp_path: Path) -> None:
+    repo = tmp_path / "real_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    _git(repo, "remote", "add", "origin", f"https://github.com/{_REPO_ID}.git")
+
+    # Thin CLAUDE.md (~102 B), medium ETHOS.md (~2.2 KB with ## NOW tail), large AGENTS.md (~15 KB).
+    (repo / "CLAUDE.md").write_text(
+        "# CLAUDE\n\nRead ETHOS.md and AGENTS.md before editing.\n"
+        "<!-- hidden_claude_injection -->\u200b\u202e\n",
+        encoding="utf-8",
+    )
+    ethos_filler = "Fail closed and verify every gate cleanly.\n" * 48
+    (repo / "ETHOS.md").write_text(
+        f"# ETHOS\n\n{ethos_filler}\n## NOW\nPreserve operator approval gates.\n", encoding="utf-8"
+    )
+    agents_body = "# AGENTS\n\n" + ("Guidance line for agents and contributors.\n" * 370)
+    (repo / "AGENTS.md").write_text(agents_body, encoding="utf-8")
+
+    # 76 orchestration files + commands + actions + story_lifecycle + other verdict + specs.
+    orch_dir = repo / "verdict" / "orchestration"
+    orch_dir.mkdir(parents=True)
+    for i in range(76):
+        (orch_dir / f"mod_{i:02d}.py").write_text(
+            f'"""Orchestration module {i:02d}."""\ndef run_{i:02d}() -> None:\n    pass\n',
+            encoding="utf-8",
+        )
+    for sub, fname in (
+        ("verdict/commands", "story_run_cmd.py"),
+        ("verdict/actions", "story_run_action.py"),
+        ("verdict/story_lifecycle", "ledger_debit.py"),
+        ("verdict/misc", "helper_util.py"),
+    ):
+        d = repo / sub
+        d.mkdir(parents=True)
+        (d / fname).write_text(
+            f'"""Module {fname}."""\ndef handle_{fname[:-3]}() -> None:\n    pass\n',
+            encoding="utf-8",
+        )
+    # Module matched ONLY by a keyword from data.outcome (with hidden HTML/bidi/multiline secret).
+    (repo / "verdict" / "story_lifecycle" / "reservation_state.py").write_text(
+        '"""Reservation tracking.\n'
+        "<!-- SECRET_COMMENT_DO_NOT_LEAK -->\n"
+        "$$PRIVATEKEY_27J9598672Q9:M$$\n"
+        '"""\n'
+        "def settle_reservation_token() -> None:\n"
+        '    """Settle a story\u200b\u202e reservation with ghp_\u200b1234567890abcdefghijklmnop."""\n'
+        "    pass\n",
+        encoding="utf-8",
+    )
+    # Keyword beyond index 16 must still be grepped across verdict/ and openspec/specs/.
+    (repo / "verdict" / "story_lifecycle" / "tail_anchor.py").write_text(
+        "def xylophonetailkw_handler() -> None:\n    pass\n", encoding="utf-8"
+    )
+    spec_dir = repo / "openspec" / "specs" / "story-lifecycle"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "spec.md").write_text(
+        "# Story Lifecycle\n\n### Requirement: Story debit accounting\n"
+        "Record debit reservation atomically.\n",
+        encoding="utf-8",
+    )
+    # Excluded directories & vendor & changes.
+    for rel, body in (
+        (".claude/secret.md", "# EXCLUDED_CLAUDE reservation xylophonetailkw debit\n"),
+        (".internal/priv.md", "# EXCLUDED_INTERNAL reservation xylophonetailkw debit\n"),
+        (".prime/state.md", "# EXCLUDED_PRIME reservation xylophonetailkw debit\n"),
+        ("docs/proof/old.md", "# EXCLUDED_PROOF reservation xylophonetailkw debit\n"),
+        ("docs/plan/roadmap.md", "# EXCLUDED_PLAN reservation xylophonetailkw debit\n"),
+        ("tests/fixtures/bad.py", "def excluded_fixture_reservation():\n    pass\n"),
+        ("verdict/openspec_vendor/check.py", "def excluded_vendor_reservation():\n    pass\n"),
+        ("openspec/changes/draft/spec.md", "# EXCLUDED_CHANGE reservation debit\n"),
+    ):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "real proportion fixture")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    filler_kws = " ".join(f"alpha{i:02d}word" for i in range(18))
+    data = sd._DraftInput(
+        title=f"Audit {filler_kws}",
+        size="size:M",
+        goal="Keep xylophonetailkw visible when diagnosing lifecycle.",
+        outcome="Operators inspect reservation debit state cleanly.",
+        acceptance_check="check passes",
+    )
+    out = sd._collect_repo_grounding(repo, base_sha, data, max_bytes=24_000)
+
+    assert len(out.encode("utf-8")) <= 24_000
+    # Full ETHOS.md tail preserved and AGENTS.md redistributed + explicit truncation marker.
+    assert "## NOW\nPreserve operator approval gates." in out
+    assert "[... truncated at " in out
+    agents_pos = out.index("## AGENTS.md\n")
+    agents_section = out[agents_pos:].split("\n\nmatched_excerpts:")[0]
+    assert len(agents_section.encode("utf-8")) > 6_000
+
+    # Round-robin inventory includes commands and actions despite 76 orchestration files.
+    inv_section = out.split("tracked_inventory:\n", 1)[1].split("\n\nentry_point_docs:", 1)[0]
+    assert "verdict/commands/story_run_cmd.py" in inv_section
+    assert "verdict/actions/story_run_action.py" in inv_section
+    assert "verdict/story_lifecycle/ledger_debit.py" in inv_section
+    assert "openspec/specs/story-lifecycle/spec.md" in inv_section
+
+    # Outcome keyword + >16th keyword matched; exclusions & hidden/secrets completely absent.
+    assert "settle_reservation_token" in out
+    assert "xylophonetailkw_handler" in out
+    for forbidden in (
+        ".claude/",
+        ".internal/",
+        ".prime/",
+        "docs/proof/",
+        "docs/plan/",
+        "tests/fixtures/",
+        "verdict/openspec_vendor/",
+        "openspec/changes/",
+        "hidden_claude_injection",
+        "SECRET_COMMENT_DO_NOT_LEAK",
+        "\u200b",
+        "\u202e",
+        "MIIEowIBAAKCAQEAs3cr3tL1n31",
+        "1234567890abcdefghijklmnop",
+    ):
+        assert forbidden not in out, f"leaked {forbidden!r}"
+
+
+def test_excluded_paths_and_sanitization_before_excerpting_in_base_fixture(tmp_path: Path) -> None:
+    repo, base_sha = _init_grounded_repo(tmp_path)
+    out = sd._collect_repo_grounding(repo, base_sha, _sample_data(), max_bytes=24_000)
+    assert "verdict/commands/story_cmd.py" in out
+    assert "verdict/actions/story_act.py" in out
+    for excluded in (
+        ".claude/",
+        ".internal/",
+        ".prime/",
+        "docs/proof/",
+        "docs/plan/",
+        "tests/fixtures/",
+        "verdict/openspec_vendor/",
+        "openspec/changes/",
+        "EXCLUDED_",
+        "excluded_fixture_budget",
+        "excluded_vendor_budget",
+    ):
+        assert excluded not in out, f"leaked {excluded!r}"

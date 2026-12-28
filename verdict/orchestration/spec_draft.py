@@ -628,13 +628,25 @@ _REPO_SECRET_GH_RE = re.compile(r"\b(?:gh[opusr]_|github_pat_)[A-Za-z0-9_]+")
 _REPO_SECRET_SK_RE = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}")
 _REPO_SECRET_BEARER_RE = re.compile(r"(?i)(\bbearer\s+)[^\s,;\"']+")
 _ENTRY_POINT_DOCS = ("CLAUDE.md", "ETHOS.md", "AGENTS.md")
-_PRIORITY_VERDICT_DIRS = (
+_REPO_EXCLUDED_PREFIXES = (
+    ".internal/",
+    ".claude/",
+    ".prime/",
+    "docs/proof/",
+    "docs/plan/",
+    "tests/fixtures/",
+    "verdict/openspec_vendor/",
+    "openspec/changes/",
+)
+_INVENTORY_CORE_GROUPS = (
     "verdict/story_lifecycle/",
-    "verdict/orchestration/",
     "verdict/commands/",
     "verdict/actions/",
+    "verdict/orchestration/",
 )
 _REPO_MAX_BLOB_BYTES = 262_144
+_REPO_ENTRY_DOC_BUDGET = 10_000
+_REPO_KEYWORD_CAP = 24
 _REPO_STOPWORDS = frozenset(
     {
         "the",
@@ -701,8 +713,32 @@ _REPO_STOPWORDS = frozenset(
         "see",
         "during",
         "exact",
+        "verdict",
+        "none",
+        "parent",
+        "scope",
+        "related",
     }
 )
+
+
+def _is_allowed_repo_path(rel_path: str) -> bool:
+    """Allow only entry-point docs, non-vendor ``verdict/**/*.py``, and ``openspec/specs/**/*.md``."""
+    if (
+        not rel_path
+        or rel_path.startswith("/")
+        or "\\" in rel_path
+        or "\x00" in rel_path
+        or ".." in rel_path.split("/")
+    ):
+        return False
+    if any(rel_path.startswith(prefix) for prefix in _REPO_EXCLUDED_PREFIXES):
+        return False
+    if rel_path in _ENTRY_POINT_DOCS:
+        return True
+    if rel_path.startswith("verdict/") and rel_path.endswith(".py"):
+        return True
+    return rel_path.startswith("openspec/specs/") and rel_path.endswith(".md")
 
 
 def _redact_repo_text(text: str) -> str:
@@ -713,6 +749,11 @@ def _redact_repo_text(text: str) -> str:
     return _REPO_SECRET_BEARER_RE.sub(r"\1[redacted]", cleaned)
 
 
+def _clean_repo_text(text: str) -> str:
+    """Sanitize hidden markers/control chars and redact secrets on full text before slicing."""
+    return _redact_repo_text(_sanitize_draft_text(text))
+
+
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     """Truncate text to at most ``max_bytes`` UTF-8 bytes without splitting codepoints."""
     if max_bytes <= 0:
@@ -721,6 +762,30 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if len(raw) <= max_bytes:
         return text
     return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _clip_with_marker(text: str, max_bytes: int) -> str:
+    """Clip text to ``max_bytes`` UTF-8 bytes and append an explicit truncation marker."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    body_budget = max_bytes
+    for _ in range(3):
+        marker = f"\n[... truncated at {body_budget} bytes ...]"
+        next_budget = max(0, max_bytes - len(marker.encode("utf-8")))
+        if next_budget == body_budget:
+            break
+        body_budget = next_budget
+    if body_budget <= 0:
+        return _truncate_utf8(text, max_bytes)
+    clipped = _truncate_utf8(text, body_budget)
+    actual_bytes = len(clipped.encode("utf-8"))
+    result = f"{clipped}\n[... truncated at {actual_bytes} bytes ...]"
+    if len(result.encode("utf-8")) > max_bytes:
+        return _truncate_utf8(text, max_bytes)
+    return result
 
 
 def _git_run_bytes(repo: Path, *args: str) -> bytes | None:
@@ -742,7 +807,7 @@ def _git_show_text(repo: Path, base_sha: str, rel_path: str) -> str | None:
 
 
 def _extract_repo_keywords(data: _DraftInput) -> list[str]:
-    joined = f"{data.title} {data.goal} {data.acceptance_check}".lower()
+    joined = f"{data.title} {data.goal} {data.outcome} {data.acceptance_check}".lower()
     tokens: list[str] = []
     seen: set[str] = set()
     for raw in re.findall(r"[a-z][a-z0-9_-]{2,}", joined):
@@ -750,13 +815,17 @@ def _extract_repo_keywords(data: _DraftInput) -> list[str]:
             if len(part) >= 3 and part not in _REPO_STOPWORDS and part not in seen:
                 seen.add(part)
                 tokens.append(part)
-    return tokens[:24]
+    return tokens[:_REPO_KEYWORD_CAP]
 
 
 def _extract_module_excerpt(
     rel_path: str, text: str, keywords: Sequence[str], *, max_bytes: int
 ) -> str:
-    lines = text.splitlines()
+    # Sanitize and redact the FULL file text before selecting or slicing any lines.
+    cleaned_full = _clean_repo_text(text)
+    if not cleaned_full:
+        return ""
+    lines = cleaned_full.splitlines()
     picked: list[str] = []
     if rel_path.endswith(".py"):
         # Include short top docstring and def/class signatures (with matching ones first).
@@ -792,7 +861,7 @@ def _extract_module_excerpt(
                 break
     if not picked:
         picked = [line.rstrip() for line in lines[:12]]
-    return _truncate_utf8(_redact_repo_text("\n".join(picked)), max_bytes)
+    return _truncate_utf8("\n".join(picked), max_bytes)
 
 
 def _collect_repo_grounding(
@@ -832,6 +901,8 @@ def _collect_repo_grounding(
             size = int(parts[3])
         except ValueError:
             continue
+        if size > _REPO_MAX_BLOB_BYTES or not _is_allowed_repo_path(rel_path):
+            continue
         regular_files[rel_path] = size
 
     # a. Pinned base_sha and openspec/specs/ capability names.
@@ -870,95 +941,154 @@ def _collect_repo_grounding(
         header_lines.append("openspec_capabilities: (none)")
     _add_section(_redact_repo_text("\n".join(header_lines)))
 
-    # b. Compact directory/module inventory: top-level files + prioritized verdict/ Python paths.
-    top_level = sorted(p for p in regular_files if "/" not in p)
-    verdict_py = sorted(p for p in regular_files if p.startswith("verdict/") and p.endswith(".py"))
-    prioritized = [
-        p for prefix in _PRIORITY_VERDICT_DIRS for p in verdict_py if p.startswith(prefix)
+    # b. Round-robin inventory across core groups so orchestration/ cannot crowd out peers.
+    top_level = sorted(p for p in _ENTRY_POINT_DOCS if p in regular_files)
+    core_buckets: list[list[str]] = [
+        sorted(p for p in regular_files if p.startswith(prefix))
+        for prefix in _INVENTORY_CORE_GROUPS
     ]
-    prioritized_set = set(prioritized)
-    other_verdict_py = [p for p in verdict_py if p not in prioritized_set]
+    core_set = {p for bucket in core_buckets for p in bucket}
+    other_verdict_py = sorted(
+        p
+        for p in regular_files
+        if p.startswith("verdict/") and p.endswith(".py") and p not in core_set
+    )
+    spec_md = sorted(
+        p for p in regular_files if p.startswith("openspec/specs/") and p.endswith(".md")
+    )
+    inv_groups = [top_level, *core_buckets, other_verdict_py, spec_md]
     inv_budget = min(4_000, max(200, max_bytes - used) // 2)
-    inv_lines = ["tracked_inventory:"]
-    for path in [*top_level, *prioritized, *other_verdict_py]:
-        candidate = f"- {path}"
-        if len("\n".join([*inv_lines, candidate]).encode("utf-8")) > inv_budget:
-            break
-        inv_lines.append(candidate)
-    if len(inv_lines) > 1:
-        _add_section(_redact_repo_text("\n".join(inv_lines)))
-
-    # c. Active entry-point docs when present at base_sha (<= 4 KB total).
-    doc_budget = min(4_000, max(0, max_bytes - used))
-    present_docs = [
-        doc
-        for doc in _ENTRY_POINT_DOCS
-        if doc in regular_files and regular_files[doc] <= _REPO_MAX_BLOB_BYTES
-    ]
-    if present_docs and doc_budget > 64:
-        per_doc = max(128, (doc_budget - 64) // len(present_docs))
-        doc_chunks: list[str] = ["entry_point_docs:"]
-        for doc in present_docs:
-            content = _git_show_text(repo_root, pinned_sha, doc)
-            if content is None:
+    inv_used = len(b"tracked_inventory:")
+    taken: list[list[str]] = [[] for _ in inv_groups]
+    cursors = [0] * len(inv_groups)
+    exhausted = [len(g) == 0 for g in inv_groups]
+    while not all(exhausted):
+        progressed = False
+        for idx, group in enumerate(inv_groups):
+            if exhausted[idx]:
                 continue
-            snippet = _truncate_utf8(_redact_repo_text(content.strip()), per_doc)
-            if snippet:
-                doc_chunks.append(f"## {doc}\n{snippet}")
-        if len(doc_chunks) > 1:
-            _add_section(_truncate_utf8("\n".join(doc_chunks), doc_budget))
+            path = group[cursors[idx]]
+            cost = len(f"\n- {path}".encode())
+            if inv_used + cost > inv_budget:
+                exhausted[idx] = True
+                continue
+            taken[idx].append(path)
+            cursors[idx] += 1
+            inv_used += cost
+            progressed = True
+            if cursors[idx] >= len(group):
+                exhausted[idx] = True
+        if not progressed:
+            break
+    inv_lines = ["tracked_inventory:"]
+    for bucket in taken:
+        for path in bucket:
+            inv_lines.append(f"- {path}")
+    if len(inv_lines) > 1:
+        _add_section(_clean_repo_text("\n".join(inv_lines)))
 
-    # d. Keyword-matched Python/Markdown excerpts using remaining budget.
+    # c. Water-filled entry-point docs (<= 10 KB total): small docs fit whole, surplus goes to large.
+    doc_budget = min(_REPO_ENTRY_DOC_BUDGET, max(0, max_bytes - used))
+    loaded_docs: list[tuple[str, str]] = []
+    for doc in _ENTRY_POINT_DOCS:
+        if doc not in regular_files:
+            continue
+        content = _git_show_text(repo_root, pinned_sha, doc)
+        if content is None:
+            continue
+        cleaned_doc = _clean_repo_text(content)
+        if cleaned_doc:
+            loaded_docs.append((doc, cleaned_doc))
+    if loaded_docs and doc_budget > 64:
+        overhead = len(b"entry_point_docs:") + sum(
+            len(f"\n## {doc}\n".encode()) for doc, _ in loaded_docs
+        )
+        available = doc_budget - overhead
+        if available > 0:
+            alloc: dict[str, int] = {}
+            left = available
+            sorted_docs = sorted(loaded_docs, key=lambda item: len(item[1].encode("utf-8")))
+            rem_count = len(sorted_docs)
+            for doc, text in sorted_docs:
+                share = left // rem_count
+                size = len(text.encode("utf-8"))
+                grant = size if size <= share else share
+                alloc[doc] = grant
+                left -= grant
+                rem_count -= 1
+            doc_chunks: list[str] = ["entry_point_docs:"]
+            for doc, text in loaded_docs:
+                snippet = _clip_with_marker(text, alloc.get(doc, 0))
+                if snippet:
+                    doc_chunks.append(f"## {doc}\n{snippet}")
+            if len(doc_chunks) > 1:
+                _add_section(_truncate_utf8("\n".join(doc_chunks), doc_budget))
+
+    # d. Keyword-matched allowlisted excerpts across verdict/ and openspec/specs/.
     keywords = _extract_repo_keywords(data)
     remaining = max_bytes - used - 2
     if keywords and remaining > 120:
         scores: dict[str, int] = {}
         doc_set = set(_ENTRY_POINT_DOCS)
-        for rel_path, size in regular_files.items():
-            if size > _REPO_MAX_BLOB_BYTES or rel_path in doc_set:
-                continue
-            if not rel_path.endswith((".py", ".md")):
+        for rel_path in regular_files:
+            if rel_path in doc_set:
                 continue
             low_path = rel_path.lower()
             score = sum(5 for kw in keywords if kw in low_path)
             if score > 0:
-                if rel_path.startswith("verdict/"):
+                if rel_path.startswith("verdict/story_lifecycle/"):
+                    score += 5
+                elif rel_path.startswith("openspec/specs/"):
+                    score += 4
+                elif rel_path.startswith("verdict/"):
                     score += 3
-                elif rel_path.startswith("tests/"):
-                    score = max(1, score - 2)
                 scores[rel_path] = score
 
         grep_args = ["grep", "-n", "-I", "-F", "-i"]
-        for kw in keywords[:16]:
+        for kw in keywords:
             grep_args.extend(["-e", kw])
-        grep_args.extend([pinned_sha, "--", "*.py", "*.md"])
+        grep_args.extend([pinned_sha, "--", "verdict", "openspec/specs"])
         grep_raw = _git_run_bytes(repo_root, *grep_args)
         if grep_raw is not None:
-            hit_counts: dict[str, int] = {}
+            matched_kws: dict[str, set[str]] = {}
+            def_hits: dict[str, int] = {}
             for raw_line in grep_raw.decode("utf-8", errors="ignore").splitlines():
                 parts = raw_line.split(":", 3)
                 if len(parts) < 4:
                     continue
                 rel_path = parts[1]
-                if (
-                    rel_path not in regular_files
-                    or regular_files[rel_path] > _REPO_MAX_BLOB_BYTES
-                    or rel_path in doc_set
-                ):
+                if rel_path not in regular_files or rel_path in doc_set:
                     continue
-                count = hit_counts.get(rel_path, 0)
-                if count >= 10:
-                    continue
-                hit_counts[rel_path] = count + 1
-                weight = 3 if re.match(r"^\s*(?:async\s+def|def|class)\s+", parts[3]) else 1
-                if rel_path.startswith("tests/"):
-                    weight = max(1, weight - 1)
-                scores[rel_path] = scores.get(rel_path, 0) + weight
+                low_line = parts[3].lower()
+                hits = matched_kws.setdefault(rel_path, set())
+                for kw in keywords:
+                    if kw in low_line:
+                        hits.add(kw)
+                if re.match(r"^\s*(?:async\s+def|def|class)\s+", parts[3]):
+                    def_hits[rel_path] = min(3, def_hits.get(rel_path, 0) + 1)
+            for rel_path, hits in matched_kws.items():
+                bonus = (
+                    3 if rel_path.startswith(("verdict/story_lifecycle/", "openspec/specs/")) else 0
+                )
+                scores[rel_path] = (
+                    scores.get(rel_path, 0) + len(hits) * 2 + def_hits.get(rel_path, 0) + bonus
+                )
 
-        ranked = sorted(scores, key=lambda p: (-scores[p], 0 if p.startswith("verdict/") else 1, p))
+        ranked = sorted(
+            scores,
+            key=lambda p: (
+                -scores[p],
+                0
+                if p.startswith("verdict/story_lifecycle/")
+                else 1
+                if p.startswith("openspec/specs/")
+                else 2,
+                p,
+            ),
+        )
         excerpt_chunks: list[str] = ["matched_excerpts:"]
         excerpt_used = len(excerpt_chunks[0].encode("utf-8"))
-        for rel_path in ranked[:8]:
+        for rel_path in ranked[:10]:
             left = remaining - excerpt_used - 2
             if left < 100:
                 break
@@ -966,7 +1096,7 @@ def _collect_repo_grounding(
             if content is None:
                 continue
             snippet = _extract_module_excerpt(
-                rel_path, content, keywords, max_bytes=min(1_800, left - len(rel_path) - 8)
+                rel_path, content, keywords, max_bytes=min(1_100, left - len(rel_path) - 8)
             )
             if not snippet:
                 continue
@@ -1002,7 +1132,7 @@ def _fence_repo_context(
 ) -> str:
     if not repo_context:
         return ""
-    cleaned = _redact_repo_text(repo_context)
+    cleaned = _clean_repo_text(repo_context)
     sha_label = base_sha.strip()
     if not sha_label:
         match = re.match(r"base_sha:\s*([0-9a-fA-F]{7,40})\b", cleaned)
