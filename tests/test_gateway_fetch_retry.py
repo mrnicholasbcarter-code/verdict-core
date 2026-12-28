@@ -196,3 +196,22 @@ def test_fetch_json_does_not_retry_dns_or_permanent_http(monkeypatch):
                 "http://gateway", api_key=None, timeout=30, clock=lambda: 0, sleep=lambda _: None
             )
         assert calls == 1
+
+
+@pytest.mark.parametrize("fetch", [run.fetch_inventory, run.fetch_connections])
+def test_default_budget_leaves_room_inside_the_callers_own_limits(monkeypatch, fetch) -> None:
+    """Two reads fit in acceptance's 180 second limit, and one in systemd's 90."""
+    now = [0.0]
+
+    def slow(*_args, timeout, **_kwargs):
+        now[0] += timeout
+        raise TimeoutError("slow")
+
+    def sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.delenv("VERDICT_CONNECTIONS_SNAPSHOT", raising=False)
+    monkeypatch.setattr(run, "_get_json", slow)
+    with pytest.raises(OSError):
+        fetch("http://gateway.test", api_key=None, clock=lambda: now[0], sleep=sleep)
+    assert now[0] <= 60

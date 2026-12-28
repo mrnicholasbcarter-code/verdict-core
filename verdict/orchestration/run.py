@@ -194,12 +194,17 @@ def _get_json(url: str, *, api_key: str | None, timeout: float) -> Any:
         return json.loads(response.read(64 * 1024 * 1024))
 
 
+#: One gateway read, retries included. Selection makes two, and acceptance stops
+#: ``choose`` after 180 seconds and systemd stops the Prime sync after 90.
+_GATEWAY_READ_BUDGET = 60.0
+
+
 def _get_json_retry(
     url: str,
     *,
     api_key: str | None,
     timeout: float,
-    budget: float = 90,
+    budget: float = _GATEWAY_READ_BUDGET,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> Any:
@@ -280,7 +285,7 @@ def fetch_inventory(
     elif timeout is not None:
         effective_budget = float(timeout)
     else:
-        effective_budget = 90.0
+        effective_budget = _GATEWAY_READ_BUDGET
     raw = _get_json_retry(
         gateway.rstrip("/") + "/v1/models",
         api_key=api_key,
@@ -375,7 +380,7 @@ def fetch_connections(
     elif timeout is not None:
         effective_budget = float(timeout)
     else:
-        effective_budget = 90.0
+        effective_budget = _GATEWAY_READ_BUDGET
     raw = _get_json_retry(
         origin + "/api/providers",
         api_key=providers_key,
