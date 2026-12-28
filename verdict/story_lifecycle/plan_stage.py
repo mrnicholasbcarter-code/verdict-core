@@ -45,7 +45,12 @@ _GRAPH_FILE = "graph.json"
 
 
 def make_plan_port(
-    *, root: Path, home: Path, issue: int, deps: Mapping[str, Any] | None = None
+    *,
+    root: Path,
+    home: Path,
+    issue: int,
+    deps: Mapping[str, Any] | None = None,
+    capacity: tuple[str, ...] = (),
 ) -> StagePort:
     """Build the production PLAN port. Tests inject planner and design_checker."""
     injected = dict(deps or {})
@@ -69,7 +74,13 @@ def make_plan_port(
                         0
                     ],
                     lambda: _invoke_planner(
-                        ctx, root=root, home=home, issue=issue, approval=approval, deps=injected
+                        ctx,
+                        root=root,
+                        home=home,
+                        issue=issue,
+                        approval=approval,
+                        deps=injected,
+                        capacity=capacity,
                     ),
                     lambda graph: _graph_bytes(ctx, graph, approval),
                 )
@@ -85,7 +96,13 @@ def make_plan_port(
             )
         try:
             graph = _invoke_planner(
-                ctx, root=root, home=home, issue=issue, approval=approval, deps=injected
+                ctx,
+                root=root,
+                home=home,
+                issue=issue,
+                approval=approval,
+                deps=injected,
+                capacity=capacity,
             )
         except (RuntimeError, OrchestrationError, OSError, ValueError) as exc:
             detail = str(exc)
@@ -182,12 +199,15 @@ def _invoke_planner(
     issue: int,
     approval: _DraftApproval,
     deps: Mapping[str, Any],
+    capacity: tuple[str, ...] = (),
 ) -> WorkGraph:
     planner = deps.get("planner")
     if callable(planner):
         planned = planner(ctx)
     else:
-        planned = _live_plan(ctx, root=root, home=home, issue=issue, approval=approval)
+        planned = _live_plan(
+            ctx, root=root, home=home, issue=issue, approval=approval, capacity=capacity
+        )
     if isinstance(planned, WorkGraph):
         graph = planned
     elif isinstance(planned, Mapping):
@@ -251,7 +271,13 @@ def _approved_planner_spec(
 
 
 def _live_plan(
-    ctx: StageContext, *, root: Path, home: Path, issue: int, approval: _DraftApproval
+    ctx: StageContext,
+    *,
+    root: Path,
+    home: Path,
+    issue: int,
+    approval: _DraftApproval,
+    capacity: tuple[str, ...] = (),
 ) -> WorkGraph:
     api_key = resolve_api_key()
     if api_key is None:
@@ -274,7 +300,7 @@ def _live_plan(
     if run_dir is None:
         raise PreDispatchError("planner_unavailable")
     try:
-        selector = build_selector(gateway, scope="", prefer="claude")
+        selector = build_selector(gateway, scope="", prefer="claude", capacity=capacity)
     except GatewayDiscoveryError as exc:
         raise PreDispatchError("planner_unavailable") from exc
     events = EventLog(run_dir / "events.jsonl")

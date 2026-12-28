@@ -133,6 +133,34 @@ def _gateway_fetch_error(endpoint: str, exc: urllib.error.URLError | OSError) ->
     return GatewayDiscoveryError(endpoint, status)
 
 
+VALID_CAPACITY_FILTERS: frozenset[str] = frozenset({"free", "subscription", "metered", "unknown"})
+
+
+def parse_capacity_filter(raw: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Parse and validate a comma-separated or sequence capacity filter."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return ()
+        parts = [part.strip() for part in stripped.split(",")]
+        if any(not part or part not in VALID_CAPACITY_FILTERS for part in parts):
+            raise ValueError("Invalid capacity filter")
+        return tuple(dict.fromkeys(parts))
+    if isinstance(raw, (bytes, bytearray)) or not isinstance(raw, Sequence):
+        raise ValueError("Invalid capacity filter")
+    normalized: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ValueError("Invalid capacity filter")
+        token = item.strip()
+        if not token or token not in VALID_CAPACITY_FILTERS:
+            raise ValueError("Invalid capacity filter")
+        normalized.append(token)
+    return tuple(dict.fromkeys(normalized))
+
+
 def build_selector(
     gateway: str,
     *,
@@ -267,7 +295,7 @@ def build_selector(
         cache_path = default_cache_path()
     cache = health_cache if health_cache is not None else HealthCache(cache_path)
     if capacity:
-        if any(c not in {"free", "subscription", "metered", "unknown"} for c in capacity):
+        if any(c not in VALID_CAPACITY_FILTERS for c in capacity):
             raise ValueError("Invalid capacity filter")
         # Build a probe-free classifier to check capacity facts without sending
         # any health probe. The same cache object is shared with the main ladder

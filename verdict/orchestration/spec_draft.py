@@ -2428,6 +2428,7 @@ def _build_live_specify_draft_deps(
     selector_factory: Callable[..., Any] | None = None,
     executor: Any = None,
     publish: bool = True,
+    capacity: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Assemble live non-metered drafting, builder and cross-family review routes."""
     from types import SimpleNamespace
@@ -2447,10 +2448,17 @@ def _build_live_specify_draft_deps(
         factory = build_selector
     from verdict.candidate_pool import fingerprint_task
     from verdict.orchestration.contracts import EligibilityStage
+    from verdict.orchestration.eligibility_report import parse_capacity_filter
     from verdict.orchestration.run import _prepare_planner_band, _select_planner_candidate
     from verdict.planner_band import _strip_suffix
 
-    selector = factory(gw, scope="", prefer="", capacity=("free", "subscription", "unknown"))
+    parsed_capacity = parse_capacity_filter(capacity)
+    default_frontier_capacity = ("free", "subscription", "unknown")
+    default_non_metered_capacity = ("free", "subscription")
+    selector_capacity = parsed_capacity or default_frontier_capacity
+    frontier_capacity = tuple(c for c in default_frontier_capacity if c in selector_capacity)
+    non_metered_capacity = tuple(c for c in default_non_metered_capacity if c in selector_capacity)
+    selector = factory(gw, scope="", prefer="", capacity=selector_capacity)
     now = datetime.now(timezone.utc)
 
     frontier_req = TaskRequirements(
@@ -2483,11 +2491,11 @@ def _build_live_specify_draft_deps(
         return getattr(cap, "value", cap)
 
     def _non_metered(verdict: Any) -> bool:
-        return _eligible(verdict) and _capacity(verdict) in ("free", "subscription")
+        return _eligible(verdict) and _capacity(verdict) in non_metered_capacity
 
     def _frontier_eligible(verdict: Any) -> bool:
         # ADR-049 (assume_free): UNKNOWN is admitted on the same evidence as FREE.
-        return _eligible(verdict) and _capacity(verdict) in ("free", "subscription", "unknown")
+        return _eligible(verdict) and _capacity(verdict) in frontier_capacity
 
     def _usable_model_route(route_id: str) -> bool:
         low = route_id.lower()

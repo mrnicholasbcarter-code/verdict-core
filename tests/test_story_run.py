@@ -183,3 +183,171 @@ def test_story_run_does_not_adopt_an_existing_directory(accepted_issue: tuple[Pa
     entries = StageLedger(state / "lifecycle", story).fold()
     assert any(e.kind == "outcome" and e.fields["status"] == "failed" for e in entries)
     assert not any(e.kind == "transition" and e.fields["to"] == "RESEARCH" for e in entries)
+
+
+@pytest.mark.parametrize(
+    ("extra_args", "expected_payload"),
+    [
+        ([], {"number": 42}),
+        (["--capacity", "subscription"], {"number": 42, "capacity": "subscription"}),
+        (["--capacity", "free,subscription"], {"number": 42, "capacity": "free,subscription"}),
+    ],
+)
+def test_story_run_cli_parses_and_dispatches_capacity(
+    monkeypatch: pytest.MonkeyPatch, extra_args: list[str], expected_payload: dict[str, Any]
+) -> None:
+    from verdict.actions.registry import ActionResult
+    from verdict.commands import parsers_story
+
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    def fake_run_action(action: str, payload: dict[str, Any]) -> ActionResult:
+        captured.append((action, payload))
+        return ActionResult(data={"state": "done", "story_id": "s-1"}, ok=True, exit_code=0)
+
+    monkeypatch.setattr("verdict.actions.registry.run_action", fake_run_action)
+    parser = argparse.ArgumentParser()
+    parsers_story.register(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(["story", "run", "42", *extra_args, "--json"])
+    with pytest.raises(SystemExit) as exc:
+        dispatch(parser, args)
+    assert exc.value.code == 0
+    assert captured == [("story-run", expected_payload)]
+
+
+@pytest.mark.parametrize(
+    "bad_capacity",
+    [
+        "bogus",
+        "free,",
+        ",subscription",
+        "free,,subscription",
+        "free,bogus",
+        123,
+        True,
+        ["free", "bogus"],
+    ],
+)
+def test_story_run_action_refuses_invalid_capacity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_capacity: Any
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    called = False
+
+    def fail_build_ports(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal called
+        called = True
+        raise AssertionError("build_ports must not be called for invalid capacity")
+
+    monkeypatch.setattr("verdict.story_run.build_ports", fail_build_ports)
+    res = run_action("story-run", {"number": 42, "capacity": bad_capacity})
+    assert not res.ok
+    assert res.exit_code == 3
+    assert res.data["status"] == "refused"
+    assert res.data["reason"] == "invalid_request"
+    assert not called
+    assert not home.exists()
+
+
+@pytest.mark.parametrize("fail_live_specify", [False, True])
+def test_story_run_action_threads_capacity_to_build_ports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_live_specify: bool
+) -> None:
+    from verdict.story_lifecycle.machine import StoryState
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    calls: list[dict[str, Any]] = []
+
+    def fake_build_ports(issue: int, **kwargs: Any) -> Any:
+        calls.append({"issue": issue, **kwargs})
+        if fail_live_specify and kwargs.get("live_specify"):
+            raise RuntimeError("live_unavailable")
+        return object()
+
+    class _FakeAdvanceResult:
+        state = StoryState.DONE
+        story_id = "s-42"
+
+    monkeypatch.setattr("verdict.story_run.build_ports", fake_build_ports)
+    monkeypatch.setattr(
+        "verdict.story_lifecycle.controller.advance", lambda *_args, **_kwargs: _FakeAdvanceResult()
+    )
+    res = run_action("story-run", {"number": 42, "capacity": " free , subscription "})
+    assert res.ok
+    assert res.exit_code == 0
+    assert calls[0]["live_specify"] is True
+    assert calls[0]["capacity"] == ("free", "subscription")
+    if fail_live_specify:
+        assert len(calls) == 2
+        assert calls[1].get("live_specify", False) is False
+        assert calls[1]["capacity"] == ("free", "subscription")
+    else:
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("capacity", [(), ("subscription",)])
+def test_build_ports_threads_capacity_to_every_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: tuple[str, ...]
+) -> None:
+    from verdict.repository_identity import RepositoryIdentity
+    from verdict.story_run import build_ports
+
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(
+        "verdict.story_run.resolve_repository",
+        lambda path: RepositoryIdentity(Path(path), "acme", "widgets"),
+    )
+
+    def fake_live_specify(**kwargs: Any) -> dict[str, Any]:
+        seen["specify"] = kwargs.get("capacity")
+        return {}
+
+    def fake_plan_port(**kwargs: Any) -> Any:
+        seen["plan"] = kwargs.get("capacity")
+        return lambda _ctx: None
+
+    def fake_execute_port(**kwargs: Any) -> Any:
+        seen["execute"] = kwargs.get("capacity")
+        return lambda _ctx: None
+
+    def fake_deliver_port(**kwargs: Any) -> Any:
+        seen["deliver"] = kwargs.get("capacity")
+        return lambda _ctx: None
+
+    captured_specify_deps: dict[str, Any] = {}
+
+    def fake_make_specify_draft_port(*, home: Path, deps: dict[str, Any]) -> Any:
+        captured_specify_deps.update(deps)
+        return lambda _ctx: None
+
+    monkeypatch.setattr("verdict.story_run._build_live_specify_draft_deps", fake_live_specify)
+    monkeypatch.setattr("verdict.story_run._make_specify_draft_port", fake_make_specify_draft_port)
+    monkeypatch.setattr("verdict.story_run.make_plan_port", fake_plan_port)
+    monkeypatch.setattr("verdict.story_run.make_execute_port", fake_execute_port)
+    monkeypatch.setattr("verdict.story_run.make_deliver_port", fake_deliver_port)
+
+    kwargs: dict[str, Any] = {"home": tmp_path / "home", "root": tmp_path, "live_specify": True}
+    if capacity:
+        kwargs["capacity"] = capacity
+    build_ports(42, **kwargs)
+    captured_specify_deps["live_factory"]("Ship feature")
+
+    assert seen == {"specify": capacity, "plan": capacity, "execute": capacity, "deliver": capacity}
+
+
+def test_build_ports_rejects_invalid_capacity_before_repo_lookup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.story_run import build_ports
+
+    def fail_resolve(_path: Path) -> Any:
+        raise AssertionError("resolve_repository must not be called")
+
+    monkeypatch.setattr("verdict.story_run.resolve_repository", fail_resolve)
+    home = tmp_path / "home"
+    with pytest.raises(ValueError, match="Invalid capacity filter"):
+        build_ports(42, home=home, root=tmp_path, capacity=("bogus",))
+    assert not home.exists()

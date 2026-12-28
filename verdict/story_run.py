@@ -12,6 +12,7 @@ from typing import Any
 from verdict.intake import IntakeExpectation, recheck_eligibility, verify_intake
 from verdict.orchestration.ci_repair_repro import CiAdmission, RepairPolicy
 from verdict.orchestration.deliver_service import DeliverOutcome, DeliverStatus, deliver_run
+from verdict.orchestration.eligibility_report import parse_capacity_filter
 from verdict.orchestration.spec_draft import (
     _build_live_specify_draft_deps,
     _make_approval_poll_port,
@@ -105,8 +106,10 @@ def build_ports(
     ci_repair_deps_override: Mapping[str, Any] | None = None,
     wait_merge_deps_override: Mapping[str, Any] | None = None,
     closeout_deps_override: Mapping[str, Any] | None = None,
+    capacity: tuple[str, ...] = (),
 ) -> Ports:
     """Build the controller ports for one issue without starting a run."""
+    capacity = parse_capacity_filter(capacity)
     try:
         identity = resolve_repository(root)
     except (OSError, ValueError) as exc:
@@ -175,7 +178,7 @@ def build_ports(
             if live_deps_override is not None
             else {
                 "live_factory": lambda goal: _build_live_specify_draft_deps(
-                    root=root, home=home, issue=issue, goal=goal
+                    root=root, home=home, issue=issue, goal=goal, capacity=capacity
                 )
             }
         )
@@ -184,10 +187,10 @@ def build_ports(
             root=root, home=home, issue=issue
         )
         stages[StoryState.PLAN] = make_plan_port(
-            root=root, home=home, issue=issue, deps=plan_deps_override
+            root=root, home=home, issue=issue, deps=plan_deps_override, capacity=capacity
         )
         stages[StoryState.EXECUTE] = make_execute_port(
-            root=root, home=home, issue=issue, deps=execute_deps_override
+            root=root, home=home, issue=issue, deps=execute_deps_override, capacity=capacity
         )
         stages[StoryState.VERIFY] = make_verify_port(
             root=root, home=home, issue=issue, deps=verify_deps_override
@@ -222,7 +225,7 @@ def build_ports(
 
         deliver_deps["deliverer"] = _live_deliverer
         stages[StoryState.DELIVER] = make_deliver_port(
-            root=root, home=home, issue=issue, deps=deliver_deps
+            root=root, home=home, issue=issue, deps=deliver_deps, capacity=capacity
         )
         wait_deps = dict(shared)
         if wait_checks_deps_override is not None:

@@ -39,7 +39,12 @@ from verdict.story_lifecycle.replan import current_generation
 
 
 def make_execute_port(
-    *, root: Path, home: Path, issue: int, deps: Mapping[str, Any] | None = None
+    *,
+    root: Path,
+    home: Path,
+    issue: int,
+    deps: Mapping[str, Any] | None = None,
+    capacity: tuple[str, ...] = (),
 ) -> StagePort:
     """Build the production EXECUTE port. Tests inject runner and design_checker."""
     injected = dict(deps or {})
@@ -90,7 +95,13 @@ def make_execute_port(
                 )
         try:
             result = _invoke_run(
-                ctx, root=root, home=home, run_dir=run_dir, graph=graph, deps=injected
+                ctx,
+                root=root,
+                home=home,
+                run_dir=run_dir,
+                graph=graph,
+                deps=injected,
+                capacity=capacity,
             )
         except CheckpointUnrestorableError:
             return StageResult(StoryEvent.BLOCK, {"reason": "checkpoint_unrestorable"})
@@ -157,6 +168,7 @@ def _invoke_run(
     run_dir: Path,
     graph: WorkGraph,
     deps: Mapping[str, Any],
+    capacity: tuple[str, ...] = (),
 ) -> GoldenRunResult:
     restore = _restore_callback(ctx)
     save = _save_callback(ctx)
@@ -174,7 +186,7 @@ def _invoke_run(
     if callable(runner):
         result = runner(**kwargs)
     else:
-        result = _live_run(home=home, run_dir=run_dir, **kwargs)
+        result = _live_run(home=home, run_dir=run_dir, capacity=capacity, **kwargs)
     if not isinstance(result, GoldenRunResult):
         raise RuntimeError("execute_failed")
     return result
@@ -225,6 +237,7 @@ def _live_run(
     checkpoint_restore: Any,
     checkpoint_save: Any,
     execution_base: str | None,
+    capacity: tuple[str, ...] = (),
 ) -> GoldenRunResult:
     del home, execution_base
     api_key = resolve_api_key()
@@ -232,7 +245,7 @@ def _live_run(
         raise PreDispatchError("execute_unavailable")
     gateway = os.environ.get("VERDICT_GATEWAY", DEFAULT_GATEWAY)
     try:
-        selector = build_selector(gateway, scope="", prefer="claude")
+        selector = build_selector(gateway, scope="", prefer="claude", capacity=capacity)
     except GatewayDiscoveryError as exc:
         raise PreDispatchError("execute_unavailable") from exc
     reviewer = OpenCodeReviewer(
