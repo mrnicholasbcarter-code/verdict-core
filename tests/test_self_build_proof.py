@@ -176,14 +176,48 @@ def test_fault_is_wired_into_story_execution(tmp_path: Path) -> None:
     def story_run(number: int) -> dict[str, object]:
         import os
 
-        calls.append(os.environ.get("VERDICT_S06_FAULT"))
+        fault = os.environ.get("VERDICT_S06_FAULT")
+        calls.append(fault)
+        receipt = _receipt()
+        if fault == "worker_crash":
+            receipt = {
+                **receipt,
+                "nodes": [
+                    {
+                        "node_id": "impl",
+                        "kind": "implement",
+                        "final_state": "VALIDATED",
+                        "attempts": [
+                            {
+                                "attempt": 1,
+                                "route_id": "free/model",
+                                "capacity_class": "free",
+                                "outcome": "failure",
+                                "fault_injected": True,
+                                "fault_type": "worker_crash",
+                                "usage": {"input_tokens": 1, "output_tokens": 1},
+                            },
+                            {
+                                "attempt": 2,
+                                "route_id": "free/model",
+                                "capacity_class": "free",
+                                "outcome": "success",
+                                "fault_injected": False,
+                                "usage": {"input_tokens": 3, "output_tokens": 2},
+                            },
+                        ],
+                    }
+                ],
+            }
         return {
             "ok": True,
             "state": "ready",
             "story_id": f"story-{number}-abc",
             "ready_at": "2026-12-01T01:00:00Z",
-            "receipt": _receipt(),
+            "receipt": receipt,
             "research_fetches": [{"identity": "pack", "context_bytes": 12}],
+            "fault_fired": fault == "worker_crash",
+            "fault_type": fault,
         }
 
     ports = _ports()
@@ -205,14 +239,35 @@ def test_fault_recovery_false_fails_closed(tmp_path: Path) -> None:
 
     def story_run(number: int) -> dict[str, object]:
         n["count"] += 1
-        ok = n["count"] == 1
         return {
-            "ok": False if n["count"] > 1 else ok,
+            "ok": n["count"] == 1,
             "state": "ready" if n["count"] == 1 else "blocked",
             "story_id": f"story-{number}-abc",
             "ready_at": "2026-12-01T01:00:00Z",
-            "receipt": _receipt(),
+            "receipt": {
+                **_receipt(),
+                "nodes": [
+                    {
+                        "node_id": "impl",
+                        "kind": "implement",
+                        "final_state": "VALIDATED",
+                        "attempts": [
+                            {
+                                "attempt": 1,
+                                "route_id": "free/model",
+                                "capacity_class": "free",
+                                "outcome": "failure",
+                                "fault_injected": True,
+                                "fault_type": "worker_crash",
+                                "usage": {"input_tokens": 1, "output_tokens": 1},
+                            }
+                        ],
+                    }
+                ],
+            },
             "research_fetches": [{"identity": "pack", "context_bytes": 12}],
+            "fault_fired": n["count"] == 1,
+            "fault_type": "worker_crash",
         }
 
     ports = _ports()
@@ -292,6 +347,32 @@ def test_load_story_evidence_reads_receipt_and_delivery(tmp_path: Path) -> None:
     assert evidence["receipt"]["outcome"] == "COMPLETE"
     assert evidence["ready_at"] == "2026-12-01T01:00:00Z"
     assert evidence["research_fetches"][0]["context_bytes"] == 12
+
+
+def test_armed_fault_that_never_fires_fails_closed(tmp_path: Path) -> None:
+    runner = _runner(tmp_path, fault="worker_crash")
+    with pytest.raises(SelfBuildProofError, match="did not fire"):
+        runner.run_proof(10)
+
+
+def test_network_partition_requires_refused_first_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    server = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("VERDICT_SERVE_URL", f"http://127.0.0.1:{port}")
+    try:
+        runner = _runner(tmp_path, fault="network_partition")
+        with pytest.raises(SelfBuildProofError, match="did not fire"):
+            runner.run_proof(10)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_cli_parser_registers_command() -> None:

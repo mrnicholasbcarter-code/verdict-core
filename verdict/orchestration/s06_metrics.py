@@ -162,8 +162,9 @@ def compute_s06_metrics(run: Mapping[str, Any]) -> dict[str, Any]:
 
     receipt_raw = payload.get("receipt")
     receipt: Mapping[str, Any]
-    if receipt_raw is None:
+    if receipt_raw is None or receipt_raw == {}:
         receipt = {}
+        receipt_raw = None
         reasons["receipt"] = "receipt missing"
     else:
         receipt = _require_mapping(receipt_raw, "receipt")
@@ -448,3 +449,12 @@ def require_non_null_counts(metrics: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise S06MetricsError(f"{name} must be a non-negative integer")
     return dict(metrics)
+
+
+def require_non_null_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
+    """Fail closed unless every S06 metric is present and non-null."""
+    checked = require_complete_metrics({"metrics": metrics})
+    nulls = [name for name in METRIC_NAMES if checked.get(name) is None]
+    if nulls:
+        raise S06MetricsError("null metric fields: " + ", ".join(nulls))
+    return require_non_null_counts(checked)

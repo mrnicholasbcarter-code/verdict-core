@@ -252,6 +252,12 @@ def test_missing_receipt_failed_tokens_are_null() -> None:
     assert result["reasons"]["failed_attempt_tokens"] == "receipt missing"
 
 
+def test_empty_receipt_failed_tokens_are_null() -> None:
+    result = compute_s06_metrics(_run(receipt={}))
+    assert result["metrics"]["failed_attempt_tokens"] is None
+    assert result["reasons"]["failed_attempt_tokens"] == "receipt missing"
+
+
 def test_injected_success_then_real_success_not_counted_as_failure() -> None:
     receipt = _receipt(
         nodes=[

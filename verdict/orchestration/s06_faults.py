@@ -17,8 +17,6 @@ from __future__ import annotations
 import os
 import signal
 import socket
-import subprocess
-import sys
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -40,6 +38,8 @@ DEFAULT_SERVE_HOST = "127.0.0.1"
 DEFAULT_SERVE_PORT = 8000
 CLOSED_SERVE_URL = "http://127.0.0.1:1"
 SERVE_URL_ENV = "VERDICT_SERVE_URL"
+GATEWAY_URL_ENV = "VERDICT_GATEWAY"
+DEFAULT_GATEWAY_URL = "http://127.0.0.1:20128"
 
 
 class S06FaultError(ValueError):
@@ -79,7 +79,9 @@ class FaultHarness:
     records: list[FaultRecord] = field(default_factory=list)
     _ci_previous: str | None = field(default=None, init=False, repr=False)
     _serve_previous: str | None = field(default=None, init=False, repr=False)
+    _gateway_previous: str | None = field(default=None, init=False, repr=False)
     _partitioned: bool = field(default=False, init=False, repr=False)
+    partitioned_endpoints: list[tuple[str, int]] = field(default_factory=list)
 
     def inject(self, fault_type: str, **kwargs: Any) -> FaultRecord:
         if fault_type not in FAULT_TYPES:
@@ -161,19 +163,25 @@ class FaultHarness:
         )
 
     def arm_network_partition(self, *, host: str, port: int) -> None:
-        if port <= 0 or port > 65535:
-            raise S06FaultError("serve port is out of range")
-        if not tcp_open(host, port):
-            raise S06FaultError(f"serve endpoint {host}:{port} is not reachable before partition")
+        endpoints = proof_endpoints(host=host, port=port)
+        reachable = [(h, p) for h, p in endpoints if tcp_open(h, p)]
+        if not reachable:
+            raise S06FaultError("no live serve or gateway endpoint is reachable before partition")
         self._serve_previous = os.environ.get(SERVE_URL_ENV)
+        self._gateway_previous = os.environ.get(GATEWAY_URL_ENV)
         os.environ[SERVE_URL_ENV] = CLOSED_SERVE_URL
+        os.environ[GATEWAY_URL_ENV] = CLOSED_SERVE_URL
         self._partitioned = True
-        if tcp_open(host, port) and not tcp_refused("127.0.0.1", 1):
-            self.clear_network_partition()
-            raise S06FaultError("network_partition did not refuse the partitioned serve URL")
+        self.partitioned_endpoints = reachable
         if not tcp_refused("127.0.0.1", 1):
             self.clear_network_partition()
-            raise S06FaultError("partitioned serve URL did not refuse connections")
+            raise S06FaultError("partitioned endpoint did not refuse connections")
+        for live_host, live_port in reachable:
+            if tcp_open(live_host, live_port) and parse_serve_endpoint(
+                os.environ.get(SERVE_URL_ENV)
+            ) == (live_host, live_port):
+                self.clear_network_partition()
+                raise S06FaultError("network_partition left the live endpoint selected")
 
     def inject_network_partition(self, *, host: str, port: int) -> FaultRecord:
         self.arm_network_partition(host=host, port=port)
@@ -204,22 +212,17 @@ class FaultHarness:
             os.environ.pop(SERVE_URL_ENV, None)
         else:
             os.environ[SERVE_URL_ENV] = self._serve_previous
+        if self._gateway_previous is None:
+            os.environ.pop(GATEWAY_URL_ENV, None)
+        else:
+            os.environ[GATEWAY_URL_ENV] = self._gateway_previous
         self._serve_previous = None
+        self._gateway_previous = None
         self._partitioned = False
+        self.partitioned_endpoints = []
 
     def labels(self) -> list[dict[str, Any]]:
         return [record.to_dict() for record in self.records]
-
-
-def spawn_sleeper(seconds: float = 30.0) -> subprocess.Popen[bytes]:
-    """Start a real child process used as a planner or worker."""
-    if seconds <= 0:
-        raise S06FaultError("sleeper duration must be positive")
-    return subprocess.Popen(
-        [sys.executable, "-c", f"import time; time.sleep({seconds})"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
 
 
 def receipt_fault_fields(record: Mapping[str, Any] | FaultRecord) -> dict[str, Any]:
@@ -262,6 +265,26 @@ def parse_serve_endpoint(url: str | None = None) -> tuple[str, int]:
     host = parsed.hostname or DEFAULT_SERVE_HOST
     port = parsed.port or DEFAULT_SERVE_PORT
     return host, port
+
+
+def parse_gateway_endpoint(url: str | None = None) -> tuple[str, int]:
+    raw = url or os.environ.get(GATEWAY_URL_ENV) or DEFAULT_GATEWAY_URL
+    parsed = urlparse(raw)
+    host = parsed.hostname or DEFAULT_SERVE_HOST
+    port = parsed.port or 20128
+    return host, port
+
+
+def proof_endpoints(*, host: str, port: int) -> list[tuple[str, int]]:
+    endpoints = [(host, port), parse_gateway_endpoint()]
+    serve = parse_serve_endpoint()
+    if serve not in endpoints:
+        endpoints.append(serve)
+    unique: list[tuple[str, int]] = []
+    for item in endpoints:
+        if item not in unique:
+            unique.append(item)
+    return unique
 
 
 def tcp_open(host: str, port: int) -> bool:

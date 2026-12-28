@@ -212,7 +212,7 @@ def _proof_mode_measurements(args: argparse.Namespace) -> int:
         METRIC_NAMES,
         S06MetricsError,
         require_complete_metrics,
-        require_non_null_counts,
+        require_non_null_metrics,
     )
 
     path_value = getattr(args, "measurement_output", None)
@@ -240,7 +240,7 @@ def _proof_mode_measurements(args: argparse.Namespace) -> int:
         print("closeout: missing metric fields: " + ", ".join(missing), file=sys.stderr)
         return EXIT_OTHER
     try:
-        require_non_null_counts(metrics)
+        require_non_null_metrics(metrics)
     except S06MetricsError as exc:
         print(f"closeout: {exc}", file=sys.stderr)
         return EXIT_OTHER

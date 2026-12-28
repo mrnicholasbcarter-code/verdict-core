@@ -6,8 +6,11 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from verdict.orchestration.runtime import subprocess_runner
-from verdict.orchestration.s06_faults import CI_FAILURE_ENV, ci_gate_fails
+from verdict.orchestration.s06_faults import CI_FAILURE_ENV, FaultHarness, ci_gate_fails
+from verdict.orchestration.self_build_proof import load_story_evidence
 from verdict.story_lifecycle.wait_checks_stage import read_checks
 
 
@@ -32,6 +35,55 @@ def test_wait_checks_honors_ci_failure_env() -> None:
         os.environ.pop(CI_FAILURE_ENV, None)
     assert observed is not None
     assert observed["state"] == "red"
+
+
+def test_load_story_evidence_reads_receipt_delivery_and_research(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    run_dir = home / "repos" / "repo" / "runs" / "story-10-abc"
+    run_dir.mkdir(parents=True)
+    receipt = {
+        "outcome": "COMPLETE",
+        "nodes": [
+            {"node_id": "impl", "attempts": [{"attempt": 1, "context_pack": {"context_bytes": 8}}]}
+        ],
+    }
+    (run_dir / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    (run_dir / "delivery.json").write_text(
+        json.dumps({"delivered_at": "2026-12-01T01:00:00Z", "ready": True}), encoding="utf-8"
+    )
+
+    class Ident:
+        key = "repo"
+
+    monkeypatch.setattr("verdict.repository_identity.resolve_repository", lambda root: Ident())
+    evidence = load_story_evidence("story-10-abc", home=home, root=tmp_path)
+    assert evidence["receipt"]["outcome"] == "COMPLETE"
+    assert evidence["ready_at"] == "2026-12-01T01:00:00Z"
+    assert evidence["research_fetches"][0]["context_bytes"] == 8
+
+
+def test_network_partition_refuses_gateway_and_serve(tmp_path: Path) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from verdict.orchestration.s06_faults import tcp_open, tcp_refused
+
+    server = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        harness = FaultHarness()
+        harness.arm_network_partition(host="127.0.0.1", port=port)
+        assert tcp_refused("127.0.0.1", 1) is True
+        harness.clear_network_partition()
+        assert tcp_open("127.0.0.1", port) is True
+    finally:
+        server.shutdown()
+        server.server_close()
+    del tmp_path
 
 
 def test_production_story_run_shape_loads_disk_receipt(tmp_path: Path) -> None:

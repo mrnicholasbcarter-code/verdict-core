@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
+import json
 import os
 import signal
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -17,16 +19,11 @@ from verdict.orchestration.contracts import (
     release_executor_origin_pin,
     run_executor,
 )
-from verdict.orchestration.s06_faults import (
-    FAULT_ENV,
-    PLANNER_TIMEOUT_SECONDS,
-    S06FaultError,
-    spawn_sleeper,
-)
+from verdict.orchestration.s06_faults import FAULT_ENV, PLANNER_TIMEOUT_SECONDS, S06FaultError
 
 
 class S06LabeledExecutor:
-    """Wrap an executor and inject one S06 fault, labeled on the terminal."""
+    """Wrap an executor and inject one S06 fault against a real child process."""
 
     def __init__(
         self,
@@ -65,14 +62,7 @@ class S06LabeledExecutor:
             self._fired = True
             if self.fault_type == "worker_crash":
                 return await self._crash_worker(
-                    prompt,
-                    route_id=route_id,
-                    cwd=cwd,
-                    timeout_seconds=timeout_seconds,
-                    tools=tools,
-                    effort=effort,
-                    run_id=run_id,
-                    node_id=node_id,
+                    prompt, route_id=route_id, cwd=cwd, timeout_seconds=timeout_seconds
                 )
             return await self._timeout_planner(
                 prompt,
@@ -97,44 +87,18 @@ class S06LabeledExecutor:
         )
 
     async def _crash_worker(
-        self,
-        prompt: str,
-        *,
-        route_id: str,
-        cwd: Path,
-        timeout_seconds: float,
-        tools: bool,
-        effort: Any,
-        run_id: str | None,
-        node_id: str | None,
+        self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
     ) -> WorkerTerminal:
-        worker = spawn_sleeper(max(timeout_seconds, 5.0))
-        task = asyncio.create_task(
-            run_executor(
-                self.inner,
-                prompt,
-                route_id=route_id,
-                cwd=cwd,
-                timeout_seconds=timeout_seconds,
-                tools=tools,
-                effort=effort,
-                run_id=run_id,
-                node_id=node_id,
-            )
+        child = _start_step_child(
+            prompt, route_id=route_id, cwd=cwd, timeout_seconds=timeout_seconds
         )
         await asyncio.sleep(0.05)
-        if worker.poll() is not None:
-            task.cancel()
-            raise S06FaultError("worker_crash found no live worker subprocess")
-        os.kill(worker.pid, signal.SIGKILL)
-        worker.wait(timeout=2)
-        if worker.poll() is None:
-            task.cancel()
-            raise S06FaultError("worker_crash failed to kill the worker subprocess")
-        if not task.done():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await task
+        if child.poll() is not None:
+            raise S06FaultError("worker_crash found no live worker child process")
+        os.kill(child.pid, signal.SIGKILL)
+        child.wait(timeout=2)
+        if child.poll() is None:
+            raise S06FaultError("worker_crash failed to kill the worker child process")
         self.fault_fired = True
         return WorkerTerminal(
             ok=False,
@@ -156,29 +120,31 @@ class S06LabeledExecutor:
         run_id: str | None,
         node_id: str | None,
     ) -> WorkerTerminal:
-        planner = spawn_sleeper(max(self.planner_timeout_seconds + 5.0, 5.0))
-        task = asyncio.create_task(
-            run_executor(
-                self.inner,
-                prompt,
-                route_id=route_id,
-                cwd=cwd,
-                timeout_seconds=min(timeout_seconds, self.planner_timeout_seconds),
-                tools=tools,
-                effort=effort,
-                run_id=run_id,
-                node_id=node_id,
-            )
+        child = _start_step_child(
+            prompt,
+            route_id=route_id,
+            cwd=cwd,
+            timeout_seconds=min(timeout_seconds, self.planner_timeout_seconds),
         )
-        try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=self.planner_timeout_seconds)
-        except TimeoutError:
-            os.kill(planner.pid, signal.SIGKILL)
-            planner.wait(timeout=2)
-            if not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+        deadline = asyncio.get_running_loop().time() + self.planner_timeout_seconds
+        while asyncio.get_running_loop().time() < deadline:
+            if child.poll() is not None:
+                self.fault_fired = False
+                return await run_executor(
+                    self.inner,
+                    prompt,
+                    route_id=route_id,
+                    cwd=cwd,
+                    timeout_seconds=timeout_seconds,
+                    tools=tools,
+                    effort=effort,
+                    run_id=run_id,
+                    node_id=node_id,
+                )
+            await asyncio.sleep(0.02)
+        if child.poll() is None:
+            os.kill(child.pid, signal.SIGKILL)
+            child.wait(timeout=2)
             self.fault_fired = True
             return WorkerTerminal(
                 ok=False,
@@ -187,17 +153,40 @@ class S06LabeledExecutor:
                 executor_kind="fault-injected",
                 fault_type="planner_timeout",
             )
-        if planner.poll() is None:
-            os.kill(planner.pid, signal.SIGKILL)
-            planner.wait(timeout=2)
         self.fault_fired = False
-        return WorkerTerminal(
-            ok=False,
-            error="s06 planner_timeout did not fire",
-            stop_reason="planner_timeout_missed",
-            executor_kind="fault-injected",
-            fault_type="planner_timeout",
+        return await run_executor(
+            self.inner,
+            prompt,
+            route_id=route_id,
+            cwd=cwd,
+            timeout_seconds=timeout_seconds,
+            tools=tools,
+            effort=effort,
+            run_id=run_id,
+            node_id=node_id,
         )
+
+
+def _start_step_child(
+    prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
+) -> subprocess.Popen[bytes]:
+    request = {
+        "prompt": prompt,
+        "route_id": route_id,
+        "cwd": str(cwd),
+        "timeout_seconds": timeout_seconds,
+    }
+    child = subprocess.Popen(
+        [sys.executable, "-m", "verdict.orchestration.s06_child"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=str(cwd),
+    )
+    assert child.stdin is not None
+    child.stdin.write(json.dumps(request).encode("utf-8"))
+    child.stdin.close()
+    return child
 
 
 def wrap_from_env(executor: WorkerExecutor, *, role: str) -> WorkerExecutor:

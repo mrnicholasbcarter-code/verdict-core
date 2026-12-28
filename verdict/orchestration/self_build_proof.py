@@ -182,6 +182,13 @@ class SelfBuildProof:
             if not story:
                 raise SelfBuildProofError(f"story run for #{number} returned empty evidence")
             if self.fault is not None:
+                fired = fault_fired_in_story(story, self.fault)
+                if fault_evidence is not None:
+                    fault_evidence["fault_fired"] = fired
+                    fault_evidence["fault_injected"] = fired
+                    if not fired:
+                        fault_evidence["recovered"] = False
+                        raise SelfBuildProofError("armed fault did not fire")
                 recovered_story = self._recover_after_fault(harness, number, story)
                 if fault_evidence is not None:
                     fault_evidence["recovered"] = _story_recovered(recovered_story)
@@ -257,7 +264,7 @@ class SelfBuildProof:
             "fault_injected": bool(fault_evidence),
             "fault_type": None if fault_evidence is None else fault_evidence.get("fault_type"),
         }
-        if fault_evidence is not None:
+        if fault_evidence is not None and fault_evidence.get("fault_injected") is True:
             record.update(receipt_fault_fields(fault_evidence))
             if isinstance(receipt, Mapping):
                 record["labeled_receipt"] = apply_fault_to_receipt(receipt, fault_evidence)
@@ -274,7 +281,8 @@ class SelfBuildProof:
         except S06FaultError as exc:
             raise SelfBuildProofError(f"fault injection failed closed: {exc}") from exc
         return {
-            "fault_injected": True,
+            "fault_injected": False,
+            "fault_fired": False,
             "fault_type": fault_type,
             "recovered": False,
             "detail": f"{fault_type} armed on the story execution path",
@@ -333,6 +341,8 @@ def classify_claim(
         return "assisted"
     if fault is not None:
         if not fault_evidence or fault_evidence.get("fault_injected") is not True:
+            return "assisted"
+        if fault_evidence.get("fault_fired") is not True:
             return "assisted"
         if fault_evidence.get("fault_type") != fault:
             return "assisted"
@@ -429,6 +439,27 @@ def production_ports(*, repo: Path | None = None) -> ProofPorts:
         story_id = data.get("story_id")
         if isinstance(story_id, str) and story_id:
             data.update(load_story_evidence(story_id, home=verdict_home(), root=root))
+        from verdict.orchestration.s06_faults import (
+            CI_FAILURE_ENV,
+            FAULT_ENV,
+            parse_gateway_endpoint,
+            tcp_refused,
+        )
+
+        if os.environ.get(FAULT_ENV) == "network_partition":
+            host, port = parse_gateway_endpoint()
+            refused = tcp_refused(host, port)
+            data["partition_refused"] = refused
+            data["fault_type"] = "network_partition"
+            blocked = data.get("ok") is not True or str(data.get("state") or "") in {
+                "blocked",
+                "failed",
+            }
+            data["fault_fired"] = refused and blocked
+        if os.environ.get(CI_FAILURE_ENV) == "1":
+            data["ci_failure_observed"] = True
+            data["fault_type"] = "ci_failure"
+            data["fault_fired"] = True
         return data
 
     def closeout_status(issue: int) -> Mapping[str, Any]:
@@ -455,10 +486,10 @@ def production_ports(*, repo: Path | None = None) -> ProofPorts:
                     f"story-{issue}-"
                 ):
                     payload["state"] = row.get("state")
-                    if row.get("state") == "done":
-                        done_at = row.get("done_at")
-                        if isinstance(done_at, str) and done_at:
-                            payload["done_at"] = done_at
+                    payload["reason"] = row.get("reason")
+                    payload["until"] = row.get("until")
+                    # closeout status JSON emits state/reason/until, never done_at.
+                    # A wait-window `until` is not a completion timestamp.
         return payload
 
     def load_issue(issue: int) -> Mapping[str, Any]:
@@ -543,6 +574,32 @@ def _research_from_receipt(receipt: Mapping[str, Any]) -> list[dict[str, Any]] |
 def _story_recovered(story: Mapping[str, Any]) -> bool:
     state = str(story.get("state") or "")
     return story.get("ok") is True or state in SUCCESS_STATES
+
+
+def fault_fired_in_story(story: Mapping[str, Any], fault_type: str) -> bool:
+    """True only when first-run evidence shows the expected fault actually fired."""
+    if story.get("fault_fired") is True and story.get("fault_type") == fault_type:
+        return True
+    receipt = story.get("receipt")
+    if isinstance(receipt, Mapping):
+        if receipt.get("fault_injected") is True and receipt.get("fault_type") == fault_type:
+            return True
+        for node in receipt.get("nodes") or []:
+            if not isinstance(node, Mapping):
+                continue
+            for attempt in node.get("attempts") or []:
+                if (
+                    isinstance(attempt, Mapping)
+                    and attempt.get("fault_injected") is True
+                    and attempt.get("fault_type") == fault_type
+                ):
+                    return True
+    if fault_type == "ci_failure" and story.get("ci_failure_observed") is True:
+        return True
+    if fault_type != "network_partition" or story.get("partition_refused") is not True:
+        return False
+    state = str(story.get("state") or "")
+    return story.get("ok") is not True or state in FAILED_STATES
 
 
 def _require_issue_fields(issue: Mapping[str, Any]) -> dict[str, Any]:
