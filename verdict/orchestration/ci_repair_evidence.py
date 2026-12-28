@@ -19,6 +19,7 @@ from verdict.orchestration.ci_repair_classify import (
     load_known_flakes,
 )
 from verdict.orchestration.ci_repair_store import observe_ci_repair
+from verdict.orchestration.ci_triage import triage_ci_failures
 from verdict.orchestration.deliver_publish import CommandResult, CommandRunner
 from verdict.security import redact_text
 
@@ -125,7 +126,13 @@ def diagnose_red_ci(
         jobs = [
             FailureJob(job.name, job.conclusion, job.log, job.failed_steps) for job in evidence.jobs
         ]
-        verdict = classify_failures(jobs, touched=files, flakes=load_known_flakes(cwd))
+        flakes = load_known_flakes(cwd)
+        classified = classify_failures(jobs, touched=files, flakes=flakes)
+        triage = triage_ci_failures(jobs, touched=files, flakes=flakes)
+        if (triage.action, triage.reason) != (classified.action, classified.reason):
+            verdict = ClassifyResult("stop", "triage_mismatch")
+        else:
+            verdict = classified
     _write_evidence(run_dir, evidence, verdict, files)
     observe_ci_repair(run_dir, head_sha=head_sha, attempts_cap=attempts_cap)
     return verdict

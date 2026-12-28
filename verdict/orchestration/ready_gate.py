@@ -26,6 +26,7 @@ from verdict.orchestration.contracts import ReviewResult, route_family
 from verdict.orchestration.deliver import DeliverPlan
 from verdict.orchestration.deliver_publish import CommandResult, CommandRunner, run_command
 from verdict.orchestration.merge_guard import evaluate as evaluate_merge_guard
+from verdict.orchestration.merge_readiness import evaluate_merge_readiness
 from verdict.security import redact_text
 
 
@@ -719,6 +720,75 @@ def collect_pr_ready_evidence(
     if moved is not None:
         return _evidence_from_stop(
             replace(moved, extra_review=summary),
+            plan=plan,
+            summary=summary,
+            head_sha=sha,
+            review_status=review_status,
+            review_route=review_route,
+            review_blocking=review_blocking,
+            review_digest=review_digest,
+        )
+    if len(sha) != 40:
+        view, failure = _gh_json(
+            runner,
+            [
+                "gh",
+                "pr",
+                "view",
+                *(["--repo", repository] if repository else []),
+                ref,
+                "--json",
+                "headRefOid",
+            ],
+            cwd,
+        )
+        current = str(view.get("headRefOid") or "").lower() if isinstance(view, Mapping) else ""
+        if failure is not None or len(current) != 40 or not current.startswith(sha):
+            stop = _stop(
+                PrReadyReason.HEAD_MOVED,
+                f"pull request head is {current or 'unknown'}, not {sha}",
+                review_ran=review_ran,
+                polls=polls,
+                extra_review=summary,
+            )
+            return _evidence_from_stop(
+                stop,
+                plan=plan,
+                summary=summary,
+                head_sha=sha,
+                review_status=review_status,
+                review_route=review_route,
+                review_blocking=review_blocking,
+                review_digest=review_digest,
+            )
+        sha = current
+    named_checks = tuple(
+        {**item, "name": str(item.get("name") or item.get("context") or "status"), "head_sha": sha}
+        for item in check_details
+    )
+    readiness = evaluate_merge_readiness(
+        {
+            "head_sha": sha,
+            "evidenced_head_sha": sha,
+            "base_branch": plan.base_branch,
+            "checks": named_checks,
+            "review": {"head_sha": sha, "status": review_status},
+        }
+    )
+    if not readiness.ready:
+        stop = _stop(
+            PrReadyReason.HEAD_MOVED
+            if "head" in readiness.reason
+            else PrReadyReason.REVIEW_FAILED
+            if "review" in readiness.reason
+            else PrReadyReason.CI_RED,
+            f"exact-head merge readiness refused: {readiness.reason}",
+            review_ran=review_ran,
+            polls=polls,
+            extra_review=summary,
+        )
+        return _evidence_from_stop(
+            stop,
             plan=plan,
             summary=summary,
             head_sha=sha,

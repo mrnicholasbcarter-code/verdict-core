@@ -2769,6 +2769,12 @@ class DagRuntime:
             return
         pack_dir = self.run_dir / "context_artifacts"
         pack_path = pack_dir / f"{node.node_id}.json"
+        try:
+            from verdict.orchestration.worker_isolation import authorize_write
+
+            pack_path = authorize_write("researcher", pack_path, output_dir=self.run_dir.resolve())
+        except Exception:
+            return
         source_revisions = {
             str(src["path"]): str(src["revision"])
             for src in evidence.get("sources", [])

@@ -56,6 +56,13 @@ from verdict.orchestration.controller_operations import (
 from verdict.orchestration.eligibility import _OPAQUE_PREFIXES
 from verdict.orchestration.health_cache import default_cache_path
 from verdict.orchestration.provider_catalog import aliased_pools_for
+from verdict.orchestration.worker_isolation import (
+    IsolationError,
+    authorize_command,
+    authorize_write,
+    isolate_worker_env,
+    write_isolated,
+)
 
 __all__ = [
     "REVIEW_BUDGET_CEILING",
@@ -843,8 +850,15 @@ class OpenCodeReviewer:
     ) -> ReviewResult:
 
         self._out_dir.mkdir(parents=True, exist_ok=True)
-        raw_path = self._out_dir / "ocr-raw.json"
-        home_dir = self._out_dir / f".ocr-home-{uuid.uuid4().hex}"
+        try:
+            raw_path = authorize_write(
+                "reviewer", "ocr-raw.json", output_dir=self._out_dir.resolve()
+            )
+            home_dir = authorize_write(
+                "reviewer", f".ocr-home-{uuid.uuid4().hex}", output_dir=self._out_dir.resolve()
+            )
+        except IsolationError as exc:
+            return self._error(route_id, str(self._out_dir), f"review isolation refused: {exc}")
         try:
             api_key = self._read_api_key()
         except KeyError as exc:
@@ -870,7 +884,13 @@ class OpenCodeReviewer:
                     # Constant detail: provider recovery matches on error text,
                     # and the offending name is never logged.
                     return self._error(route_id, str(raw_path), "unrepresentable diff name")
-            rule_path = _write_ocr_changed_test_include_rule(self._out_dir, include_paths)
+            written_rule = _write_ocr_changed_test_include_rule(self._out_dir, include_paths)
+            try:
+                rule_path = authorize_write(
+                    "reviewer", written_rule, output_dir=self._out_dir.resolve()
+                )
+            except IsolationError as exc:
+                return self._error(route_id, str(raw_path), f"review isolation refused: {exc}")
             argv = [
                 self._ocr_bin,
                 "review",
@@ -899,8 +919,15 @@ class OpenCodeReviewer:
                 "--rule",
                 str(rule_path),
             ]
+            try:
+                authorize_command("reviewer", argv)
+            except IsolationError as exc:
+                return self._error(route_id, str(raw_path), f"review isolation refused: {exc}")
             run = await _run_runner_bounded(
-                self._runner, argv, env={"HOME": str(home_dir)}, timeout_seconds=timeout_seconds
+                self._runner,
+                argv,
+                env=isolate_worker_env("reviewer", {"HOME": str(home_dir)}),
+                timeout_seconds=timeout_seconds,
             )
         finally:
             shutil.rmtree(home_dir, ignore_errors=True)
@@ -928,7 +955,7 @@ class OpenCodeReviewer:
             },
             "llm": {},
         }
-        (cfg_dir / "config.json").write_text(json.dumps(config, indent=2))
+        write_isolated("reviewer", home_dir, cfg_dir / "config.json", json.dumps(config, indent=2))
 
     def _interpret(
         self,

@@ -80,6 +80,7 @@ from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, Wor
 from verdict.orchestration.executors import idle_output_seconds_from_env
 from verdict.orchestration.opencode_denial import DenialWatch
 from verdict.orchestration.serve_evidence import EvidenceMark, SeenDatabases, take_mark
+from verdict.orchestration.worker_isolation import IsolationError, isolate_worker_env
 from verdict.orchestration.worker_sandbox import SandboxUnavailableError, sandbox_mode, wrap_argv
 from verdict.worker_assignment import (
     MAX_LIFETIME_SECONDS,
@@ -1719,6 +1720,10 @@ class OpenCodeExecutor:
                 base_env=self._base_env(),
                 attempt_marker=marker,
             )
+            try:
+                child_env = isolate_worker_env("worker", child_env)
+            except IsolationError as exc:
+                return self._failure(route_id, started, f"spawn_failed: {exc}")
 
             # The last thing before launch: OpenCode skips a listed instructions file that is not
             # there without a word, so a worker would run without its task.
