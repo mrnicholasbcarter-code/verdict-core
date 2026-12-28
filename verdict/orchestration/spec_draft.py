@@ -922,7 +922,8 @@ def _collect_repo_grounding(
     repo_root: Path, base_sha: str, data: _DraftInput, *, max_bytes: int = _REPO_SNAPSHOT_BUDGET
 ) -> str:
     """Build a bounded, secret-redacted repository snapshot strictly from git at ``base_sha``."""
-    total_bytes, max_bytes = max_bytes, min(max_bytes, _REPO_GENERAL_BUDGET)
+    total_bytes = min(max_bytes, _REPO_SNAPSHOT_BUDGET)
+    max_bytes = min(max_bytes, _REPO_GENERAL_BUDGET)
     if (
         max_bytes <= 0
         or not base_sha
@@ -1200,6 +1201,9 @@ def _collect_repo_grounding(
     named = named_code_evidence(
         "\n".join((data.title, data.goal, data.outcome or "", data.acceptance_check)),
         find=lambda names: _named_code_paths(repo_root, pinned_sha, names),
+        find_definitions=lambda names: _named_code_paths(
+            repo_root, pinned_sha, names, definitions_only=True
+        ),
         read=lambda path: _git_show_text(repo_root, pinned_sha, path),
         clean=_clean_repo_text,
         max_bytes=total_bytes - len(general.encode("utf-8")) - 2,
@@ -1207,10 +1211,29 @@ def _collect_repo_grounding(
     return f"{general}\n\n{named}" if named else general
 
 
-def _named_code_paths(repo: Path, pinned_sha: str, names: Iterable[str]) -> list[str]:
-    """Allowlisted sources, and test modules, that mention any of ``names`` as a word."""
-    args = ["grep", "-l", "-z", "-w", "-F", *(part for name in names for part in ("-e", name))]
-    raw = _git_run_bytes(repo, *args, pinned_sha, "--", "verdict", "tests")
+def _named_code_paths(
+    repo: Path, pinned_sha: str, names: Iterable[str], *, definitions_only: bool = False
+) -> list[str]:
+    """Find allowed source paths mentioning names, or defining them when requested."""
+    names = list(names)
+    if definitions_only:
+        patterns = [
+            rf"^[[:space:]]*{prefix}{kind}[[:space:]]+{name}([^[:alnum:]_]|$)"
+            for name in names
+            for prefix, kind in (("", "def"), ("async[[:space:]]+", "def"), ("", "class"))
+        ]
+        args = [
+            "grep",
+            "-l",
+            "-z",
+            "-E",
+            *(part for pattern in patterns for part in ("-e", pattern)),
+        ]
+    else:
+        args = ["grep", "-l", "-z", "-w", "-F", *(part for name in names for part in ("-e", name))]
+    raw = _git_run_bytes(
+        repo, *args, pinned_sha, "--", "verdict", "tests", ":(exclude)tests/fixtures/**"
+    )
     paths = [
         entry.split(":", 1)[1]
         for entry in (raw or b"").decode("utf-8", errors="ignore").split("\0")

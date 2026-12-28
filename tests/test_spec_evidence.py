@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -59,14 +60,72 @@ def _evidence(story: str = STORY, max_bytes: int = 50_000, files: dict[str, str]
         wanted = list(names)
         return sorted(p for p, text in files.items() if any(name in text for name in wanted))
 
+    def find_definitions(names: Iterable[str]) -> list[str]:
+        declarations = tuple(
+            f"{prefix} {name}" for name in names for prefix in ("def", "async def", "class")
+        )
+        return sorted(
+            path
+            for path, source in files.items()
+            if path.startswith("tests/")
+            and any(line.lstrip().startswith(declarations) for line in source.splitlines())
+        )
+
     return named_code_evidence(
-        story, find=find, read=files.get, clean=lambda text: text, max_bytes=max_bytes
+        story,
+        find=find,
+        find_definitions=find_definitions,
+        read=files.get,
+        clean=lambda text: text,
+        max_bytes=max_bytes,
     )
 
 
 def test_named_symbols_are_identifiers_not_prose() -> None:
     text = "Check that `WorkThing` and classify_env_error work. GitHub is not code; `x` is short."
     assert named_symbols(text) == ["classify_env_error", "WorkThing"]
+
+
+def test_named_symbols_handles_long_uppercase_runs_promptly() -> None:
+    source = (
+        "from verdict.orchestration.spec_evidence import named_symbols; "
+        "assert named_symbols('`Aa' + 'A' * 32 + '_`') == []"
+    )
+    subprocess.run(
+        [sys.executable, "-c", source], check=True, capture_output=True, text=True, timeout=1.5
+    )
+
+
+def test_does_not_read_tests_that_only_reference_symbols_or_types() -> None:
+    files = {
+        "verdict/service.py": "class Thing:\n    pass\n\ndef target_symbol(value: Thing) -> None:\n    return None\n",
+        "tests/test_named.py": "def test_named_case():\n    target_symbol(Thing())\n",
+        "tests/test_reference_only.py": "def test_unrelated():\n    target_symbol(Thing())\n",
+        "tests/test_type_reference.py": "def test_type_reference(value: Thing) -> None:\n    pass\n",
+    }
+    reads: list[str] = []
+
+    def read(path: str) -> str | None:
+        reads.append(path)
+        return files.get(path)
+
+    out = named_code_evidence(
+        "Use target_symbol and test_named_case.",
+        find=lambda names: sorted(
+            path for path, source in files.items() if any(name in source for name in names)
+        ),
+        find_definitions=lambda names: (
+            ["tests/test_named.py"] if "test_named_case" in names else []
+        ),
+        read=read,
+        clean=lambda source: source,
+        max_bytes=50_000,
+    )
+
+    assert "### tests/test_named.py test_named_case" in out
+    assert "tests/test_named.py" in reads
+    assert "tests/test_reference_only.py" not in reads
+    assert "tests/test_type_reference.py" not in reads
 
 
 def test_shows_named_code_its_users_and_the_types_they_need() -> None:
@@ -109,6 +168,7 @@ def test_code_is_cleaned_before_it_is_shown_and_skipped_if_lines_move() -> None:
         return named_code_evidence(
             STORY,
             find=lambda _names: sorted(FILES),
+            find_definitions=lambda _names: ["tests/test_runner.py"],
             read=FILES.get,
             clean=clean,  # type: ignore[arg-type]
             max_bytes=50_000,

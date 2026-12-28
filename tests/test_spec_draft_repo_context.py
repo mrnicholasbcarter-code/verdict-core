@@ -262,6 +262,52 @@ def test_collect_repo_grounding_respects_max_bytes_and_graceful_fallback(tmp_pat
     assert sd._collect_repo_grounding(repo, "--help", _sample_data()) == ""
 
 
+def test_collect_repo_grounding_clamps_large_requested_budget_to_snapshot_cap(
+    tmp_path: Path,
+) -> None:
+    repo, _ = _init_grounded_repo(tmp_path)
+    names = [f"story_named_code_{index}" for index in range(10)]
+    evidence_dir = repo / "verdict" / "named"
+    evidence_dir.mkdir(parents=True)
+    payload = "x" * 10_500
+    for index, name in enumerate(names):
+        (evidence_dir / f"evidence_{index}.py").write_text(
+            f'def {name}():\n    return "{payload}"\n', encoding="utf-8"
+        )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "large named evidence")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+    data = sd._DraftInput(
+        title="Bound named evidence",
+        size="size:M",
+        goal="Use " + " ".join(names),
+        outcome="",
+        acceptance_check="",
+    )
+
+    out = sd._collect_repo_grounding(repo, base_sha, data, max_bytes=200_000)
+
+    assert out
+    assert len(out.encode("utf-8")) <= 96_000
+
+
+def test_named_code_git_grep_excludes_fixtures_in_pathspec(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    commands: list[tuple[str, ...]] = []
+
+    def capture_git_grep(repo: Path, *args: str) -> bytes:
+        commands.append(args)
+        return b""
+
+    monkeypatch.setattr(sd, "_git_run_bytes", capture_git_grep)
+
+    sd._named_code_paths(tmp_path, "abcdef1234567", ["target_symbol"])
+
+    assert len(commands) == 1
+    assert ":(exclude)tests/fixtures/**" in commands[0]
+
+
 def test_build_fenced_prompt_repo_context_backward_compat_nonce_and_redaction() -> None:
     data = _sample_data()
     plain = sd._build_fenced_prompt(data, nonce_factory=lambda: "1111aaaa")
@@ -360,14 +406,18 @@ def test_draft_spec_wires_repo_context_to_drafter_and_live_gate_setter(tmp_path:
         return EligibilityResult("eligible", entry=entry)
 
     def _live_factory(_goal: str) -> dict[str, Any]:
+        def _draft_call(prompt: str, _builder: Any) -> tuple[Any, None]:
+            seen_prompts.append(prompt)
+            return bundle, None
+
         return {
-            "draft_call": lambda p, _b: seen_prompts.append(p) or (bundle, None),
+            "draft_call": _draft_call,
             "selection": "pb/gpt-4.1",
             "builder_route": "pb/gpt-4.1-mini",
             "reviewer_candidates": ("cc/claude-sonnet-4",),
             "builder_call": lambda _b: '{"blocking": []}',
             "reviewer_call": lambda r, _b: ReviewResult(
-                status="PASS", reviewer="ocr", route_id=r, findings=[]
+                status="PASS", reviewer="ocr", route_id=r, findings=()
             ),
             "set_repo_context": seen_setter.append,
             "publish": False,

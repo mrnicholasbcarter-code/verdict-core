@@ -30,7 +30,7 @@ Verdict SHALL sanitize HTML comments, zero-width, bidirectional-control, and oth
 
 ### Requirement: The snapshot includes the code a story names
 
-When the title, goal, outcome or acceptance check names a function, class or test, the snapshot SHALL include that code from the same pinned commit, then the functions that use it, then the project types they depend on. A test module SHALL be read only to show a test the story names or a definition it names, and files under `tests/fixtures/` SHALL never be read. The general snapshot SHALL stay within 24,000 bytes and the whole snapshot within 96,000. Code too long to show whole SHALL be shown as an outline that says lines were omitted.
+The title, goal, outcome or acceptance check may name code with snake_case identifiers or backticked CamelCase identifiers. When one of those identifiers names a function, class or test, the snapshot SHALL include that code from the same pinned commit, then the functions that use it, then the project types they depend on. A test module SHALL be read only to show a named test or a definition it names, and files under `tests/fixtures/` SHALL never be read. The general snapshot SHALL stay within 24,000 bytes and the whole snapshot SHALL stay within 96,000 bytes. Code too long to show whole SHALL be shown as an outline that says lines were omitted.
 
 #### Scenario: A story names a function and a test
 

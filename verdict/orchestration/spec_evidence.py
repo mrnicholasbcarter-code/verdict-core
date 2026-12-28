@@ -113,7 +113,7 @@ def named_symbols(text: str) -> list[str]:
     quoted = " ".join(re.findall(r"`([^`\n]+)`", text))
     for token in [
         *re.findall(r"\b[A-Za-z_][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b", text),
-        *re.findall(r"\b[A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+\b", quoted),
+        *re.findall(r"\b[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*\b", quoted),
     ]:
         if token not in found:
             found.append(token)
@@ -124,14 +124,15 @@ def named_code_evidence(
     text: str,
     *,
     find: Callable[[Iterable[str]], Sequence[str]],
+    find_definitions: Callable[[Iterable[str]], Sequence[str]] | None = None,
     read: Callable[[str], str | None],
     clean: Callable[[str], str],
     max_bytes: int,
 ) -> str:
     """Render the code ``text`` names, then what uses it, then the types it depends on.
 
-    ``find`` returns the paths that mention any of the given names. Tests are shown only
-    when the story names them; they never count as users of the code.
+    ``find`` returns paths that mention any of the given names. Tests are read only when
+    ``find_definitions`` confirms that they define a named symbol; they never count as users.
     """
     names = named_symbols(text)
     if not names or max_bytes <= 0:
@@ -147,10 +148,17 @@ def named_code_evidence(
                     modules[path] = _Module(path, source)
         return modules[path]
 
-    def defined(wanted: Iterable[str]) -> list[_Item]:
+    def defined(wanted: Iterable[str], *, named_tests: bool = False) -> list[_Item]:
         order = list(dict.fromkeys(wanted))
         by_name: dict[str, list[_Item]] = {name: [] for name in order}
-        for path in find(order) if order else ():
+        if not order:
+            return []
+        test_definitions = (
+            set(find_definitions(order)) if named_tests and find_definitions else set()
+        )
+        for path in find(order):
+            if path.startswith("tests/") and path not in test_definitions:
+                continue
             for item in mod.items if (mod := module(path)) else ():
                 short = item.name.rsplit(".", 1)[-1]
                 if short in by_name:
@@ -164,7 +172,7 @@ def named_code_evidence(
         chosen.extend(fresh)
         return fresh
 
-    named = add(defined(names))
+    named = add(defined(names, named_tests=True))
     if not named:
         return ""
     frontier = [item for item in named if not item.path.startswith("tests/")]
