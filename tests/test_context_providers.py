@@ -315,6 +315,7 @@ def test_code_provider_reads_worktree_relative_python(tmp_path: Path) -> None:
 
 def test_collect_preserves_finished_provider_behind_slow_first(tmp_path: Path) -> None:
     import threading
+
     from verdict.providers.collect import collect_provider_outcomes
     from verdict.providers.protocol import ProviderOutcome
 
@@ -345,15 +346,12 @@ def test_collect_preserves_finished_provider_behind_slow_first(tmp_path: Path) -
             )
             fast_done.set()
             return ProviderOutcome(
-                provider_id=self.provider_id,
-                hits=(hit,),
-                source_sha=query.source_sha,
+                provider_id=self.provider_id, hits=(hit,), source_sha=query.source_sha
             )
 
     try:
         outcomes = collect_provider_outcomes(
-            _query(tmp_path, timeout_seconds=0.05),
-            providers=(SlowFirst(), FastSecond()),
+            _query(tmp_path, timeout_seconds=0.05), providers=(SlowFirst(), FastSecond())
         )
     finally:
         release_slow.set()
