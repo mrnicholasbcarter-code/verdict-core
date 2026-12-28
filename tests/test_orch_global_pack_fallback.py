@@ -20,6 +20,22 @@ def _git_repo(tmp_path: Path) -> Path:
     return repo
 
 
+def test_untracked_run_artifacts_do_not_disable_global_pack_revision(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    run_artifacts = repo / ".verdict" / "runs" / "run-1"
+    run_artifacts.mkdir(parents=True)
+    (run_artifacts / "graph.json").write_text("{}\n", encoding="utf-8")
+
+    assert _clean_repo_revision(repo)
+
+
+def test_untracked_source_still_disables_global_pack_revision(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    (repo / "new_module.py").write_text("VALUE = 2\n", encoding="utf-8")
+
+    assert _clean_repo_revision(repo) is None
+
+
 def test_global_pack_revision_requires_a_clean_worktree(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path)
 

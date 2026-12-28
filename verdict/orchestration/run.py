@@ -100,7 +100,15 @@ def _clean_repo_revision(repo: Path) -> str | None:
     """Return HEAD only for a clean worktree eligible for global-pack reuse."""
     try:
         status = subprocess.run(
-            ["git", "status", "--porcelain", "--untracked-files=normal"],
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--",
+                ".",
+                ":(exclude).verdict/runs",
+            ],
             cwd=repo,
             capture_output=True,
             text=True,
