@@ -163,6 +163,7 @@ class _DraftApproval:
     risk_tier: str = "high"
     content_digest: str = ""
     extra_files: tuple[str, ...] | list[str] = ()
+    declared_risk_tier: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -199,6 +200,8 @@ class _DraftApproval:
         if self.content_digest and not _HEX64_RE.fullmatch(self.content_digest):
             raise ValueError("invalid content_digest")
         tier = self.risk_tier if self.risk_tier in ("low", "medium", "high") else "high"
+        if self.declared_risk_tier != tier or self.risk_tier != tier:
+            object.__setattr__(self, "declared_risk_tier", None)
         object.__setattr__(self, "risk_tier", tier)
         fp: list[tuple[str, bool, str]] = []
         for item in self.tasks_fingerprint:
@@ -228,6 +231,7 @@ class _DraftApproval:
             "design_digest": self.design_digest,
             "tasks_fingerprint": [list(x) for x in self.tasks_fingerprint],
             "risk_tier": self.risk_tier,
+            "declared_risk_tier": self.declared_risk_tier,
             "content_digest": self.content_digest,
             "extra_files": list(self.extra_files),
         }
@@ -254,6 +258,7 @@ def _approval_from_dict(raw: dict[str, Any]) -> _DraftApproval:
         design_digest=raw.get("design_digest", ""),
         tasks_fingerprint=raw.get("tasks_fingerprint", ()),
         risk_tier=raw.get("risk_tier", "high"),
+        declared_risk_tier=raw.get("declared_risk_tier"),
         content_digest=raw.get("content_digest", ""),
         extra_files=raw.get("extra_files", ()),
     )
@@ -1364,6 +1369,7 @@ _CAPABILITY_RE = re.compile(r"[a-z][a-z0-9-]{1,40}")
 _CLOSING_KEYWORD_RE = re.compile(r"\b(?:closes|fixes|resolves)\s+#\d+\b", re.IGNORECASE)
 _MARKDOWN_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 _TASK_LINE_RE = re.compile(r"(?m)^\s*-\s*\[[ xX]\]")
+_RISK_TIER_LINE = re.compile(r"(?m)^Risk tier:[ \t]*(low|medium|high)[ \t]*\r?$")
 _POST_MERGE_TASK_RE = re.compile(r"^\s*- \[ \] \(post-merge\) \d+(?:\.\d+)*[ \t]+\S")
 
 
@@ -1558,7 +1564,7 @@ def _check_draft_size_and_shape(
             _DraftStatus.SHAPE_INVALID,
             "acceptance check not quoted verbatim: copy the exact acceptance_check text from ISSUE-DATA into proposal.md",
         )
-    if not re.search(r"(?m)^Risk tier:\s*(?:low|medium|high)\s*$", bundle.proposal):
+    if not _RISK_TIER_LINE.search(bundle.proposal):
         return _DraftOutcome(
             _DraftStatus.SHAPE_INVALID,
             "missing Risk tier line: proposal.md must contain a line Risk tier: low (or medium or high)",
@@ -2047,7 +2053,7 @@ def _design_digest(proposal: str, design: str, specs: Mapping[str, str]) -> str:
 
 
 def _risk_tier_of(proposal: str) -> str:
-    match = re.search(r"(?m)^Risk tier:\s*(low|medium|high)\s*$", proposal)
+    match = _RISK_TIER_LINE.search(proposal)
     return match.group(1) if match else "high"
 
 
@@ -2193,17 +2199,17 @@ def _is_ancestor_commit(repo_root: Path, merge_sha: str) -> bool:
     return True
 
 
-def _parse_risk_tier(proposal_text: str) -> str:
-    """Extract ``Risk tier: low|medium|high`` from proposal text; default ``high``."""
+def _declared_risk_tier(proposal_text: str) -> str | None:
+    """Only a parseable declaration on the same line is evidence for the lifecycle."""
     if not isinstance(proposal_text, str):
-        return "high"
-    match = re.search(
-        r"^\s*Risk tier:\s*([^\r\n]+?)\s*$", proposal_text, re.MULTILINE | re.IGNORECASE
-    )
-    if match is None:
-        return "high"
-    value = match.group(1).strip().lower()
-    return value if value in ("low", "medium", "high") else "high"
+        return None
+    match = re.search(r"(?im)^[ \t]*Risk tier:([^\n]*)$", proposal_text)
+    value = match.group(1).strip().lower() if match else None
+    return value if value in ("low", "medium", "high") else None
+
+
+def _parse_risk_tier(proposal_text: str) -> str:
+    return _declared_risk_tier(proposal_text) or "high"
 
 
 def _hash_posix_files(files: Mapping[str, str | bytes]) -> str:
@@ -2462,7 +2468,7 @@ def _design_status(
         t_fp = ()
     s_digest = spec_revision_digest or (_hash_posix_files(files) if files is not None else d_digest)
     proposal_text = _mapping_text(files, "proposal.md")
-    tier = risk_tier if risk_tier is not None else _parse_risk_tier(proposal_text or "")
+    declared = _declared_risk_tier(proposal_text or "")
     extras = tuple(extra_files) if extra_files is not None else _extra_files_from_pr(pr, change_id)
 
     try:
@@ -2477,7 +2483,8 @@ def _design_status(
             spec_revision_digest=s_digest,
             design_digest=d_digest,
             tasks_fingerprint=t_fp,
-            risk_tier=tier,
+            risk_tier=risk_tier if risk_tier is not None else declared or "high",
+            declared_risk_tier=declared,
             content_digest="",
             extra_files=extras,
         )
@@ -2601,6 +2608,7 @@ def _draft_spec(
     builder_route: str = "",
     validator_runner: Callable[[list[str], Path], Any] | None = None,
     publisher: Callable[..., _DraftOutcome] | None = None,
+    publish_gate: Callable[[str, Callable[[], _DraftOutcome]], _DraftOutcome] | None = None,
     publish: bool = False,
     base_plan: Any = None,
     publish_runner: Callable[[list[str], Path], Any] | None = None,
@@ -2833,17 +2841,23 @@ def _draft_spec(
         def _do_publish(change_dir: Path, _rels: tuple[Path, ...]) -> _DraftOutcome:
             from verdict.orchestration.spec_publish import _wip_push_runner
 
-            out = pub(
-                base_plan=base_plan,
-                worktree=change_dir.parents[2],
-                change_id=change_id,
-                branch=branch,
-                title=data.title,
-                body=body,
-                repository=entry.repository,
-                runner=publish_runner or _default_validator_runner,
-                push_runner=_wip_push_runner,
-            )
+            def _invoke_pub() -> _DraftOutcome:
+                result = pub(
+                    base_plan=base_plan,
+                    worktree=change_dir.parents[2],
+                    change_id=change_id,
+                    branch=branch,
+                    title=data.title,
+                    body=body,
+                    repository=entry.repository,
+                    runner=publish_runner or _default_validator_runner,
+                    push_runner=_wip_push_runner,
+                )
+                if not isinstance(result, _DraftOutcome):
+                    raise TypeError("publisher must return _DraftOutcome")
+                return result
+
+            out = publish_gate(branch, _invoke_pub) if publish_gate is not None else _invoke_pub()
             if not isinstance(out, _DraftOutcome):
                 raise TypeError("publisher must return _DraftOutcome")
             pub_box.append(out)
@@ -2868,6 +2882,85 @@ def _draft_spec(
         run=_attempt,
         clock=clock,
     )
+
+
+def _reconcile_design_pr(
+    identity: Mapping[str, Any], finder: Callable[[dict[str, Any]], Any] | None
+) -> dict[str, Any] | None:
+    """Validate an observed design PR candidate against expected identity without fabrication."""
+    if not callable(finder):
+        return None
+    found = finder(dict(identity))
+    if found is None:
+        return None
+    if isinstance(found, (list, tuple)):
+        if len(found) != 1:
+            return None
+        found = found[0]
+    if not isinstance(found, Mapping):
+        return None
+    if "identity" in found:
+        envelope_identity = found["identity"]
+        if not isinstance(envelope_identity, Mapping):
+            return None
+        for key, value in identity.items():
+            if key not in envelope_identity:
+                return None
+            got = envelope_identity[key]
+            if isinstance(value, bool) or isinstance(got, bool):
+                if type(got) is not type(value) or got != value:
+                    return None
+            elif got != value:
+                return None
+    if ("truncated" in found and found["truncated"] not in (None, False)) or (
+        "unreadable" in found and found["unreadable"] not in (None, False)
+    ):
+        return None
+    if "candidates" in found:
+        candidates = found.get("candidates")
+        if not isinstance(candidates, (list, tuple)) or len(candidates) != 1:
+            return None
+        candidate = candidates[0]
+        if not isinstance(candidate, Mapping) or "candidates" in candidate:
+            return None
+        found = candidate
+        if ("truncated" in found and found["truncated"] not in (None, False)) or (
+            "unreadable" in found and found["unreadable"] not in (None, False)
+        ):
+            return None
+    actual = found.get("identity")
+    if not isinstance(actual, Mapping):
+        return None
+    for key, value in identity.items():
+        if key not in actual:
+            return None
+        got = actual[key]
+        if isinstance(value, bool) or isinstance(got, bool):
+            if type(got) is not type(value) or got != value:
+                return None
+        elif got != value:
+            return None
+    if "state" not in found:
+        return None
+    state = found["state"]
+    if isinstance(state, Enum):
+        if not isinstance(state.value, str) or not state.value:
+            return None
+    elif not isinstance(state, str) or not state:
+        return None
+    return {**dict(found), "identity": dict(actual), "state": state}
+
+
+def _draft_dispatch_payload(drafted: _DraftOutcome) -> dict[str, Any]:
+    """Build the durable dispatch payload, preserving the enum status."""
+    if not isinstance(drafted, _DraftOutcome):
+        raise TypeError("publisher must return _DraftOutcome")
+    return {
+        "status": drafted.status,
+        "detail": drafted.detail,
+        "pr_url": drafted.pr_url,
+        "charge_budget": drafted.charge_budget,
+    }
 
 
 def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePort:
@@ -2897,8 +2990,62 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                 charge_budget=False,
             )
         try:
+            from verdict.story_lifecycle.effects import Effect, run_gated_effect
+
+            def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
+                return _reconcile_design_pr(identity, payload.get("find_design_pr"))
+
+            def _publish_gate(branch: str, invoke: Callable[[], _DraftOutcome]) -> _DraftOutcome:
+                effect = Effect(
+                    "SPECIFY",
+                    "design_pr",
+                    branch,
+                    0,
+                    {"branch": branch, "base": "main", "issue": ctx.issue},
+                    "none",
+                )
+
+                def _dispatch(_identity: dict[str, Any]) -> dict[str, Any]:
+                    return _draft_dispatch_payload(invoke())
+
+                gated = run_gated_effect(
+                    ctx.lease,
+                    repository=ctx.identity.repository,
+                    issue=ctx.issue,
+                    effect=effect,
+                    dispatch=_dispatch,
+                    read_only=_reconcile,
+                )
+                if gated is None:
+                    return _DraftOutcome(_DraftStatus.CREATION_UNCONFIRMED, "effect_unconfirmed")
+                if isinstance(gated, Mapping) and "status" in gated:
+                    raw_status = gated["status"]
+                    try:
+                        status = _DraftStatus(raw_status)
+                    except (ValueError, TypeError):
+                        return _DraftOutcome(
+                            _DraftStatus.CREATION_UNCONFIRMED, "effect_payload_malformed"
+                        )
+                    return _DraftOutcome(
+                        status,
+                        str(gated.get("detail") or ""),
+                        pr_url=str(gated.get("pr_url") or ""),
+                        charge_budget=bool(gated.get("charge_budget", False)),
+                    )
+                if isinstance(gated, Mapping) and gated.get("pr_url"):
+                    return _DraftOutcome(
+                        _DraftStatus.AWAITING_APPROVAL,
+                        str(gated.get("detail") or "adopted design PR"),
+                        pr_url=str(gated["pr_url"]),
+                    )
+                return _DraftOutcome(_DraftStatus.CREATION_UNCONFIRMED, "effect_unconfirmed")
+
             outcome = _draft_spec(
-                root=Path(ctx.repository), home=Path(home), issue=ctx.issue, **payload
+                root=Path(ctx.repository),
+                home=Path(home),
+                issue=ctx.issue,
+                publish_gate=_publish_gate,
+                **payload,
             )
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             return StageResult(
@@ -3399,12 +3546,18 @@ def _make_approval_poll_port(
                 repo_root=Path(root), issue=issue, change_id=change_id, home=Path(home)
             )
             if approval is not None and problem is None:
+                declared = getattr(approval, "declared_risk_tier", None)
                 return StageResult(
                     StoryEvent.DESIGN_APPROVED,
                     {
                         "merge_sha": approval.merge_sha,
                         "pr_url": approval.pr_url,
                         "reason": "operator_merged_design_verified",
+                        "design_digest": getattr(approval, "design_digest", ""),
+                        "spec_revision_digest": getattr(approval, "spec_revision_digest", ""),
+                        "tasks_fingerprint": getattr(approval, "tasks_fingerprint", ()),
+                        "risk_tier": declared,
+                        "risk": declared or "risk_undeclared",
                     },
                 )
         except Exception:

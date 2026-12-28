@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -14,6 +15,71 @@ from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 
 Runner = Callable[..., Any]
+
+_HEX40_RE = re.compile(r"[0-9a-fA-F]{40}")
+_HEX64_RE = re.compile(r"[0-9a-fA-F]{64}")
+_RISK_TIERS = frozenset({"low", "medium", "high"})
+
+
+def _optional_hex_field(evidence: Mapping[str, Any], key: str, pattern: re.Pattern[str]) -> str:
+    """Absent or unparseable optional evidence records unproven; malformed types stay invalid."""
+    value = evidence.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"design_approval_evidence_invalid:{key}")
+    return value if pattern.fullmatch(value) else ""
+
+
+def _declared_risk(evidence: Mapping[str, Any]) -> str:
+    """Absent or unparseable risk records ``risk_undeclared`` and never authorizes."""
+    declared = evidence.get("risk_tier")
+    recorded = evidence.get("risk")
+    if declared is not None and recorded is not None and declared != recorded:
+        raise ValueError("design_approval_evidence_invalid:risk")
+    value = declared if declared is not None else recorded
+    if isinstance(value, str) and value in _RISK_TIERS:
+        return value
+    return "risk_undeclared"
+
+
+def _optional_fingerprint(evidence: Mapping[str, Any]) -> list[list[Any]]:
+    """Preserve an absent or empty fingerprint; malformed entries stay invalid."""
+    value = evidence.get("tasks_fingerprint")
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("design_approval_evidence_invalid:tasks_fingerprint")
+    items: list[list[Any]] = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            raise ValueError("design_approval_evidence_invalid:tasks_fingerprint")
+        number, flag, digest = item
+        if not isinstance(number, str) or not isinstance(flag, bool) or not isinstance(digest, str):
+            raise ValueError("design_approval_evidence_invalid:tasks_fingerprint")
+        items.append([number, flag, digest])
+    return items
+
+
+def record_design_approval(lease: StoryLease, evidence: Mapping[str, Any]) -> None:
+    """Record design approval; absent or unparseable optional evidence stays unproven."""
+    if not isinstance(evidence, Mapping):
+        raise ValueError("design_approval_evidence_invalid:evidence")
+    design_digest = _optional_hex_field(evidence, "design_digest", _HEX64_RE)
+    spec_revision_digest = _optional_hex_field(evidence, "spec_revision_digest", _HEX64_RE)
+    merge_sha = _optional_hex_field(evidence, "merge_sha", _HEX40_RE)
+    risk = _declared_risk(evidence)
+    fingerprint = _optional_fingerprint(evidence)
+    lease.append(
+        "design_approved",
+        {
+            "design_digest": design_digest,
+            "spec_revision_digest": spec_revision_digest,
+            "tasks_fingerprint": fingerprint,
+            "risk": risk,
+            "merge_sha": merge_sha,
+        },
+    )
 
 
 class ResearchBasis:
