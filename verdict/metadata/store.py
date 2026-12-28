@@ -125,6 +125,15 @@ class MetadataSnapshot:
     def _normalized_leaf_index(self) -> dict[str, ModelMetadataRecord | tuple[str, ...]]:
         return all_records_normalized_leaf_index(self)
 
+    @cached_property
+    def _ns_normalized_leaf_index(self) -> dict[tuple[str, str], tuple[ModelMetadataRecord, ...]]:
+        grouped: dict[tuple[str, str], list[ModelMetadataRecord]] = {}
+        for item in self.records:
+            ns = _namespace_prefix(item.id)
+            norm = _normalize_leaf_version(model_id_leaf(item.id))
+            grouped.setdefault((ns, norm), []).append(item)
+        return {key: tuple(sorted(items, key=lambda r: r.id)) for key, items in grouped.items()}
+
     def is_stale(self, now: datetime, max_age: timedelta) -> bool:
         refreshed = datetime.fromisoformat(self.refreshed_at.replace("Z", "+00:00"))
         return now - refreshed > max_age
@@ -300,35 +309,32 @@ def _namespace_prefix(model_id: str) -> str:
     return model_id[: slash + 1] if slash >= 0 else ""
 
 
-def _same_vendor_namespace(a_ns: str, b_ns: str) -> bool:
-    """True when two namespace prefixes are identical or exact vendor aliases."""
-    return a_ns == b_ns or b_ns in _PROVIDER_ALIASES.get(a_ns, ())
+def _same_vendor_namespaces(provider_ns: str) -> tuple[str, ...]:
+    """Return ``provider_ns`` followed by its exact vendor-alias namespaces."""
+    return (provider_ns, *_PROVIDER_ALIASES.get(provider_ns, ()))
 
 
 def _exact_score_twins(
     snapshot: MetadataSnapshot, record: ModelMetadataRecord
 ) -> list[ModelMetadataRecord]:
-    """Return exact same-vendor dot/alias twin records for a models.json base."""
+    """Return exact same-vendor normalized-leaf twins for a models.json base.
+
+    Uses the per-snapshot ``(namespace_prefix, norm_leaf)`` index so dash→dot,
+    dot→dash, and mixed-separator twins are found symmetrically in O(1) per
+    vendor namespace with zero cross-vendor leakage.
+    """
     if not _record_from_models_json(record):
         return []
-    raw_leaf = model_id_leaf(record.id)
-    norm_leaf = _normalize_leaf_version(raw_leaf)
+    norm_leaf = _normalize_leaf_version(model_id_leaf(record.id))
     provider_ns = _namespace_prefix(record.id)
-    candidate_ids: list[str] = []
-    if raw_leaf != norm_leaf:
-        candidate_ids.append(provider_ns + norm_leaf)
-    for alias_ns in _PROVIDER_ALIASES.get(provider_ns, ()):
-        candidate_ids.append(alias_ns + raw_leaf)
-        if raw_leaf != norm_leaf:
-            candidate_ids.append(alias_ns + norm_leaf)
+    ns_index = snapshot._ns_normalized_leaf_index
     twins: list[ModelMetadataRecord] = []
     seen = {record.id}
-    for cand_id in candidate_ids:
-        if cand_id in seen:
-            continue
-        seen.add(cand_id)
-        twin = snapshot.record_by_id(cand_id)
-        if twin is not None:
+    for ns in _same_vendor_namespaces(provider_ns):
+        for twin in ns_index.get((ns, norm_leaf), ()):
+            if twin.id in seen:
+                continue
+            seen.add(twin.id)
             twins.append(twin)
     return twins
 
@@ -482,25 +488,28 @@ def lookup_omniroute_id(
         models_dev_id = index[key].id
         join = "explicit"
     swapped_twins: list[ModelMetadataRecord] = []
-    # Explicit-path capability guard: if the explicit target has a models.json
-    # twin with the same normalised leaf in the same provider namespace or an
-    # exact vendor-alias namespace, swap the models.json record in as the base
-    # so that capability facts are never lost to the api.json twin.  Scores
-    # from the twin (and any other exact same-vendor twins) are merged below.
+    # Explicit-path capability guard: if the explicit target is not itself a
+    # models.json record and has a unique models.json twin with the same
+    # normalised leaf in the same provider namespace or an exact vendor-alias
+    # namespace, swap that models.json record in as the base so that capability
+    # facts are never lost to the api.json twin.  Unrelated providers sharing
+    # the normalised leaf never block this lookup (while leaf joins remain
+    # fail-closed via _normalized_leaf_index).
     if join == "explicit" and models_dev_id is not None:
-        _xleaf = model_id_leaf(models_dev_id)
-        _xnorm = _normalize_leaf_version(_xleaf)
-        _xns = _namespace_prefix(models_dev_id)
-        _xhit = snapshot._normalized_leaf_index.get(_xnorm)
-        if (
-            isinstance(_xhit, ModelMetadataRecord)
-            and _xhit.id != models_dev_id
-            and _same_vendor_namespace(_xns, _namespace_prefix(_xhit.id))
-        ):
-            original_twin = snapshot.record_by_id(models_dev_id)
-            if original_twin is not None:
-                swapped_twins.append(original_twin)
-            models_dev_id = _xhit.id
+        _original_rec = snapshot.record_by_id(models_dev_id)
+        if _original_rec is not None and not _record_from_models_json(_original_rec):
+            _xnorm = _normalize_leaf_version(model_id_leaf(models_dev_id))
+            _xns = _namespace_prefix(models_dev_id)
+            _ns_index = snapshot._ns_normalized_leaf_index
+            _same_vendor_mj = [
+                cand
+                for ns in _same_vendor_namespaces(_xns)
+                for cand in _ns_index.get((ns, _xnorm), ())
+                if cand.id != models_dev_id and _record_from_models_json(cand)
+            ]
+            if len(_same_vendor_mj) == 1:
+                swapped_twins.append(_original_rec)
+                models_dev_id = _same_vendor_mj[0].id
     if models_dev_id is None:
         # Step 3: normalised-leaf index (models.json records only).
         leaf = model_id_leaf(key)
