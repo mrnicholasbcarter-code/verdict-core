@@ -10,6 +10,17 @@ def register(subparsers: Any) -> None:
     actions = parser.add_subparsers(dest="closeout_action", required=True)
     run = actions.add_parser("run", help="Run one cycle step for each story (or one story)")
     run.add_argument("--story", default=None, help="Only this story")
+    run.add_argument(
+        "--proof-mode",
+        action="store_true",
+        help="Require S06 measurement data and include it in the closeout output",
+    )
+    run.add_argument(
+        "--measurement-output",
+        default=None,
+        metavar="PATH",
+        help="S06 measurements JSON written by a proof run",
+    )
     status = actions.add_parser(
         "status", help="Show every story's state; spawns and writes nothing"
     )

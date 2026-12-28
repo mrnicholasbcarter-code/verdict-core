@@ -1313,6 +1313,10 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         from verdict.closeout.cli import main as closeout_main
 
         raise SystemExit(closeout_main(args))
+    elif args.command == "self-build-proof":
+        from verdict.commands.self_build_proof import main as self_build_proof_main
+
+        raise SystemExit(self_build_proof_main(args))
     elif args.command == "census":
         from verdict.census_passports import cmd_census
 

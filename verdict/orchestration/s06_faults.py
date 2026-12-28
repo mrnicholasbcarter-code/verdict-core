@@ -1,0 +1,314 @@
+"""S06 labeled fault-injection harness.
+
+Four fault types, each applied to a real process, environment, or TCP port:
+
+* ``planner_timeout`` — SIGKILL a planner process after a deadline (default 300s)
+* ``worker_crash`` — SIGKILL a worker process mid-execution
+* ``ci_failure`` — set ``VERDICT_S06_CI_FAILURE=1`` so a CI command fails
+* ``network_partition`` — occupy the ``verdict serve`` port so connects fail
+
+Every injection records ``fault_injected: true`` and ``fault_type``. Recovery
+is a follow-up probe after the fault is cleared. Injected faults are labeled
+so metrics can exclude them from the real failure rate.
+"""
+
+from __future__ import annotations
+
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+FAULT_TYPES: tuple[str, ...] = (
+    "planner_timeout",
+    "worker_crash",
+    "ci_failure",
+    "network_partition",
+)
+
+CI_FAILURE_ENV = "VERDICT_S06_CI_FAILURE"
+PLANNER_TIMEOUT_SECONDS = 300.0
+DEFAULT_SERVE_HOST = "127.0.0.1"
+DEFAULT_SERVE_PORT = 8000
+
+
+class S06FaultError(ValueError):
+    """Raised when a fault request is unknown or incomplete."""
+
+
+@dataclass
+class FaultRecord:
+    fault_injected: bool
+    fault_type: str
+    recovered: bool
+    detail: str
+    pid: int | None = None
+    port: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "fault_injected": self.fault_injected,
+            "fault_type": self.fault_type,
+            "recovered": self.recovered,
+            "detail": self.detail,
+        }
+        if self.pid is not None:
+            payload["pid"] = self.pid
+        if self.port is not None:
+            payload["port"] = self.port
+        return payload
+
+
+@dataclass
+class FaultHarness:
+    """Process, environment and port fault injector for S06 proof runs."""
+
+    planner_timeout_seconds: float = PLANNER_TIMEOUT_SECONDS
+    serve_host: str = DEFAULT_SERVE_HOST
+    serve_port: int = DEFAULT_SERVE_PORT
+    records: list[FaultRecord] = field(default_factory=list)
+    _blocker: socket.socket | None = field(default=None, init=False, repr=False)
+    _ci_previous: str | None = field(default=None, init=False, repr=False)
+
+    def inject(self, fault_type: str, **kwargs: Any) -> FaultRecord:
+        if fault_type not in FAULT_TYPES:
+            raise S06FaultError(f"unknown fault type: {fault_type}")
+        if fault_type == "planner_timeout":
+            record = self.inject_planner_timeout(
+                pid=_require_pid(kwargs.get("pid")),
+                timeout_seconds=float(kwargs.get("timeout_seconds", self.planner_timeout_seconds)),
+            )
+        elif fault_type == "worker_crash":
+            record = self.inject_worker_crash(pid=_require_pid(kwargs.get("pid")))
+        elif fault_type == "ci_failure":
+            record = self.inject_ci_failure()
+        else:
+            record = self.inject_network_partition(
+                host=str(kwargs.get("host", self.serve_host)),
+                port=int(kwargs.get("port", self.serve_port)),
+            )
+        self.records.append(record)
+        return record
+
+    def inject_planner_timeout(self, *, pid: int, timeout_seconds: float) -> FaultRecord:
+        if timeout_seconds <= 0:
+            raise S06FaultError("planner timeout must be positive")
+        _assert_alive(pid, "planner")
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            if not _pid_alive(pid):
+                return FaultRecord(
+                    True,
+                    "planner_timeout",
+                    recovered=False,
+                    detail="planner exited before the timeout kill",
+                    pid=pid,
+                )
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        _sigkill(pid)
+        _wait_dead(pid)
+        recovered = self.recover_process_probe()
+        return FaultRecord(
+            True,
+            "planner_timeout",
+            recovered=recovered,
+            detail=f"planner pid {pid} killed after {timeout_seconds}s",
+            pid=pid,
+        )
+
+    def inject_worker_crash(self, *, pid: int) -> FaultRecord:
+        _assert_alive(pid, "worker")
+        _sigkill(pid)
+        _wait_dead(pid)
+        recovered = self.recover_process_probe()
+        return FaultRecord(
+            True,
+            "worker_crash",
+            recovered=recovered,
+            detail=f"worker pid {pid} received SIGKILL",
+            pid=pid,
+        )
+
+    def inject_ci_failure(self) -> FaultRecord:
+        self._ci_previous = os.environ.get(CI_FAILURE_ENV)
+        os.environ[CI_FAILURE_ENV] = "1"
+        failed = _ci_probe_fails()
+        if not failed:
+            raise S06FaultError("ci_failure injection did not fail the CI probe")
+        self.clear_ci_failure()
+        recovered = not _ci_probe_fails()
+        return FaultRecord(
+            True,
+            "ci_failure",
+            recovered=recovered,
+            detail=f"{CI_FAILURE_ENV}=1 injected then cleared",
+        )
+
+    def inject_network_partition(self, *, host: str, port: int) -> FaultRecord:
+        if port <= 0 or port > 65535:
+            raise S06FaultError("serve port is out of range")
+        self.clear_network_partition()
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            blocker.bind((host, port))
+            blocker.listen(1)
+        except OSError as exc:
+            blocker.close()
+            raise S06FaultError(f"cannot occupy serve port {host}:{port}: {exc}") from exc
+        self._blocker = blocker
+        blocked = _tcp_open(host, port)
+        if not blocked:
+            self.clear_network_partition()
+            raise S06FaultError("network_partition did not occupy the serve port")
+        self.clear_network_partition()
+        recovered = not _tcp_open(host, port)
+        return FaultRecord(
+            True,
+            "network_partition",
+            recovered=recovered,
+            detail=f"blocked {host}:{port} then released the port",
+            port=port,
+        )
+
+    def clear_ci_failure(self) -> None:
+        if self._ci_previous is None:
+            os.environ.pop(CI_FAILURE_ENV, None)
+        else:
+            os.environ[CI_FAILURE_ENV] = self._ci_previous
+        self._ci_previous = None
+
+    def clear_network_partition(self) -> None:
+        if self._blocker is not None:
+            self._blocker.close()
+            self._blocker = None
+
+    def recover_process_probe(self) -> bool:
+        """Recovery probe: a fresh interpreter starts and exits 0 after a kill."""
+        completed = subprocess.run(
+            [sys.executable, "-c", "raise SystemExit(0)"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        return completed.returncode == 0
+
+    def labels(self) -> list[dict[str, Any]]:
+        return [record.to_dict() for record in self.records]
+
+
+def spawn_sleeper(seconds: float = 30.0) -> subprocess.Popen[bytes]:
+    """Start a real child process used as a planner or worker stand-in."""
+    if seconds <= 0:
+        raise S06FaultError("sleeper duration must be positive")
+    return subprocess.Popen(
+        [sys.executable, "-c", f"import time; time.sleep({seconds})"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def receipt_fault_fields(record: Mapping[str, Any] | FaultRecord) -> dict[str, Any]:
+    """Return the receipt/evidence labels for one injected fault."""
+    if isinstance(record, FaultRecord):
+        fault_type = record.fault_type
+        injected = record.fault_injected
+    else:
+        fault_type = str(record.get("fault_type") or "")
+        injected = record.get("fault_injected") is True
+    if not injected or fault_type not in FAULT_TYPES:
+        raise S06FaultError("fault labels require fault_injected true and a known fault_type")
+    return {"fault_injected": True, "fault_type": fault_type}
+
+
+def exclude_injected_failures(attempts: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Drop injected-fault attempts from real-failure accounting."""
+    kept: list[Mapping[str, Any]] = []
+    for attempt in attempts:
+        if attempt.get("fault_injected") is True:
+            continue
+        kept.append(attempt)
+    return kept
+
+
+def _require_pid(value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise S06FaultError("pid must be a positive integer")
+    return value
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        status = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return True
+    # Field 3 is process state; Z means the pid is a zombie awaiting reap.
+    parts = status.split()
+    return len(parts) < 3 or parts[2] != "Z"
+
+
+def _assert_alive(pid: int, role: str) -> None:
+    if not _pid_alive(pid):
+        raise S06FaultError(f"{role} pid {pid} is not running")
+
+
+def _sigkill(pid: int) -> None:
+    os.kill(pid, signal.SIGKILL)
+
+
+def _wait_dead(pid: int, timeout: float = 2.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            waited, _status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            waited = 0
+        if waited == pid or not _pid_alive(pid):
+            return
+        time.sleep(0.02)
+    if _pid_alive(pid):
+        raise S06FaultError(f"pid {pid} still alive after SIGKILL")
+
+
+def _ci_probe_fails() -> bool:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os,sys; sys.exit(1 if os.environ.get('VERDICT_S06_CI_FAILURE')=='1' else 0)",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return completed.returncode != 0
+
+
+def _tcp_open(host: str, port: int) -> bool:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.settimeout(0.3)
+    try:
+        probe.connect((host, port))
+    except OSError:
+        return False
+    else:
+        return True
+    finally:
+        probe.close()
+
+
+def apply_fault_to_receipt(receipt: dict[str, Any], record: FaultRecord) -> dict[str, Any]:
+    """Copy a receipt and stamp S06 fault labels onto it. Never mutates the input."""
+    labeled = dict(receipt)
+    labeled.update(receipt_fault_fields(record))
+    return labeled

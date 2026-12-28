@@ -2450,6 +2450,7 @@ class DagRuntime:
                     error=terminal.error,
                     attempt=run.attempt,
                     fault_injected=terminal.executor_kind == "fault-injected",
+                    **({"fault_type": terminal.fault_type} if terminal.fault_type else {}),
                     **(
                         {
                             "usage": {
@@ -2967,6 +2968,7 @@ class DagRuntime:
             route_id=run.route_id,
             evidence=failure.evidence[:300],
             fault_injected=terminal.executor_kind == "fault-injected",
+            **({"fault_type": terminal.fault_type} if terminal.fault_type else {}),
             attempt=run.attempt,
             **(
                 {"permit_id": permit.permit_id, "permit_epoch": permit.epoch}

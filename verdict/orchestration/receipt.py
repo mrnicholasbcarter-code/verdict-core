@@ -495,6 +495,9 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
                     pending_route = ""
                     pending_effort = None
             row["fault_injected"] = bool(row["fault_injected"] or data.get("fault_injected"))
+            fault_type = data.get("fault_type")
+            if isinstance(fault_type, str) and fault_type:
+                row["fault_type"] = fault_type
             if event.type == "terminal":
                 ok = data.get("ok") is True
                 row["outcome"] = "success" if ok else "failure"
