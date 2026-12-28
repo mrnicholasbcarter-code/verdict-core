@@ -227,10 +227,11 @@ def _expand_commands(command: Sequence[str] | str | None) -> list[list[str]]:
             parts = _split_shell_chain(command)
             if parts is None:
                 return []
-            expanded: list[list[str]] = []
-            for part in parts:
-                expanded.extend(_expand_commands(part))
-            return expanded
+            if len(parts) > 1 or (parts and parts[0] != command.strip()):
+                expanded: list[list[str]] = []
+                for part in parts:
+                    expanded.extend(_expand_commands(part))
+                return expanded
         tokens = _tokens(command)
     else:
         tokens = _tokens(command)
@@ -326,7 +327,10 @@ def _unwrap_tokens(tokens: Sequence[str]) -> list[str] | None:
             words[index].startswith("-")
             or ("=" in words[index] and not words[index].startswith("-"))
         ):
-            if words[index] in {"-u", "--unset"}:
+            if words[index] == "--":
+                index += 1
+                break
+            if words[index] in {"-u", "--unset", "-C", "--chdir"}:
                 index += 2
                 continue
             index += 1

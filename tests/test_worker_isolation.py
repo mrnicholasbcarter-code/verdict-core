@@ -223,3 +223,38 @@ def test_command_blocking_bypasses_are_refused(command: list[str] | str) -> None
     assert command_mutates_github(command) is True
     with pytest.raises(IsolationError, match="mutation"):
         authorize_command("reviewer", command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env sh -c 'echo ok; gh pr merge 1'",
+        "timeout 5 sh -c 'echo ok && gh pr merge 1'",
+        ["env", "-C", "/tmp", "sh", "-c", "gh pr merge 1"],
+        ["env", "--chdir", "/tmp", "sh", "-c", "gh pr merge 1"],
+        ["env", "-u", "FOO", "--", "sh", "-c", "gh pr merge 1"],
+        ["env", "FOO=1", "timeout", "5", "sh", "-c", "gh pr merge 1"],
+        ["timeout", "5", "env", "FOO=1", "sh", "-c", "gh pr merge 1"],
+        ["env", "sh", "-c", "echo ok && gh pr merge 1"],
+        ["timeout", "5", "sh", "-c", "echo ok; gh pr merge 1"],
+    ],
+)
+def test_wrapped_shell_regression_cases_are_refused(command: list[str] | str) -> None:
+    assert command_mutates_github(command) is True
+    with pytest.raises(IsolationError, match="mutation"):
+        authorize_command("reviewer", command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["env", "echo", "hello"],
+        ["timeout", "5", "echo", "hello"],
+        ["env", "FOO=bar", "gh", "pr", "view", "1"],
+        ["env", "-C", "/tmp", "gh", "pr", "view", "1"],
+        ["timeout", "5", "gh", "pr", "view", "1"],
+    ],
+)
+def test_wrapped_shell_allowed_cases_remain_allowed(command: list[str] | str) -> None:
+    assert command_mutates_github(command) is False
+    authorize_command("reviewer", command)
