@@ -174,6 +174,8 @@ def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Pa
     executor = _FakeExecutor(
         [
             SimpleNamespace(ok=True, output='{"blocking": []}'),
+            # The first builder route and the one it fails over to.
+            SimpleNamespace(ok=False, output='{"blocking": []}'),
             SimpleNamespace(ok=False, output='{"blocking": []}'),
             SimpleNamespace(ok=True, output='{"status":"PASS","findings":[],"detail":"clean"}'),
             SimpleNamespace(ok=True, output="not json"),
@@ -191,8 +193,8 @@ def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Pa
 
     review = deps["reviewer_call"]("pc/gemini-gamma:free", bundle)
     assert sd._evaluate_review_result(review) is None
-    assert executor.calls[2]["tools"] is False
-    assert "PASS requires an empty findings list" in executor.calls[2]["prompt"]
+    assert executor.calls[3]["tools"] is False
+    assert "PASS requires an empty findings list" in executor.calls[3]["prompt"]
     for bad in (
         deps["reviewer_call"]("pc/gemini-gamma:free", bundle),
         deps["reviewer_call"]("pc/gemini-gamma:free", bundle),
