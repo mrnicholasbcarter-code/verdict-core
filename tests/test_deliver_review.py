@@ -263,13 +263,20 @@ def _git_real_gh_stub_runner(head_sha: str, gh_calls: list[list[str]]):
                     {
                         "total_count": 1,
                         "check_runs": [
-                            {"name": "ci", "status": "completed", "conclusion": "success"}
+                            {
+                                "name": "ci",
+                                "status": "completed",
+                                "conclusion": "success",
+                                "head_sha": head_sha,
+                            }
                         ],
                     }
                 ),
             )
         if call[:2] == ["gh", "api"] and call[2].endswith("/status"):
-            return CommandResult(0, json.dumps({"state": "success", "total_count": 0}))
+            return CommandResult(
+                0, json.dumps({"state": "success", "total_count": 0, "sha": head_sha})
+            )
         return CommandResult(1, "", "unexpected gh call in revalidation test")
 
     return runner

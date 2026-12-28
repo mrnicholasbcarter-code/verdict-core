@@ -12,12 +12,23 @@ from __future__ import annotations
 import shlex
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from urllib.parse import urlparse
 
 READ_ONLY_ROLES = frozenset({"scout", "researcher", "research", "reviewer", "review"})
 BUILDER_ROLES = frozenset({"worker", "implement", "builder"})
 DELIVERY_ROLES = frozenset({"delivery", "operator"})
+KNOWN_ROLES = READ_ONLY_ROLES | BUILDER_ROLES | DELIVERY_ROLES
 _GITHUB_TOKEN_KEYS = frozenset(
-    {"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"}
+    {
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "VERDICT_GITHUB_TOKEN",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GH_CONFIG_DIR",
+    }
 )
 _GH_GLOBAL_VALUE_FLAGS = frozenset({"-R", "--repo", "--hostname"})
 _GH_READ_PAIRS = frozenset(
@@ -44,6 +55,39 @@ _HTTP_READ_METHODS = frozenset({"GET", "HEAD"})
 _GIT_WRITE_VERBS = frozenset(
     {"push", "commit", "merge", "rebase", "tag", "am", "cherry-pick", "reset"}
 )
+_GIT_GLOBAL_VALUE_FLAGS = frozenset(
+    {
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--super-prefix",
+        "--config-env",
+        "--exec-path",
+    }
+)
+_SHELL_BINARIES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+_WRAPPER_BINARIES = frozenset({"env", "timeout", "nice", "nohup", "stdbuf", "time"})
+_CHAIN_TOKENS = frozenset({"&&", "||", ";", "|", "&"})
+_GH_API_BODY_FLAGS = frozenset({"-f", "--raw-field", "-F", "--field", "--input"})
+_CURL_BODY_FLAGS = frozenset(
+    {
+        "-d",
+        "--data",
+        "--data-raw",
+        "--data-binary",
+        "--data-urlencode",
+        "--data-ascii",
+        "--json",
+        "-F",
+        "--form",
+        "--form-string",
+        "-T",
+        "--upload-file",
+    }
+)
+_GITHUB_WRITE_PATH_PARTS = frozenset({"merge", "reviews", "labels"})
 
 
 class IsolationError(PermissionError):
@@ -51,10 +95,13 @@ class IsolationError(PermissionError):
 
 
 def normalize_role(role: object) -> str:
-    """Return a non-empty role name, or refuse."""
+    """Return a known non-empty role name, or refuse."""
     if not isinstance(role, str) or not role.strip():
         raise IsolationError("worker role missing")
-    return role.strip().lower()
+    name = role.strip().lower()
+    if name not in KNOWN_ROLES:
+        raise IsolationError(f"unknown worker role: {name}")
+    return name
 
 
 def contained_path(output_dir: Path | str, candidate: Path | str) -> Path:
@@ -126,19 +173,13 @@ def isolate_worker_env(role: object, environ: Mapping[str, str] | None) -> dict[
 def command_mutates_github(command: Sequence[str] | str | None) -> bool:
     """Return True when ``command`` can mutate GitHub or git history.
 
-    Unknown or empty commands fail closed (treated as mutating).
+    Unknown or empty commands fail closed (treated as mutating). Wrappers,
+    shells and chained commands are unwrapped; an unparseable wrapper mutates.
     """
-    tokens = _tokens(command)
-    if not tokens:
+    commands = _expand_commands(command)
+    if not commands:
         return True
-    binary = Path(tokens[0]).name.lower()
-    if binary in {"gh", "gh.exe"}:
-        return _gh_mutates(tokens[1:])
-    if binary in {"git", "git.exe"}:
-        return _git_mutates(tokens[1:])
-    if _looks_like_github_http(tokens):
-        return _http_mutates(tokens)
-    return False
+    return any(_simple_command_mutates(item) for item in commands)
 
 
 def authorize_command(role: object, command: Sequence[str] | str | None) -> None:
@@ -180,6 +221,147 @@ def _tokens(command: Sequence[str] | str | None) -> list[str]:
     return [str(part) for part in command if str(part)]
 
 
+def _expand_commands(command: Sequence[str] | str | None) -> list[list[str]]:
+    if isinstance(command, str):
+        if _has_unquoted_chain(command):
+            parts = _split_shell_chain(command)
+            if parts is None:
+                return []
+            expanded: list[list[str]] = []
+            for part in parts:
+                expanded.extend(_expand_commands(part))
+            return expanded
+        tokens = _tokens(command)
+    else:
+        tokens = _tokens(command)
+        if any(token in _CHAIN_TOKENS for token in tokens):
+            return _split_token_chain(tokens)
+    if not tokens:
+        return []
+    unwrapped = _unwrap_tokens(tokens)
+    if unwrapped is None:
+        return []
+    if unwrapped is not tokens and unwrapped != tokens:
+        return _expand_commands(unwrapped)
+    return [unwrapped]
+
+
+def _has_unquoted_chain(command: str) -> bool:
+    return any(marker in command for marker in ("&&", "||", ";", "|"))
+
+
+def _split_shell_chain(command: str) -> list[str] | None:
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            buf.append(char)
+            if char == quote:
+                quote = ""
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            buf.append(char)
+            index += 1
+            continue
+        if command.startswith("&&", index) or command.startswith("||", index):
+            parts.append("".join(buf).strip())
+            buf = []
+            index += 2
+            continue
+        if char in {";", "|"}:
+            parts.append("".join(buf).strip())
+            buf = []
+            index += 1
+            continue
+        buf.append(char)
+        index += 1
+    if quote:
+        return None
+    parts.append("".join(buf).strip())
+    return [part for part in parts if part]
+
+
+def _split_token_chain(tokens: Sequence[str]) -> list[list[str]]:
+    groups: list[list[str]] = []
+    current: list[str] = []
+    for token in tokens:
+        if token in _CHAIN_TOKENS:
+            if current:
+                groups.extend(_expand_commands(current))
+                current = []
+            continue
+        current.append(token)
+    if current:
+        groups.extend(_expand_commands(current))
+    return groups
+
+
+def _unwrap_tokens(tokens: Sequence[str]) -> list[str] | None:
+    words = list(tokens)
+    if not words:
+        return []
+    first = words[0]
+    if first.startswith("(") or first.endswith(")"):
+        stripped = first.strip("()")
+        rest = [stripped, *words[1:]] if stripped else list(words[1:])
+        return rest
+    binary = Path(first).name.lower()
+    if binary in _SHELL_BINARIES:
+        if "-c" not in words:
+            return None
+        index = words.index("-c")
+        if index + 1 >= len(words):
+            return None
+        return _tokens(words[index + 1])
+    if binary == "env":
+        index = 1
+        while index < len(words) and (
+            words[index].startswith("-")
+            or ("=" in words[index] and not words[index].startswith("-"))
+        ):
+            if words[index] in {"-u", "--unset"}:
+                index += 2
+                continue
+            index += 1
+        return words[index:]
+    if binary == "timeout":
+        index = 1
+        while index < len(words) and words[index].startswith("-"):
+            if words[index] in {"-k", "--kill-after", "-s", "--signal"}:
+                index += 2
+                continue
+            index += 1
+        if index < len(words):
+            index += 1
+        return words[index:]
+    if binary in _WRAPPER_BINARIES:
+        index = 1
+        while index < len(words) and words[index].startswith("-"):
+            index += 1
+        return words[index:]
+    return words
+
+
+def _simple_command_mutates(tokens: Sequence[str]) -> bool:
+    if not tokens:
+        return True
+    binary = Path(tokens[0]).name.lower()
+    if binary in {"gh", "gh.exe"}:
+        return _gh_mutates(tokens[1:])
+    if binary in {"git", "git.exe"}:
+        return _git_mutates(tokens[1:])
+    if binary in {"curl", "curl.exe", "wget"}:
+        return _http_mutates(tokens)
+    if _github_urls(tokens):
+        return _http_mutates(tokens)
+    return False
+
+
 def _strip_gh_globals(tokens: Sequence[str]) -> list[str]:
     out: list[str] = []
     skip = False
@@ -200,15 +382,17 @@ def _gh_mutates(tokens: Sequence[str]) -> bool:
     words = _strip_gh_globals(tokens)
     if not words:
         return True
-    if words[0] == "api":
+    if words[0].lower() == "api":
         return _gh_api_mutates(words[1:])
-    pair = (words[0], words[1]) if len(words) > 1 else (words[0],)
-    return not (pair in _GH_READ_PAIRS or (words[0],) in _GH_READ_PAIRS)
+    verb = words[0].lower()
+    action = words[1].lower() if len(words) > 1 else ""
+    pair = (verb, action) if action else (verb,)
+    return not (pair in _GH_READ_PAIRS or (verb,) in _GH_READ_PAIRS)
 
 
 def _gh_api_mutates(tokens: Sequence[str]) -> bool:
     method = "GET"
-    saw_input = False
+    saw_body = False
     index = 0
     while index < len(tokens):
         token = tokens[index]
@@ -218,44 +402,115 @@ def _gh_api_mutates(tokens: Sequence[str]) -> bool:
             method = tokens[index + 1].upper()
             index += 2
             continue
-        if token.startswith("-X") and token != "-X":
+        if token.startswith("--method="):
+            method = token.split("=", 1)[1].upper() or method
+        elif token.startswith("-X") and token != "-X":
             method = token[2:].upper() or method
-        if token == "--input":
-            saw_input = True
+        if token in _GH_API_BODY_FLAGS or token.startswith("--input="):
+            saw_body = True
+        if any(token.startswith(f"{flag}=") for flag in ("--field", "--raw-field", "--input")):
+            saw_body = True
         index += 1
     if method not in _HTTP_READ_METHODS:
         return True
-    return saw_input
+    return saw_body
+
+
+def _git_subcommand(tokens: Sequence[str]) -> str:
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _GIT_GLOBAL_VALUE_FLAGS:
+            index += 2
+            continue
+        if any(
+            token.startswith(f"{flag}=")
+            for flag in _GIT_GLOBAL_VALUE_FLAGS
+            if flag.startswith("--")
+        ):
+            index += 1
+            continue
+        if token.startswith("-"):
+            index += 1
+            continue
+        return token.lower()
+    return ""
 
 
 def _git_mutates(tokens: Sequence[str]) -> bool:
-    words = [token for token in tokens if not token.startswith("-")]
-    if not words:
+    verb = _git_subcommand(tokens)
+    if not verb:
         return True
-    return words[0] in _GIT_WRITE_VERBS
+    return verb in _GIT_WRITE_VERBS
 
 
 def _read_only_git_write(command: Sequence[str] | str | None) -> bool:
-    tokens = _tokens(command)
-    if not tokens:
-        return True
-    return Path(tokens[0]).name.lower() in {"git", "git.exe"} and _git_mutates(tokens[1:])
+    for tokens in _expand_commands(command):
+        if (
+            tokens
+            and Path(tokens[0]).name.lower() in {"git", "git.exe"}
+            and _git_mutates(tokens[1:])
+        ):
+            return True
+    return False
 
 
-def _looks_like_github_http(tokens: Sequence[str]) -> bool:
-    joined = " ".join(tokens).lower()
-    return "api.github.com" in joined or "/pulls/" in joined or "/issues/" in joined
+def _github_host(hostname: str | None) -> bool:
+    host = (hostname or "").lower()
+    return host == "api.github.com" or host == "github.com" or host.endswith(".github.com")
+
+
+def _github_urls(tokens: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    found: list[tuple[str, str]] = []
+    for token in tokens:
+        if "://" not in token:
+            continue
+        parsed = urlparse(token)
+        if _github_host(parsed.hostname):
+            found.append(((parsed.hostname or "").lower(), parsed.path or ""))
+    return tuple(found)
+
+
+def _http_method(tokens: Sequence[str]) -> str:
+    method = "GET"
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        upper = token.upper()
+        if token in {"-X", "--request", "--method"} or upper in {"-X", "--REQUEST", "--METHOD"}:
+            if index + 1 < len(tokens):
+                method = tokens[index + 1].upper()
+            index += 2
+            continue
+        if token.startswith("-X") and token != "-X":
+            method = token[2:].upper() or method
+        if token.startswith("--request=") or token.startswith("--method="):
+            method = token.split("=", 1)[1].upper() or method
+        index += 1
+    return method
+
+
+def _http_has_body(tokens: Sequence[str]) -> bool:
+    for token in tokens:
+        if token in _CURL_BODY_FLAGS:
+            return True
+        if token.startswith("--data") or token.startswith("--form") or token.startswith("--json"):
+            return True
+        if token.startswith("-d") and token != "-d":
+            return True
+        if token.startswith("-F") and token != "-F":
+            return True
+        if token.startswith("-T") and token != "-T":
+            return True
+    return False
 
 
 def _http_mutates(tokens: Sequence[str]) -> bool:
-    method = "GET"
-    for index, token in enumerate(tokens):
-        upper = token.upper()
-        if upper in {"-X", "--REQUEST", "-METHOD"} and index + 1 < len(tokens):
-            method = tokens[index + 1].upper()
-        if upper.startswith("METHOD="):
-            method = upper.split("=", 1)[1]
-    if method not in _HTTP_READ_METHODS:
+    method = _http_method(tokens)
+    if method not in _HTTP_READ_METHODS or _http_has_body(tokens):
         return True
-    joined = " ".join(tokens).lower()
-    return any(marker in joined for marker in ("/merge", "/reviews", "/labels"))
+    for _host, path in _github_urls(tokens):
+        parts = {part.lower() for part in path.split("/") if part}
+        if parts & _GITHUB_WRITE_PATH_PARTS:
+            return True
+    return False

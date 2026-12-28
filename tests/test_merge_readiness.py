@@ -78,3 +78,12 @@ def test_empty_check_name_fails_closed() -> None:
         checks=[{"name": "", "status": "completed", "conclusion": "success", "head_sha": HEAD}]
     )
     assert evaluate_merge_readiness(evidence).reason == "check name missing"
+
+
+def test_missing_or_empty_check_status_fails_closed() -> None:
+    missing = _ready(checks=[{"name": "ci-ok", "conclusion": "success", "head_sha": HEAD}])
+    empty = _ready(
+        checks=[{"name": "ci-ok", "status": "", "conclusion": "success", "head_sha": HEAD}]
+    )
+    assert evaluate_merge_readiness(missing).reason == "check ci-ok is not complete"
+    assert evaluate_merge_readiness(empty).reason == "check ci-ok is not complete"

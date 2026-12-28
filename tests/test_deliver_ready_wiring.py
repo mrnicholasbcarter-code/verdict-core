@@ -85,10 +85,17 @@ class GhRunner(FakeRunner):
             )
         if call[:2] == ["gh", "api"] and call[2].endswith("/status"):
             self.calls.append(call)
-            return CommandResult(0, json.dumps({"state": "success", "total_count": 0}))
+            return CommandResult(
+                0, json.dumps({"state": "success", "total_count": 0, "sha": self.head})
+            )
         if call[:2] == ["gh", "api"] and "/check-runs" in call[2]:
             self.calls.append(call)
-            run = {"name": "ci", "status": "completed", "conclusion": self.checks}
+            run = {
+                "name": "ci",
+                "status": "completed",
+                "conclusion": self.checks,
+                "head_sha": self.head,
+            }
             return CommandResult(0, json.dumps({"total_count": 1, "check_runs": [run]}))
         return super().__call__(argv, cwd)
 

@@ -116,11 +116,19 @@ def test_github_mutation_surface_is_detected(command: list[str] | str) -> None:
         ["gh", "api", "repos/o/r/pulls/1"],
         ["gh", "-R", "o/r", "api", "-X", "GET", "repos/o/r/issues/1"],
         ["ocr", "review", "--repo", "."],
+        ["curl", "https://example.test/?next=https://api.github.com/repos/o/r/pulls/1"],
     ],
 )
 def test_read_only_github_surface_is_allowed_for_reviewers(command: list[str]) -> None:
     assert command_mutates_github(command) is False
     authorize_command("reviewer", command)
+
+
+def test_github_http_host_is_parsed_not_substring_matched() -> None:
+    spoof = ["curl", "https://evil.example/redirect?u=https://api.github.com/merge"]
+    real = ["curl", "-X", "PUT", "https://api.github.com/repos/o/r/pulls/1/merge"]
+    assert command_mutates_github(spoof) is False
+    assert command_mutates_github(real) is True
 
 
 def test_empty_command_and_unknown_gh_verb_fail_closed() -> None:
@@ -140,10 +148,73 @@ def test_delivery_role_may_hold_mutation_surface() -> None:
 
 def test_worker_env_strips_github_tokens_and_refuses_missing_env() -> None:
     cleaned = isolate_worker_env(
-        "reviewer", {"PATH": "/bin", "GH_TOKEN": "tok", "GITHUB_TOKEN": "tok2", "HOME": "/tmp"}
+        "reviewer",
+        {
+            "PATH": "/bin",
+            "GH_TOKEN": "tok",
+            "GITHUB_TOKEN": "tok2",
+            "GH_ENTERPRISE_TOKEN": "tok3",
+            "GITHUB_ENTERPRISE_TOKEN": "tok4",
+            "VERDICT_GITHUB_TOKEN": "tok5",
+            "GIT_ASKPASS": "/bin/ask",
+            "SSH_ASKPASS": "/bin/ask",
+            "GH_CONFIG_DIR": "/tmp/gh",
+            "HOME": "/tmp",
+        },
     )
-    assert "GH_TOKEN" not in cleaned
-    assert "GITHUB_TOKEN" not in cleaned
+    for key in (
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "GH_ENTERPRISE_TOKEN",
+        "GITHUB_ENTERPRISE_TOKEN",
+        "VERDICT_GITHUB_TOKEN",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GH_CONFIG_DIR",
+    ):
+        assert key not in cleaned
     assert cleaned["PATH"] == "/bin"
     with pytest.raises(IsolationError, match="environment missing"):
         isolate_worker_env("scout", None)
+    with pytest.raises(IsolationError, match="unknown"):
+        isolate_worker_env("oracle", {"PATH": "/bin"})
+    with pytest.raises(IsolationError, match="unknown"):
+        authorize_command("oracle", ["gh", "pr", "view", "1"])
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["git", "-C", "/tmp/repo", "push", "origin", "HEAD"],
+        ["git", "-c", "user.name=x", "commit", "-m", "x"],
+        ["git", "--git-dir", "/tmp/repo/.git", "push"],
+        ["git", "--work-tree", "/tmp/wt", "--git-dir", "/tmp/repo/.git", "PUSH"],
+        ["git", "--namespace", "n", "commit", "-m", "x"],
+        ["env", "GH_TOKEN=x", "gh", "pr", "merge", "1"],
+        ["timeout", "5", "gh", "pr", "merge", "1"],
+        ["sh", "-c", "gh pr merge 1"],
+        ["bash", "-c", "git push origin HEAD"],
+        "gh pr view 1 && gh pr merge 1",
+        "true; gh issue close 2",
+        "gh pr view 1 | gh pr merge 1",
+        ["gh", "api", "-f", "title=x", "repos/o/r/issues"],
+        ["gh", "api", "--raw-field", "title=x", "repos/o/r/issues"],
+        ["gh", "api", "-F", "title=x", "repos/o/r/issues"],
+        ["gh", "api", "--field", "title=x", "repos/o/r/issues"],
+        ["gh", "api", "--input", "body.json", "repos/o/r/issues"],
+        ["gh", "api", "--input=body.json", "repos/o/r/issues"],
+        ["gh", "api", "--method=POST", "repos/o/r/issues"],
+        ["curl", "-d", "{}", "https://api.github.com/repos/o/r/issues"],
+        ["curl", "--data", "{}", "https://api.github.com/repos/o/r/issues"],
+        ["curl", "--json", "{}", "https://api.github.com/repos/o/r/issues"],
+        ["curl", "-F", "file=@x", "https://api.github.com/repos/o/r/issues"],
+        ["curl", "--form", "file=@x", "https://api.github.com/repos/o/r/issues"],
+        ["curl", "-T", "file", "https://api.github.com/repos/o/r/issues"],
+        ["curl", "-XPOST", "https://api.github.com/repos/o/r/issues"],
+        ["curl", "--request=DELETE", "https://api.github.com/repos/o/r/issues/1"],
+    ],
+)
+def test_command_blocking_bypasses_are_refused(command: list[str] | str) -> None:
+    assert command_mutates_github(command) is True
+    with pytest.raises(IsolationError, match="mutation"):
+        authorize_command("reviewer", command)

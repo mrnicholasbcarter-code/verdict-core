@@ -61,7 +61,7 @@ def evaluate_merge_readiness(evidence: Mapping[str, Any] | None) -> MergeReadine
         if check_head != head:
             return MergeReadiness(False, f"check {name} is not on exact head", head)
         status = str(item.get("status") or "").lower()
-        if status and status != "completed":
+        if status != "completed":
             return MergeReadiness(False, f"check {name} is not complete", head)
         conclusion = str(item.get("conclusion") or "").lower()
         if conclusion not in _GREEN:

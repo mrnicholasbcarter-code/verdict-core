@@ -89,6 +89,7 @@ class ReviewEvidence:
     level: str
     implementer_families: tuple[str, ...]
     reviewer_family: str
+    head_sha: str = ""
 
 
 @dataclass(frozen=True)
@@ -367,6 +368,7 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
             ),
             implementer_families=implementer_families,
             reviewer_family=route_family(reviewer_route),
+            head_sha=integration,
         ),
         repository=request.repository,
     )

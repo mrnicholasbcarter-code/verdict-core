@@ -41,11 +41,14 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _plan_at(level: str) -> DeliverPlan:
     plan = _plan()
-    return replace(plan, review=replace(plan.review, level=level, implementer_families=("claude",)))
+    return replace(
+        plan,
+        review=replace(plan.review, level=level, implementer_families=("claude",), head_sha=HEAD),
+    )
 
 
 def _run(conclusion: str | None, status: str = "completed") -> dict[str, Any]:
-    return {"name": "ci", "status": status, "conclusion": conclusion}
+    return {"name": "ci", "status": status, "conclusion": conclusion, "head_sha": HEAD}
 
 
 class FakeGh:
@@ -68,7 +71,11 @@ class FakeGh:
         # One head per ``gh pr view``; the last repeats. Lets a test move the head mid-run.
         self.heads = list(heads) if heads is not None else None
         self.ready_rc = ready_rc
-        self.statuses = statuses if statuses is not None else {"state": "success", "total_count": 0}
+        self.statuses = (
+            statuses
+            if statuses is not None
+            else {"state": "success", "total_count": 0, "sha": HEAD}
+        )
         self.total_count = total_count
         self.page_size = page_size
         self._current_poll: list[dict[str, Any]] = []
@@ -432,11 +439,11 @@ def test_a_different_full_head_stops_with_head_moved() -> None:
     assert gh.calls_with("gh", "pr", "ready") == []
 
 
-def test_abbreviated_expected_value_still_matches_the_full_head_it_prefixes() -> None:
+def test_abbreviated_expected_value_fails_closed_for_exact_head_readiness() -> None:
     gh = FakeGh(head=HEAD)
     outcome = _gate_expecting(HEAD[:12], gh)
-    assert outcome.ready
-    assert len(gh.calls_with("gh", "pr", "ready")) == 1
+    assert not outcome.ready
+    assert gh.calls_with("gh", "pr", "ready") == []
 
 
 def test_exact_forty_character_head_passes() -> None:
@@ -497,7 +504,12 @@ def test_total_count_larger_than_what_was_read_fails_closed() -> None:
 def test_status_only_repository_with_green_statuses_passes() -> None:
     gh = FakeGh(
         polls=[[]],
-        statuses={"state": "success", "total_count": 2, "statuses": [{"state": "success"}] * 2},
+        statuses={
+            "state": "success",
+            "total_count": 2,
+            "sha": HEAD,
+            "statuses": [{"state": "success", "context": "legacy-ci"}] * 2,
+        },
     )
     outcome = _gate(_plan_at("family"), gh)
     assert outcome.ready
@@ -638,6 +650,27 @@ def test_summary_survives_a_red_check_a_moved_head_and_a_pending_check() -> None
 def test_positional_outcome_construction_still_works() -> None:
     outcome = ready_gate.PrReadyOutcome(True, None, "ok", True, 2)
     assert outcome.extra_review is None
+
+
+def test_mismatched_check_head_fails_closed() -> None:
+    gh = FakeGh(polls=[[{**_run("success"), "head_sha": "f" * 40}]])
+    outcome = _gate(_plan_at("family"), gh)
+    assert not outcome.ready
+    assert gh.calls_with("gh", "pr", "ready") == []
+
+
+def test_mismatched_review_head_fails_closed() -> None:
+    plan = _plan_at("family")
+    plan = replace(plan, review=replace(plan.review, head_sha="f" * 40))
+    outcome = _gate(plan, FakeGh())
+    assert not outcome.ready
+
+
+def test_blank_check_name_fails_closed() -> None:
+    gh = FakeGh(polls=[[{**_run("success"), "name": ""}]])
+    outcome = _gate(_plan_at("family"), gh)
+    assert not outcome.ready
+    assert gh.calls_with("gh", "pr", "ready") == []
 
 
 def test_ready_gate_passes_repo_when_supplied() -> None:

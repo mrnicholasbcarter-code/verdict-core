@@ -143,6 +143,7 @@ def test_diagnose_writes_local_evidence_and_does_not_mutate(tmp_path: Path) -> N
     assert verdict.action == "repair"
     payload = json.loads((tmp_path / EVIDENCE_FILE).read_text(encoding="utf-8"))
     assert payload["classification"]["reason"] == "repair"
+    assert payload["classification"]["category"] == "code"
     joined = [" ".join(call) for call in runner.calls]
     assert not any("rerun" in item or "comment" in item or "push" in item for item in joined)
 

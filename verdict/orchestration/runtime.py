@@ -135,6 +135,7 @@ from verdict.orchestration.worker_context import (
     observe_research_sources,
     reuse_research_pack,
 )
+from verdict.orchestration.worker_isolation import IsolationError
 from verdict.paths import verdict_home
 from verdict.relay import admission_proof, dispatch_scope
 from verdict.security import redact_text
@@ -2773,6 +2774,8 @@ class DagRuntime:
             from verdict.orchestration.worker_isolation import authorize_write
 
             pack_path = authorize_write("researcher", pack_path, output_dir=self.run_dir.resolve())
+        except IsolationError:
+            raise
         except Exception:
             return
         source_revisions = {

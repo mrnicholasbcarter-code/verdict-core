@@ -238,7 +238,7 @@ def _run_with_watchdog(
 ) -> OcrRun:
     import signal
 
-    environment = {**os.environ, **env}
+    environment = isolate_worker_env("reviewer", {**os.environ, **dict(env)})
     try:
         argv = owned_worker_command(list(argv), environment)
     except OwnershipError as exc:
@@ -570,7 +570,11 @@ def _write_ocr_changed_test_include_rule(directory: Path, include_paths: Sequenc
     excludes itself; we only add the needed includes.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "verdict-ocr-changed-test-include.json"
+    path = authorize_write(
+        "reviewer",
+        directory / "verdict-ocr-changed-test-include.json",
+        output_dir=directory.resolve(),
+    )
     payload: dict[str, object] = {"include": list(include_paths)}
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path
