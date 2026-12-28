@@ -187,6 +187,20 @@ def test_screen_without_consent_sends_nothing(tmp_path):
     assert not (tmp_path / "health.json").exists()
 
 
+def test_screen_continues_to_next_route_after_one_dropped_connection(tmp_path):
+    calls = []
+
+    def send(route, payload, timeout):
+        calls.append(route)
+        if route == "alias/strong":
+            return ProbeExchange(http_status=None, ok=False, error_category="timeout")
+        return passing([])(route, payload, timeout)
+
+    report = screen(tmp_path, [], transport=send, max_per_provider=5, max_routes=2)
+    assert "q/model" in calls
+    assert report["routes_checked"] == 2
+
+
 def test_screen_caps_strongest_first_alias_dedupe_and_subscription_proof(tmp_path):
     calls = []
     report = screen(tmp_path, calls, capacities=("free", "subscription"))
