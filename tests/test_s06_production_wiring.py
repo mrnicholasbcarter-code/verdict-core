@@ -43,6 +43,7 @@ def test_wait_checks_records_ci_gate_evidence(tmp_path: Path) -> None:
     evidence = tmp_path / "s06_fault_events.jsonl"
     os.environ[CI_FAILURE_ENV] = "1"
     os.environ[FAULT_EVIDENCE_ENV] = str(evidence)
+    os.environ["VERDICT_S06_NONCE"] = "fresh-nonce"
     try:
         observed = read_checks("a" * 40, ctx=None, root=Path("."), deps={})  # type: ignore[arg-type]
         from verdict.orchestration.s06_faults import record_fault_evidence
@@ -59,9 +60,13 @@ def test_wait_checks_records_ci_gate_evidence(tmp_path: Path) -> None:
     finally:
         os.environ.pop(CI_FAILURE_ENV, None)
         os.environ.pop(FAULT_EVIDENCE_ENV, None)
+        os.environ.pop("VERDICT_S06_NONCE", None)
     assert observed is not None
     records = load_fault_evidence(run_dir=tmp_path, evidence_path=evidence)
-    assert any(item.get("ci_gate_failed") is True for item in records)
+    assert any(
+        item.get("ci_gate_failed") is True and item.get("fault_nonce") == "fresh-nonce"
+        for item in records
+    )
 
 
 def test_load_story_evidence_reads_receipt_delivery_and_research(

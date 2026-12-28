@@ -176,9 +176,10 @@ class SelfBuildProof:
         fault_evidence: dict[str, Any] | None = None
         previous_fault = os.environ.get(FAULT_ENV)
         previous_evidence = os.environ.get("VERDICT_S06_EVIDENCE")
+        previous_nonce = os.environ.get("VERDICT_S06_NONCE")
         try:
             if self.fault is not None:
-                fault_evidence = self._arm_execution_fault(harness, self.fault)
+                fault_evidence = self._arm_execution_fault(harness, self.fault, issue=number)
             story = dict(self.ports.story_run(number))
             if not story:
                 raise SelfBuildProofError(f"story run for #{number} returned empty evidence")
@@ -208,6 +209,10 @@ class SelfBuildProof:
                 os.environ.pop("VERDICT_S06_EVIDENCE", None)
             else:
                 os.environ["VERDICT_S06_EVIDENCE"] = previous_evidence
+            if previous_nonce is None:
+                os.environ.pop("VERDICT_S06_NONCE", None)
+            else:
+                os.environ["VERDICT_S06_NONCE"] = previous_nonce
 
         closeout = dict(self.ports.closeout_status(number))
         merge = self.refuse_unauthorized_merge(number)
@@ -275,12 +280,22 @@ class SelfBuildProof:
                 record["labeled_receipt"] = apply_fault_to_receipt(receipt, fault_evidence)
         return record, fault_evidence
 
-    def _arm_execution_fault(self, harness: FaultHarness, fault_type: str) -> dict[str, Any]:
+    def _arm_execution_fault(
+        self, harness: FaultHarness, fault_type: str, *, issue: int
+    ) -> dict[str, Any]:
         os.environ[FAULT_ENV] = fault_type
+        import secrets
+
+        from verdict.orchestration.s06_faults import clear_story_fault_files
+        from verdict.paths import verdict_home
+
+        nonce = secrets.token_hex(16)
+        os.environ["VERDICT_S06_NONCE"] = nonce
         evidence_path = self.output_dir / "s06_fault_events.jsonl"
         if evidence_path.exists():
             evidence_path.unlink()
         os.environ["VERDICT_S06_EVIDENCE"] = str(evidence_path)
+        clear_story_fault_files(home=verdict_home(), issue=issue)
         try:
             if fault_type == "ci_failure":
                 harness.arm_ci_failure()
@@ -641,17 +656,21 @@ def fault_fired_in_story(story: Mapping[str, Any], fault_type: str) -> bool:
         item = story.get(key)
         if isinstance(item, Mapping):
             records.append(item)
+    nonce = os.environ.get("VERDICT_S06_NONCE") or ""
+    if not nonce:
+        return False
+    matched = [record for record in records if record.get("fault_nonce") == nonce]
     if fault_type == "ci_failure":
         return any(
             record.get("fault_type") == "ci_failure" and record.get("ci_gate_failed") is True
-            for record in records
+            for record in matched
         )
     if fault_type == "network_partition":
         return any(
             record.get("fault_type") == "network_partition"
             and record.get("gateway_attempted") is True
             and record.get("connection_refused") is True
-            for record in records
+            for record in matched
         )
     return story.get("fault_fired") is True and story.get("fault_type") == fault_type
 

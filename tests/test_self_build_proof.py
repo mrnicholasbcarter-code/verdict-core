@@ -438,11 +438,14 @@ def test_ci_failure_genuine_gate_failure_recovers(tmp_path: Path) -> None:
         if n["count"] == 1:
             story["ok"] = False
             story["state"] = "blocked"
+            import os
+
             story["s06_fault"] = {
                 "fault_type": "ci_failure",
                 "fault_fired": True,
                 "ci_gate_failed": True,
                 "source": "wait_checks",
+                "fault_nonce": os.environ.get("VERDICT_S06_NONCE"),
             }
         return story
 
@@ -474,12 +477,15 @@ def test_network_partition_genuine_refusal_recovers(
         if n["count"] == 1:
             story["ok"] = False
             story["state"] = "blocked"
+            import os
+
             story["s06_fault"] = {
                 "fault_type": "network_partition",
                 "fault_fired": True,
                 "gateway_attempted": True,
                 "connection_refused": True,
                 "source": "execute",
+                "fault_nonce": os.environ.get("VERDICT_S06_NONCE"),
             }
         return story
 
@@ -494,6 +500,133 @@ def test_network_partition_genuine_refusal_recovers(
     assert report["fault"]["fault_fired"] is True
     assert report["fault"]["recovered"] is True
     assert report["runs"][0]["claim"] == "autonomous"
+
+
+def _write_stale_fault(home: Path, fault_type: str) -> Path:
+    run_dir = home / "repos" / "repo" / "runs" / "story-10-abc"
+    run_dir.mkdir(parents=True)
+    payload = {
+        "fault_type": fault_type,
+        "fault_fired": True,
+        "fault_nonce": "stale-nonce",
+        "source": "stale",
+    }
+    if fault_type == "ci_failure":
+        payload["ci_gate_failed"] = True
+    else:
+        payload["gateway_attempted"] = True
+        payload["connection_refused"] = True
+    path = run_dir / "s06_fault.json"
+    path.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+    return path
+
+
+def _story_loading_stale_fault(number: int, *, home: Path, ready: bool) -> dict[str, object]:
+    story = _ready_story(number) if ready else _blocked_story(number)
+    evidence = load_story_evidence(f"story-{number}-abc", home=home, root=home)
+    story.update(evidence)
+    return story
+
+
+def test_stale_ci_failure_file_ready_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    stale = _write_stale_fault(home, "ci_failure")
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+
+    class Ident:
+        key = "repo"
+
+    monkeypatch.setattr("verdict.repository_identity.resolve_repository", lambda root: Ident())
+    ports = _ports()
+    ports.story_run = lambda number: _story_loading_stale_fault(number, home=home, ready=True)
+    runner = _runner(tmp_path, ports=ports, fault="ci_failure")
+    with pytest.raises(SelfBuildProofError, match="did not fire"):
+        runner.run_proof(10)
+    assert stale.exists() is False
+
+
+def test_stale_ci_failure_file_blocked_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    _write_stale_fault(home, "ci_failure")
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+
+    class Ident:
+        key = "repo"
+
+    monkeypatch.setattr("verdict.repository_identity.resolve_repository", lambda root: Ident())
+    ports = _ports()
+    ports.story_run = lambda number: _story_loading_stale_fault(number, home=home, ready=False)
+    runner = _runner(tmp_path, ports=ports, fault="ci_failure")
+    with pytest.raises(SelfBuildProofError, match="did not fire"):
+        runner.run_proof(10)
+
+
+def test_stale_network_partition_file_ready_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    home = tmp_path / "home"
+    _write_stale_fault(home, "network_partition")
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+
+    class Ident:
+        key = "repo"
+
+    monkeypatch.setattr("verdict.repository_identity.resolve_repository", lambda root: Ident())
+    server = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("VERDICT_SERVE_URL", f"http://127.0.0.1:{port}")
+    ports = _ports()
+    ports.story_run = lambda number: _story_loading_stale_fault(number, home=home, ready=True)
+    try:
+        runner = _runner(tmp_path, ports=ports, fault="network_partition")
+        with pytest.raises(SelfBuildProofError, match="did not fire"):
+            runner.run_proof(10)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_stale_network_partition_file_blocked_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    home = tmp_path / "home"
+    _write_stale_fault(home, "network_partition")
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+
+    class Ident:
+        key = "repo"
+
+    monkeypatch.setattr("verdict.repository_identity.resolve_repository", lambda root: Ident())
+    server = HTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    monkeypatch.setenv("VERDICT_SERVE_URL", f"http://127.0.0.1:{port}")
+    ports = _ports()
+    ports.story_run = lambda number: _story_loading_stale_fault(number, home=home, ready=False)
+    try:
+        runner = _runner(tmp_path, ports=ports, fault="network_partition")
+        with pytest.raises(SelfBuildProofError, match="did not fire"):
+            runner.run_proof(10)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_fresh_nonce_ci_failure_still_recovers(tmp_path: Path) -> None:
+    test_ci_failure_genuine_gate_failure_recovers(tmp_path)
 
 
 def test_network_partition_requires_refused_first_run(

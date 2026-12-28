@@ -43,6 +43,7 @@ GATEWAY_URL_ENV = "VERDICT_GATEWAY"
 DEFAULT_GATEWAY_URL = "http://127.0.0.1:20128"
 FAULT_EVIDENCE_ENV = "VERDICT_S06_EVIDENCE"
 FAULT_EVIDENCE_NAME = "s06_fault.json"
+FAULT_NONCE_ENV = "VERDICT_S06_NONCE"
 
 
 class S06FaultError(ValueError):
@@ -265,6 +266,9 @@ def record_fault_evidence(
 ) -> dict[str, Any]:
     """Persist concrete fault-firing evidence from the stage that observed it."""
     record = dict(payload)
+    nonce = os.environ.get(FAULT_NONCE_ENV)
+    if nonce:
+        record["fault_nonce"] = nonce
     if run_dir is not None:
         path = Path(run_dir) / FAULT_EVIDENCE_NAME
         path.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
@@ -275,6 +279,18 @@ def record_fault_evidence(
         with dest.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
     return record
+
+
+def clear_story_fault_files(*, home: Path, issue: int) -> None:
+    """Delete leftover per-story s06_fault.json files before a new armed run."""
+    repos = Path(home) / "repos"
+    if not repos.is_dir():
+        return
+    for path in repos.glob(f"*/runs/story-{issue}-*/{FAULT_EVIDENCE_NAME}"):
+        try:
+            path.unlink()
+        except OSError:
+            continue
 
 
 def load_fault_evidence(
