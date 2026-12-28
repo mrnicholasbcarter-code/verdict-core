@@ -265,6 +265,12 @@ def transition(
     if lease is None:
         ledger.append("transition", fields, fence=fence)
     else:
+        if event is StoryEvent.DESIGN_APPROVED:
+            # Replan expects no work between the PLAN transition and its debit.
+            # Record the evidence only after all transition guards have passed.
+            from verdict.story_lifecycle.research import record_design_approval
+
+            record_design_approval(lease, evidence)
         lease.append("transition", fields)
     return target
 

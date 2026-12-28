@@ -46,7 +46,7 @@ from verdict.story_lifecycle.machine import (
 )
 from verdict.story_lifecycle.recovery import recover_takeover
 from verdict.story_lifecycle.repository import repository_state_dir
-from verdict.story_lifecycle.research import ResearchBasis, record_design_approval
+from verdict.story_lifecycle.research import ResearchBasis
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,12 +359,7 @@ def _dispatch(
     state, lease, ledger = ctx.state, ctx.lease, ctx.ledger
 
     def apply(event: StoryEvent, evidence: Mapping[str, Any]) -> StoryState:
-        next_state = transition(
-            state, event, evidence, ledger=ledger, fence=lease.fence, lease=lease
-        )
-        if event is StoryEvent.DESIGN_APPROVED:
-            record_design_approval(lease, evidence)
-        return next_state
+        return transition(state, event, evidence, ledger=ledger, fence=lease.fence, lease=lease)
 
     def block(reason: str) -> StoryState:
         return apply(StoryEvent.BLOCK, {"reason": reason})
