@@ -30,6 +30,8 @@ from verdict.metadata.records import (
 )
 from verdict.metadata.store import MetadataSnapshot
 from verdict.outcome_shadow import (
+    DEFAULT_MAX_EVENTS_BYTES,
+    DEFAULT_MAX_RECEIPT_BYTES,
     DEFAULT_MAX_ROOTS,
     ENV_ROOTS,
     METRIC_NAME,
@@ -1251,3 +1253,92 @@ def test_malformed_index_lines_are_skipped_and_logged(
         assert resolve_outcome_shadow_roots(None) == (run.resolve(),)
     malformed = [r.getMessage() for r in caplog.records if "malformed" in r.getMessage()]
     assert len(malformed) == 2
+
+
+def test_receipt_bytes_over_512kb_allowed_under_default_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
+    assert DEFAULT_MAX_RECEIPT_BYTES == 4_194_304
+    run_dir = _orchestrate_run(
+        tmp_path / "runs" / "large-receipt",
+        route_id="route/x",
+        goal="implement " + ("x" * 600_000),
+        fails=0,
+        at=datetime(2026, 10, 19, 6, 0, tzinfo=timezone.utc),
+    )
+    receipt_size = (run_dir / "receipt.json").stat().st_size
+    assert 512_000 < receipt_size <= DEFAULT_MAX_RECEIPT_BYTES
+    rows, reason = load_shadow_rows_from_run(
+        run_dir, as_of=datetime(2026, 10, 19, 7, 0, tzinfo=timezone.utc)
+    )
+    assert reason is None
+    assert len(rows) == 1
+    assert rows[0].route_id == "route/x"
+
+
+def test_receipt_bytes_over_4mib_skipped(tmp_path: Path) -> None:
+    run_dir = tmp_path / "runs" / "oversized-receipt"
+    run_dir.mkdir(parents=True)
+    (run_dir / "receipt.json").write_bytes(b" " * (DEFAULT_MAX_RECEIPT_BYTES + 1))
+    (run_dir / "events.jsonl").write_bytes(b"{}\n")
+    rows, reason = load_shadow_rows_from_run(
+        run_dir, as_of=datetime(2026, 10, 19, 7, 0, tzinfo=timezone.utc)
+    )
+    assert rows == ()
+    assert reason == "receipt_bytes_exceeded"
+
+
+def test_events_bytes_over_2mb_allowed_under_default_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration.contracts import WorkGraph, WorkNode
+    from verdict.orchestration.receipt import EventLog, write_run_receipt
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
+    assert DEFAULT_MAX_EVENTS_BYTES == 8_388_608
+    at = datetime(2026, 10, 19, 6, 0, tzinfo=timezone.utc)
+    goal = "implement the billing export"
+    run_dir = tmp_path / "runs" / "large-events"
+    run_dir.mkdir(parents=True)
+    graph = WorkGraph(
+        goal=goal,
+        nodes=(
+            WorkNode("a", "route work", owned_files=("a.py",), verification_command=("pytest",)),
+        ),
+    )
+    (run_dir / "graph.json").write_text(json.dumps(graph.to_dict()), encoding="utf-8")
+    log = EventLog(run_dir / "events.jsonl", clock=lambda: at)
+    log.emit("run_started", run_id=run_dir.name, goal=goal)
+    log.emit("dispatch", node_id="a", attempt=1, route_id="route/x")
+    log.emit("eligibility", payload="e" * 2_200_000)
+    log.emit(
+        "terminal", node_id="a", attempt=1, ok=True, duration_seconds=3.0, reported_model="route/x"
+    )
+    log.emit("verify", node_id="a", ok=True, command="pytest", exit_code=0)
+    log.emit("node_state", node_id="a", attempt=1, state="VALIDATED")
+    log.emit("run_finished", outcome="COMPLETE", reason="")
+    write_run_receipt(run_dir)
+
+    receipt_size = (run_dir / "receipt.json").stat().st_size
+    events_size = (run_dir / "events.jsonl").stat().st_size
+    assert receipt_size <= DEFAULT_MAX_RECEIPT_BYTES
+    assert 2_000_000 < events_size <= DEFAULT_MAX_EVENTS_BYTES
+    rows, reason = load_shadow_rows_from_run(
+        run_dir, as_of=datetime(2026, 10, 19, 7, 0, tzinfo=timezone.utc)
+    )
+    assert reason is None
+    assert len(rows) == 1
+    assert rows[0].route_id == "route/x"
+
+
+def test_events_bytes_over_8mib_skipped(tmp_path: Path) -> None:
+    run_dir = tmp_path / "runs" / "oversized-events"
+    run_dir.mkdir(parents=True)
+    (run_dir / "receipt.json").write_bytes(b"{}\n")
+    (run_dir / "events.jsonl").write_bytes(b" " * (DEFAULT_MAX_EVENTS_BYTES + 1))
+    rows, reason = load_shadow_rows_from_run(
+        run_dir, as_of=datetime(2026, 10, 19, 7, 0, tzinfo=timezone.utc)
+    )
+    assert rows == ()
+    assert reason == "events_bytes_exceeded"
