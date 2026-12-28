@@ -71,7 +71,7 @@ Run the complete suite and gates, write the stop rule, run the bench.
   Verify: `verdict bench context-lift --forwarding --dry-run`
 - [x] 4.3 Run the full test suite and all gates.
   Verify: `uv run python -m pytest -q && uv run ruff check . && uv run ruff format --check . && uv run mypy verdict --strict && uv run python scripts/check_reachability.py --ratchet-base origin/main && uv run python scripts/check_lint_gates.py`
-- [ ] 4.4 (post-merge) Run `verdict bench context-lift --forwarding` on the production host;
+- [ ] (post-merge) 4.4 Run `verdict bench context-lift --forwarding` on the production host;
   verify evidence appears under `$VERDICT_HOME/context-lift/`; `verdict doctor` shows
   context-lift timer ok; bench result meets the stop rule.
   Verify: `verdict bench context-lift --forwarding` exits 0 and evidence JSON is written.
