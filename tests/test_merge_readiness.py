@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
+
 from verdict.orchestration.merge_readiness import evaluate_merge_readiness
 
 HEAD = "a" * 40
@@ -87,3 +91,51 @@ def test_missing_or_empty_check_status_fails_closed() -> None:
     )
     assert evaluate_merge_readiness(missing).reason == "check ci-ok is not complete"
     assert evaluate_merge_readiness(empty).reason == "check ci-ok is not complete"
+
+
+class _CoerciveConclusion:
+    """A non-string conclusion whose ``str()`` would read as a green token."""
+
+    def __str__(self) -> str:
+        return "success"
+
+
+def _one_check(conclusion: Any) -> dict[str, object]:
+    return _ready(
+        checks=[
+            {"name": "ci-ok", "status": "completed", "conclusion": conclusion, "head_sha": HEAD}
+        ]
+    )
+
+
+def test_cleared_conclusion_is_not_green() -> None:
+    result = evaluate_merge_readiness(_one_check("cleared"))
+    assert result.ready is False
+    assert result.reason == "check ci-ok is not green"
+
+
+@pytest.mark.parametrize(
+    "conclusion",
+    [
+        "cleared",
+        "CLEARED",
+        "Cleared",
+        "passed",
+        "success-ish",
+        "",
+        None,
+        True,
+        1,
+        ["success"],
+        _CoerciveConclusion(),
+    ],
+)
+def test_unknown_conclusion_is_never_green(conclusion: Any) -> None:
+    result = evaluate_merge_readiness(_one_check(conclusion))
+    assert result.ready is False
+    assert result.reason == "check ci-ok is not green"
+
+
+@pytest.mark.parametrize("conclusion", ["success", "skipped", "neutral", "SUCCESS"])
+def test_known_green_conclusions_stay_ready(conclusion: str) -> None:
+    assert evaluate_merge_readiness(_one_check(conclusion)).ready is True

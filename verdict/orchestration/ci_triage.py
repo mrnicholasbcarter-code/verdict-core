@@ -11,7 +11,31 @@ from dataclasses import dataclass
 
 from verdict.orchestration.ci_repair_classify import ClassifyResult, FailureJob, classify_failures
 
-_CATEGORY_BY_REASON = {"infra": "infra", "flake": "flake", "repair": "code"}
+_CATEGORY_BY_VERDICT: dict[tuple[str, str], str] = {
+    ("repair", "repair"): "code",
+    ("rerun", "infra"): "infra",
+    ("rerun", "flake"): "flake",
+}
+
+
+def normalise_touched(touched: object) -> tuple[str, ...] | None:
+    """Return validated touched paths, or ``None`` when the value is malformed."""
+    if isinstance(touched, (str, bytes, bytearray)) or not isinstance(touched, Sequence):
+        return None
+    items = tuple(touched)
+    if not all(isinstance(item, str) for item in items):
+        return None
+    return items
+
+
+def normalise_triage(action: object, reason: object) -> tuple[str, str]:
+    """Return one atomic ``(category, action)`` pair; anything unrecognised stops."""
+    if not isinstance(action, str) or not isinstance(reason, str):
+        return "stop", "stop"
+    category = _CATEGORY_BY_VERDICT.get((action, reason))
+    if category is None:
+        return "stop", "stop"
+    return category, action
 
 
 @dataclass(frozen=True)
@@ -32,12 +56,8 @@ def triage_ci_failures(
     """Return infra/flake/code/stop for the failing jobs on one exact head."""
     if not jobs:
         return TriageResult("stop", "stop", "missing_jobs")
-    if (
-        touched is None
-        or isinstance(touched, (str, bytes))
-        or not isinstance(touched, Sequence)
-        or not all(isinstance(item, str) for item in touched)
-    ):
+    files = normalise_touched(touched)
+    if files is None:
         return TriageResult("stop", "stop", "missing_touched")
     checked: list[FailureJob] = []
     for job in jobs:
@@ -56,13 +76,7 @@ def triage_ci_failures(
             return TriageResult("stop", "stop", "missing_job_fields")
         checked.append(job)
     verdict: ClassifyResult = classify_failures(
-        checked, touched=tuple(touched), flakes=flakes, base_red_jobs=base_red_jobs
+        checked, touched=files, flakes=flakes, base_red_jobs=base_red_jobs
     )
-    category = _CATEGORY_BY_REASON.get(verdict.reason, "stop")
-    if verdict.action == "repair":
-        category = "code"
-    elif verdict.action == "rerun" and verdict.reason in {"infra", "flake"}:
-        category = verdict.reason
-    elif verdict.action != "repair" and verdict.action != "rerun":
-        category = "stop"
-    return TriageResult(category, verdict.action, verdict.reason, verdict.locations)
+    category, action = normalise_triage(verdict.action, verdict.reason)
+    return TriageResult(category, action, verdict.reason, verdict.locations)

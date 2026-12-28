@@ -14,7 +14,7 @@ from typing import Any
 
 from verdict.orchestration.ci_repair_classify import ClassifyResult, FailureJob, load_known_flakes
 from verdict.orchestration.ci_repair_store import observe_ci_repair
-from verdict.orchestration.ci_triage import triage_ci_failures
+from verdict.orchestration.ci_triage import normalise_touched, normalise_triage, triage_ci_failures
 from verdict.orchestration.deliver_publish import CommandResult, CommandRunner
 from verdict.security import redact_text
 
@@ -114,17 +114,24 @@ def diagnose_red_ci(
 ) -> ClassifyResult:
     """Collect, classify and record red-CI evidence. No rerun, comment, or push."""
     evidence = fetch_failure_logs(runner, head_sha=head_sha, repository=repository, cwd=cwd)
-    files = tuple(touched) if touched is not None else _touched_files(runner, cwd)
+    files: tuple[str, ...] = ()
+    stop = evidence.stop
+    if touched is None:
+        files = _touched_files(runner, cwd)
+    elif (validated := normalise_touched(touched)) is not None:
+        files = validated
+    else:
+        stop = "missing_touched"
     category = "stop"
-    if evidence.stop is not None:
-        verdict = ClassifyResult("stop", evidence.stop)
+    if stop is not None:
+        verdict = ClassifyResult("stop", stop)
     else:
         jobs = [
             FailureJob(job.name, job.conclusion, job.log, job.failed_steps) for job in evidence.jobs
         ]
         triage = triage_ci_failures(jobs, touched=files, flakes=load_known_flakes(cwd))
-        verdict = ClassifyResult(triage.action, triage.reason, triage.locations)
-        category = triage.category
+        category, action = normalise_triage(triage.action, triage.reason)
+        verdict = ClassifyResult(action, triage.reason, triage.locations)
     _write_evidence(run_dir, evidence, verdict, files, category=category)
     observe_ci_repair(run_dir, head_sha=head_sha, attempts_cap=attempts_cap)
     return verdict

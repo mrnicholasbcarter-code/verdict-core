@@ -11,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-_GREEN = frozenset({"success", "skipped", "neutral", "cleared"})
+_GREEN = frozenset({"success", "skipped", "neutral"})
 
 
 @dataclass(frozen=True)
@@ -63,8 +63,8 @@ def evaluate_merge_readiness(evidence: Mapping[str, Any] | None) -> MergeReadine
         status = str(item.get("status") or "").lower()
         if status != "completed":
             return MergeReadiness(False, f"check {name} is not complete", head)
-        conclusion = str(item.get("conclusion") or "").lower()
-        if conclusion not in _GREEN:
+        conclusion = item.get("conclusion")
+        if not isinstance(conclusion, str) or conclusion.lower() not in _GREEN:
             return MergeReadiness(False, f"check {name} is not green", head)
     review = evidence.get("review")
     if not isinstance(review, Mapping) or not review:
