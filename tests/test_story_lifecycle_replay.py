@@ -24,7 +24,7 @@ from verdict.orchestration.deliver_service import (
 )
 from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
-from verdict.story_lifecycle.controller import Ports, StageResult, advance
+from verdict.story_lifecycle.controller import Ports, StageContext, StagePort, StageResult, advance
 from verdict.story_lifecycle.effects import Effect, EffectGate
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
@@ -192,6 +192,10 @@ def _write_ready_evidence(run_dir: Path, repository: str) -> None:
         "head_at_start": HEAD,
         "head_at_end": HEAD,
         "diff_digest": "sha256:" + ("d" * 64),
+        "findings_lost": 0,
+        "unresolved_findings": 0,
+        "producer_families": ["producer"],
+        "fixer_families": [],
         "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
         "collected_at": "2026-12-25T00:00:00Z",
         "ci_polls": 1,
@@ -215,8 +219,8 @@ def _business_transitions(ledger: StageLedger) -> list[tuple[str, str, str]]:
 
 def _effect_port(
     kind: str, *, crash_at: str | None, store: dict[str, Any], calls: list[str], workers: list[str]
-) -> Any:
-    def port(ctx: Any) -> StageResult | None:
+) -> StagePort:
+    def port(ctx: StageContext) -> StageResult | None:
         if kind == "run_start":
             return None
         gate = EffectGate(ctx.lease, ctx.identity.repository, ctx.issue)
@@ -239,7 +243,7 @@ def _effect_port(
             if crash_at == "after_outcome" and entry_kind == "outcome":
                 raise SimulatedCrash
 
-        ctx.lease.append = append  # type: ignore[method-assign]
+        setattr(ctx.lease, "append", append)  # noqa: B010
 
         def dispatch(identity: dict[str, Any]) -> dict[str, Any]:
             calls.append(kind)
@@ -255,7 +259,7 @@ def _effect_port(
             return None
 
         result = gate.run(effect, dispatch, read, retry_proof=kind == "run_start")
-        ctx.lease.append = original  # type: ignore[method-assign]
+        setattr(ctx.lease, "append", original)  # noqa: B010
         if result is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "effect_unconfirmed"})
         event = EVENT_FOR[kind]
@@ -383,8 +387,10 @@ def test_crash_replay_matrix(tmp_path: Path, kind: str, crash_at: str) -> None:
 
         def make_ports(crash_at: str | None) -> Ports:
             port = _effect_port(kind, crash_at=crash_at, store=store, calls=calls, workers=workers)
-            stages = {target: port} if target is not StoryState.INTAKE else {}
-            specify = port if target is StoryState.SPECIFY else (lambda _ctx: None)
+            stages: dict[StoryState, StagePort] = (
+                {target: port} if target is not StoryState.INTAKE else {}
+            )
+            specify: StagePort = port if target is StoryState.SPECIFY else (lambda _ctx: None)
             return Ports(
                 FakeIntake(identity.repository),
                 home,
@@ -404,7 +410,7 @@ def test_crash_replay_matrix(tmp_path: Path, kind: str, crash_at: str) -> None:
 
             def crashing_append(
                 self: StageLedger, entry_kind: str, fields: dict[str, Any], **kw: Any
-            ):
+            ) -> Any:
                 if crash == "before_intent" and entry_kind == "intent":
                     raise SimulatedCrash
                 result = original(self, entry_kind, fields, **kw)
@@ -414,7 +420,7 @@ def test_crash_replay_matrix(tmp_path: Path, kind: str, crash_at: str) -> None:
                     raise SimulatedCrash
                 return result
 
-            StageLedger.append = crashing_append  # type: ignore[method-assign]
+            setattr(StageLedger, "append", crashing_append)  # noqa: B010
             try:
                 try:
                     advance(repo, 42, ports=ports)
@@ -423,7 +429,7 @@ def test_crash_replay_matrix(tmp_path: Path, kind: str, crash_at: str) -> None:
                 else:
                     raise AssertionError("expected crash")
             finally:
-                StageLedger.append = original  # type: ignore[method-assign]
+                setattr(StageLedger, "append", original)  # noqa: B010
         elif crash is not None:
             try:
                 advance(repo, 42, ports=ports)
