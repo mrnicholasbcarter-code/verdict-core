@@ -324,6 +324,12 @@ def register(subparsers: Any) -> None:
         help="Plan the context pack but do not make model calls",
     )
     context_lift_p.add_argument(
+        "--forwarding",
+        action="store_true",
+        default=False,
+        help="Run the two-node coordinator context-forwarding bench",
+    )
+    context_lift_p.add_argument(
         "--allow-priced",
         action="store_true",
         default=False,

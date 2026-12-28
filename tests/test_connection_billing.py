@@ -34,6 +34,8 @@ from verdict.connection_billing import (
 )
 
 if TYPE_CHECKING:
+    from datetime import datetime
+
     from verdict.orchestration.health_cache import HealthCache
 
 # ---------------------------------------------------------------------------
@@ -925,3 +927,170 @@ class TestSubscriptionWindowSpentMetered:
         cache = HealthCache(tmp_path / "health.json")
         now = datetime.datetime.now(tz=datetime.timezone.utc)
         assert subscription_window_spent_metered(cache, "nonexistent/route", now) is False
+
+
+class TestRoutesFromEvidenceSubscriptionSpent:
+    """routes_from_evidence mirrors eligibility's subscription_window_spent_metered rule."""
+
+    @staticmethod
+    def _setup(
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        overage: str,
+        entry_category: str | None = None,
+        entry_healthy: bool = False,
+        entry_expired: bool = False,
+        pass_cache: bool = True,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]], HealthCache | None, datetime]:
+        from datetime import datetime, timedelta, timezone
+
+        from verdict.connection_billing import BillingFact
+        from verdict.orchestration.health_cache import HealthCache, HealthEntry
+
+        now = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
+        route_id = "subprov/model-a"
+        inventory = [
+            {"id": route_id, "owned_by": "subprov", "capabilities": {"tool_calling": True}}
+        ]
+        connections = [
+            {"provider": "subprov", "authType": "oauth", "isActive": True, "testStatus": "active"}
+        ]
+        monkeypatch.setattr(
+            "verdict.capacity.billing_lookup",
+            lambda provider, auth_type: (
+                BillingFact(billing="subscription", overage=overage, source="snapshot")
+                if provider == "subprov"
+                else None
+            ),
+        )
+        if not pass_cache:
+            return inventory, connections, None, now
+        cache = HealthCache(tmp_path / "health.json")
+        if entry_category is not None:
+            until = now - timedelta(minutes=1) if entry_expired else now + timedelta(hours=1)
+            cache._routes[route_id] = HealthEntry(
+                route_id=route_id,
+                category=entry_category,
+                checked_at=now - timedelta(minutes=5),
+                until=until,
+                consecutive_failures=0 if entry_healthy else 1,
+                chat_ok=entry_healthy,
+                tool_ok=entry_healthy,
+                healthy=entry_healthy,
+                capacity_evidence=f"billing_snapshot_subscription:{overage}",
+            )
+        return inventory, connections, cache, now
+
+    def test_meters_to_paid_active_quota_exhausted_becomes_metered(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from verdict.prove_at_rest import routes_from_evidence
+
+        inventory, connections, cache, now = self._setup(
+            tmp_path, monkeypatch, overage="meters-to-paid", entry_category="quota_exhausted"
+        )
+        routes = routes_from_evidence(
+            inventory,
+            connections,
+            now=now,
+            state_dir=tmp_path,
+            openrouter_free_set=None,
+            health_cache=cache,
+        )
+        assert len(routes) == 1
+        assert routes[0].capacity == "metered"
+        assert (
+            routes[0].capacity_evidence
+            == "subscription_quota_spent:billing_snapshot_subscription:meters-to-paid"
+        )
+
+    def test_hard_stop_active_quota_exhausted_stays_subscription(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from verdict.prove_at_rest import routes_from_evidence
+
+        inventory, connections, cache, now = self._setup(
+            tmp_path, monkeypatch, overage="hard-stop", entry_category="quota_exhausted"
+        )
+        routes = routes_from_evidence(
+            inventory,
+            connections,
+            now=now,
+            state_dir=tmp_path,
+            openrouter_free_set=None,
+            health_cache=cache,
+        )
+        assert len(routes) == 1
+        assert routes[0].capacity == "subscription"
+        assert routes[0].capacity_evidence == "billing_snapshot_subscription:hard-stop"
+
+    def test_expired_quota_exhausted_stays_subscription(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from verdict.prove_at_rest import routes_from_evidence
+
+        inventory, connections, cache, now = self._setup(
+            tmp_path,
+            monkeypatch,
+            overage="meters-to-paid",
+            entry_category="quota_exhausted",
+            entry_expired=True,
+        )
+        routes = routes_from_evidence(
+            inventory,
+            connections,
+            now=now,
+            state_dir=tmp_path,
+            openrouter_free_set=None,
+            health_cache=cache,
+        )
+        assert len(routes) == 1
+        assert routes[0].capacity == "subscription"
+        assert routes[0].capacity_evidence == "billing_snapshot_subscription:meters-to-paid"
+
+    def test_healthy_entry_stays_subscription(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from verdict.prove_at_rest import routes_from_evidence
+
+        inventory, connections, cache, now = self._setup(
+            tmp_path, monkeypatch, overage="meters-to-paid", entry_category="ok", entry_healthy=True
+        )
+        routes = routes_from_evidence(
+            inventory,
+            connections,
+            now=now,
+            state_dir=tmp_path,
+            openrouter_free_set=None,
+            health_cache=cache,
+        )
+        assert len(routes) == 1
+        assert routes[0].capacity == "subscription"
+        assert routes[0].capacity_evidence == "billing_snapshot_subscription:meters-to-paid"
+
+    def test_absent_cache_and_absent_entry_stay_subscription(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from verdict.prove_at_rest import routes_from_evidence
+
+        inventory, connections, _cache, now = self._setup(
+            tmp_path, monkeypatch, overage="meters-to-paid", pass_cache=False
+        )
+        no_cache = routes_from_evidence(
+            inventory, connections, now=now, state_dir=tmp_path, openrouter_free_set=None
+        )
+        assert no_cache[0].capacity == "subscription"
+
+        inventory2, connections2, empty_cache, now2 = self._setup(
+            tmp_path, monkeypatch, overage="meters-to-paid", entry_category=None
+        )
+        no_entry = routes_from_evidence(
+            inventory2,
+            connections2,
+            now=now2,
+            state_dir=tmp_path,
+            openrouter_free_set=None,
+            health_cache=empty_cache,
+        )
+        assert no_entry[0].capacity == "subscription"

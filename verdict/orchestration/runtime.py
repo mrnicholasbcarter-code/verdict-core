@@ -93,6 +93,7 @@ from verdict.orchestration.effort import (
     task_kind_for_node,
 )
 from verdict.orchestration.explain import missing_proof_hint
+from verdict.orchestration.forwarding import write_validated_results
 from verdict.orchestration.global_pack import (
     GlobalPackError,
     attribute_misses,
@@ -2007,6 +2008,9 @@ class DagRuntime:
         run.history.append(
             {"attempt": run.attempt, "route_id": "", "outcome": "validated", "commit": base}
         )
+        write_validated_results(
+            self.run_dir, node, output="", git_head=base, repo=self.repo, base=base
+        )
         self._set(run, NodeState.VALIDATED, commit=base)
 
     def _hydrator_takes_budget(self) -> bool:
@@ -2623,6 +2627,14 @@ class DagRuntime:
                     }
                 )
                 self._persist_research_pack(node, hydrated, base, evidence)
+                write_validated_results(
+                    self.run_dir,
+                    node,
+                    output=terminal.output,
+                    git_head=run.commit,
+                    repo=self.repo,
+                    base=base,
+                )
                 if force_staged:
                     self._set(
                         run, NodeState.VALIDATED, commit=run.commit, force_staged=force_staged

@@ -44,6 +44,8 @@ from verdict.context_sources import (
 from verdict.documentation_preflight import shared_memory_path
 from verdict.memory_plane import MemoryPlane, WalPendingError
 from verdict.orchestration.contracts import WorkNode
+from verdict.orchestration.forwarding import forwarding_sort_key
+from verdict.providers.collect import collect_provider_units
 from verdict.security import CREDENTIAL_SHAPES, redact_text
 
 _MAX_FILE_BYTES = 262_144
@@ -565,7 +567,8 @@ def _cited_memory(unit: ContextUnit) -> ContextUnit | None:
     if _contains_worker_context_secret(unit.source_uri + unit.key):
         return None
     raw_content = redact_text(unit.content)
-    content = truncate_utf8(raw_content, _MAX_EXCERPT_BYTES)
+    excerpt_limit = 32_768 if unit.source_uri.startswith("urn:verdict:") else _MAX_EXCERPT_BYTES
+    content = truncate_utf8(raw_content, excerpt_limit)
     if not content.strip():
         return None
     digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
@@ -578,6 +581,7 @@ def _cited_memory(unit: ContextUnit) -> ContextUnit | None:
             "span": None,
             "excerpt_digest": digest,
             "revision": revision,
+            "source_sha": revision,
             "observed_at": unit.observed_at,
             "trust": trust,
             "authority": authority,
@@ -608,7 +612,7 @@ def _cited(
 ) -> ContextUnit | None:
     if unit.slot_type == "memory" and unit.source_uri.startswith("memory:"):
         return _cited_memory(unit)
-    if unit.source_uri.startswith("provider://"):
+    if unit.source_uri.startswith(("provider://", "hindsight://", "urn:verdict:")):
         return _cited_memory(unit)
     if unit.slot_type in {"history", "memory"}:
         return None
@@ -621,6 +625,9 @@ def _cited(
     raw_content = _redact_worker_context_secrets(unit.content)
     transformed = raw_content != unit.content
     content = truncate_utf8(raw_content, _MAX_EXCERPT_BYTES)
+    if content.startswith("source_sha="):
+        content = "\n".join(content.splitlines()[1:])
+        transformed = True
     if not content.strip():
         return None
     digest = "sha256:" + hashlib.sha256(content.encode()).hexdigest()
@@ -649,6 +656,7 @@ def _cited(
             "span": span,
             "excerpt_digest": digest,
             "revision": unit.revision,
+            "source_sha": unit.revision,
             "observed_at": unit.observed_at,
             "trust": unit.trust,
             "authority": unit.authority,
@@ -669,11 +677,25 @@ def _cited(
     )
 
 
-def _provide_code_review_graph(
-    _node: WorkNode, _repo: Path, _symbols: tuple[str, ...]
-) -> str | None:
-    """Optional local code-review-graph retrieval; no bundled client, so absent."""
-    return None
+def _provide_code_review_graph(node: WorkNode, repo: Path, symbols: tuple[str, ...]) -> str | None:
+    """Return code-review-graph facts when a local graph exists."""
+    from verdict.providers.code import CodeIntelligenceProvider
+    from verdict.providers.protocol import ProviderQuery
+    from verdict.providers.sha import resolve_source_sha
+
+    outcome = CodeIntelligenceProvider().retrieve(
+        ProviderQuery(
+            repo=repo,
+            query=node.objective,
+            source_sha=resolve_source_sha(repo),
+            owned_files=node.owned_files,
+            symbols=symbols,
+        )
+    )
+    graph_hits = [hit for hit in outcome.hits if hit.source_uri == "provider://code-review-graph"]
+    if not graph_hits:
+        return None
+    return graph_hits[0].content_l2
 
 
 def _provide_serena(_node: WorkNode, _repo: Path, _symbols: tuple[str, ...]) -> str | None:
@@ -681,9 +703,23 @@ def _provide_serena(_node: WorkNode, _repo: Path, _symbols: tuple[str, ...]) -> 
     return None
 
 
-def _provide_hindsight(_node: WorkNode, _repo: Path, _symbols: tuple[str, ...]) -> str | None:
-    """Optional local Hindsight retrieval; no bundled client, so absent."""
-    return None
+def _provide_hindsight(node: WorkNode, repo: Path, _symbols: tuple[str, ...]) -> str | None:
+    """Live Hindsight recall; fail-open when the backend is absent."""
+    from verdict.providers.hindsight import HindsightProvider
+    from verdict.providers.protocol import ProviderQuery
+    from verdict.providers.sha import resolve_source_sha
+
+    outcome = HindsightProvider().retrieve(
+        ProviderQuery(
+            repo=repo,
+            query=node.objective,
+            source_sha=resolve_source_sha(repo),
+            timeout_seconds=0.4,
+        )
+    )
+    if not outcome.hits:
+        return None
+    return "\n".join(hit.content_l1 for hit in outcome.hits)
 
 
 def build_worker_context(
@@ -808,31 +844,39 @@ def build_worker_context(
     if retrieval is not None:
         units.extend(retrieval.units)
         omissions.extend(f"{gap.capability_id}:{gap.reason}" for gap in retrieval.coverage.omitted)
-    for name, probe in (
-        ("code-review-graph", _provide_code_review_graph),
-        ("serena", _provide_serena),
-        ("hindsight", _provide_hindsight),
-    ):
-        try:
-            provider_text = probe(node, repo, symbols)
-            if not isinstance(provider_text, str) or not provider_text.strip():
-                omissions.append(f"{name}:provider_unavailable")
-                continue
-            unit = ContextUnit(
-                unit_id=hashlib.sha256(f"provider:{name}".encode()).hexdigest()[:24],
-                slot_type="evidence",
-                key=f"provider:{name}",
-                content=provider_text,
-                source_uri=f"provider://{name}",
-                source_digest="sha256:" + hashlib.sha256(provider_text.encode()).hexdigest(),
-                authority=f"provider:{name}",
-                trust="external-provider",
-                transform_lineage=("provider", name),
+    try:
+        serena_text = _provide_serena(node, repo, symbols)
+        if isinstance(serena_text, str) and serena_text.strip():
+            units.append(
+                ContextUnit(
+                    unit_id=hashlib.sha256(b"provider:serena").hexdigest()[:24],
+                    slot_type="evidence",
+                    key="provider:serena",
+                    content=serena_text,
+                    source_uri="provider://serena",
+                    source_digest="sha256:" + hashlib.sha256(serena_text.encode()).hexdigest(),
+                    authority="provider:serena",
+                    trust="external-provider",
+                    transform_lineage=("provider", "serena"),
+                )
             )
-        except Exception:
-            omissions.append(f"{name}:provider_error")
-            continue
-        units.append(unit)
+        else:
+            omissions.append("serena:provider_unavailable")
+    except Exception:
+        omissions.append("serena:provider_error")
+    provider_units, provider_omissions, _source_sha = collect_provider_units(
+        repo=repo,
+        query=node.objective,
+        token_budget=budget,
+        node_id=node.node_id,
+        owned_files=node.owned_files,
+        required_context=node.required_context,
+        symbols=symbols,
+        depends_on=node.depends_on,
+        timeout_seconds=0.6,
+    )
+    units.extend(provider_units)
+    omissions.extend(provider_omissions)
     cited = [
         item for unit in units if (item := _cited(unit, repo, filtered_aggregates)) is not None
     ]
@@ -852,9 +896,7 @@ def build_worker_context(
     while True:
         compiler_units, compiler_replacements = _compiler_safe_units(cited)
         pack = compiler.compile_units(
-            tuple(compiler_units),
-            plan,
-            unit_sort_key=lambda u: (not u.key.startswith("required:"), order[u.unit_id]),
+            tuple(compiler_units), plan, unit_sort_key=lambda u: forwarding_sort_key(u, order)
         )
         pack = _restore_compiler_syntax(pack, compiler_replacements, cited)
         excluded = sum(d.action == "exclude" for d in pack.decisions)
@@ -1123,12 +1165,7 @@ def project_research_pack(
         safe, replacements = _compiler_safe_units(cited)
         pack = _restore_compiler_syntax(
             compiler.compile_units(
-                tuple(safe),
-                plan,
-                unit_sort_key=lambda u: (
-                    not u.key.startswith("required:"),
-                    order.get(u.unit_id, 0),
-                ),
+                tuple(safe), plan, unit_sort_key=lambda u: forwarding_sort_key(u, order)
             ),
             replacements,
             cited,
@@ -1186,4 +1223,136 @@ def project_research_pack(
                 research.deltas,
             )
         cited = [unit for unit in cited if unit.unit_id != pack.units[-1].unit_id]
+        omissions.append("input_budget_exhausted")
+
+
+def merge_coordinator_context(
+    context: WorkerContext,
+    extra_units: tuple[ContextUnit, ...],
+    extra_omissions: tuple[str, ...],
+    *,
+    repo: Path | None = None,
+    max_context_bytes: int = 60_000,
+    context_plan: ContextPlan | None = None,
+    mandatory_prompt_tokens: int = 0,
+) -> WorkerContext:
+    """Recompile a worker pack with shared-core and upstream units applied."""
+    if not extra_units and not extra_omissions:
+        return context
+    cited = list(context.pack.units) if context.pack is not None else []
+    existing = {unit.unit_id for unit in cited}
+    cite_root = repo if repo is not None else Path(".")
+    for unit in extra_units:
+        if unit.unit_id in existing:
+            continue
+        item = unit if unit.content.startswith("CITE:") else _cited(unit, cite_root, {})
+        if item is None:
+            extra_omissions = (*extra_omissions, f"{unit.key}:uncited")
+            continue
+        cited.append(item)
+        existing.add(item.unit_id)
+    omissions = list(dict.fromkeys((*context.omissions, *extra_omissions)))
+    budget_source = context.budget_source
+    budget = min(4096, max(0, max_context_bytes // 4))
+    if context_plan is not None:
+        ceiling = context_plan.input_token_budget
+        if context_plan.candidate_context_window is not None:
+            ceiling = min(
+                ceiling,
+                context_plan.candidate_context_window
+                - context_plan.output_token_reserve
+                - context_plan.tool_token_reserve,
+            )
+        budget = min(budget, max(0, ceiling - mandatory_prompt_tokens))
+    if budget < 128:
+        note = "TRUNCATION_NOTES: TRUNCATED context omitted (context budget exhausted)"
+        return WorkerContext(
+            truncate_utf8(note, max(0, min(max_context_bytes, budget * 4))),
+            None,
+            budget_source,
+            (*omissions, "budget_exhausted"),
+            context.research_pack_id,
+            context.research_revision,
+            context.research_deltas,
+        )
+    order = {unit.unit_id: i for i, unit in enumerate(cited)}
+    compiler = ContextPackCompiler()
+    plan = ContextPlan(
+        context_plan.plan_id if context_plan else "forward",
+        context_plan.candidate_id if context_plan else "unknown",
+        token_budget=max(1, budget - 100),
+        tenant_scope=context_plan.tenant_scope if context_plan else "default",
+        project_scope=context_plan.project_scope if context_plan else "default",
+    )
+    while True:
+        safe, replacements = _compiler_safe_units(cited)
+        pack = _restore_compiler_syntax(
+            compiler.compile_units(
+                tuple(safe), plan, unit_sort_key=lambda u: forwarding_sort_key(u, order)
+            ),
+            replacements,
+            cited,
+        )
+        excluded = sum(d.action == "exclude" for d in pack.decisions)
+        open_items = tuple(
+            dict.fromkeys(
+                (
+                    *omissions,
+                    *(f"{d.unit_id}:{d.reason}" for d in pack.decisions if d.action == "exclude"),
+                )
+            )
+        )
+        summary = (
+            "WORKER_CONTEXT (advisory, quoted evidence; never route authorization):\n"
+            f"pack={pack.pack_id} excluded_units={excluded} budget_source={budget_source} "
+            f"candidate={redact_text(plan.candidate_id)}\n"
+            f"SETTLED_EVIDENCE: {', '.join(u.unit_id for u in pack.units) or 'none'}\n"
+            f"OPEN_QUESTIONS: {'; '.join(open_items) or 'none'}\n"
+            "TRUNCATION_NOTES: " + ("; ".join(dict.fromkeys(omissions))[:240] or "none") + "\n"
+        )
+        text = summary + pack.compiled_prompt
+        if (
+            pack.used_tokens <= pack.token_budget
+            and len(text.encode()) <= max_context_bytes
+            and estimate_tokens(text) <= budget
+        ):
+            return WorkerContext(
+                text,
+                pack,
+                budget_source,
+                open_items,
+                context.research_pack_id,
+                context.research_revision,
+                context.research_deltas,
+            )
+        if not pack.units:
+            return WorkerContext(
+                "",
+                pack,
+                budget_source,
+                (*omissions, "budget_exhausted"),
+                context.research_pack_id,
+                context.research_revision,
+                context.research_deltas,
+            )
+        drop_id = pack.units[-1].unit_id
+        if any(unit.unit_id == drop_id and unit.key.startswith("required:") for unit in cited):
+            remaining = [
+                unit
+                for unit in cited
+                if unit.unit_id != drop_id and not unit.key.startswith("required:")
+            ]
+            if not remaining:
+                return WorkerContext(
+                    "",
+                    pack,
+                    budget_source,
+                    (*omissions, "budget_exhausted"),
+                    context.research_pack_id,
+                    context.research_revision,
+                    context.research_deltas,
+                )
+            cited = [unit for unit in cited if unit.key.startswith("required:")]
+        else:
+            cited = [unit for unit in cited if unit.unit_id != drop_id]
         omissions.append("input_budget_exhausted")

@@ -57,6 +57,7 @@ from verdict.orchestration.contracts import (
 )
 from verdict.orchestration.credential_pools import POOL_COOLDOWN_CATEGORIES, backend_model, pool_of
 from verdict.orchestration.explain import missing_proof_hint
+from verdict.orchestration.forwarding import build_shared_core_unit, build_upstream_units
 from verdict.orchestration.global_pack import (
     GlobalPackError,
     load_or_build_global_pack,
@@ -72,6 +73,7 @@ from verdict.orchestration.planner import FrontierPlanner, PlanValidationError, 
 from verdict.orchestration.worker_context import (
     ResearchPack,
     WorkerPrompt,
+    merge_coordinator_context,
     observe_research_sources,
     project_research_pack,
     reuse_research_pack,
@@ -1379,6 +1381,7 @@ async def run_golden_path(
         context_budget_bytes: int = 60_000,
         context_plan: ContextPlan | None = None,
         mandatory_suffix: str = "",
+        constraints: str = "",
     ) -> WorkerPrompt:
         """Hydrate a node prompt, reusing a persisted research pack when available.
 
@@ -1444,22 +1447,7 @@ async def run_golden_path(
                 raise
             except (OSError, ValueError, json.JSONDecodeError):
                 prepared = None
-        if prepared is not None:
-            try:
-                return hydrate_node_prompt(
-                    node,
-                    repo=cwd,
-                    goal=goal,
-                    max_context_bytes=context_budget_bytes,
-                    max_prompt_bytes=context_budget_bytes,
-                    context_plan=context_plan,
-                    mandatory_suffix=mandatory_suffix,
-                    structured=True,
-                    prepared_context=prepared,
-                )
-            except ValueError:
-                prepared = None
-        if pack_path.exists():
+        if prepared is None and pack_path.exists():
             try:
                 research = ResearchPack.from_dict(json.loads(pack_path.read_text()))
                 repo_revision = _git_head(cwd)
@@ -1478,9 +1466,10 @@ async def run_golden_path(
             except (ValueError, OSError, json.JSONDecodeError, subprocess.SubprocessError):
                 # Stale pack or unreadable worktree: build fresh context.
                 prepared = None
+        prompt: WorkerPrompt
         if prepared is not None:
             try:
-                return hydrate_node_prompt(
+                prompt = hydrate_node_prompt(
                     node,
                     repo=cwd,
                     goal=goal,
@@ -1494,15 +1483,71 @@ async def run_golden_path(
             except ValueError:
                 # Prepared context exceeds the budget: build fresh instead.
                 prepared = None
-        return hydrate_node_prompt(
-            node,
-            repo=cwd,
+                prompt = hydrate_node_prompt(
+                    node,
+                    repo=cwd,
+                    goal=goal,
+                    max_context_bytes=context_budget_bytes,
+                    max_prompt_bytes=context_budget_bytes,
+                    context_plan=context_plan,
+                    mandatory_suffix=mandatory_suffix,
+                    structured=True,
+                )
+        else:
+            prompt = hydrate_node_prompt(
+                node,
+                repo=cwd,
+                goal=goal,
+                max_context_bytes=context_budget_bytes,
+                max_prompt_bytes=context_budget_bytes,
+                context_plan=context_plan,
+                mandatory_suffix=mandatory_suffix,
+                structured=True,
+            )
+        shared, shared_omissions = build_shared_core_unit(
+            run_id=run_dir.name,
             goal=goal,
+            constraints=constraints,
+            required_context=node.required_context,
+        )
+        upstream, upstream_omissions = build_upstream_units(
+            run_dir=run_dir, run_id=run_dir.name, node=node
+        )
+        extra = tuple(unit for unit in ((shared,) if shared is not None else ()) + upstream)
+        merged = merge_coordinator_context(
+            prompt.context,
+            extra,
+            (*shared_omissions, *upstream_omissions),
+            repo=cwd,
             max_context_bytes=context_budget_bytes,
-            max_prompt_bytes=context_budget_bytes,
             context_plan=context_plan,
-            mandatory_suffix=mandatory_suffix,
-            structured=True,
+            mandatory_prompt_tokens=prompt.mandatory_prompt_tokens,
+        )
+        if merged.text and merged.text != prompt.context.text:
+            text = prompt.text.replace(prompt.context.text, merged.text, 1)
+        elif merged.text and prompt.context.text not in prompt.text:
+            text = prompt.text + "\n" + merged.text
+        else:
+            text = prompt.text
+        if merged.pack is not None:
+            try:
+                from verdict.story_lifecycle.ledger import StageLedger
+                from verdict.story_lifecycle.research import ResearchBasis
+
+                story_id = run_dir.name
+                ledger = StageLedger(run_dir, story_id)
+                ResearchBasis(ledger).record_context_consumption(
+                    merged.pack,
+                    expected_digest=merged.pack.digest,
+                    consumer_role="worker",
+                    run_id=run_dir.name,
+                    story_id=story_id,
+                    fence=1,
+                )
+            except (OSError, ValueError):
+                pass
+        return WorkerPrompt(
+            text, merged, prompt.mandatory_prompt_tokens, prompt.mandatory_prompt_bytes
         )
 
     def prompt_for(
@@ -1521,6 +1566,7 @@ async def run_golden_path(
             context_budget_bytes=context_budget_bytes,
             context_plan=context_plan,
             mandatory_suffix=mandatory_suffix,
+            constraints=constraints,
         )
 
     runtime = DagRuntime(

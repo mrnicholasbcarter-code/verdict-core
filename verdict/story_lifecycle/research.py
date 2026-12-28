@@ -7,6 +7,9 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from verdict.context_pack import ContextPack, ContextPackCompiler, ContextPlan
+from verdict.providers.collect import collect_provider_units
+from verdict.providers.sha import resolve_source_sha
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 
@@ -63,6 +66,45 @@ class ResearchBasis:
         revision = self._read_head(repository)
         self._append("execution_base", {"base_revision": revision}, fence=fence)
         return revision
+
+    def node_pack(
+        self,
+        node: Any,
+        *,
+        repo: Path,
+        token_budget: int = 2048,
+        run_dir: Path | None = None,
+        query: str | None = None,
+        source_sha: str | None = None,
+        timeout_seconds: float = 1.5,
+    ) -> ContextPack:
+        """Compile a provenance-bound node pack from the provider stack."""
+        objective = query or str(getattr(node, "objective", "") or "context")
+        owned = tuple(getattr(node, "owned_files", ()) or ())
+        required = tuple(getattr(node, "required_context", ()) or ())
+        depends = tuple(getattr(node, "depends_on", ()) or ())
+        node_id = str(getattr(node, "node_id", "") or "node")
+        sha = source_sha or resolve_source_sha(repo)
+        units, _omissions, _observed = collect_provider_units(
+            repo=repo,
+            query=objective,
+            token_budget=token_budget,
+            source_sha=sha,
+            timeout_seconds=timeout_seconds,
+            node_id=node_id,
+            owned_files=owned,
+            required_context=required,
+            run_dir=run_dir,
+            depends_on=depends,
+        )
+        plan = ContextPlan(
+            plan_id=f"node-pack:{node_id}",
+            candidate_id="research-basis",
+            token_budget=token_budget if token_budget >= 1 else 1,
+        )
+        if token_budget < 1:
+            units = ()
+        return ContextPackCompiler().compile_units(units, plan)
 
     def pack_node(
         self,
