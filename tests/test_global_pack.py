@@ -378,3 +378,68 @@ def test_pad_to_budget_uses_accumulated_text() -> None:
     )
     padded = pad_to_budget(control, treatment, (extra,))
     assert estimate_tokens(padded.context.text) <= estimate_tokens(treatment.context.text)
+
+
+def test_norm_path_preserves_hidden_prefix() -> None:
+    from verdict.orchestration.global_pack import _norm_path
+
+    assert _norm_path("./.github/workflows/ci.yml") == ".github/workflows/ci.yml"
+    assert _norm_path(".verdict/config.json") == ".verdict/config.json"
+
+
+def test_pad_to_budget_excludes_treatment_items(tmp_path: Path) -> None:
+    repo = _git_repo(tmp_path)
+    graph = _graph()
+    pack = build_global_pack(graph, repo=repo)
+    treatment = slice_for_node(pack, graph.nodes[0], repo=repo)
+    control = NodeSlice(
+        node_id="ctrl",
+        pack_id=pack.pack_id,
+        item_ids=(),
+        items=(),
+        omitted_item_ids=(),
+        context=treatment.context.__class__("", None, "control", ()),
+    )
+    padded = pad_to_budget(control, treatment, pack.items)
+    assert set(padded.item_ids).isdisjoint(set(treatment.item_ids))
+
+
+def test_load_slice_sidecar_rejects_pack_id_and_missing_items(tmp_path: Path) -> None:
+    from verdict.orchestration.global_pack import load_slice_sidecar
+
+    repo = _git_repo(tmp_path)
+    pack = build_global_pack(_graph(), repo=repo)
+    run_dir = tmp_path / "run"
+    sidecar = run_dir / "context_artifacts" / "alpha.slice.json"
+    sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_text(
+        json.dumps(
+            {"node_id": "alpha", "pack_id": "wrong-pack", "item_ids": [], "omitted_item_ids": []}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(GlobalPackError, match="pack_id"):
+        load_slice_sidecar(run_dir, "alpha", pack)
+    sidecar.write_text(
+        json.dumps(
+            {
+                "node_id": "alpha",
+                "pack_id": pack.pack_id,
+                "item_ids": ["nonexistent"],
+                "omitted_item_ids": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(GlobalPackError, match="missing pack items"):
+        load_slice_sidecar(run_dir, "alpha", pack)
+
+
+def test_contradicted_item_ids_ignores_negated_statement(tmp_path: Path) -> None:
+    from verdict.orchestration.global_pack import contradicted_item_ids
+
+    repo = _git_repo(tmp_path)
+    pack = build_global_pack(_graph(), repo=repo)
+    item = pack.items[0]
+    text = f"{item.source} claim {item.claim} does not contradict the contract"
+    assert contradicted_item_ids(pack, text) == ()

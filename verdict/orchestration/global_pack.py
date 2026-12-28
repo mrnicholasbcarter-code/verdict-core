@@ -721,6 +721,15 @@ def contradicted_item_ids(pack: GlobalPack, verified_text: str) -> tuple[str, ..
     text = verified_text or ""
     found = list(_WITHDRAW.findall(text))
     lowered = text.lower()
+    has_contradict = "contradict" in lowered and not any(
+        phrase in lowered
+        for phrase in (
+            "does not contradict",
+            "doesn't contradict",
+            "not contradict",
+            "no contradiction",
+        )
+    )
     for item in pack.items:
         if item.withdrawn:
             continue
@@ -729,10 +738,10 @@ def contradicted_item_ids(pack: GlobalPack, verified_text: str) -> tuple[str, ..
             and item.source in text
             and item.claim
             and item.claim.lower() in lowered
-            and ("contradict" in lowered or f"not {item.claim.lower()}" in lowered)
+            and (has_contradict or f"not {item.claim.lower()}" in lowered)
         ):
             found.append(item.item_id)
-        if item.item_id in text and "contradict" in lowered:
+        if item.item_id in text and has_contradict:
             found.append(item.item_id)
     return tuple(dict.fromkeys(found))
 
