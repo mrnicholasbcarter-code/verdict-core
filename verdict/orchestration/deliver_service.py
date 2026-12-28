@@ -761,6 +761,8 @@ class _DeliveryEvidence:
     checks: tuple[dict[str, str], ...]
     collected_at: str
     ci_polls: int
+    producer_families: tuple[str, ...] | None = None
+    fixer_families: tuple[str, ...] | None = None
     review_fields: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -777,6 +779,12 @@ class _DeliveryEvidence:
             "checks": [dict(item) for item in self.checks],
             "collected_at": self.collected_at,
             "ci_polls": self.ci_polls,
+            "producer_families": (
+                list(self.producer_families) if self.producer_families is not None else None
+            ),
+            "fixer_families": list(self.fixer_families)
+            if self.fixer_families is not None
+            else None,
         }
 
 
@@ -786,6 +794,7 @@ def _bind_review(
     """Recover the successful OCR attempt, not the ready gate's summary hash."""
     attempts: tuple[Mapping[str, object], ...]
     ref: object
+    summary_fields: dict[str, Any] = {}
     if extra is not None:
         attempts = extra.attempts
         ref = extra.raw_ref
@@ -801,6 +810,10 @@ def _bind_review(
         review = next((e.data for e in reversed(events) if e.type == "review"), {})
         if review.get("status") != "PASS" or review.get("route_id") != ev.reviewer_route:
             return ev
+        summary_fields = {
+            "findings_lost": review.get("findings_lost"),
+            "unresolved_findings": review.get("findings"),
+        }
         ref = review.get("raw_ref")
         directory = "review"
         attempts = tuple(e.data for e in events if e.type == "review_attempt")
@@ -819,14 +832,20 @@ def _bind_review(
     if not raw or _digest(raw) != attempt.get("review_digest"):
         return ev
     fields = {
-        k: attempt.get(k)
-        for k in (
-            "head_at_start",
-            "head_at_end",
-            "diff_digest",
-            "findings_lost",
-            "unresolved_findings",
-        )
+        **ev.review_fields,
+        "head_at_start": attempt.get("head_at_start"),
+        "head_at_end": attempt.get("head_at_end"),
+        "diff_digest": attempt.get("diff_digest"),
+        "findings_lost": (
+            attempt["findings_lost"]
+            if "findings_lost" in attempt
+            else summary_fields.get("findings_lost")
+        ),
+        "unresolved_findings": (
+            attempt["unresolved_findings"]
+            if "unresolved_findings" in attempt
+            else summary_fields.get("unresolved_findings")
+        ),
     }
     return dataclasses.replace(
         ev, review_digest=_digest(raw), review_fields={**fields, "raw_ref": relative}
@@ -911,6 +930,18 @@ def _read_delivery_evidence(run_dir: Path) -> _DeliveryEvidence | None:
         checks=tuple(checks),
         collected_at=values["collected_at"],
         ci_polls=polls,
+        producer_families=(
+            tuple(raw["producer_families"])
+            if isinstance(raw.get("producer_families"), list)
+            and all(isinstance(item, str) for item in raw["producer_families"])
+            else None
+        ),
+        fixer_families=(
+            tuple(raw["fixer_families"])
+            if isinstance(raw.get("fixer_families"), list)
+            and all(isinstance(item, str) for item in raw["fixer_families"])
+            else None
+        ),
         review_fields={
             k: raw[k]
             for k in (
@@ -1435,9 +1466,12 @@ def _gate_and_mark_draft(
                     checks=ev.checks,
                     collected_at=stamp,
                     ci_polls=ev.polls,
+                    producer_families=plan.review.implementer_families,
+                    fixer_families=(),
                 )
                 evidence = _bind_review(run_dir, plan, evidence, extra)
-                if getattr(request, "content_digest", None) and not evidence.review_fields:
+                has_raw_review = bool(evidence.review_fields.get("raw_ref"))
+                if not has_raw_review and getattr(request, "content_digest", None):
                     return PrReadyOutcome(
                         False, PrReadyReason.REVIEW_FAILED, "review_coverage_unverified"
                     )

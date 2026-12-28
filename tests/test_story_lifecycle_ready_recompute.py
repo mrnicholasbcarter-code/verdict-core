@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -19,7 +20,14 @@ HEAD = "f" * 40
 BASE = "a" * 40
 
 
-def _raw(path: Path, *, head: str = HEAD, selected=None, completed=None, shape: str = "ocr") -> str:
+def _raw(
+    path: Path,
+    *,
+    head: str = HEAD,
+    selected: list[str] | None = None,
+    completed: list[str] | None = None,
+    shape: str = "ocr",
+) -> str:
     selected = selected if selected is not None else ["pkg/a.py"]
     completed = completed if completed is not None else ["pkg/a.py"]
     if shape == "ocr":
@@ -54,7 +62,9 @@ def test_coverage_adapter_accepts_supported_equal_sets(tmp_path: Path) -> None:
         {"head": "e" * 40},
     ],
 )
-def test_coverage_adapter_rejects_unsupported_or_mismatched(tmp_path: Path, kwargs: dict) -> None:
+def test_coverage_adapter_rejects_unsupported_or_mismatched(
+    tmp_path: Path, kwargs: dict[str, Any]
+) -> None:
     path = tmp_path / "raw.json"
     digest = _raw(path, **kwargs)
     expected_head = HEAD
@@ -335,10 +345,8 @@ def test_review_coverage_rejects_contradictory_heads_and_duplicates(tmp_path: Pa
         is None
     )
 
-def test_recompute_ready_accepts_sealed_root_descendant(tmp_path: Path) -> None:
-    from verdict.orchestration.deliver_service import DeliveryRecord, write_delivery_record
-    from verdict.story_lifecycle.readiness import recompute_ready
 
+def test_recompute_ready_accepts_sealed_root_descendant(tmp_path: Path) -> None:
     root, head = "f" * 40, "1" * 40
     run_dir = tmp_path / "run"
     run_dir.mkdir()

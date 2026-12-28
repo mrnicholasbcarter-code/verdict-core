@@ -2809,6 +2809,19 @@ def _reconcile_design_pr(
         found = found[0]
     if not isinstance(found, Mapping):
         return None
+    if "identity" in found:
+        envelope_identity = found["identity"]
+        if not isinstance(envelope_identity, Mapping):
+            return None
+        for key, value in identity.items():
+            if key not in envelope_identity:
+                return None
+            got = envelope_identity[key]
+            if isinstance(value, bool) or isinstance(got, bool):
+                if type(got) is not type(value) or got != value:
+                    return None
+            elif got != value:
+                return None
     if ("truncated" in found and found["truncated"] not in (None, False)) or (
         "unreadable" in found and found["unreadable"] not in (None, False)
     ):

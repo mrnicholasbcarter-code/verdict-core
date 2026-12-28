@@ -7,6 +7,7 @@ import hashlib
 import json
 import subprocess
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -55,7 +56,7 @@ def test_ready_consumes_finalized_ocr_review(
     for key in ("selected", "completed"):
         payload["manifest"]["coverage"][key][0]["path"] = "b.py"
     reviewer = OpenCodeReviewer(
-        FakeSelector(_verdict()),
+        cast(Any, FakeSelector(_verdict())),
         out_dir=run / "review",
         api_key_env="TEST_OCR_KEY",
         runner=FakeRunner(OcrRun(0), review_payload=json.dumps(payload)),
@@ -145,6 +146,10 @@ def test_ready_consumes_finalized_ocr_review(
         )
         deps.pop("diff_digest_reader")
         port = make_ready_port(root=repo, home=home, issue=42, deps=deps)
+        # Caller-supplied defaults must not conceal counters missing from the
+        # persisted review evidence.
+        deps.update({"findings_lost": 0, "unresolved_findings": 0})
+        port = make_ready_port(root=repo, home=home, issue=42, deps=deps)
         original = raw.read_bytes()
         port = make_ready_port(root=repo, home=home, issue=42, deps=deps)
         delivery = ds.read_delivery_record(run)
@@ -153,7 +158,7 @@ def test_ready_consumes_finalized_ocr_review(
             original_evidence = ds.read_ready_evidence(run)
             assert original_evidence is not None
             for missing in (True, False):
-                review_fields = {
+                review_fields: dict[str, Any] = {
                     key: original_evidence[key]
                     for key in (
                         "raw_ref",
@@ -197,6 +202,8 @@ def test_ready_consumes_finalized_ocr_review(
                 result = port(ctx)
                 assert result and result.event is StoryEvent.BLOCK
                 assert result.evidence["reason"] == "evidence_malformed"
+        assert evidence["producer_families"] == ["claude"]
+        assert evidence["fixer_families"] == []
         valid = ds._DeliveryEvidence(
             repository=identity.repository,
             pr_url=PR_URL,
@@ -208,6 +215,8 @@ def test_ready_consumes_finalized_ocr_review(
             checks=tuple(evidence["checks"]),
             collected_at=evidence["collected_at"],
             ci_polls=1,
+            producer_families=tuple(evidence["producer_families"]),
+            fixer_families=tuple(evidence["fixer_families"]),
             review_fields={
                 key: evidence[key]
                 for key in (
@@ -220,6 +229,43 @@ def test_ready_consumes_finalized_ocr_review(
                 )
             },
         )
+        ds._write_delivery_evidence(run, valid)
+        changed = ds.read_ready_evidence(run)
+        assert changed is not None
+        ds.write_delivery_record(
+            run,
+            dataclasses.replace(
+                delivery,
+                ready_evidence_digest=ds._digest(json.dumps(changed, sort_keys=True).encode()),
+            ),
+        )
+        assert changed["producer_families"] == ["claude"]
+        assert changed["fixer_families"] == []
+        for reviewer_family, producers, fixers in (
+            ("claude", ["claude"], []),
+            ("gpt", [], ["gpt"]),
+        ):
+            colliding = dataclasses.replace(
+                valid,
+                reviewer_family=reviewer_family,
+                producer_families=tuple(producers),
+                fixer_families=tuple(fixers),
+            )
+            ds._write_delivery_evidence(run, colliding)
+            collision_evidence = ds.read_ready_evidence(run)
+            assert collision_evidence is not None
+            ds.write_delivery_record(
+                run,
+                dataclasses.replace(
+                    delivery,
+                    ready_evidence_digest=ds._digest(
+                        json.dumps(collision_evidence, sort_keys=True).encode()
+                    ),
+                ),
+            )
+            result = port(ctx)
+            assert result and result.event is StoryEvent.BLOCK
+            assert result.evidence["reason"] == "review_not_passed"
         ds._write_delivery_evidence(run, valid)
         changed = ds.read_ready_evidence(run)
         assert changed is not None

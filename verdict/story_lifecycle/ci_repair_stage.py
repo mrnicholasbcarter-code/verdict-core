@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -16,7 +15,7 @@ from verdict.orchestration.ci_repair_repro import (
 )
 from verdict.orchestration.ci_repair_store import CiRepairRecordError, record_ci_repair_exhausted
 from verdict.orchestration.ci_repair_worktree import create_repair_worktree
-from verdict.orchestration.deliver_service import read_delivery_record, write_delivery_record
+from verdict.orchestration.deliver_service import read_delivery_record
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
@@ -215,19 +214,29 @@ def make_ci_repair_port(
                     "worktree": str(worktree),
                 },
             )
-        return StageResult(
-            StoryEvent.REPAIR_COMPLETED,
-            {
-                "new_head": new_head,
-                "head_sha": new_head,
-                "pushed": True,
-                "rerun_classification": rerun.classification,
-                "failed_checks": [],
-                "reproduction_exit_code": reproduced.exit_code,
-                "reproduction_output_digest": reproduced.output_digest,
-                "worktree": str(worktree),
-            },
-        )
+        fixer_family = injected.get("fixer_family")
+        if fixer_family is None:
+            if isinstance(flow_result, Mapping):
+                fixer_family = flow_result.get("fixer_family")
+            else:
+                fixer_family = getattr(flow_result, "fixer_family", None)
+        if fixer_family is not None and (
+            not isinstance(fixer_family, str) or not fixer_family.strip()
+        ):
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_malformed"})
+        repair_evidence = {
+            "new_head": new_head,
+            "head_sha": new_head,
+            "pushed": True,
+            "rerun_classification": rerun.classification,
+            "failed_checks": [],
+            "reproduction_exit_code": reproduced.exit_code,
+            "reproduction_output_digest": reproduced.output_digest,
+            "worktree": str(worktree),
+        }
+        if isinstance(fixer_family, str):
+            repair_evidence["fixer_family"] = fixer_family.strip().lower()
+        return StageResult(StoryEvent.REPAIR_COMPLETED, repair_evidence)
 
     return _port
 

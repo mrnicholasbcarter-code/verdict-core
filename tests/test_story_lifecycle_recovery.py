@@ -287,6 +287,13 @@ def test_spec_draft_reconcile_validates_singleton_candidate_identity() -> None:
     # Singleton candidates envelope with foreign identity must be rejected.
     envelope_foreign = {"identity": dict(expected), "candidates": [foreign]}
     assert sd._reconcile_design_pr(expected, lambda _req: envelope_foreign) is None
+    # The envelope's identity is independently authoritative and may not be
+    # discarded when a singleton candidate is selected.
+    contradictory_envelope = {
+        "identity": {**expected, "branch": "spec/99"},
+        "candidates": [{"identity": dict(expected), "state": "OPEN"}],
+    }
+    assert sd._reconcile_design_pr(expected, lambda _req: contradictory_envelope) is None
     # Zero or multiple candidates fail closed.
     assert sd._reconcile_design_pr(expected, lambda _req: {"candidates": []}) is None
     assert (
@@ -336,7 +343,11 @@ def test_spec_draft_reconcile_rejects_malformed_and_truncated() -> None:
         {"identity": dict(expected), "state": 123},
         {"identity": dict(expected), "state": True},
     ):
-        assert sd._reconcile_design_pr(expected, lambda _req, p=payload: p) is None
+
+        def find_payload(_request: dict[str, Any], value: Any = payload) -> Any:
+            return value
+
+        assert sd._reconcile_design_pr(expected, find_payload) is None
 
 
 def test_spec_draft_dispatch_payload_preserves_enum_status() -> None:

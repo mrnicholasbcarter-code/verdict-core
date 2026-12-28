@@ -197,12 +197,16 @@ def make_ready_port(
             run_dir, repository=ctx.identity.repository, pr_url=record.pr_url, head_sha=live_head
         ):
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        findings_lost = _resolve_count(injected.get("findings_lost"), evidence.get("findings_lost"))
-        unresolved_findings = _resolve_count(
-            injected.get("unresolved_findings"), evidence.get("unresolved_findings")
-        )
+        findings_lost = _resolve_count(evidence.get("findings_lost"))
+        unresolved_findings = _resolve_count(evidence.get("unresolved_findings"))
         if findings_lost is None or unresolved_findings is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_malformed"})
+        producer_families = _resolve_families(evidence.get("producer_families"))
+        fixer_families = _resolve_families(evidence.get("fixer_families"))
+        ledger_fixer_families = _fixer_families_from_ledger(ctx)
+        if producer_families is None or fixer_families is None or ledger_fixer_families is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_malformed"})
+        fixer_families.update(ledger_fixer_families)
         raw_ref = evidence.get("raw_ref")
         if not isinstance(raw_ref, str) or not raw_ref:
             return StageResult(StoryEvent.BLOCK, {"reason": "review_coverage_unverified"})
@@ -227,8 +231,8 @@ def make_ready_port(
             live_head=live_head,
             checks=observed,
             coverage_adapter=adapter,
-            producer_families=set(injected.get("producer_families") or ()),
-            fixer_families=set(injected.get("fixer_families") or ()),
+            producer_families=producer_families | set(injected.get("producer_families") or ()),
+            fixer_families=fixer_families | set(injected.get("fixer_families") or ()),
             review_raw_ref=raw_ref or None,
             review_digest=str(evidence.get("review_digest") or "") or None,
             review_status=str(evidence.get("review_status") or ""),
@@ -265,19 +269,41 @@ def make_ready_port(
     return _port
 
 
-def _resolve_count(*values: Any) -> int | None:
-    """Require at least one valid, explicitly persisted count."""
-    selected = 0
-    present = False
-    for value in values:
-        if value is None:
+def _resolve_count(value: Any) -> int | None:
+    """Accept only an explicitly persisted, valid non-negative integer counter."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _resolve_families(value: Any) -> set[str] | None:
+    """Return normalized family names only from an explicit persisted list."""
+    if not isinstance(value, list):
+        return None
+    if any(not isinstance(item, str) or not item.strip() for item in value):
+        return None
+    return {item.strip().lower() for item in value}
+
+
+def _fixer_families_from_ledger(ctx: StageContext) -> set[str] | None:
+    """Collect fixer families durably recorded by completed CI repair transitions."""
+    families: set[str] = set()
+    for entry in ctx.ledger.fold():
+        if (
+            entry.kind != "transition"
+            or entry.fields.get("event") != StoryEvent.REPAIR_COMPLETED.value
+        ):
             continue
-        present = True
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        evidence = entry.fields.get("evidence")
+        if not isinstance(evidence, Mapping):
             return None
-        if selected == 0 and value:
-            selected = value
-    return selected if present else None
+        family = evidence.get("fixer_family")
+        if family is None:
+            continue
+        if not isinstance(family, str) or not family.strip():
+            return None
+        families.add(family.strip().lower())
+    return families
 
 
 def _mark_ready(

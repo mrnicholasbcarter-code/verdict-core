@@ -73,6 +73,10 @@ def _write_evidence(
         "head_at_start": head,
         "head_at_end": head,
         "diff_digest": "sha256:" + ("d" * 64),
+        "findings_lost": 0,
+        "unresolved_findings": 0,
+        "producer_families": ["producer"],
+        "fixer_families": [],
         "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
         "collected_at": "2026-12-25T00:00:00Z",
         "ci_polls": 1,
@@ -202,16 +206,23 @@ def test_ci_repair_enabled_policy_runs_injected_primitives(tmp_path: Path) -> No
     def repair_flow(**_kwargs: Any) -> None:
         calls.append("repair")
 
+    def create_worktree(_head: str, destination: Path) -> Path:
+        calls.append("worktree")
+        destination.mkdir(parents=True)
+        return destination
+
+    def read_repair_checks(_worktree: Path) -> Any:
+        calls.append("rerun")
+        return red["checks"]
+
     deps = _wait_deps(
         check_reader=lambda _head: red,
         repair_policy=policy,
         repair_command=["pytest", "-q"],
         repair_command_exec=lambda _argv, _cwd: (0, "passed locally"),
-        repair_worktree_create=lambda _head, destination: (
-            calls.append("worktree") or destination.mkdir(parents=True) or destination
-        ),
+        repair_worktree_create=create_worktree,
         repair_flow=repair_flow,
-        repair_check_reader=lambda _worktree: calls.append("rerun") or red["checks"],
+        repair_check_reader=read_repair_checks,
     )
     wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=deps)
     repair_port = make_ci_repair_port(root=repo, home=home, issue=42, deps=deps)
@@ -242,8 +253,8 @@ def test_ci_repair_success_pushes_and_returns_repair_completed(tmp_path: Path) -
         commands.append(tuple(argv))
         return (0, "passed")
 
-    def repair_flow(**_kwargs: Any) -> str:
-        return new_head
+    def repair_flow(**_kwargs: Any) -> dict[str, str]:
+        return {"head": new_head, "fixer_family": "GPT"}
 
     deps = _wait_deps(
         check_reader=lambda _head: red,
@@ -270,8 +281,10 @@ def test_ci_repair_success_pushes_and_returns_repair_completed(tmp_path: Path) -
     )
     assert done.fields["evidence"]["pushed"] is True
     assert done.fields["evidence"]["new_head"] == new_head
+    assert done.fields["evidence"]["fixer_family"] == "gpt"
     assert any(cmd[:2] == ("git", "push") for cmd in commands)
     from verdict.orchestration.deliver_service import read_delivery_record
+
     record = read_delivery_record(home / "repos" / identity.key / "runs" / result.story_id)
     assert record is not None and record.integration_commit == HEAD
 
@@ -290,6 +303,15 @@ def test_ci_repair_third_attempt_stops_before_running(tmp_path: Path) -> None:
 
     def repair_flow(**_kwargs: Any) -> None:
         calls.append("repair")
+
+    def create_worktree(_head: str, destination: Path) -> Path:
+        calls.append("worktree")
+        destination.mkdir(parents=True)
+        return destination
+
+    def read_repair_checks(_worktree: Path) -> Any:
+        calls.append("rerun")
+        return red["checks"]
 
     deps = _wait_deps(
         check_reader=lambda _head: red,

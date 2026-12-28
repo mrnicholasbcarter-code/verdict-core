@@ -7,7 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -21,7 +21,7 @@ from verdict.orchestration.deliver_service import (
 )
 from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
-from verdict.story_lifecycle.controller import Ports, StageResult, advance
+from verdict.story_lifecycle.controller import Ports, StageContext, StagePort, StageResult, advance
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
 from verdict.story_run import (
@@ -230,7 +230,7 @@ def _drive(
     repo: Path,
     home: Path,
     *,
-    ready_port: Any | None = None,
+    ready_port: StagePort | None = None,
     wait_overrides: dict[str, Any] | None = None,
     stop_at: StoryState = StoryState.READY,
 ) -> tuple[Any, StageLedger]:
@@ -456,11 +456,24 @@ def test_ready_closed_pr_blocks(tmp_path: Path) -> None:
 def test_ready_count_resolver_requires_explicit_count() -> None:
     from verdict.story_lifecycle.ready_stage import _resolve_count
 
-    assert _resolve_count(None, None) is None
-    assert _resolve_count(0, None) == 0
-    assert _resolve_count(None, 0) == 0
-    assert _resolve_count(0, 0) == 0
-    assert _resolve_count(1, 2) == 1
+    assert _resolve_count(None) is None
+    assert _resolve_count(0) == 0
+    assert _resolve_count(True) is None
+    assert _resolve_count(-1) is None
+    assert _resolve_count("0") is None
+
+
+def test_ready_fixer_family_is_recovered_from_repair_ledger() -> None:
+    from types import SimpleNamespace
+
+    from verdict.story_lifecycle.ready_stage import _fixer_families_from_ledger
+
+    entry = SimpleNamespace(
+        kind="transition",
+        fields={"event": "repair_completed", "evidence": {"fixer_family": "  GPT  "}},
+    )
+    ctx = SimpleNamespace(ledger=SimpleNamespace(fold=lambda: [entry]))
+    assert _fixer_families_from_ledger(cast(StageContext, ctx)) == {"gpt"}
 
 
 def test_ready_red_checks_block(tmp_path: Path) -> None:
