@@ -70,7 +70,9 @@ def test_triage_rejects_malformed_log_failed_steps_and_touched() -> None:
     assert bad_log.category == "stop"
     assert bad_log.reason == "missing_job_fields"
 
-    bad_steps = triage_ci_failures([FailureJob("lint", "failure", "log", "step")], touched=("a.py",))  # type: ignore[arg-type]
+    bad_steps = triage_ci_failures(
+        [FailureJob("lint", "failure", "log", "step")], touched=("a.py",)
+    )  # type: ignore[arg-type]
     assert bad_steps.category == "stop"
     assert bad_steps.reason == "missing_job_fields"
 
