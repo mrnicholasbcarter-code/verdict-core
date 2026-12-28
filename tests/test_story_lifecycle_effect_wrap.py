@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from verdict.story_lifecycle.effects import Effect, EffectGate
+from verdict.story_lifecycle.github_surface import command_is_allowed
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import StoryEvent, StoryState
@@ -182,3 +184,194 @@ def test_closed_match_is_adopted(tmp_path: Path) -> None:
     assert adopted is not None and adopted["state"] == "CLOSED"
     assert sent == []
     lease.release()
+
+
+class _ObservedStatus(str, Enum):
+    OPEN = "OPEN"
+    CLOSED = "CLOSED"
+
+
+def test_reconcile_rejects_singleton_candidate_with_foreign_identity(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-cand-foreign")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    gate = EffectGate(lease, "owner/repo", 7)
+    effect = Effect("SPECIFY", "design_pr", "branch", 0, {"base": "main"}, "none")
+    expected = gate.intent(effect)
+    observed = {
+        "identity": expected,
+        "candidates": [{"identity": {**expected, "effect_id": "foreign"}, "state": "OPEN"}],
+    }
+    assert gate.reconcile(effect, lambda _req: observed) is None
+    lease.release()
+
+
+def test_reconcile_adopts_singleton_candidate_only_when_identity_matches(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-cand-match")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    gate = EffectGate(lease, "owner/repo", 7)
+    effect = Effect("SPECIFY", "design_pr", "branch", 0, {"base": "main"}, "none")
+    expected = gate.intent(effect)
+    # Missing candidate identity fails closed.
+    assert gate.reconcile(effect, lambda _req: {"candidates": [{"state": "OPEN"}]}) is None
+    # Matching singleton candidate identity is adopted.
+    adopted = gate.reconcile(
+        effect, lambda req: {"candidates": [{"identity": req, "state": _ObservedStatus.CLOSED}]}
+    )
+    assert adopted is not None
+    assert adopted["state"] is _ObservedStatus.CLOSED
+    assert adopted["identity"] == expected
+    lease.release()
+
+
+def test_reconcile_list_singleton_candidate_identity_must_match(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-list-singleton")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    gate = EffectGate(lease, "owner/repo", 7)
+    effect = Effect("SPECIFY", "design_pr", "branch", 0, {"base": "main"}, "none")
+    expected = gate.intent(effect)
+    assert (
+        gate.reconcile(
+            effect, lambda _req: [{"identity": {**expected, "issue": 999}, "state": "OPEN"}]
+        )
+        is None
+    )
+    assert gate.reconcile(effect, lambda _req: [{"state": "OPEN"}]) is None
+    lease.release()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "OPEN",
+        42,
+        [{}, {}],
+        {"state": "OPEN"},
+        {"identity": "not-a-dict", "state": "OPEN"},
+        {"candidates": []},
+        {"candidates": [{}]},
+        {"candidates": "not-a-list"},
+    ],
+)
+def test_reconcile_fails_closed_on_malformed_observed(tmp_path: Path, payload: Any) -> None:
+    ledger = StageLedger(tmp_path, "story-malformed-obs")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    gate = EffectGate(lease, "owner/repo", 7)
+    effect = Effect("SPECIFY", "design_pr", "branch", 0, {"base": "main"}, "none")
+    gate.intent(effect)
+    assert gate.reconcile(effect, lambda _req: payload) is None
+    lease.release()
+
+
+def test_reconcile_blocks_truthy_non_bool_truncated_and_unreadable(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-truthy-trunc")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    gate = EffectGate(lease, "owner/repo", 7)
+    effect = Effect("SPECIFY", "design_pr", "branch", 0, {"base": "main"}, "none")
+    expected = gate.intent(effect)
+    assert gate.reconcile(effect, lambda _req: {"identity": expected, "truncated": "yes"}) is None
+    assert gate.reconcile(effect, lambda _req: {"identity": expected, "unreadable": 1}) is None
+    lease.release()
+
+
+def test_outcome_preserves_enum_status_and_rejects_malformed(tmp_path: Path) -> None:
+    ledger = StageLedger(tmp_path, "story-enum-outcome")
+    lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    gate = EffectGate(lease, "owner/repo", 7)
+    effect = Effect("SPECIFY", "design_pr", "branch", 0, {"base": "main"}, "none")
+    gate.intent(effect)
+
+    captured: list[dict[str, Any]] = []
+    original = lease.append
+
+    def spy(kind: str, fields: dict[str, Any]) -> None:
+        captured.append(dict(fields))
+        original(kind, fields)
+
+    lease.append = spy  # type: ignore[method-assign]
+    gate.outcome(effect, _ObservedStatus.CLOSED, {"state": _ObservedStatus.CLOSED})
+    assert captured[-1]["status"] is _ObservedStatus.CLOSED
+    assert captured[-1]["result"]["state"] is _ObservedStatus.CLOSED
+
+    with pytest.raises(ValueError):
+        gate.outcome(effect, None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        gate.outcome(effect, 123)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        gate.outcome(effect, "")
+    with pytest.raises(ValueError):
+        gate.outcome(effect, "completed", "not-a-mapping")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        gate.record_outcome(effect, "not-a-mapping")  # type: ignore[arg-type]
+    lease.release()
+
+
+def test_github_surface_label_checks_require_permitted_gh_action() -> None:
+    assert command_is_allowed(["gh", "pr", "edit", "1", "--add-label", "wip"])
+    assert not command_is_allowed(["curl", "--add-label", "wip"])
+    assert not command_is_allowed(["python", "script.py", "--label", "wip"])
+    assert not command_is_allowed(["git", "diff", "--add-label", "wip"])
+    assert not command_is_allowed(["gh", "issue", "edit", "1", "--add-label", "wip"])
+    assert not command_is_allowed(["gh", "api", "repos/a/b/labels", "--add-label", "wip"])
+    assert not command_is_allowed(["gh", "pr", "merge", "1", "--add-label", "wip"])
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["sh", "-c", "gh pr edit 1 --add-label wip"],
+        ["/bin/sh", "-c", "git status"],
+        ["bash", "-lc", "gh pr view 1"],
+        ["env", "gh", "pr", "view", "1"],
+        ["sudo", "gh", "pr", "view", "1"],
+        ["xargs", "gh", "pr", "view"],
+        ["nohup", "gh", "pr", "view", "1"],
+        ["timeout", "5", "gh", "pr", "view", "1"],
+        ["stdbuf", "-o0", "gh", "pr", "view", "1"],
+        ["command", "gh", "pr", "view", "1"],
+        ["eval", "gh pr view 1"],
+        ["python3", "-c", "print(1)"],
+        ["curl", "https://api.github.com"],
+    ],
+)
+def test_github_surface_denies_unknown_command_wrappers(argv: list[str]) -> None:
+    assert not command_is_allowed(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["git", "status", "--porcelain"],
+        ["git", "rev-parse", "HEAD"],
+        ["git", "-C", "/repo", "rev-parse", "HEAD"],
+        ["git", "diff", "--no-color", "--no-ext-diff", "main...HEAD"],
+        ["git", "show", "HEAD:README.md"],
+        ["git", "log", "--oneline", "-n", "5"],
+        ["git", "ls-tree", "-r", "-l", "-z", "HEAD"],
+        ["git", "ls-remote", "origin"],
+        ["git", "cat-file", "-p", "HEAD"],
+        ["git", "merge-base", "--is-ancestor", "a", "b"],
+        ["git", "symbolic-ref", "--short", "HEAD"],
+        ["git", "describe", "--tags"],
+        ["git", "branch", "--show-current"],
+        ["git", "rev-list", "--max-count=1", "HEAD"],
+        ["git", "for-each-ref", "--format=%(refname)"],
+    ],
+)
+def test_github_surface_allows_legitimate_git_reads(argv: list[str]) -> None:
+    assert command_is_allowed(argv)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["git", "push", "origin", "main"],
+        ["git", "-C", "/repo", "push", "origin", "main"],
+        ["git", "commit", "-m", "x"],
+        ["git", "reset", "--hard", "HEAD~1"],
+        ["git", "clean", "-fd"],
+        ["git", "worktree", "add", "/tmp/wt", "HEAD"],
+        ["git", "-c", "core.pager=sh", "log"],
+    ],
+)
+def test_github_surface_denies_mutating_or_exec_git(argv: list[str]) -> None:
+    assert not command_is_allowed(argv)

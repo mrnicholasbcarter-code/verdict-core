@@ -13,7 +13,7 @@ from verdict.story_lifecycle.github_surface import assert_lifecycle_surface, com
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.readiness import recompute_ready
 from verdict.story_lifecycle.repair_lineage import walk_repair_lineage
-from verdict.story_lifecycle.review_coverage import ReviewCoverageAdapter
+from verdict.story_lifecycle.review_coverage import _MAX_RAW_BYTES, ReviewCoverageAdapter
 
 HEAD = "f" * 40
 BASE = "a" * 40
@@ -37,7 +37,9 @@ def _raw(path: Path, *, head: str = HEAD, selected=None, completed=None, shape: 
 def test_coverage_adapter_accepts_supported_equal_sets(tmp_path: Path) -> None:
     path = tmp_path / "raw.json"
     digest = _raw(path)
-    coverage = ReviewCoverageAdapter().read(str(path), expected_digest=digest, expected_head=HEAD)
+    coverage = ReviewCoverageAdapter(root=tmp_path).read(
+        str(path), expected_digest=digest, expected_head=HEAD
+    )
     assert coverage is not None
     assert coverage.selected_files == coverage.completed_files == ("pkg/a.py",)
     assert coverage.head == HEAD
@@ -57,7 +59,9 @@ def test_coverage_adapter_rejects_unsupported_or_mismatched(tmp_path: Path, kwar
     digest = _raw(path, **kwargs)
     expected_head = HEAD
     assert (
-        ReviewCoverageAdapter().read(str(path), expected_digest=digest, expected_head=expected_head)
+        ReviewCoverageAdapter(root=tmp_path).read(
+            str(path), expected_digest=digest, expected_head=expected_head
+        )
         is None
     )
 
@@ -65,7 +69,7 @@ def test_coverage_adapter_rejects_unsupported_or_mismatched(tmp_path: Path, kwar
 def test_coverage_adapter_rejects_unreadable_and_digest_mismatch(tmp_path: Path) -> None:
     path = tmp_path / "raw.json"
     digest = _raw(path)
-    adapter = ReviewCoverageAdapter()
+    adapter = ReviewCoverageAdapter(root=tmp_path)
     assert (
         adapter.read(str(tmp_path / "missing.json"), expected_digest=digest, expected_head=HEAD)
         is None
@@ -73,6 +77,107 @@ def test_coverage_adapter_rejects_unreadable_and_digest_mismatch(tmp_path: Path)
     assert (
         adapter.read(str(path), expected_digest="sha256:" + ("0" * 64), expected_head=HEAD) is None
     )
+
+
+def test_coverage_adapter_requires_trusted_root(tmp_path: Path) -> None:
+    path = tmp_path / "raw.json"
+    digest = _raw(path)
+    assert (
+        ReviewCoverageAdapter().read(str(path), expected_digest=digest, expected_head=HEAD) is None
+    )
+
+
+def test_coverage_adapter_rejects_paths_outside_trusted_root(tmp_path: Path) -> None:
+    root = tmp_path / "trusted"
+    root.mkdir()
+    outside = tmp_path / "raw.json"
+    digest = _raw(outside)
+    adapter = ReviewCoverageAdapter(root=root)
+    assert adapter.read(str(outside), expected_digest=digest, expected_head=HEAD) is None
+    assert adapter.read("../raw.json", expected_digest=digest, expected_head=HEAD) is None
+    assert adapter.read("sub/../../raw.json", expected_digest=digest, expected_head=HEAD) is None
+
+
+def test_coverage_adapter_rejects_symlinked_components(tmp_path: Path) -> None:
+    root = tmp_path / "trusted"
+    root.mkdir()
+    outside = tmp_path / "outside.json"
+    digest = _raw(outside)
+    link = root / "link.json"
+    link.symlink_to(outside)
+    adapter = ReviewCoverageAdapter(root=root)
+    assert adapter.read(str(link), expected_digest=digest, expected_head=HEAD) is None
+
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    target = outside_dir / "raw.json"
+    dir_digest = _raw(target)
+    dir_link = root / "sub"
+    dir_link.symlink_to(outside_dir)
+    assert adapter.read("sub/raw.json", expected_digest=dir_digest, expected_head=HEAD) is None
+
+
+def test_coverage_adapter_rejects_oversized_and_irregular_files(tmp_path: Path) -> None:
+    import os
+
+    big = tmp_path / "big.json"
+    payload = b"x" * (_MAX_RAW_BYTES + 1)
+    big.write_bytes(payload)
+    adapter = ReviewCoverageAdapter(root=tmp_path)
+    assert (
+        adapter.read(
+            str(big),
+            expected_digest="sha256:" + hashlib.sha256(payload).hexdigest(),
+            expected_head=HEAD,
+        )
+        is None
+    )
+    directory = tmp_path / "dir"
+    directory.mkdir()
+    assert (
+        adapter.read(str(directory), expected_digest="sha256:" + ("0" * 64), expected_head=HEAD)
+        is None
+    )
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    assert (
+        adapter.read(str(fifo), expected_digest="sha256:" + ("0" * 64), expected_head=HEAD) is None
+    )
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        "0x" + ("a" * 38),
+        " " + ("a" * 39),
+        "a" * 39,
+        "a" * 41,
+        ("a" * 19) + "_" + ("a" * 20),
+        ("a" * 39) + "\n",
+        ("A" * 39) + "+",
+    ],
+)
+def test_coverage_adapter_rejects_non_strict_sha40(tmp_path: Path, head: str) -> None:
+    path = tmp_path / "raw.json"
+    digest = _raw(path, head=head)
+    adapter = ReviewCoverageAdapter(root=tmp_path)
+    assert adapter.read(str(path), expected_digest=digest, expected_head=head) is None
+
+
+def test_coverage_adapter_uses_single_fd_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "raw.json"
+    digest = _raw(path)
+
+    def forbidden(self: Path) -> bytes:
+        raise AssertionError("Path.read_bytes must not be used after opening")
+
+    monkeypatch.setattr(Path, "read_bytes", forbidden)
+    coverage = ReviewCoverageAdapter(root=tmp_path).read(
+        str(path), expected_digest=digest, expected_head=HEAD
+    )
+    assert coverage is not None
 
 
 def test_coverage_adapter_does_not_read_review_result_attributes() -> None:
@@ -194,7 +299,7 @@ def test_repair_lineage_walks_observed_links(tmp_path: Path) -> None:
 
 
 def test_review_coverage_rejects_contradictory_heads_and_duplicates(tmp_path: Path) -> None:
-    adapter = ReviewCoverageAdapter()
+    adapter = ReviewCoverageAdapter(root=tmp_path)
     other = "e" * 40
     contradictory = {
         "head": HEAD,

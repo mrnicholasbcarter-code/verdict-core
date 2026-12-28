@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
+import os
+import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,30 +22,35 @@ class ReviewCoverage:
 
 
 _MAX_RAW_BYTES = 2 * 1024 * 1024
+_SHA40_RE = re.compile(r"[0-9a-fA-F]{40}")
+_SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 class ReviewCoverageAdapter:
-    """Read supported OCR raw shapes and verify digest plus exact head."""
+    """Read supported OCR raw shapes from one trusted root and verify digest plus exact head."""
+
+    def __init__(self, root: Path | str | None = None) -> None:
+        self._root = None if root is None else Path(root)
 
     def read(
-        self, raw_ref: str, *, expected_digest: str, expected_head: str
+        self,
+        raw_ref: str,
+        *,
+        expected_digest: str,
+        expected_head: str,
+        trusted_root: Path | str | None = None,
     ) -> ReviewCoverage | None:
-        path = Path(raw_ref) if raw_ref else None
-        if path is None or path.is_symlink() or not path.is_file():
+        root = Path(trusted_root) if trusted_root is not None else self._root
+        if root is None or not isinstance(raw_ref, str) or not raw_ref or "\0" in raw_ref:
             return None
-        try:
-            if path.stat().st_size > _MAX_RAW_BYTES:
-                return None
-            raw = path.read_bytes()
-        except OSError:
+        if not _is_sha40(expected_head):
+            return None
+        raw = _read_confined_bounded(root, raw_ref)
+        if raw is None:
             return None
         digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-        expected = (
-            expected_digest
-            if expected_digest.startswith("sha256:")
-            else f"sha256:{expected_digest}"
-        )
-        if digest != expected:
+        expected = _normalized_digest(expected_digest)
+        if expected is None or not hmac.compare_digest(digest, expected):
             return None
         try:
             payload = json.loads(raw.decode("utf-8"))
@@ -82,14 +91,104 @@ def _as_files(value: Any) -> list[str] | None:
     return files
 
 
-def _is_sha40(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 40:
-        return False
+def _normalized_digest(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    text = value if value.startswith("sha256:") else f"sha256:{value}"
+    return text if _SHA256_RE.fullmatch(text) else None
+
+
+def _confined_parts(root: Path, raw_ref: str) -> tuple[str, ...] | None:
+    ref = Path(raw_ref)
+    if any(part == ".." for part in ref.parts):
+        return None
+    base = os.path.realpath(root)
+    if not os.path.isdir(base):
+        return None
+    if ref.is_absolute():
+        anchors = (Path(os.path.abspath(root)), Path(base))
+        relative: Path | None = None
+        for anchor in anchors:
+            try:
+                relative = ref.relative_to(anchor)
+                break
+            except ValueError:
+                continue
+        if relative is None:
+            return None
+    else:
+        relative = ref
+    parts = relative.parts
+    if not parts or any(part in {"", ".", ".."} for part in parts):
+        return None
+    return (base, *parts)
+
+
+def _read_confined_bounded(root: Path, raw_ref: str) -> bytes | None:
+    resolved = _confined_parts(root, raw_ref)
+    if resolved is None:
+        return None
+    base, *parts = resolved
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    dir_flag = getattr(os, "O_DIRECTORY", 0)
+    base_flags = os.O_RDONLY | dir_flag | cloexec
+    step_flags = os.O_RDONLY | dir_flag | nofollow | cloexec
+    file_flags = os.O_RDONLY | nofollow | cloexec | nonblock
     try:
-        int(value, 16)
-    except ValueError:
-        return False
-    return True
+        dir_fd = os.open(base, base_flags)
+    except OSError:
+        return None
+    fd = -1
+    try:
+        for part in parts[:-1]:
+            try:
+                next_fd = os.open(part, step_flags, dir_fd=dir_fd)
+            except OSError:
+                return None
+            os.close(dir_fd)
+            dir_fd = next_fd
+        try:
+            st_link = os.stat(parts[-1], dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            return None
+        if stat.S_ISLNK(st_link.st_mode):
+            return None
+        try:
+            fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
+        except OSError:
+            return None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if (st.st_dev, st.st_ino) != (st_link.st_dev, st_link.st_ino):
+            return None
+        if st.st_size > _MAX_RAW_BYTES:
+            return None
+        chunks: list[bytes] = []
+        remaining = _MAX_RAW_BYTES + 1
+        while remaining > 0:
+            try:
+                chunk = os.read(fd, min(remaining, 65536))
+            except OSError:
+                return None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = b"".join(chunks)
+        if len(data) > _MAX_RAW_BYTES:
+            return None
+        return data
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
+
+
+def _is_sha40(value: Any) -> bool:
+    return isinstance(value, str) and _SHA40_RE.fullmatch(value) is not None
 
 
 def _parse_supported(payload: Mapping[str, Any]) -> tuple[list[str], list[str], str] | None:

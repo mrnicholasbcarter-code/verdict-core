@@ -97,7 +97,13 @@ def _ready_fixture(tmp_path: Path) -> tuple[Path, Path, Path, Any]:
             return StageResult(StoryEvent.DESIGN_STARTED, {})
         return StageResult(
             StoryEvent.DESIGN_APPROVED,
-            {"merge_sha": "d" * 40, "design_digest": "e" * 64, "risk_tier": "low"},
+            {
+                "merge_sha": "d" * 40,
+                "design_digest": "e" * 64,
+                "spec_revision_digest": "f" * 64,
+                "tasks_fingerprint": (("1.1", False, "a" * 64),),
+                "risk_tier": "low",
+            },
         )
 
     from verdict.story_run import (
@@ -168,13 +174,16 @@ def test_ready_missing_coverage_is_unverified(tmp_path: Path) -> None:
     assert block.fields["reason"] == "review_coverage_unverified"
 
 
-@pytest.mark.parametrize(
-    ("risk_tier", "expected"),
-    [("low", "low"), (None, "risk_undeclared"), ("nope", "risk_undeclared")],
-)
-def test_design_approved_records_declared_absent_and_unparseable_risk(
-    tmp_path: Path, risk_tier: str | None, expected: str
-) -> None:
+_APPROVAL_EVIDENCE: dict[str, Any] = {
+    "merge_sha": "d" * 40,
+    "design_digest": "e" * 64,
+    "spec_revision_digest": "f" * 64,
+    "tasks_fingerprint": (("1.1", False, "a" * 64),),
+    "risk_tier": "low",
+}
+
+
+def _approval_ports(tmp_path: Path, evidence: dict[str, Any]) -> tuple[Path, Ports]:
     repo = tmp_path / "repo"
     home = tmp_path / "home"
     _init_repo(repo)
@@ -183,10 +192,7 @@ def test_design_approved_records_declared_absent_and_unparseable_risk(
     def specify(ctx: Any) -> StageResult:
         if ctx.state is StoryState.SPECIFY:
             return StageResult(StoryEvent.DESIGN_STARTED, {})
-        evidence: dict[str, Any] = {"merge_sha": "d" * 40, "design_digest": "e" * 64}
-        if risk_tier is not None:
-            evidence["risk_tier"] = risk_tier
-        return StageResult(StoryEvent.DESIGN_APPROVED, evidence)
+        return StageResult(StoryEvent.DESIGN_APPROVED, dict(evidence))
 
     ports = Ports(
         FakeIntake(identity.repository),
@@ -202,15 +208,111 @@ def test_design_approved_records_declared_absent_and_unparseable_risk(
             argv, 0, stdout="c" * 40 + "\n", stderr=""
         ),
     )
+    return repo, ports
+
+
+def _advance_until_approval(repo: Path, ports: Ports) -> Any:
     result = None
     for _ in range(8):
         result = advance(repo, 42, ports=ports)
         if result.state in {StoryState.PLAN, StoryState.BLOCKED}:
             break
+    return result
+
+
+def _approval_ledger(tmp_path: Path, repo: Path) -> StageLedger:
+    identity = resolve_repository(repo)
+    return StageLedger(
+        tmp_path / "home" / "repos" / identity.key / "lifecycle", f"story-42-{'b' * 12}"
+    )
+
+
+def test_design_approved_records_validated_evidence(tmp_path: Path) -> None:
+    repo, ports = _approval_ports(tmp_path, dict(_APPROVAL_EVIDENCE))
+    result = _advance_until_approval(repo, ports)
     assert result is not None and result.state is StoryState.PLAN
-    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
-    approved = next(entry for entry in ledger.fold() if entry.kind == "design_approved")
+    approved = next(
+        entry
+        for entry in _approval_ledger(tmp_path, repo).fold()
+        if entry.kind == "design_approved"
+    )
+    assert approved.fields == {
+        "design_digest": "e" * 64,
+        "spec_revision_digest": "f" * 64,
+        "tasks_fingerprint": [["1.1", False, "a" * 64]],
+        "risk": "low",
+        "merge_sha": "d" * 40,
+    }
+
+
+def test_design_approved_accepts_legacy_risk_key_and_list_fingerprint(tmp_path: Path) -> None:
+    evidence = {
+        "merge_sha": "d" * 40,
+        "design_digest": "e" * 64,
+        "spec_revision_digest": "f" * 64,
+        "tasks_fingerprint": [["1.1", False, "a" * 64]],
+        "risk": "medium",
+    }
+    repo, ports = _approval_ports(tmp_path, evidence)
+    result = _advance_until_approval(repo, ports)
+    assert result is not None and result.state is StoryState.PLAN
+    approved = next(
+        entry
+        for entry in _approval_ledger(tmp_path, repo).fold()
+        if entry.kind == "design_approved"
+    )
+    assert approved.fields["risk"] == "medium"
+    assert approved.fields["tasks_fingerprint"] == [["1.1", False, "a" * 64]]
+
+
+@pytest.mark.parametrize(
+    ("risk_tier", "expected"),
+    [("low", "low"), (None, "risk_undeclared"), ("nope", "risk_undeclared")],
+)
+def test_design_approved_records_declared_absent_and_unparseable_risk(
+    tmp_path: Path, risk_tier: str | None, expected: str
+) -> None:
+    evidence: dict[str, Any] = {"merge_sha": "d" * 40, "design_digest": "e" * 64}
+    if risk_tier is not None:
+        evidence["risk_tier"] = risk_tier
+    repo, ports = _approval_ports(tmp_path, evidence)
+    result = _advance_until_approval(repo, ports)
+    assert result is not None and result.state is StoryState.PLAN
+    approved = next(
+        entry
+        for entry in _approval_ledger(tmp_path, repo).fold()
+        if entry.kind == "design_approved"
+    )
     assert approved.fields["risk"] == expected
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda e: e.update(design_digest=64),
+        lambda e: e.update(spec_revision_digest=["f" * 64]),
+        lambda e: e.update(merge_sha=40),
+        lambda e: e.update(tasks_fingerprint="1.1"),
+        lambda e: e.update(tasks_fingerprint=7),
+        lambda e: e.update(tasks_fingerprint=[("1.1", False)]),
+        lambda e: e.update(tasks_fingerprint=[("1.1", "no", "a" * 64)]),
+        lambda e: e.update(tasks_fingerprint=[(1, False, "a" * 64)]),
+        lambda e: e.update(tasks_fingerprint=[("1.1", False, 7)]),
+        lambda e: e.update(risk_tier="low", risk="high"),
+    ],
+)
+def test_design_approved_rejects_malformed_evidence_types(tmp_path: Path, mutate: Any) -> None:
+    evidence = dict(_APPROVAL_EVIDENCE)
+    mutate(evidence)
+    repo, ports = _approval_ports(tmp_path, evidence)
+    with pytest.raises(ValueError):
+        _advance_until_approval(repo, ports)
+    entries = _approval_ledger(tmp_path, repo).fold()
+    assert not any(entry.kind == "design_approved" for entry in entries)
+    assert not any(
+        entry.kind == "transition" and entry.fields.get("event") == "design_approved"
+        for entry in entries
+    )
 
 
 def test_design_changed_problem_maps_from_checker(tmp_path: Path) -> None:
@@ -520,3 +622,90 @@ def test_recompute_ready_requires_coverage_and_pass(tmp_path: Path) -> None:
     )
     assert ready is False
     assert reason == "evidence_missing"
+
+
+def test_ready_stage_blocks_raw_ref_outside_run_dir(tmp_path: Path) -> None:
+    def mutate(run_dir: Path, _identity: Any) -> None:
+        evidence = json.loads(
+            (run_dir / "delivery-ready-evidence.json").read_text(encoding="utf-8")
+        )
+        outside = run_dir.parent / "escape-raw.json"
+        outside.write_bytes((run_dir / "review-raw.json").read_bytes())
+        evidence["raw_ref"] = str(outside)
+        (run_dir / "delivery-ready-evidence.json").write_text(
+            json.dumps(evidence) + "\n", encoding="utf-8"
+        )
+
+    result, ledger = _drive_ready_block(tmp_path, mutate)
+    entries = ledger.fold()
+    block = next(entry for entry in reversed(entries) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "review_coverage_unverified"
+    assert not any(
+        entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
+        for entry in entries
+    )
+
+
+def test_ready_stage_blocks_symlinked_raw_ref(tmp_path: Path) -> None:
+    def mutate(run_dir: Path, _identity: Any) -> None:
+        evidence = json.loads(
+            (run_dir / "delivery-ready-evidence.json").read_text(encoding="utf-8")
+        )
+        link = run_dir / "link-raw.json"
+        link.symlink_to(run_dir / "review-raw.json")
+        evidence["raw_ref"] = str(link)
+        (run_dir / "delivery-ready-evidence.json").write_text(
+            json.dumps(evidence) + "\n", encoding="utf-8"
+        )
+
+    result, ledger = _drive_ready_block(tmp_path, mutate)
+    entries = ledger.fold()
+    block = next(entry for entry in reversed(entries) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "review_coverage_unverified"
+    assert not any(
+        entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
+        for entry in entries
+    )
+
+
+@pytest.mark.parametrize("value", ["2", -1, 1.5, True, [1]])
+def test_ready_stage_blocks_malformed_finding_counts(tmp_path: Path, value: Any) -> None:
+    def mutate(run_dir: Path, _identity: Any) -> None:
+        raw = json.loads((run_dir / "delivery-ready-evidence.json").read_text(encoding="utf-8"))
+        raw["findings_lost"] = value
+        (run_dir / "delivery-ready-evidence.json").write_text(
+            json.dumps(raw) + "\n", encoding="utf-8"
+        )
+
+    result, ledger = _drive_ready_block(tmp_path, mutate)
+    entries = ledger.fold()
+    block = next(entry for entry in reversed(entries) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "evidence_malformed"
+    assert not any(
+        entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
+        for entry in entries
+    )
+
+
+def test_ready_stage_blocks_non_strict_integration_commit(tmp_path: Path) -> None:
+    def mutate(run_dir: Path, _identity: Any) -> None:
+        delivery = json.loads((run_dir / "delivery.json").read_text(encoding="utf-8"))
+        delivery["integration_commit"] = "0x" + ("f" * 38)
+        raw = (json.dumps(delivery, sort_keys=True) + "\n").encode()
+        (run_dir / "delivery.json").write_bytes(raw)
+        (run_dir / "delivery.sha256").write_text(
+            "sha256:" + hashlib.sha256(raw).hexdigest() + "\n", encoding="utf-8"
+        )
+
+    result, ledger = _drive_ready_block(tmp_path, mutate)
+    entries = ledger.fold()
+    block = next(entry for entry in reversed(entries) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "evidence_missing"
+    assert not any(
+        entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
+        for entry in entries
+    )

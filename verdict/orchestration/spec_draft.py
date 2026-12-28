@@ -2787,6 +2787,72 @@ def _draft_spec(
     )
 
 
+def _reconcile_design_pr(
+    identity: Mapping[str, Any], finder: Callable[[dict[str, Any]], Any] | None
+) -> dict[str, Any] | None:
+    """Validate an observed design PR candidate against expected identity without fabrication."""
+    if not callable(finder):
+        return None
+    found = finder(dict(identity))
+    if found is None:
+        return None
+    if isinstance(found, (list, tuple)):
+        if len(found) != 1:
+            return None
+        found = found[0]
+    if not isinstance(found, Mapping):
+        return None
+    if ("truncated" in found and found["truncated"] not in (None, False)) or (
+        "unreadable" in found and found["unreadable"] not in (None, False)
+    ):
+        return None
+    if "candidates" in found:
+        candidates = found.get("candidates")
+        if not isinstance(candidates, (list, tuple)) or len(candidates) != 1:
+            return None
+        candidate = candidates[0]
+        if not isinstance(candidate, Mapping) or "candidates" in candidate:
+            return None
+        found = candidate
+        if ("truncated" in found and found["truncated"] not in (None, False)) or (
+            "unreadable" in found and found["unreadable"] not in (None, False)
+        ):
+            return None
+    actual = found.get("identity")
+    if not isinstance(actual, Mapping):
+        return None
+    for key, value in identity.items():
+        if key not in actual:
+            return None
+        got = actual[key]
+        if isinstance(value, bool) or isinstance(got, bool):
+            if type(got) is not type(value) or got != value:
+                return None
+        elif got != value:
+            return None
+    if "state" not in found:
+        return None
+    state = found["state"]
+    if isinstance(state, Enum):
+        if not isinstance(state.value, str) or not state.value:
+            return None
+    elif not isinstance(state, str) or not state:
+        return None
+    return {**dict(found), "identity": dict(actual), "state": state}
+
+
+def _draft_dispatch_payload(drafted: _DraftOutcome) -> dict[str, Any]:
+    """Build the durable dispatch payload, preserving the enum status."""
+    if not isinstance(drafted, _DraftOutcome):
+        raise TypeError("publisher must return _DraftOutcome")
+    return {
+        "status": drafted.status,
+        "detail": drafted.detail,
+        "pr_url": drafted.pr_url,
+        "charge_budget": drafted.charge_budget,
+    }
+
+
 def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePort:
     """Build a SPECIFY port running ``_draft_spec`` with explicitly injected dependencies."""
     payload = dict(deps)
@@ -2817,13 +2883,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
             from verdict.story_lifecycle.effects import Effect, run_gated_effect
 
             def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
-                finder = payload.get("find_design_pr")
-                if not callable(finder):
-                    return None
-                found = finder(identity)
-                if not isinstance(found, Mapping):
-                    return None
-                return {"identity": identity, "state": found.get("state") or "OPEN", **dict(found)}
+                return _reconcile_design_pr(identity, payload.get("find_design_pr"))
 
             def _publish_gate(branch: str, invoke: Callable[[], _DraftOutcome]) -> _DraftOutcome:
                 effect = Effect(
@@ -2836,13 +2896,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                 )
 
                 def _dispatch(_identity: dict[str, Any]) -> dict[str, Any]:
-                    drafted = invoke()
-                    return {
-                        "status": str(getattr(drafted.status, "value", drafted.status)),
-                        "detail": drafted.detail,
-                        "pr_url": drafted.pr_url,
-                        "charge_budget": drafted.charge_budget,
-                    }
+                    return _draft_dispatch_payload(invoke())
 
                 gated = run_gated_effect(
                     ctx.lease,
@@ -2854,9 +2908,16 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                 )
                 if gated is None:
                     return _DraftOutcome(_DraftStatus.CREATION_UNCONFIRMED, "effect_unconfirmed")
-                if isinstance(gated, Mapping) and gated.get("status"):
+                if isinstance(gated, Mapping) and "status" in gated:
+                    raw_status = gated["status"]
+                    try:
+                        status = _DraftStatus(raw_status)
+                    except (ValueError, TypeError):
+                        return _DraftOutcome(
+                            _DraftStatus.CREATION_UNCONFIRMED, "effect_payload_malformed"
+                        )
                     return _DraftOutcome(
-                        str(gated.get("status")),
+                        status,
                         str(gated.get("detail") or ""),
                         pr_url=str(gated.get("pr_url") or ""),
                         charge_budget=bool(gated.get("charge_budget", False)),

@@ -21,7 +21,7 @@ from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
 from verdict.story_lifecycle.readiness import git_diff_digest, recompute_ready
 from verdict.story_lifecycle.repair_lineage import lookalike_without_intent, walk_repair_lineage
-from verdict.story_lifecycle.review_coverage import ReviewCoverageAdapter
+from verdict.story_lifecycle.review_coverage import ReviewCoverageAdapter, _is_sha40
 from verdict.story_lifecycle.wait_checks_stage import read_checks, read_pr
 
 
@@ -51,9 +51,9 @@ def make_ready_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        expected_head = (record.integration_commit or "").lower()
-        if len(expected_head) != 40:
+        if not _is_sha40(record.integration_commit):
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        expected_head = record.integration_commit.lower()
         observe = dict(injected)
         observe["runner"] = runner
         snapshot = read_pr(record.pr_url, ctx=ctx, root=root, deps=observe)
@@ -68,7 +68,9 @@ def make_ready_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "pr_closed_unmerged"})
         if state == "MERGED":
             return StageResult(StoryEvent.BLOCK, {"reason": "merge_observed_early"})
-        live_head = str(snapshot.get("head_sha") or "").lower()
+        if not _is_sha40(snapshot.get("head_sha")):
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        live_head = str(snapshot["head_sha"]).lower()
         delivery_head = expected_head
         if live_head != expected_head:
             if walk_repair_lineage(run_dir, delivery_head=delivery_head, target_head=live_head):
@@ -132,11 +134,24 @@ def make_ready_port(
             run_dir, repository=ctx.identity.repository, pr_url=record.pr_url, head_sha=live_head
         ):
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        adapter = injected.get("coverage_adapter") or ReviewCoverageAdapter()
+        findings_lost = _resolve_count(
+            injected.get("findings_lost"), raw_evidence.get("findings_lost")
+        )
+        unresolved_findings = _resolve_count(
+            injected.get("unresolved_findings"), raw_evidence.get("unresolved_findings")
+        )
+        if findings_lost is None or unresolved_findings is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_malformed"})
+        injected_adapter = injected.get("coverage_adapter")
+        adapter = (
+            injected_adapter
+            if isinstance(injected_adapter, ReviewCoverageAdapter)
+            else ReviewCoverageAdapter(root=run_dir)
+        )
         raw_ref = str(injected.get("review_raw_ref") or raw_evidence.get("raw_ref") or "")
         if not raw_ref:
             candidate = run_dir / "review-raw.json"
-            if candidate.is_file():
+            if candidate.is_file() and not candidate.is_symlink():
                 raw_ref = str(candidate)
         base = str(record.base_branch or "main")
         diff_reader = injected.get("diff_digest_reader")
@@ -150,18 +165,14 @@ def make_ready_port(
             repository=ctx.identity.repository,
             live_head=live_head,
             checks=observed,
-            coverage_adapter=adapter if isinstance(adapter, ReviewCoverageAdapter) else None,
+            coverage_adapter=adapter,
             producer_families=set(injected.get("producer_families") or ()),
             fixer_families=set(injected.get("fixer_families") or ()),
             review_raw_ref=raw_ref or None,
             review_digest=str(evidence.get("review_digest") or "") or None,
             review_status=str(evidence.get("review_status") or ""),
-            findings_lost=int(
-                injected.get("findings_lost") or raw_evidence.get("findings_lost") or 0
-            ),
-            unresolved_findings=int(
-                injected.get("unresolved_findings") or raw_evidence.get("unresolved_findings") or 0
-            ),
+            findings_lost=findings_lost,
+            unresolved_findings=unresolved_findings,
             head_at_start=str(raw_evidence.get("head_at_start") or evidence.get("head_sha") or ""),
             head_at_end=str(raw_evidence.get("head_at_end") or evidence.get("head_sha") or ""),
             diff_digest=str(raw_evidence.get("diff_digest") or "") or None,
@@ -191,6 +202,19 @@ def make_ready_port(
         return _merge_wait(ctx, record, live_head)
 
     return _port
+
+
+def _resolve_count(*values: Any) -> int | None:
+    """Validate every present count; return the first nonzero valid int or 0."""
+    selected = 0
+    for value in values:
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        if selected == 0 and value:
+            selected = value
+    return selected
 
 
 def _raw_evidence(run_dir: Path) -> dict[str, Any]:

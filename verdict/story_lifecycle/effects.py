@@ -10,6 +10,7 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Literal
 
 from verdict.story_lifecycle.lease import StoryLease
@@ -98,12 +99,24 @@ class EffectGate:
         )
         return identity
 
-    def outcome(self, effect: Effect, status: str, result: dict[str, Any] | None = None) -> None:
-        self.record_outcome(effect, {"status": status, "result": result or {}})
+    def outcome(
+        self, effect: Effect, status: str | Enum, result: Mapping[str, Any] | None = None
+    ) -> None:
+        if not _is_valid_status(status):
+            raise ValueError("invalid outcome status")
+        if result is not None and not isinstance(result, Mapping):
+            raise ValueError("invalid outcome result")
+        self.record_outcome(
+            effect, {"status": status, "result": dict(result) if result is not None else {}}
+        )
 
-    def record_outcome(self, effect: Effect, fields: dict[str, Any]) -> None:
+    def record_outcome(self, effect: Effect, fields: Mapping[str, Any]) -> None:
         """Append a durable outcome entry carrying the effect's deterministic id."""
+        if not isinstance(fields, Mapping):
+            raise ValueError("invalid outcome fields")
         safe = {k: v for k, v in fields.items() if k != "effect_id"}
+        if "status" in safe and not _is_valid_status(safe["status"]):
+            raise ValueError("invalid outcome status")
         self.lease.append("outcome", {"effect_id": self.effect_id(effect), **safe})
 
     def not_dispatched(
@@ -134,30 +147,17 @@ class EffectGate:
             "effect_id": self.effect_id(effect),
         }
         observed = read_only(identity)
-        if observed is None:
+        candidate = _singleton_observation(observed, expected_identity=identity)
+        if candidate is None:
             return None
-        if isinstance(observed, list):
-            if len(observed) != 1 or not isinstance(observed[0], dict):
-                return None
-            observed = observed[0]
-        if not isinstance(observed, dict):
+        if _flag_is_blocking(candidate, "truncated") or _flag_is_blocking(candidate, "unreadable"):
             return None
-        if observed.get("truncated") is True or observed.get("unreadable") is True:
+        actual = candidate.get("identity")
+        if not isinstance(actual, Mapping) or not _identity_matches(actual, identity):
             return None
-        if "candidates" in observed:
-            candidates = observed.get("candidates")
-            if (
-                not isinstance(candidates, list)
-                or len(candidates) != 1
-                or not isinstance(candidates[0], Mapping)
-            ):
-                return None
-        actual = observed.get("identity")
-        if not isinstance(actual, dict) or any(
-            actual.get(key) != value for key, value in identity.items()
-        ):
-            return None
-        return observed
+        adopted = dict(candidate)
+        adopted["identity"] = dict(actual)
+        return adopted
 
     def run(
         self,
@@ -274,6 +274,58 @@ class EffectGate:
         result = dispatch(identity)
         self.outcome(effect, "completed", {"value": result})
         return result
+
+
+def _is_valid_status(status: Any) -> bool:
+    if isinstance(status, Enum):
+        return isinstance(status.value, str) and bool(status.value)
+    return isinstance(status, str) and bool(status)
+
+
+def _flag_is_blocking(record: Mapping[str, Any], key: str) -> bool:
+    return key in record and record[key] not in (None, False)
+
+
+def _identity_matches(actual: Any, expected: Mapping[str, Any]) -> bool:
+    if not isinstance(actual, Mapping):
+        return False
+    for key, value in expected.items():
+        if key not in actual:
+            return False
+        got = actual[key]
+        if isinstance(value, bool) or isinstance(got, bool):
+            if type(got) is not type(value) or got != value:
+                return False
+        elif got != value:
+            return False
+    return True
+
+
+def _singleton_observation(
+    observed: Any, *, expected_identity: Mapping[str, Any]
+) -> Mapping[str, Any] | None:
+    if observed is None:
+        return None
+    if isinstance(observed, (list, tuple)):
+        if len(observed) != 1:
+            return None
+        observed = observed[0]
+    if not isinstance(observed, Mapping):
+        return None
+    if _flag_is_blocking(observed, "truncated") or _flag_is_blocking(observed, "unreadable"):
+        return None
+    if "candidates" in observed:
+        candidates = observed.get("candidates")
+        if not isinstance(candidates, (list, tuple)) or len(candidates) != 1:
+            return None
+        candidate = candidates[0]
+        if not isinstance(candidate, Mapping) or "candidates" in candidate:
+            return None
+        outer_identity = observed.get("identity")
+        if outer_identity is not None and not _identity_matches(outer_identity, expected_identity):
+            return None
+        return candidate
+    return observed
 
 
 def run_gated_effect(

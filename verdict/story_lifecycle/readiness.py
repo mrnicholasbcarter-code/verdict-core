@@ -11,7 +11,7 @@ from typing import Any
 from verdict.orchestration.deliver_service import read_delivery_record, read_ready_evidence
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.repair_lineage import walk_repair_lineage
-from verdict.story_lifecycle.review_coverage import ReviewCoverageAdapter
+from verdict.story_lifecycle.review_coverage import ReviewCoverageAdapter, _is_sha40
 
 DiffRunner = Callable[..., Any]
 
@@ -79,9 +79,9 @@ def recompute_ready(
     ):
         return False, "receipt_mismatch"
     delivery_head = str(record.integration_commit or "").lower()
-    head = live_head.lower()
-    if len(head) != 40:
+    if not _is_sha40(live_head):
         return False, "evidence_missing"
+    head = live_head.lower()
     if head != delivery_head:
         lineage = walk_repair_lineage(run_dir, delivery_head=delivery_head, target_head=head)
         if lineage is None:
@@ -115,7 +115,7 @@ def recompute_ready(
     blocked_families = set(producer_families or ()) | set(fixer_families or ())
     if family in blocked_families:
         return False, "review_not_passed"
-    adapter = coverage_adapter or ReviewCoverageAdapter()
+    adapter = coverage_adapter or ReviewCoverageAdapter(root=run_dir)
     raw_ref = review_raw_ref or str(evidence.get("raw_ref") or "")
     digest = review_digest or str(evidence.get("review_digest") or "")
     coverage = (
