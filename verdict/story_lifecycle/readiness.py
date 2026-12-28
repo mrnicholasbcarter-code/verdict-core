@@ -69,6 +69,8 @@ def recompute_ready(
         return False, "evidence_missing"
     if record is None or not record.pr_url:
         return False, "evidence_missing"
+    if record.repository and repository and record.repository != repository:
+        return False, "repository_mismatch"
     if (
         str(record.receipt_digest) != str(sealed.fields.get("receipt_digest") or "")
         or str(record.events_digest) != str(sealed.fields.get("events_digest") or "")

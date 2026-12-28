@@ -359,9 +359,12 @@ def _dispatch(
     state, lease, ledger = ctx.state, ctx.lease, ctx.ledger
 
     def apply(event: StoryEvent, evidence: Mapping[str, Any]) -> StoryState:
+        next_state = transition(
+            state, event, evidence, ledger=ledger, fence=lease.fence, lease=lease
+        )
         if event is StoryEvent.DESIGN_APPROVED:
             record_design_approval(lease, evidence)
-        return transition(state, event, evidence, ledger=ledger, fence=lease.fence, lease=lease)
+        return next_state
 
     def block(reason: str) -> StoryState:
         return apply(StoryEvent.BLOCK, {"reason": reason})

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -137,17 +137,21 @@ class EffectGate:
         if observed is None:
             return None
         if isinstance(observed, list):
-            matches = [item for item in observed if isinstance(item, dict)]
-            if len(matches) != 1:
+            if len(observed) != 1 or not isinstance(observed[0], dict):
                 return None
-            observed = matches[0]
+            observed = observed[0]
         if not isinstance(observed, dict):
             return None
         if observed.get("truncated") is True or observed.get("unreadable") is True:
             return None
-        candidates = observed.get("candidates")
-        if isinstance(candidates, list) and len(candidates) != 1:
-            return None
+        if "candidates" in observed:
+            candidates = observed.get("candidates")
+            if (
+                not isinstance(candidates, list)
+                or len(candidates) != 1
+                or not isinstance(candidates[0], Mapping)
+            ):
+                return None
         actual = observed.get("identity")
         if not isinstance(actual, dict) or any(
             actual.get(key) != value for key, value in identity.items()

@@ -17,6 +17,9 @@ class ReviewCoverage:
     head: str
 
 
+_MAX_RAW_BYTES = 2 * 1024 * 1024
+
+
 class ReviewCoverageAdapter:
     """Read supported OCR raw shapes and verify digest plus exact head."""
 
@@ -24,9 +27,11 @@ class ReviewCoverageAdapter:
         self, raw_ref: str, *, expected_digest: str, expected_head: str
     ) -> ReviewCoverage | None:
         path = Path(raw_ref) if raw_ref else None
-        if path is None or not path.is_file():
+        if path is None or path.is_symlink() or not path.is_file():
             return None
         try:
+            if path.stat().st_size > _MAX_RAW_BYTES:
+                return None
             raw = path.read_bytes()
         except OSError:
             return None

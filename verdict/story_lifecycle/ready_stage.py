@@ -240,8 +240,6 @@ def _mark_ready(
         snapshot = reader(record.pr_url) if callable(reader) else None
         if isinstance(snapshot, Mapping) and snapshot.get("is_draft") is False:
             return {"identity": identity, "state": "ready", "pr_url": record.pr_url}
-        if record.ready is True:
-            return {"identity": identity, "state": "ready", "pr_url": record.pr_url}
         return None
 
     marked = gate.run(effect, dispatch, reconcile)
