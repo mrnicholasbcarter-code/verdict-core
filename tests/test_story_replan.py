@@ -509,7 +509,7 @@ class Interrupted(BaseException):
 
 
 def _request_replacement(
-    run: BlockedRun, *, approval: Any = APPROVAL, planner: Any = None
+    run: BlockedRun, *, approval: Any = APPROVAL, planner: Any = None, checker: Any = None
 ) -> WorkGraph:
     assert run.clear().state is StoryState.INTAKE
     for expected in (
@@ -534,7 +534,7 @@ def _request_replacement(
     deps = {
         "planner": invoke,
         "change_id": APPROVAL.change_id,
-        "design_checker": lambda **_: (approval, None),
+        "design_checker": checker or (lambda **_: (approval, None)),
     }
     port = make_plan_port(root=run.repo, home=run.ports.home, issue=42, deps=deps)
     run.ports = replace(run.ports, stages={**run.ports.stages, StoryState.PLAN: port})
@@ -581,6 +581,7 @@ def test_replan_consumes_authorization_once(preflight_block: BlockedRun) -> None
     "boundary",
     [
         "debit",
+        "archive_complete",
         "replan_started",
         "planner_returned",
         "replan_staged",
@@ -600,6 +601,7 @@ def test_replan_crash_boundaries(
 
     def stop(self: StoryLease, kind: str, fields: dict[str, Any], **kwargs: Any) -> None:
         if (boundary, kind) in {
+            ("archive_complete", "replan_started"),
             ("planner_returned", "replan_staged"),
             ("published_file", "plan_replaced"),
         }:
@@ -772,6 +774,76 @@ def test_replan_never_publishes_uncertain_result(preflight_block: BlockedRun, ca
     assert not any(e.kind == "plan_replaced" for e in run.ledger.fold())
     assert restore_budget(run.ledger).spent["plan"] == 2
     assert run.calls.count("replacement") == 1
+
+
+@pytest.mark.parametrize(
+    "case", ["revoked", "superseded", "lost_start", "no_start", "empty_route", "invalid_attempt"]
+)
+def test_replan_requires_current_approval_and_planner_start(
+    preflight_block: BlockedRun, case: str
+) -> None:
+    run = preflight_block
+    path = run.run_dir / "events.jsonl"
+    prefix = path.read_bytes()
+    original = (run.run_dir / "graph.json").read_bytes()
+
+    def checker(**kwargs: Any) -> Any:
+        if "replacement" in run.calls:
+            if case == "revoked":
+                return None, "revoked"
+            if case == "superseded":
+                return SimpleNamespace(**(vars(APPROVAL) | {"design_digest": "0" * 64})), None
+        return APPROVAL, None
+
+    def planner(ctx: Any, graph: WorkGraph) -> WorkGraph:
+        if case == "lost_start":
+            path.write_bytes(prefix)
+        elif case in {"no_start", "empty_route", "invalid_attempt"}:
+            path.write_bytes(prefix)
+            EventLog(path).emit(
+                "plan_context" if case == "no_start" else "plan_started",
+                route_id="" if case == "empty_route" else "cc/planner",
+                attempt=0 if case == "invalid_attempt" else 1,
+            )
+        return graph
+
+    _request_replacement(run, planner=planner, checker=checker)
+    assert advance(run.repo, 42, ports=run.ports).state is StoryState.BLOCKED
+    assert run.calls.count("replacement") == 1
+    assert (run.run_dir / "graph.json").read_bytes() == original
+    assert not any(e.kind in {"replan_staged", "plan_replaced"} for e in run.ledger.fold())
+
+
+@pytest.mark.parametrize("boundary", ["staged", "renamed"])
+def test_replan_rechecks_stream_at_publication(
+    preflight_block: BlockedRun, monkeypatch: pytest.MonkeyPatch, boundary: str
+) -> None:
+    from verdict.story_lifecycle import replan
+
+    run = preflight_block
+    _request_replacement(run)
+    original = (run.run_dir / "graph.json").read_bytes()
+    append, write = StoryLease.append, replan._atomic_write_bytes
+
+    def intervene() -> None:
+        EventLog(run.run_dir / "events.jsonl").emit("dispatch", "widget", route_id="cc/worker")
+
+    def after_stage(self: StoryLease, kind: str, fields: dict[str, Any]) -> None:
+        append(self, kind, fields)
+        if kind == "replan_staged" and boundary == "staged":
+            intervene()
+
+    def after_rename(path: Path, raw: bytes) -> None:
+        write(path, raw)
+        if path == run.run_dir / "graph.json" and boundary == "renamed":
+            intervene()
+
+    monkeypatch.setattr(StoryLease, "append", after_stage)
+    monkeypatch.setattr(replan, "_atomic_write_bytes", after_rename)
+    assert advance(run.repo, 42, ports=run.ports).state is StoryState.BLOCKED
+    assert not any(e.kind == "plan_replaced" for e in run.ledger.fold())
+    if boundary == "staged":
+        assert (run.run_dir / "graph.json").read_bytes() == original
 
 
 def test_plain_clear_reuses_plan_without_authorization(preflight_block: BlockedRun) -> None:

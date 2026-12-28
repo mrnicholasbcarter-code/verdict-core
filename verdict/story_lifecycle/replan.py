@@ -531,6 +531,7 @@ def replace_plan(
     run_dir: Path,
     request: StageEntry,
     approval: Any,
+    refresh: Callable[[], Any],
     invoke: Callable[[], WorkGraph],
     serialize: Callable[[WorkGraph], bytes],
 ) -> WorkGraph:
@@ -565,7 +566,7 @@ def replace_plan(
         "events_digest": auth["events_digest"],
         "checkpoint_digest": checkpoint.sha256,
     }
-    if not markers:
+    if not markers and not archive.exists():
         _archive_proof(run_dir, store, auth, reason)
         archive.mkdir(mode=0o700)
         _fsync_dir(run_dir)
@@ -575,16 +576,19 @@ def replace_plan(
     graph_path = run_dir / "graph.json"
     events_path = run_dir / "events.jsonl"
     if not markers:
-        _require(
-            _digest(_read_bytes_nofollow(graph_path)) == auth["graph_file_digest"]
-            and _digest(_read_bytes_nofollow(events_path)) == auth["events_digest"]
-        )
+        # A crash may leave a complete archive before the invocation marker.
+        # It is reusable only while every active input still matches that proof.
+        _require({p.name for p in run_dir.iterdir()} == {*_ARCHIVE_FILES, archive.name})
+        for name in _ARCHIVE_FILES:
+            _require(_read_bytes_nofollow(run_dir / name) == _read_bytes_nofollow(archive / name))
         ctx.lease.append("replan_started", identity)
         try:
             graph = cast(WorkGraph, ctx.lease.perform_effect(invoke))
         except RuntimeError as exc:
             raise ValueError("replan_failed") from exc
-        _pinned_inputs(ctx, auth, approval)
+        fresh = refresh()
+        _require(fresh is not None)
+        _pinned_inputs(ctx, auth, fresh)
         _archive_proof(archive, store, auth, reason)
         raw = serialize(graph)
         payload = _json(raw)
@@ -609,10 +613,23 @@ def replace_plan(
         events.startswith(_read_bytes_nofollow(archive / "events.jsonl")) and events.endswith(b"\n")
     )
     suffix = events[auth["events_bytes"] :]
+    _require(suffix)
+    attempt = 0
     for seq, line in enumerate(suffix.splitlines(), auth["event_count"] + 1):
         row = _json(line)
+        if row["type"] == "plan_started":
+            attempt += 1
+            data = row["data"]
+            _require(
+                type(data["attempt"]) is int
+                and data["attempt"] == attempt
+                and isinstance(data["route_id"], str)
+                and data["route_id"].strip()
+            )
         _require(
-            row["seq"] == seq
+            attempt > 0
+            and type(row["seq"]) is int
+            and row["seq"] == seq
             and not row.get("node_id")
             and row["type"]
             in {
@@ -642,12 +659,15 @@ def replace_plan(
         and _digest(_read_bytes_nofollow(run_dir / "receipt.json")) == auth["receipt_digest"]
     )
     current = _read_bytes_nofollow(graph_path)
+    _require(_read_bytes_nofollow(events_path) == events)
     if len(markers) == 3:
         _require(markers[2].fields == link and current == raw)
     else:
         if current != raw:
             _require(_digest(current) == auth["graph_file_digest"])
             ctx.lease.perform_effect(lambda: _atomic_write_bytes(graph_path, raw))
-        _require(_read_bytes_nofollow(graph_path) == raw)
+        _require(
+            _read_bytes_nofollow(graph_path) == raw and _read_bytes_nofollow(events_path) == events
+        )
         ctx.lease.append("plan_replaced", link)
     return graph

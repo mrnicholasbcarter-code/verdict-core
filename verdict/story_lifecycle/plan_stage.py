@@ -65,6 +65,9 @@ def make_plan_port(
                     run_dir,
                     request,
                     approval,
+                    lambda: _fresh_approval(ctx, root=root, home=home, issue=issue, deps=injected)[
+                        0
+                    ],
                     lambda: _invoke_planner(
                         ctx, root=root, home=home, issue=issue, approval=approval, deps=injected
                     ),
