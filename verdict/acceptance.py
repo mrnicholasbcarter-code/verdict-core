@@ -927,6 +927,9 @@ def _serve_check(gateway: str, startup_seconds: float, log: IO[str]) -> Check:
     # Authenticated serve needs a durable receipts DB; the job's own file keeps
     # its receipts out of the operator's ledger.
     receipts = acceptance_dir() / "serve-receipts.db"
+    # Cap the probe DB to a single run so hourly checks do not grow it without bound.
+    for path in (receipts, Path(f"{receipts}-wal"), Path(f"{receipts}-shm")):
+        path.unlink(missing_ok=True)
     env = {
         **gateway_env(gateway),
         "LLMGATE_AUTH_TOKEN": token,
