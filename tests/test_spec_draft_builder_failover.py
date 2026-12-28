@@ -85,3 +85,42 @@ def test_exhausted_calls_are_bounded_reported_and_skip_the_reviewer_family(
     assert reason.startswith("builder call failed")
     assert all(route in reason for route in called)
     assert "secret" not in reason
+
+
+def test_three_calls_bound_the_whole_attempt_and_failed_routes_are_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The design allows three buildability calls per attempt, revisions included."""
+    _, called, deps = _call(tmp_path, monkeypatch, {"strong/qwen-two-32b:free": OK})
+    bundle = SimpleNamespace(files=lambda: {"proposal.md": b"revised"})
+    assert json.loads(deps["builder_call"](bundle)) == {"blocking": []}
+    assert called == [
+        "strong/qwen-one-32b:free",
+        "strong/qwen-two-32b:free",
+        "strong/qwen-two-32b:free",
+    ]
+    [reason] = json.loads(deps["builder_call"](bundle))["blocking"]
+    assert reason == "builder call failed: call limit reached"
+    assert len(called) == 3
+
+
+def test_calls_never_run_past_the_attempt_wall_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    timeouts: list[float] = []
+
+    async def run(self: Any, prompt: str, *, timeout_seconds: float, **_: Any) -> Any:
+        timeouts.append(timeout_seconds)
+        now[0] += timeout_seconds
+        return SimpleNamespace(ok=False, output="", error="timeout: slow")
+
+    monkeypatch.setattr(sd, "_monotonic", lambda: now[0])
+    monkeypatch.setattr(sd.AnswerOnlyExecutor, "run", run)
+    deps = _deps(tmp_path, ROWS)
+    now[0] = 1700.0  # drafting used most of the 2400 seconds
+    bundle = SimpleNamespace(files=lambda: {"proposal.md": b"text"})
+    [reason] = json.loads(deps["builder_call"](bundle))["blocking"]
+    assert timeouts == [600.0, 100.0]
+    assert now[0] == 2400.0
+    assert reason.startswith("builder call failed") and "time limit reached" in reason
