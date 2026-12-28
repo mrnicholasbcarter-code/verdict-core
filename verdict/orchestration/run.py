@@ -57,6 +57,15 @@ from verdict.orchestration.contracts import (
 )
 from verdict.orchestration.credential_pools import POOL_COOLDOWN_CATEGORIES, backend_model, pool_of
 from verdict.orchestration.explain import missing_proof_hint
+from verdict.orchestration.global_pack import (
+    GlobalPackError,
+    load_or_build_global_pack,
+    observe_repo_revision,
+    record_slice_sidecar,
+    refresh_stale_items,
+    save_global_pack,
+    slice_for_node,
+)
 from verdict.orchestration.harness import DEFAULT_REGISTRY
 from verdict.orchestration.planner import FrontierPlanner, PlanValidationError, hydrate_node_prompt
 from verdict.orchestration.worker_context import (
@@ -1380,6 +1389,42 @@ async def run_golden_path(
         """
         pack_path = run_dir / "context_artifacts" / f"{node.node_id}.json"
         prepared = None
+        try:
+            repo_revision = observe_repo_revision(cwd)
+        except GlobalPackError:
+            repo_revision = ""
+        if repo_revision:
+            try:
+                global_pack = load_or_build_global_pack(run_dir, graph, repo=cwd, goal=goal)
+                global_pack = refresh_stale_items(global_pack, cwd)
+                save_global_pack(run_dir, global_pack)
+                node_slice = slice_for_node(
+                    global_pack,
+                    node,
+                    repo=cwd,
+                    max_context_bytes=context_budget_bytes,
+                    context_plan=context_plan,
+                    mandatory_prompt_tokens=estimate_tokens(mandatory_suffix) + 1,
+                )
+                record_slice_sidecar(run_dir, node_slice)
+                prepared = node_slice.context
+            except (GlobalPackError, OSError, ValueError, json.JSONDecodeError):
+                prepared = None
+        if prepared is not None:
+            try:
+                return hydrate_node_prompt(
+                    node,
+                    repo=cwd,
+                    goal=goal,
+                    max_context_bytes=context_budget_bytes,
+                    max_prompt_bytes=context_budget_bytes,
+                    context_plan=context_plan,
+                    mandatory_suffix=mandatory_suffix,
+                    structured=True,
+                    prepared_context=prepared,
+                )
+            except ValueError:
+                prepared = None
         if pack_path.exists():
             try:
                 research = ResearchPack.from_dict(json.loads(pack_path.read_text()))

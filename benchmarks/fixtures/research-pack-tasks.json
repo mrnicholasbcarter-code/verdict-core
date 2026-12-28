@@ -1,0 +1,73 @@
+{
+  "schema_version": "1",
+  "label": "RS1 research-stage bench task set. Drawn from real closed stories on main.",
+  "selection_criteria": [
+    "The story is closed on main.",
+    "The node objective needs repository or decision lookup.",
+    "The verification command is deterministic.",
+    "The pre-fix commit is the first parent of the fixing commit.",
+    "The plan has more than one node; single-node plans skip research."
+  ],
+  "tasks": [
+    {
+      "task_id": "doctor-gateway-probe",
+      "story": "#1191",
+      "pre_fix_commit": "2c85357ffe339e4363c018d4576b99a501520d8d",
+      "objective": "Make doctor_capability_report use the real gateway probe instead of the setup plan-mode stub.",
+      "owned_files": ["verdict/capability_bootstrap.py", "verdict/doctor_diagnostics.py"],
+      "required_context": ["docs/CONFIGURATION.md"],
+      "verification_command": ["python", "-m", "pytest", "-q", "tests/test_doctor_capability_gateway_probe.py"],
+      "plan_nodes": 3
+    },
+    {
+      "task_id": "nested-opaque-resolvers",
+      "story": "#1752",
+      "pre_fix_commit": "aea9a6f36fabed7b8c57e4cca86343c6c2d964b7",
+      "objective": "Exclude nested opaque resolvers in live serve admission.",
+      "owned_files": ["verdict/free_tier_admit.py", "verdict/intelligence.py"],
+      "required_context": ["docs/adr/0001-verdict-control-plane-invariants.md"],
+      "verification_command": ["python", "-m", "pytest", "-q", "tests/test_free_tier_admit.py"],
+      "plan_nodes": 2
+    },
+    {
+      "task_id": "spec-draft-evidence-timing",
+      "story": "#1753",
+      "pre_fix_commit": "d0a73c9f7119ae179a93022f911113da58d3022d",
+      "objective": "Separate future verification from present evidence in SPECIFY drafts.",
+      "owned_files": ["verdict/orchestration/spec_draft.py"],
+      "required_context": ["openspec/changes/specify-evidence-timing/proposal.md"],
+      "verification_command": ["python", "-m", "pytest", "-q", "tests/test_spec_draft_evidence_timing.py"],
+      "plan_nodes": 2
+    },
+    {
+      "task_id": "repo-gates-feedback",
+      "story": "#1749",
+      "pre_fix_commit": "3a45d9d6f81c30ac72db934b6fe8e9ae2a09042a",
+      "objective": "Surface all failing repo gates in worker feedback.",
+      "owned_files": ["verdict/orchestration/runtime.py"],
+      "required_context": ["docs/adr/ADR-036-goal-to-receipt-orchestration.md"],
+      "verification_command": ["python", "-m", "pytest", "-q", "tests/test_orch_runtime.py"],
+      "plan_nodes": 2
+    },
+    {
+      "task_id": "probe-receipt-db",
+      "story": "#1748",
+      "pre_fix_commit": "3660822087a197e7870db105da9b00218414078f",
+      "objective": "Cap the probe receipt database and retry rescreen lock clears.",
+      "owned_files": ["verdict/acceptance.py", "verdict/identify.py"],
+      "required_context": ["docs/CONFIGURATION.md"],
+      "verification_command": ["python", "-m", "pytest", "-q", "tests/test_acceptance.py"],
+      "plan_nodes": 2
+    },
+    {
+      "task_id": "codex-quota-scope",
+      "story": "#1747",
+      "pre_fix_commit": "ac933d8079567bbf230c9d3eac1d7826de469110",
+      "objective": "Scope Codex quota and launch checks to compatible connections.",
+      "owned_files": ["verdict/admission.py"],
+      "required_context": ["docs/adr/ADR-049-cost-policy-and-unknown-handling.md"],
+      "verification_command": ["python", "-m", "pytest", "-q", "tests/test_admission_subscription.py"],
+      "plan_nodes": 2
+    }
+  ]
+}

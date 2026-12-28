@@ -1,3 +1,10 @@
+# Spec Delta
+
+## Purpose
+
+Three-arm research pack bench graded by verified passes. No runtime pack change
+from this bench.
+
 ## ADDED Requirements
 
 ### Requirement: Three-arm research pack bench graded by verified passes
@@ -61,4 +68,4 @@ The bench SHALL NOT change how `verdict orchestrate` builds worker packs.
 #### Scenario: Orchestrate after the bench lands
 
 - **WHEN** `verdict orchestrate` builds a worker pack
-- **THEN** it uses the existing retrieval-only pack
+- **THEN** it uses the existing retrieval-only pack unless a separate PK1 change slices a run pack
