@@ -112,7 +112,11 @@ def test_arm_c_padding_and_size_control() -> None:
     assert too_small == "short"
 
 
-def test_arm_c_fetches_items_beyond_arm_a_budget() -> None:
+def test_arm_c_fetches_items_beyond_arm_a_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "verdict.orchestration.worker_context.collect_provider_units",
+        lambda **kwargs: ((), (), "unknown"),
+    )
     task = load_task_set(LABELLED_TASKS)[0]
     expanded = retrieval_items(task, LABELLED_REPO, expand=True)
     arm_a = retrieval_items(task, LABELLED_REPO, expand=False)
