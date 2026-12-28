@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from pathlib import Path
@@ -21,8 +22,63 @@ from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
 from verdict.story_lifecycle.readiness import git_diff_digest, recompute_ready
 from verdict.story_lifecycle.repair_lineage import lookalike_without_intent, walk_repair_lineage
-from verdict.story_lifecycle.review_coverage import ReviewCoverageAdapter, _is_sha40
+from verdict.story_lifecycle.review_coverage import (
+    ReviewCoverage,
+    ReviewCoverageAdapter,
+    _is_sha40,
+    _parse_supported,
+    _read_confined_bounded,
+)
 from verdict.story_lifecycle.wait_checks_stage import read_checks, read_pr
+
+
+class _OcrCoverage(ReviewCoverageAdapter):
+    """OCR v1 reports the resolved commit under manifest.input, not manifest.head."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.root = root
+
+    def read(
+        self,
+        raw_ref: str,
+        *,
+        expected_digest: str,
+        expected_head: str,
+        trusted_root: Path | str | None = None,
+    ) -> ReviewCoverage | None:
+        if raw_ref not in {"review/ocr-raw.json", "deliver-review/ocr-raw.json"}:
+            return None
+        raw = _read_confined_bounded(self.root, raw_ref)
+        if not raw or "sha256:" + hashlib.sha256(raw).hexdigest() != expected_digest:
+            return None
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            manifest = payload["manifest"]
+            inputs = manifest["input"]
+            if (
+                manifest["schema_version"] != "ocr.run-manifest/v1"
+                or manifest["terminal_state"] != "complete"
+                or inputs["mode"] != "range"
+                or inputs["requested_head"] != expected_head
+                or inputs["resolved_head"] != expected_head
+            ):
+                return None
+            payload.setdefault("head", inputs["resolved_head"])
+            parsed = _parse_supported(payload)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return None
+        if parsed is None:
+            return None
+        selected, completed, head = parsed
+        if (
+            head != expected_head
+            or len(set(selected)) != len(selected)
+            or len(selected) != len(completed)
+            or set(selected) != set(completed)
+        ):
+            return None
+        return ReviewCoverage(tuple(selected), tuple(completed), head)
 
 
 def make_ready_port(
@@ -124,8 +180,15 @@ def make_ready_port(
         except ValueError:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if evidence is None:
+            if record.ready_evidence_digest or record.review_level:
+                return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
             return None
-        raw_evidence = _raw_evidence(run_dir)
+        if record.review_level and not record.ready_evidence_digest:
+            return StageResult(StoryEvent.BLOCK, {"reason": "review_coverage_unverified"})
+        if record.ready_evidence_digest:
+            digest = hashlib.sha256(json.dumps(evidence, sort_keys=True).encode()).hexdigest()
+            if record.ready_evidence_digest != "sha256:" + digest:
+                return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if str(evidence.get("head_sha") or "").lower() != live_head:
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_stale"})
         if str(evidence.get("review_status") or "") != "PASS":
@@ -134,25 +197,23 @@ def make_ready_port(
             run_dir, repository=ctx.identity.repository, pr_url=record.pr_url, head_sha=live_head
         ):
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        findings_lost = _resolve_count(
-            injected.get("findings_lost"), raw_evidence.get("findings_lost")
-        )
+        findings_lost = _resolve_count(injected.get("findings_lost"), evidence.get("findings_lost"))
         unresolved_findings = _resolve_count(
-            injected.get("unresolved_findings"), raw_evidence.get("unresolved_findings")
+            injected.get("unresolved_findings"), evidence.get("unresolved_findings")
         )
         if findings_lost is None or unresolved_findings is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_malformed"})
-        injected_adapter = injected.get("coverage_adapter")
+        raw_ref = evidence.get("raw_ref")
+        if not isinstance(raw_ref, str) or not raw_ref:
+            return StageResult(StoryEvent.BLOCK, {"reason": "review_coverage_unverified"})
+        start, end = evidence.get("head_at_start"), evidence.get("head_at_end")
+        if not _is_sha40(start) or not _is_sha40(end) or start != live_head or end != live_head:
+            return StageResult(StoryEvent.BLOCK, {"reason": "review_not_passed"})
         adapter = (
-            injected_adapter
-            if isinstance(injected_adapter, ReviewCoverageAdapter)
+            _OcrCoverage(run_dir)
+            if record.ready_evidence_digest
             else ReviewCoverageAdapter(root=run_dir)
         )
-        raw_ref = str(injected.get("review_raw_ref") or raw_evidence.get("raw_ref") or "")
-        if not raw_ref:
-            candidate = run_dir / "review-raw.json"
-            if candidate.is_file() and not candidate.is_symlink():
-                raw_ref = str(candidate)
         base = str(record.base_branch or "main")
         diff_reader = injected.get("diff_digest_reader")
         if callable(diff_reader):
@@ -173,9 +234,9 @@ def make_ready_port(
             review_status=str(evidence.get("review_status") or ""),
             findings_lost=findings_lost,
             unresolved_findings=unresolved_findings,
-            head_at_start=str(raw_evidence.get("head_at_start") or evidence.get("head_sha") or ""),
-            head_at_end=str(raw_evidence.get("head_at_end") or evidence.get("head_sha") or ""),
-            diff_digest=str(raw_evidence.get("diff_digest") or "") or None,
+            head_at_start=start,
+            head_at_end=end,
+            diff_digest=str(evidence.get("diff_digest") or "") or None,
             recomputed_diff_digest=str(recomputed or "") or None,
             reviewer_family=str(evidence.get("reviewer_family") or ""),
         )
@@ -215,15 +276,6 @@ def _resolve_count(*values: Any) -> int | None:
         if selected == 0 and value:
             selected = value
     return selected
-
-
-def _raw_evidence(run_dir: Path) -> dict[str, Any]:
-    path = run_dir / "delivery-ready-evidence.json"
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
 
 
 def _mark_ready(

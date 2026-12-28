@@ -334,6 +334,20 @@ def test_ready_holds_without_merge_or_ready_evidence(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize("missing", ["head_at_start", "head_at_end", "raw_ref"])
+def test_ready_requires_explicit_review_binding(tmp_path: Path, missing: str) -> None:
+    from tests.test_story_lifecycle_remaining import _drive_ready_block
+
+    def omit(run_dir: Path, _identity: Any) -> None:
+        path = run_dir / "delivery-ready-evidence.json"
+        evidence = json.loads(path.read_bytes())
+        del evidence[missing]
+        path.write_text(json.dumps(evidence))
+
+    result, _ = _drive_ready_block(tmp_path, omit)
+    assert result.state is StoryState.BLOCKED
+
+
 def test_ready_moved_head_blocks(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     _init_repo(repo)
