@@ -196,4 +196,4 @@ Measure: operator interventions per merged story; READY stops by failed conditio
 
 **Risk accepted:** automatic merge can start with less delivery history. The compensating controls are A1 to A6, and A6 still limits the first merge to one story under a single-use signed grant.
 
-**Follow-up:** `_merge_binding_guard` in `verdict/orchestration/merge_guard.py` still refuses with fewer than three ready runs. The merge path work in #1436 must remove that check and replace the tests that pin it. Until then the code is stricter than this text.
+**Follow-up (done under #1436):** `_merge_binding_guard` in `verdict/orchestration/merge_guard.py` no longer counts ready runs. Every other guard is unchanged.

@@ -55,11 +55,8 @@ def test_refuses_old_signature_after_pr_replaced_or_rebound(
     assert expected_reason in refusal
 
 
-def test_refuses_without_three_consecutive_unscoped_ready_runs() -> None:
+def test_accepts_a_bound_delivery_without_a_ready_run_count() -> None:
     evidence = _binding()
-    evidence["consecutive_unscoped_ready_runs"] = 2
 
-    refusal = _merge_binding_guard(evidence)
-
-    assert refusal is not None
-    assert "fewer than three consecutive unscoped READY runs" in refusal
+    assert "consecutive_unscoped_ready_runs" not in evidence
+    assert _merge_binding_guard(evidence) is None

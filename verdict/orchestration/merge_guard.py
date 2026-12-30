@@ -169,7 +169,6 @@ def _merge_binding_guard(evidence: dict[str, Any]) -> str | None:
         "bound_head_sha",
         "base_sha",
         "bound_base_sha",
-        "consecutive_unscoped_ready_runs",
     )
     if refusal := _missing(evidence, required, guard):
         return refusal
@@ -186,9 +185,6 @@ def _merge_binding_guard(evidence: dict[str, Any]) -> str | None:
             return f"{guard}: malformed {live_field}"
         if live != bound:
             return f"{guard}: {live_field} changed"
-    ready_runs = evidence["consecutive_unscoped_ready_runs"]
-    if type(ready_runs) is not int or ready_runs < 3:
-        return f"{guard}: fewer than three consecutive unscoped READY runs"
     return None
 
 

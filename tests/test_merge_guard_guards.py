@@ -87,7 +87,6 @@ def _binding() -> dict[str, Any]:
         "bound_head_sha": HEAD,
         "base_sha": BASE,
         "bound_base_sha": BASE,
-        "consecutive_unscoped_ready_runs": 3,
     }
 
 
@@ -201,7 +200,6 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
         ("_merge_binding_guard", _binding, "ledger_revision", 8, "revision"),
         ("_merge_binding_guard", _binding, "bound_head_sha", "c" * 40, "head"),
         ("_merge_binding_guard", _binding, "bound_base_sha", "c" * 40, "base"),
-        ("_merge_binding_guard", _binding, "consecutive_unscoped_ready_runs", 2, "ready"),
         ("_merge_checks_guard", _checks, "expected_head_sha", "c" * 40, "head"),
         ("_merge_checks_guard", _checks, "expected_base_sha", "c" * 40, "base"),
         ("_merge_checks_guard", _checks, "ruleset_readable", False, "ruleset"),
