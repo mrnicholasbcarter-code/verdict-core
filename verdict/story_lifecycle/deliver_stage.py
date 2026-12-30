@@ -25,7 +25,12 @@ from verdict.story_lifecycle.repository import repository_state_dir
 
 
 def make_deliver_port(
-    *, root: Path, home: Path, issue: int, deps: Mapping[str, Any] | None = None
+    *,
+    root: Path,
+    home: Path,
+    issue: int,
+    deps: Mapping[str, Any] | None = None,
+    capacity: tuple[str, ...] = (),
 ) -> StagePort:
     """Build the production DELIVER port. Tests inject a deliverer and design checker."""
     injected = dict(deps or {})
@@ -96,7 +101,10 @@ def make_deliver_port(
         elif needs_reviewer:
             try:
                 reviewer = make_cross_family_reviewer(
-                    repo=Path(root), out_dir=run_dir / "deliver-review", gateway=DEFAULT_GATEWAY
+                    repo=Path(root),
+                    out_dir=run_dir / "deliver-review",
+                    gateway=DEFAULT_GATEWAY,
+                    capacity=capacity,
                 )
             except Exception:
                 reviewer = None

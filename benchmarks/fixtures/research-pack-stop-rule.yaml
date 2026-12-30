@@ -1,0 +1,15 @@
+options:
+  - adopt the research stage
+  - change it
+  - drop it
+expected_result: >-
+  Arm B passes more tasks on the first attempt than both A and C, without more
+  frontier tokens per accepted node than A.
+checkpoints:
+  - after_tasks: 6
+    continue_if: B.first_attempt_pass > max(A.first_attempt_pass, C.first_attempt_pass)
+    else: stop and record the result in docs/decisions/NEGATIVE_RESULTS.md
+  - after_tasks: 20
+    continue_if: B.first_attempt_pass > max(A.first_attempt_pass, C.first_attempt_pass)
+    else: operator decides adopt, change or drop
+decided_by: operator

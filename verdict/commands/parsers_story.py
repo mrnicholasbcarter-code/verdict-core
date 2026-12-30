@@ -16,6 +16,9 @@ def register(subparsers: Any) -> None:
     run_parser.add_argument(
         "number", type=int, help="Issue number in the current GitHub repository"
     )
+    run_parser.add_argument(
+        "--capacity", default="", help="Optional live capacity filter (e.g. free,subscription)"
+    )
     run_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     watch_parser = commands.add_parser("watch", help="Watch one issue without advancing it")
@@ -33,4 +36,7 @@ def register(subparsers: Any) -> None:
         "number", type=int, help="Issue number in the current GitHub repository"
     )
     clear_parser.add_argument("--reason", default=None, help="Operator reason for clearing BLOCKED")
+    clear_parser.add_argument(
+        "--replan", action="store_true", help="Authorize one replacement of a proven unused plan"
+    )
     clear_parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")

@@ -7,7 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -21,7 +21,7 @@ from verdict.orchestration.deliver_service import (
 )
 from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
-from verdict.story_lifecycle.controller import Ports, StageResult, advance
+from verdict.story_lifecycle.controller import Ports, StageContext, StagePort, StageResult, advance
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
 from verdict.story_run import (
@@ -219,6 +219,8 @@ def _observe_deps(**overrides: Any) -> dict[str, Any]:
             "head_sha": HEAD,
             "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
         },
+        "ready_marker": lambda _url, _head: {"ready": True},
+        "diff_digest_reader": lambda _base, _head: "sha256:" + ("d" * 64),
     }
     deps.update(overrides)
     return deps
@@ -228,7 +230,7 @@ def _drive(
     repo: Path,
     home: Path,
     *,
-    ready_port: Any | None = None,
+    ready_port: StagePort | None = None,
     wait_overrides: dict[str, Any] | None = None,
     stop_at: StoryState = StoryState.READY,
 ) -> tuple[Any, StageLedger]:
@@ -330,6 +332,20 @@ def test_ready_holds_without_merge_or_ready_evidence(tmp_path: Path) -> None:
         entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
         for entry in ledger.fold()
     )
+
+
+@pytest.mark.parametrize("missing", ["head_at_start", "head_at_end", "raw_ref"])
+def test_ready_requires_explicit_review_binding(tmp_path: Path, missing: str) -> None:
+    from tests.test_story_lifecycle_remaining import _drive_ready_block
+
+    def omit(run_dir: Path, _identity: Any) -> None:
+        path = run_dir / "delivery-ready-evidence.json"
+        evidence = json.loads(path.read_bytes())
+        del evidence[missing]
+        path.write_text(json.dumps(evidence))
+
+    result, _ = _drive_ready_block(tmp_path, omit)
+    assert result.state is StoryState.BLOCKED
 
 
 def test_ready_moved_head_blocks(tmp_path: Path) -> None:
@@ -435,6 +451,29 @@ def test_ready_closed_pr_blocks(tmp_path: Path) -> None:
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "pr_closed_unmerged"
+
+
+def test_ready_count_resolver_requires_explicit_count() -> None:
+    from verdict.story_lifecycle.ready_stage import _resolve_count
+
+    assert _resolve_count(None) is None
+    assert _resolve_count(0) == 0
+    assert _resolve_count(True) is None
+    assert _resolve_count(-1) is None
+    assert _resolve_count("0") is None
+
+
+def test_ready_fixer_family_is_recovered_from_repair_ledger() -> None:
+    from types import SimpleNamespace
+
+    from verdict.story_lifecycle.ready_stage import _fixer_families_from_ledger
+
+    entry = SimpleNamespace(
+        kind="transition",
+        fields={"event": "repair_completed", "evidence": {"fixer_family": "  GPT  "}},
+    )
+    ctx = SimpleNamespace(ledger=SimpleNamespace(fold=lambda: [entry]))
+    assert _fixer_families_from_ledger(cast(StageContext, ctx)) == {"gpt"}
 
 
 def test_ready_red_checks_block(tmp_path: Path) -> None:

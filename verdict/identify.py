@@ -397,6 +397,37 @@ def _recovering_not_reached(
     )
 
 
+_RESCREEN_CLEAR_BACKOFFS = (0.25, 0.5)
+
+
+def _complete_rescreen_with_retry(
+    cache: HealthCache,
+    route_id: str,
+    *,
+    deadline: float,
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+) -> tuple[bool, bool]:
+    """Clear ``route_id``'s rescreen hint with bounded retries under lock contention.
+
+    Returns ``(cleared, wall_expired)``. Leaves the hint unconsumed on timeout
+    so a later run retries idempotently.
+    """
+    max_attempts = len(_RESCREEN_CLEAR_BACKOFFS) + 1
+    for attempt in range(max_attempts):
+        try:
+            cache.complete_rescreen(route_id)
+            return True, False
+        except HealthCacheLockTimeoutError:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return False, True
+            if attempt >= len(_RESCREEN_CLEAR_BACKOFFS):
+                return False, False
+            sleep(min(_RESCREEN_CLEAR_BACKOFFS[attempt], remaining))
+    return False, False
+
+
 def screen_models(
     evidence: OmniRouteEvidence,
     *,
@@ -590,6 +621,7 @@ def screen_models(
     rows = []
     checked = passed = requests = 0
     last_provider: str | None = None
+    wall_expired = False
 
     # BOD-297: identify screening is a coordinator consumer. Acquire the
     # shared lease before sending; another producer's in-flight job wins and
@@ -666,7 +698,7 @@ def screen_models(
         routes in the same provider are skipped.  Per-provider and per-run caps
         still bound total work.
         """
-        nonlocal checked, passed, requests, last_provider
+        nonlocal checked, passed, requests, last_provider, wall_expired
         cache.reload()
         # The route's own entry and own capacity, through the one helper (D5). A
         # recovering route is re-tested like a rescreen request: it is neither
@@ -717,7 +749,18 @@ def screen_models(
                     sleep(provider_pause_seconds)
             if row["turns_sent"]:
                 if route_id in requested:
-                    cache.complete_rescreen(route_id)
+                    cleared, expired = _complete_rescreen_with_retry(
+                        cache, route_id, deadline=deadline, monotonic=monotonic, sleep=sleep
+                    )
+                    if not cleared:
+                        row["rescreen_clear_deferred"] = "lock_timeout"
+                        print(
+                            f"warning: deferred clearing rescreen hint for {route_id} "
+                            "due to lock_timeout",
+                            file=sys.stderr,
+                        )
+                        if expired:
+                            wall_expired = True
                 checked += 1
                 counts[provider] += 1
                 pool_counts[pool] += 1
@@ -774,6 +817,8 @@ def screen_models(
     deferred: list[tuple[str, str, str, tuple[str, str], dict[str, Any]]] = []
     try:
         for rating in scheduled(clock()):
+            if wall_expired:
+                break
             route_id = rating.route_id
             if route_id in evidence.proven_by_traffic:
                 provider = evidence.proven_by_traffic[route_id].provider
@@ -864,14 +909,20 @@ def screen_models(
             if not decide(route_id, provider, capacity, family, row, 1):
                 deferred.append((route_id, provider, capacity, family, row))
         pool_round = 1
-        while deferred:
+        while deferred and not wall_expired:
             # Ends by round ``max_per_pool``: a pool at its cap is not deferred.
             pool_round += 1
-            deferred = [item for item in deferred if not decide(*item, pool_round)]
+            next_deferred = []
+            for item in deferred:
+                if wall_expired:
+                    break
+                if not decide(*item, pool_round):
+                    next_deferred.append(item)
+            deferred = next_deferred
     finally:
         lock.release()
     stopped_reason = "complete"
-    if any(row["result"] == "skipped_deadline" for row in rows):
+    if wall_expired or any(row["result"] == "skipped_deadline" for row in rows):
         stopped_reason = "wall_cap"
     elif any(row["result"] == "skipped_cap" for row in rows):
         stopped_reason = "route_cap" if checked >= max_routes else "provider_cap"

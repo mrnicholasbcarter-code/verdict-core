@@ -374,8 +374,208 @@ def _blocked(
     return {"receipt": receipt.to_dict(), "error": message, "code": code}
 
 
+FORWARDING_STOP_RULE = Path(
+    "openspec/changes/coordinator-context-forwarding/forwarding-stop-rule.md"
+)
+
+
+def _forwarding_arm_prompts(planted: str, pack_size: int) -> tuple[str, str, int, int]:
+    """Build same-budget treatment and control prompts via forwarding merge."""
+    from tempfile import TemporaryDirectory
+
+    from verdict.orchestration.contracts import NodeKind, WorkNode
+    from verdict.orchestration.forwarding import (
+        build_shared_core_unit,
+        build_upstream_units,
+        write_validated_results,
+    )
+    from verdict.orchestration.worker_context import WorkerContext, merge_coordinator_context
+
+    ask = 'Reply with only this JSON object: {"lift_fact":"<exact planted token>"}'
+    with TemporaryDirectory() as raw:
+        root = Path(raw)
+        write_validated_results(
+            root,
+            WorkNode("research", "plant", kind=NodeKind.RESEARCH),
+            output=planted,
+            git_head="a" * 40,
+            repo=root,
+            base="a" * 40,
+        )
+        dependent = WorkNode(
+            "implement",
+            "recall",
+            kind=NodeKind.IMPLEMENT,
+            depends_on=("research",),
+            owned_files=("widget.py",),
+            verification_command=("true",),
+        )
+        shared, _ = build_shared_core_unit(
+            run_id="bench", goal="recall the planted token", constraints="", required_context=()
+        )
+        upstream, _ = build_upstream_units(run_dir=root, run_id="bench", node=dependent)
+        empty = WorkerContext("", None, "bench", ())
+        extra = tuple(([shared] if shared is not None else []) + list(upstream))
+        treatment = merge_coordinator_context(
+            empty, extra, (), repo=root, max_context_bytes=pack_size
+        )
+        noise = "NOISE_PAD " * max(1, pack_size // 16)
+        control = merge_coordinator_context(
+            empty, (), ("control:no_upstream",), repo=root, max_context_bytes=pack_size
+        )
+        treatment_prompt = f"{treatment.text}\n{ask}"
+        control_body = f"{control.text}\n{noise}\n{ask}"
+        target = max(pack_size, len(treatment_prompt.encode()), len(control_body.encode()))
+        if len(treatment_prompt.encode()) < target:
+            treatment_prompt += " PAD" * ((target - len(treatment_prompt.encode()) + 3) // 4)
+        if len(control_body.encode()) < target:
+            control_body += " PAD" * ((target - len(control_body.encode()) + 3) // 4)
+        treatment_prompt = treatment_prompt.encode()[:target].decode("utf-8", errors="ignore")
+        control_body = control_body.encode()[:target].decode("utf-8", errors="ignore")
+        treatment_bytes = len(treatment_prompt.encode())
+        control_bytes = len(control_body.encode())
+        if control_bytes < treatment_bytes:
+            control_body += " " * (treatment_bytes - control_bytes)
+            control_bytes = len(control_body.encode())
+        elif treatment_bytes < control_bytes:
+            treatment_prompt += " " * (control_bytes - treatment_bytes)
+            treatment_bytes = len(treatment_prompt.encode())
+        return treatment_prompt, control_body, treatment_bytes, control_bytes
+
+
+_FORWARDING_RECEIPT_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "conclusion",
+    "arm_b_pass_rate",
+    "arm_c_pass_rate",
+    "pack_sizes",
+    "stop_rule_sha256",
+    "non_python_code_facts_absent",
+    "block_reason",
+)
+
+
+def _stop_rule_path(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        return explicit
+    return Path.cwd() / FORWARDING_STOP_RULE
+
+
+def run_context_lift_forwarding(
+    *,
+    base_url: str = DEFAULT_GATEWAY,
+    execute: bool = True,
+    allow_priced: bool = False,
+    stop_rule: Path | None = None,
+    token: str | None = None,
+) -> dict[str, Any]:
+    """Two-node forwarding bench with a same-budget control arm.
+
+    Dry-run and blocked-route outcomes never raise. A missing stop-rule file
+    is a hard refusal so the first live run cannot start without it.
+    """
+    rule_path = _stop_rule_path(stop_rule)
+    if not rule_path.is_file():
+        raise FileNotFoundError(f"forwarding stop rule missing: {rule_path}")
+    rule_bytes = rule_path.read_bytes()
+    rule_hash = hashlib.sha256(rule_bytes).hexdigest()
+    planted = token or new_lift_token()
+    pack_sizes = (4000, 8000)
+    evidence: dict[str, Any] = {
+        "schema_version": "context-lift-forwarding/v1",
+        "conclusion": "blocked",
+        "arm_b_pass_rate": None,
+        "arm_c_pass_rate": None,
+        "pack_sizes": list(pack_sizes),
+        "stop_rule_sha256": rule_hash,
+        "non_python_code_facts_absent": True,
+        "block_reason": None,
+        "control_budget_bytes": {},
+    }
+    packs = {size: _forwarding_arm_prompts(planted, size) for size in pack_sizes}
+    for size, (treatment_prompt, control_prompt, treatment_bytes, control_bytes) in packs.items():
+        evidence["control_budget_bytes"][str(size)] = size
+        evidence.setdefault("treatment_budget_bytes", {})[str(size)] = treatment_bytes
+        evidence.setdefault("control_prompt_bytes", {})[str(size)] = control_bytes
+        if treatment_bytes != control_bytes:
+            raise ContextIntelligenceError("invalid_pair", "control budget differs from treatment")
+        if planted not in treatment_prompt:
+            raise ContextIntelligenceError("invalid_pair", "forwarded token missing")
+        if planted in control_prompt:
+            raise ContextIntelligenceError("invalid_pair", "control leaked token")
+    if not execute:
+        evidence["conclusion"] = "dry_run"
+        evidence["arm_b_pass_rate"] = 0.0
+        evidence["arm_c_pass_rate"] = 0.0
+        return {"receipt": evidence}
+
+    allowed_classes = _FREE_AND_PRICED_COST_CLASSES if allow_priced else _FREE_COST_CLASSES
+    try:
+        identities, _captured = fetch_models(base_url)
+        candidates = classify_identities(identities)
+        selection = select_route(candidates)
+    except LiveSurfaceBlocked as exc:
+        evidence["block_reason"] = "live_surface_blocked"
+        evidence["error"] = str(exc)
+        return {"receipt": evidence}
+    except LiveRoutingError as exc:
+        evidence["block_reason"] = (
+            exc.code if exc.code != "no_qualified_candidate" else "no_free_identity"
+        )
+        evidence["error"] = str(exc)
+        return {"receipt": evidence}
+
+    chosen = None
+    for candidate in failover_order(selection):
+        current = candidate.identity
+        if current is None or current.cost_class not in allowed_classes:
+            continue
+        if _NON_CHAT.search(current.identity_id):
+            continue
+        if current.context_limit is None:
+            continue
+        if not probe_identity(base_url, current.identity_id):
+            continue
+        chosen = current
+        break
+    if chosen is None:
+        evidence["block_reason"] = "no_free_identity"
+        return {"receipt": evidence}
+
+    arm_b_passes = 0
+    arm_c_passes = 0
+    trials = 0
+    for size in pack_sizes:
+        trials += 1
+        treatment_prompt, control_prompt, _tb, _cb = packs[size]
+        try:
+            packed = execute_chat(
+                base_url, chosen.identity_id, [{"role": "user", "content": treatment_prompt}]
+            )
+            control = execute_chat(
+                base_url, chosen.identity_id, [{"role": "user", "content": control_prompt}]
+            )
+        except (LiveRoutingError, LiveSurfaceBlocked):
+            evidence["block_reason"] = "live_surface_blocked"
+            return {"receipt": evidence}
+        packed_body = packed if isinstance(packed, str) else str(packed)
+        control_body = control if isinstance(control, str) else str(control)
+        if lift_check_passes(packed_body, planted):
+            arm_b_passes += 1
+        if lift_check_passes(control_body, planted):
+            arm_c_passes += 1
+    evidence["arm_b_pass_rate"] = arm_b_passes / trials
+    evidence["arm_c_pass_rate"] = arm_c_passes / trials
+    evidence["conclusion"] = (
+        "lift" if evidence["arm_b_pass_rate"] > evidence["arm_c_pass_rate"] else "no_lift"
+    )
+    evidence["identity_id"] = chosen.identity_id
+    return {"receipt": evidence}
+
+
 __all__ = [
     "UNAIDED_PROMPT",
+    "_FORWARDING_RECEIPT_FIELDS",
     "_RECEIPT_FIELDS",
     "LiftReceipt",
     "ingest_lift_fact",
@@ -384,5 +584,6 @@ __all__ = [
     "plant_lift_workspace",
     "refuse_secret_write",
     "run_context_lift",
+    "run_context_lift_forwarding",
     "unaided_prompt",
 ]

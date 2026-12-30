@@ -380,3 +380,32 @@ def test_unfetchable_head_ends_head_moved_without_review(tmp_path: Path) -> None
         text=True,
     ).stdout
     assert missing_sha not in wt_list
+
+
+@pytest.mark.parametrize("capacity", [(), ("subscription",)])
+def test_gateway_selector_source_threads_capacity_to_build_selector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capacity: tuple[str, ...]
+) -> None:
+    import verdict.credentials_store as creds
+    import verdict.orchestration.eligibility_report as elig
+
+    seen: list[dict[str, Any]] = []
+
+    def fake_build_selector(*args: Any, **kwargs: Any) -> Any:
+        seen.append({"args": args, "kwargs": kwargs})
+        return object()
+
+    monkeypatch.setattr(creds, "resolve_api_key", lambda: "test-key")
+    monkeypatch.setattr(elig, "build_selector", fake_build_selector)
+    kwargs: dict[str, Any] = {
+        "repo": tmp_path / "repo",
+        "out_dir": tmp_path / "out",
+        "gateway": "http://gateway.invalid",
+        "reviewer_factory": lambda _selector: FakeReviewRunner(_result()),
+    }
+    if capacity:
+        kwargs["capacity"] = capacity
+    reviewer = make_cross_family_reviewer(**kwargs)
+    reviewer(_request("claude"))
+    assert len(seen) == 1
+    assert seen[0]["kwargs"].get("capacity") == capacity

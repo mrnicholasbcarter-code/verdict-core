@@ -63,7 +63,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from verdict.capacity import capacity_of
+from verdict.capacity import capacity_of, subscription_window_spent_metered
 from verdict.http_safety import (
     UNTRUSTED_RESPONSE_REASONS,
     omniroute_evidence_headers,
@@ -2156,6 +2156,7 @@ def routes_from_evidence(
     state_dir: Path | None = None,
     live_catalog: Mapping[str, Collection[str]] | None = None,
     openrouter_free_set: OpenRouterFreeSet | object | None = _OPENROUTER_FREE_SET_LOAD,
+    health_cache: HealthCache | None = None,
 ) -> tuple[AdmittedRoute, ...]:
     """Admit exactly the way ``verdict eligibility`` does, without probing.
 
@@ -2171,6 +2172,10 @@ def routes_from_evidence(
     cache-only). Pass ``None`` to skip the public free-set (no openrouter/
     FREE assertion). OpenRouter-family routes outside that set are never
     classified FREE.
+
+    When ``health_cache`` is provided, an active non-hard-stop quota cooldown
+    on a ``SUBSCRIPTION`` route reclassifies it to ``METERED`` via
+    ``subscription_window_spent_metered`` (same rule as ``verdict eligibility``).
     """
     from verdict.admission import admit, default_runtime_evidence
     from verdict.openrouter_free_set import openrouter_route_is_public_free
@@ -2206,6 +2211,15 @@ def routes_from_evidence(
         capacity, evidence_label = capacity_of(
             conn, row, route_id=record.route_id, openrouter_free_set=free_set
         )
+        if (
+            health_cache is not None
+            and capacity is CapacityClass.SUBSCRIPTION
+            and subscription_window_spent_metered(
+                health_cache, record.route_id, now, evidence_label
+            )
+        ):
+            capacity = CapacityClass.METERED
+            evidence_label = f"subscription_quota_spent:{evidence_label}"
         if capacity.value == "free" and openrouter_route_is_public_free(record.route_id, free_set):
             evidence_label = "openrouter_public_zero"
         out.append(
@@ -2266,7 +2280,12 @@ def fetch_live_catalog(
 
 
 def load_admitted_routes(
-    gateway: str, *, api_key: str | None, now: datetime | None = None, timeout: float = 30.0
+    gateway: str,
+    *,
+    api_key: str | None,
+    now: datetime | None = None,
+    timeout: float = 30.0,
+    health_cache: HealthCache | None = None,
 ) -> tuple[AdmittedRoute, ...]:
     """Fetch inventory and connections, then admit. Same GETs as eligibility."""
     from verdict.free_tier_admit import annotate_cached_free_tier
@@ -2281,7 +2300,9 @@ def load_admitted_routes(
     )
     connections = fetch_connections(origin, api_key=api_key, timeout=timeout)
     live = fetch_live_catalog(origin, api_key=api_key, timeout=timeout)
-    return routes_from_evidence(rows, connections, now=current, live_catalog=live)
+    return routes_from_evidence(
+        rows, connections, now=current, live_catalog=live, health_cache=health_cache
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2429,6 +2450,27 @@ def _untrusted_exchange(
     )
 
 
+def _connection_dropped(exc: Exception) -> bool:
+    """True for a request lost in transit; false when the gateway cannot be reached.
+
+    A lost request is one failed probe. An unreachable gateway is evidence about no
+    route, so the caller stops instead of recording a failure for every one.
+    """
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+        return False
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return isinstance(
+        cause,
+        (
+            TimeoutError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+            http.client.IncompleteRead,
+        ),
+    )
+
+
 def live_agentic_transport(
     base_url: str, *, api_key: str | None
 ) -> Callable[[str, dict[str, Any], float], ProbeExchange]:
@@ -2440,8 +2482,11 @@ def live_agentic_transport(
     if endpoint.endswith("/v1"):
         endpoint = endpoint[: -len("/v1")]
     endpoint = endpoint + "/v1/chat/completions"
+    consecutive_drops = 0
+    drop_lock = threading.Lock()
 
     def transport(route_id: str, payload: dict[str, Any], timeout_seconds: float) -> ProbeExchange:
+        nonlocal consecutive_drops
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -2456,6 +2501,8 @@ def live_agentic_transport(
         try:
             with open_no_redirect(request, timeout=timeout_seconds) as response:
                 raw = response.read(1_048_576)
+                with drop_lock:
+                    consecutive_drops = 0
                 elapsed = (time.monotonic() - started) * 1000.0
                 parsed = json.loads(raw) if raw else {}
                 body = parsed if isinstance(parsed, Mapping) else {}
@@ -2472,8 +2519,17 @@ def live_agentic_transport(
                     reported_model=str(body.get("model") or ""),
                 )
         except urllib.error.HTTPError as exc:
+            with drop_lock:
+                consecutive_drops = 0
             return _http_error_exchange(exc, (time.monotonic() - started) * 1000.0)
-        except TimeoutError:
+        except (OSError, http.client.IncompleteRead) as exc:
+            if not _connection_dropped(exc):
+                raise
+            if not isinstance(exc, TimeoutError):
+                with drop_lock:
+                    consecutive_drops += 1
+                    if consecutive_drops >= 3:
+                        raise
             return ProbeExchange(http_status=None, ok=False, error_category="timeout")
 
     return transport
@@ -3085,10 +3141,11 @@ def build_live_daemon(
 
         key = resolve_api_key()
 
-    def loader() -> tuple[AdmittedRoute, ...]:
-        return load_admitted_routes(origin, api_key=key)
-
     cache = HealthCache(cache_path or default_cache_path())
+
+    def loader() -> tuple[AdmittedRoute, ...]:
+        return load_admitted_routes(origin, api_key=key, health_cache=cache)
+
     chosen = transport if transport is not None else live_transport(origin, api_key=key)
     # Wire the agentic transport (same OmniRoute client) behind the same
     # --allow-live-probe opt-in the single-call probe uses.

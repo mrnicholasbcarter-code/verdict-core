@@ -1499,9 +1499,16 @@ def normalize_omniroute_origin(base_url: str) -> str:
     return urlunsplit((parsed.scheme, parsed.netloc, path, "", "")).rstrip("/")
 
 
+def is_opaque_candidate(route_id: str) -> bool:
+    """Return True for legacy gateway-neutral opaque aliases or canonical nested opaque routes."""
+    from verdict.admission import is_opaque  # lazy: admission -> ... -> capability_gate -> here
+
+    return is_opaque_route_id(route_id) or is_opaque(route_id)
+
+
 def _identity_rank(identity_id: str, provider: str) -> tuple[int, int, int, str]:
     first = identity_id.split("/", 1)[0]
-    opaque = 1 if is_opaque_route_id(identity_id) else 0
+    opaque = 1 if is_opaque_candidate(identity_id) else 0
     combo = 1 if first in _COMBO_PREFIXES else 0
     canonical = 0 if first == provider else (1 if first in _ALIAS_PREFIXES else 2)
     return (opaque, combo, canonical, identity_id)
@@ -1546,7 +1553,7 @@ def resolve_catalog_matches(
         for item in catalog
         if item.provider == provider and _matches_free_model(item.identity_id, model_id, provider)
     ]
-    concrete = [item for item in matches if not is_opaque_route_id(item)]
+    concrete = [item for item in matches if not is_opaque_candidate(item)]
     if not concrete:
         return tuple(matches)
     concrete.sort(key=lambda identity_id: _identity_rank(identity_id, provider))
@@ -1573,7 +1580,7 @@ def admit_free_tier_active(snapshot: OmniRouteAdmitSnapshot) -> FreeTierAdmitRec
 
     for row in snapshot.free_tier:
         label = row.route_id
-        if is_opaque_route_id(row.model_id) or is_opaque_route_id(label):
+        if is_opaque_candidate(row.model_id) or is_opaque_candidate(label):
             exclusions.append(
                 NamedDrop(label, REASON_OPAQUE_ROUTE_DISALLOWED, "opaque route is not auditable")
             )
@@ -1583,7 +1590,7 @@ def admit_free_tier_active(snapshot: OmniRouteAdmitSnapshot) -> FreeTierAdmitRec
             exclusions.append(NamedDrop(label, blocked[0], blocked[1]))
             continue
         matches = resolve_catalog_matches(row.model_id, row.provider, snapshot.catalog)
-        concrete = [item for item in matches if not is_opaque_route_id(item)]
+        concrete = [item for item in matches if not is_opaque_candidate(item)]
         if not concrete:
             reason = REASON_OPAQUE_ROUTE_DISALLOWED if matches else REASON_METADATA_GHOST
             exclusions.append(
@@ -1596,7 +1603,7 @@ def admit_free_tier_active(snapshot: OmniRouteAdmitSnapshot) -> FreeTierAdmitRec
         blocked = provider_reason(identity.provider)
         if blocked is not None:
             exclusions.append(NamedDrop(identity.identity_id, blocked[0], blocked[1]))
-        elif is_opaque_route_id(identity.identity_id) or _is_combo_identity(identity.identity_id):
+        elif is_opaque_candidate(identity.identity_id) or _is_combo_identity(identity.identity_id):
             exclusions.append(
                 NamedDrop(
                     identity.identity_id,

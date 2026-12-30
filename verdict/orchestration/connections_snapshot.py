@@ -51,8 +51,10 @@ _ENUMS = {
         "exhausted",
         "quota_exhausted",
         "banned",
+        "deactivated",
+        "credits_exhausted",
     },
-    "scope_type": {"model", "account", "provider", "pool"},
+    "scope_type": {"model", "account", "provider", "pool", "unknown"},
     "lastError": {"rate_limited"},
     "plan_label": {"", "free"},
     "quota_window": {
@@ -114,7 +116,7 @@ def _valid(field: str, value: Any) -> bool:
             return True
         except (ValueError, TypeError):
             return False
-    if field in {"id", "account_id", "pool_id"}:
+    if field in {"id", "account_id", "pool_id", "workspace_id"}:
         return isinstance(value, str) and _OPAQUE.fullmatch(value) is not None
     if field in {"provider", "model", "scope_id"}:
         return isinstance(value, str) and _TOKEN.fullmatch(value) is not None
@@ -148,7 +150,9 @@ def sanitize_evidence(item: dict[str, Any]) -> dict[str, Any]:
     for field in ("authType", "testStatus", "scope_type"):
         if isinstance(item.get(field), str):
             item[field] = item[field].strip().lower()
-    for field in ("pool_id", "scope_id"):
+    if item.get("scope_type") is not None and item["scope_type"] not in _ENUMS["scope_type"]:
+        item["scope_type"] = "unknown"
+    for field in ("pool_id", "scope_id", "workspace_id"):
         value = item.get(field)
         # Account/pool/unknown/missing scope: never keep the raw name.
         if (
@@ -164,13 +168,17 @@ def sanitize_evidence(item: dict[str, Any]) -> dict[str, Any]:
         kept: dict[str, str] = {}
         for model, until in limited.items():
             if not _valid("model", model):
-                continue
+                # Never retain the raw key or silently discard its restriction.
+                model = "unknown"
             stamp = _normalize_stamp(until) if until is not None else None
-            kept[model] = (
+            candidate = (
                 stamp
                 if isinstance(stamp, str) and _valid("observed_at", stamp)
                 else _UNPARSABLE_UNTIL
             )
+            previous = kept.get(model)
+            if previous is None or _date(candidate) > _date(previous):
+                kept[model] = candidate
         item["rate_limited_until"] = kept or None
     if item.get("rateLimitedUntil") is not None and not _valid(
         "rateLimitedUntil", item["rateLimitedUntil"]

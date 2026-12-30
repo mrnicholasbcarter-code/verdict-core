@@ -115,7 +115,8 @@ def test_per_model_window_blocks_only_that_model(tmp_path: Path) -> None:
 def test_one_exhausted_account_does_not_block_a_provider_that_still_has_quota(
     tmp_path: Path,
 ) -> None:
-    ladder, _ = make_ladder(tmp_path, _rows()[:1], [_quota("codex", 1.0), _quota("codex", 40.0)])
+    accounts = [_quota("codex", 1.0, account_id="a"), _quota("codex", 40.0, account_id="b")]
+    ladder, _ = make_ladder(tmp_path, _rows()[:1], accounts)
     verdict = _verdict(ladder, CX)
     # Gate on the best account (the gateway can still serve); rank on the worst.
     assert verdict.reason != "quota_low"
@@ -124,8 +125,8 @@ def test_one_exhausted_account_does_not_block_a_provider_that_still_has_quota(
 
 def test_every_account_exhausted_blocks_until_the_earliest_reset(tmp_path: Path) -> None:
     accounts = [
-        _quota("codex", 1.0, quota_reset_at="2026-02-05T00:00:00+00:00"),
-        _quota("codex", 2.0, quota_reset_at="2026-02-03T00:00:00+00:00"),
+        _quota("codex", 1.0, account_id="a", quota_reset_at="2026-02-05T00:00:00+00:00"),
+        _quota("codex", 2.0, account_id="b", quota_reset_at="2026-02-03T00:00:00+00:00"),
     ]
     ladder, _ = make_ladder(tmp_path, _rows()[:1], accounts)
     verdict = _verdict(ladder, CX)

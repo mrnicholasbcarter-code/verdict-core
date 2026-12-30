@@ -173,6 +173,15 @@ LAUNCH: dict[str, LaunchSpec] = {
         entry="verdict.orchestration.deliver_service:deliver_run",
         section="Orchestration",
     ),
+    "self-build-proof": LaunchSpec(
+        reason=(
+            "main (SelfBuildProof.run_proof): runs doctor, story lifecycle, S06 "
+            "metrics and labeled fault recovery, writing a proof report; "
+            "long-running proof pipeline"
+        ),
+        entry="verdict.orchestration.self_build_proof:run_proof_entry",
+        section="Health",
+    ),
     "closeout.run": LaunchSpec(
         reason=(
             "run_command (cycle.run_story): takes the closeout lock, then runs each declared "
@@ -274,6 +283,16 @@ LAUNCH: dict[str, LaunchSpec] = {
             "VERDICT_HOME/fusion-bench/; long-running benchmark tool"
         ),
         entry="verdict.fusion_plan_bench:run_fusion_plan_bench",
+        section="Development",
+    ),
+    "bench.research-pack": LaunchSpec(
+        reason=(
+            "_cmd_bench_research_pack (run_research_pack_bench): RS1 three-arm "
+            "research-stage bench comparing a retrieval pack, free researchers "
+            "plus synthesis, and a size-matched control; writes a JSON report; "
+            "long-running benchmark tool"
+        ),
+        entry="verdict.research_pack_bench:run_research_pack_bench",
         section="Development",
     ),
     "benchmark": LaunchSpec(
@@ -3029,6 +3048,17 @@ def _action_story_run(**kwargs: Any) -> ActionResult:
             exit_code=3,
         )
 
+    from verdict.orchestration.eligibility_report import parse_capacity_filter
+
+    try:
+        capacity = parse_capacity_filter(kwargs.get("capacity", ""))
+    except ValueError:
+        return ActionResult(
+            data={"status": "refused", "reason": "invalid_request", "reasons": ["invalid_request"]},
+            ok=False,
+            exit_code=3,
+        )
+
     from verdict.story_lifecycle.controller import advance
     from verdict.story_lifecycle.machine import StoryState
     from verdict.story_run import build_ports
@@ -3036,10 +3066,12 @@ def _action_story_run(**kwargs: Any) -> ActionResult:
     root = Path.cwd()
     try:
         try:
-            ports = build_ports(issue, home=verdict_home(), root=root, live_specify=True)
+            ports = build_ports(
+                issue, home=verdict_home(), root=root, live_specify=True, capacity=capacity
+            )
         except (RuntimeError, ValueError, OSError):
             # Live drafting routes unavailable in this environment: run truthful default NotInstalled SPECIFY.
-            ports = build_ports(issue, home=verdict_home(), root=root)
+            ports = build_ports(issue, home=verdict_home(), root=root, capacity=capacity)
         for _ in range(100):
             result = advance(root, issue, ports=ports)
             state = result.state
@@ -3081,7 +3113,8 @@ def _action_story_clear_block(**kwargs: Any) -> ActionResult:
 
     issue = kwargs.get("number")
     reason = kwargs.get("reason")
-    if isinstance(issue, bool) or not isinstance(issue, int) or issue <= 0:
+    replan = kwargs.get("replan", False)
+    if type(issue) is not int or issue <= 0 or type(replan) is not bool:
         return ActionResult(
             data={"status": "refused", "reason": "invalid_request", "reasons": ["invalid_request"]},
             ok=False,
@@ -3105,7 +3138,7 @@ def _action_story_clear_block(**kwargs: Any) -> ActionResult:
     root = Path.cwd()
     try:
         ports = build_ports(issue, home=verdict_home(), root=root)
-        result = clear_block(root, issue, reason=reason, ports=ports)
+        result = clear_block(root, issue, reason=reason, ports=ports, replan=replan)
         return ActionResult(
             data={"state": result.state.value, "story_id": result.story_id}, ok=True, exit_code=0
         )

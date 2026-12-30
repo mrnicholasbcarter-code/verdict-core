@@ -21,6 +21,7 @@ from verdict.omniroute_evidence import LiveCandidate, OmniRouteEvidence, Traffic
 from verdict.orchestration.health_cache import (
     CATEGORY_PAYMENT,
     HealthCache,
+    HealthCacheLockTimeoutError,
     HealthEntry,
     ProbeResult,
 )
@@ -184,6 +185,20 @@ def test_screen_without_consent_sends_nothing(tmp_path):
         screen(tmp_path, calls, allow_live_probe=False)
     assert calls == []
     assert not (tmp_path / "health.json").exists()
+
+
+def test_screen_continues_to_next_route_after_one_dropped_connection(tmp_path):
+    calls = []
+
+    def send(route, payload, timeout):
+        calls.append(route)
+        if route == "alias/strong":
+            return ProbeExchange(http_status=None, ok=False, error_category="timeout")
+        return passing([])(route, payload, timeout)
+
+    report = screen(tmp_path, [], transport=send, max_per_provider=5, max_routes=2)
+    assert "q/model" in calls
+    assert report["routes_checked"] == 2
 
 
 def test_screen_caps_strongest_first_alias_dedupe_and_subscription_proof(tmp_path):
@@ -1393,6 +1408,142 @@ def test_rescreen_requests_are_consumed_after_probe_without_priority(
     # The hint must be consumed after the probe sends its first turn.
     reloaded = HealthCache(tmp_path / "health.json", clock=lambda: NOW)  # type: ignore[operator]
     assert "alias/strong" not in reloaded.rescreen_requests()
+
+
+def _seed_rescreen_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> HealthCache:
+    _seed_fresh_passports(tmp_path, monkeypatch, ["alias/strong", "q/model"])
+    cache = HealthCache(tmp_path / "health.json", clock=lambda: NOW)
+    for route in ("alias/strong", "q/model"):
+        cache.record(
+            route,
+            ProbeResult(
+                category="ok",
+                chat_ok=True,
+                tool_ok=True,
+                probe_class="agentic",
+                agentic_ok=True,
+                identity="verified",
+            ),
+            NOW - timedelta(hours=1),
+        )
+    cache.save()
+    cache.request_rescreen(["alias/strong"], now=NOW)
+    return cache
+
+
+def test_screen_models_retries_transient_lock_timeout_on_complete_rescreen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = _seed_rescreen_case(tmp_path, monkeypatch)
+    real_complete = cache.complete_rescreen
+    attempts = 0
+
+    def flaky_complete(route_id: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise HealthCacheLockTimeoutError("health cache lock timed out")
+        real_complete(route_id)
+
+    monkeypatch.setattr(cache, "complete_rescreen", flaky_complete)
+    sleeps: list[float] = []
+    calls: list[object] = []
+    now_mono = 100.0
+
+    report = screen(
+        tmp_path,
+        calls,
+        cache=cache,
+        monotonic=lambda: now_mono,
+        sleep=sleeps.append,
+        max_wall_seconds=60.0,
+    )
+
+    rows = {r["route_id"]: r for r in report["routes"]}
+    assert attempts == 2
+    assert sleeps == [0.25]
+    assert report["stopped_reason"] == "complete"
+    assert "rescreen_clear_deferred" not in rows["alias/strong"]
+    reloaded = HealthCache(tmp_path / "health.json", clock=lambda: NOW)
+    assert "alias/strong" not in reloaded.rescreen_requests()
+
+
+def test_screen_models_persists_record_and_report_when_rescreen_clear_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from verdict.screen_record import RECORD_FILE
+
+    cache = _seed_rescreen_case(tmp_path, monkeypatch)
+    attempts = 0
+
+    def always_timeout(route_id: str) -> None:
+        nonlocal attempts
+        attempts += 1
+        raise HealthCacheLockTimeoutError("health cache lock timed out")
+
+    monkeypatch.setattr(cache, "complete_rescreen", always_timeout)
+    sleeps: list[float] = []
+    calls: list[object] = []
+    now_mono = 100.0
+
+    report = screen(
+        tmp_path,
+        calls,
+        cache=cache,
+        monotonic=lambda: now_mono,
+        sleep=sleeps.append,
+        max_wall_seconds=60.0,
+    )
+
+    rows = {r["route_id"]: r for r in report["routes"]}
+    assert attempts == 3
+    assert sleeps == [0.25, 0.5]
+    assert report["stopped_reason"] == "complete"
+    assert report["routes_checked"] == 2
+    assert rows["alias/strong"]["rescreen_clear_deferred"] == "lock_timeout"
+    assert rows["q/model"]["result"] == "pass"
+    assert "lock_timeout" in capsys.readouterr().err
+    record_payload = json.loads((tmp_path / RECORD_FILE).read_text())
+    assert "alias/strong" in json.dumps(record_payload)
+    reloaded = HealthCache(tmp_path / "health.json", clock=lambda: NOW)
+    assert "alias/strong" in reloaded.rescreen_requests()
+
+
+def test_screen_models_stops_with_wall_cap_when_rescreen_clear_hits_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.screen_record import RECORD_FILE
+
+    cache = _seed_rescreen_case(tmp_path, monkeypatch)
+    now_mono = 100.0
+
+    def expire_and_timeout(route_id: str) -> None:
+        nonlocal now_mono
+        now_mono = 200.0
+        raise HealthCacheLockTimeoutError("health cache lock timed out")
+
+    monkeypatch.setattr(cache, "complete_rescreen", expire_and_timeout)
+    sleeps: list[float] = []
+    calls: list[object] = []
+
+    report = screen(
+        tmp_path,
+        calls,
+        cache=cache,
+        monotonic=lambda: now_mono,
+        sleep=sleeps.append,
+        max_wall_seconds=10.0,
+    )
+
+    rows = {r["route_id"]: r for r in report["routes"]}
+    assert sleeps == []
+    assert report["stopped_reason"] == "wall_cap"
+    assert rows["alias/strong"]["rescreen_clear_deferred"] == "lock_timeout"
+    assert "q/model" not in rows
+    record_payload = json.loads((tmp_path / RECORD_FILE).read_text())
+    assert "alias/strong" in json.dumps(record_payload)
+    reloaded = HealthCache(tmp_path / "health.json", clock=lambda: NOW)
+    assert "alias/strong" in reloaded.rescreen_requests()
 
 
 # ---------------------------------------------------------------------------

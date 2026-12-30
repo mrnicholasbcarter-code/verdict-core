@@ -12,9 +12,10 @@ from typing import Any
 
 from verdict.credentials_store import resolve_api_key
 from verdict.orchestration.contracts import WorkGraph
+from verdict.orchestration.deliver_publish import run_command
 from verdict.orchestration.eligibility_report import GatewayDiscoveryError, build_selector
 from verdict.orchestration.executors import DirectGatewayExecutor
-from verdict.orchestration.receipt import completion_verdict
+from verdict.orchestration.receipt import completion_verdict, verify_run_receipt
 from verdict.orchestration.recovery import FailureIntelligence
 from verdict.orchestration.review import OpenCodeReviewer
 from verdict.orchestration.run import DEFAULT_GATEWAY, GoldenRunResult, run_golden_path
@@ -34,10 +35,16 @@ from verdict.story_lifecycle.plan_stage import (
     _load_persisted_graph,
     _reserved_run_dir,
 )
+from verdict.story_lifecycle.replan import current_generation
 
 
 def make_execute_port(
-    *, root: Path, home: Path, issue: int, deps: Mapping[str, Any] | None = None
+    *,
+    root: Path,
+    home: Path,
+    issue: int,
+    deps: Mapping[str, Any] | None = None,
+    capacity: tuple[str, ...] = (),
 ) -> StagePort:
     """Build the production EXECUTE port. Tests inject runner and design_checker."""
     injected = dict(deps or {})
@@ -57,12 +64,44 @@ def make_execute_port(
                 StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
             )
         graph = loaded
+        try:
+            generation = current_generation(run_dir, entries=ctx.ledger.fold())
+        except ValueError:
+            return StageResult(
+                StoryEvent.BLOCK, {"reason": "replan_generation_unverifiable"}, charge_budget=False
+            )
+        if generation and (
+            graph != generation.graph
+            or ctx.execution_base != generation.execution_base
+            or approval.merge_sha != generation.merge_sha
+            or approval.design_digest != generation.design_digest
+            or getattr(approval, "content_digest", None) != generation.content_digest
+        ):
+            return StageResult(
+                StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
+            )
         completed = _completed_receipt(run_dir, injected)
         if completed is not None:
+            if generation and verify_run_receipt(run_dir, repair=False):
+                return StageResult(
+                    StoryEvent.BLOCK, {"reason": "receipt_mismatch"}, charge_budget=False
+                )
             return _completed(ctx, run_dir, graph, completed, reused=True)
+        if generation:
+            head = run_command(["git", "rev-parse", "HEAD"], root)
+            if head.returncode != 0 or head.stdout.strip() != generation.execution_base:
+                return StageResult(
+                    StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
+                )
         try:
             result = _invoke_run(
-                ctx, root=root, home=home, run_dir=run_dir, graph=graph, deps=injected
+                ctx,
+                root=root,
+                home=home,
+                run_dir=run_dir,
+                graph=graph,
+                deps=injected,
+                capacity=capacity,
             )
         except CheckpointUnrestorableError:
             return StageResult(StoryEvent.BLOCK, {"reason": "checkpoint_unrestorable"})
@@ -133,6 +172,7 @@ def _invoke_run(
     run_dir: Path,
     graph: WorkGraph,
     deps: Mapping[str, Any],
+    capacity: tuple[str, ...] = (),
 ) -> GoldenRunResult:
     restore = _restore_callback(ctx)
     save = _save_callback(ctx)
@@ -150,7 +190,7 @@ def _invoke_run(
     if callable(runner):
         result = runner(**kwargs)
     else:
-        result = _live_run(home=home, run_dir=run_dir, **kwargs)
+        result = _live_run(home=home, run_dir=run_dir, capacity=capacity, **kwargs)
     if not isinstance(result, GoldenRunResult):
         raise RuntimeError("execute_failed")
     return result
@@ -189,6 +229,12 @@ def _save_callback(ctx: StageContext) -> Any:
     return _save
 
 
+def _s06_wrap(executor: Any, *, role: str) -> Any:
+    from verdict.orchestration.s06_executor import wrap_from_env
+
+    return wrap_from_env(executor, role=role)
+
+
 def _live_run(
     *,
     home: Path,
@@ -201,6 +247,7 @@ def _live_run(
     checkpoint_restore: Any,
     checkpoint_save: Any,
     execution_base: str | None,
+    capacity: tuple[str, ...] = (),
 ) -> GoldenRunResult:
     del home, execution_base
     api_key = resolve_api_key()
@@ -208,8 +255,23 @@ def _live_run(
         raise PreDispatchError("execute_unavailable")
     gateway = os.environ.get("VERDICT_GATEWAY", DEFAULT_GATEWAY)
     try:
-        selector = build_selector(gateway, scope="", prefer="claude")
+        selector = build_selector(gateway, scope="", prefer="claude", capacity=capacity)
     except GatewayDiscoveryError as exc:
+        from verdict.orchestration.s06_faults import FAULT_ENV, record_fault_evidence
+
+        if os.environ.get(FAULT_ENV) == "network_partition" and exc.status_code is None:
+            record_fault_evidence(
+                {
+                    "fault_type": "network_partition",
+                    "fault_fired": True,
+                    "gateway_attempted": True,
+                    "connection_refused": True,
+                    "source": "execute",
+                    "gateway": gateway,
+                    "detail": str(exc)[:240],
+                },
+                run_dir=run_dir,
+            )
         raise PreDispatchError("execute_unavailable") from exc
     reviewer = OpenCodeReviewer(
         selector, out_dir=run_dir / "review", gateway_url=gateway.rstrip("/") + "/v1"
@@ -221,9 +283,13 @@ def _live_run(
             repo=repo,
             runs_root=runs_root,
             selector=selector,
-            executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
+            executor=_s06_wrap(
+                DirectGatewayExecutor(base_url=gateway, api_key=api_key), role="worker"
+            ),
             classifier=FailureIntelligence(),
-            planner_executor=DirectGatewayExecutor(base_url=gateway, api_key=api_key),
+            planner_executor=_s06_wrap(
+                DirectGatewayExecutor(base_url=gateway, api_key=api_key), role="planner"
+            ),
             reviewer=reviewer,
             graph=graph,
             run_id=run_id,

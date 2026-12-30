@@ -324,6 +324,12 @@ def register(subparsers: Any) -> None:
         help="Plan the context pack but do not make model calls",
     )
     context_lift_p.add_argument(
+        "--forwarding",
+        action="store_true",
+        default=False,
+        help="Run the two-node coordinator context-forwarding bench",
+    )
+    context_lift_p.add_argument(
         "--allow-priced",
         action="store_true",
         default=False,
@@ -411,4 +417,84 @@ def register(subparsers: Any) -> None:
         default=False,
         dest="dry_run",
         help="Validate config and load goals but do not make any model calls",
+    )
+
+    research_pack_p = bench_sub.add_parser(
+        "research-pack",
+        help=(
+            "RS1 research-stage bench: retrieval pack vs free researchers plus "
+            "frontier synthesis, with a same-size control. Requires --stop-rule. "
+            "Live calls need --allow-live and a budget. Does not change orchestrate."
+        ),
+    )
+    research_pack_p.add_argument(
+        "--json", action="store_true", default=False, help="Print the report as JSON"
+    )
+    research_pack_p.add_argument(
+        "--stop-rule",
+        default=None,
+        metavar="FILE",
+        dest="stop_rule",
+        help="YAML stop rule written before the run (required)",
+    )
+    research_pack_p.add_argument(
+        "--task-set",
+        default=None,
+        metavar="FILE",
+        dest="task_set",
+        help="Task set JSON (default: benchmarks/fixtures/research-pack-tasks.json)",
+    )
+    research_pack_p.add_argument(
+        "--repo",
+        default=None,
+        metavar="DIR",
+        help="Repository root used to build packs (default: current directory)",
+    )
+    research_pack_p.add_argument(
+        "--worker-route",
+        default="fixture/worker",
+        dest="worker_route",
+        help="Worker route used in every arm",
+    )
+    research_pack_p.add_argument(
+        "--worker-budget",
+        type=_positive_int,
+        default=4096,
+        dest="worker_budget",
+        help="Worker token budget used in every arm (default: 4096)",
+    )
+    research_pack_p.add_argument(
+        "--allow-live",
+        action="store_true",
+        default=False,
+        dest="allow_live",
+        help="Consent to live model calls",
+    )
+    research_pack_p.add_argument(
+        "--max-calls",
+        type=_positive_int,
+        default=None,
+        dest="max_calls",
+        help="Call cap for a live run",
+    )
+    research_pack_p.add_argument(
+        "--max-tokens",
+        type=_positive_int,
+        default=None,
+        dest="max_tokens",
+        help="Token cap for a live run",
+    )
+    research_pack_p.add_argument(
+        "--fixture-mode",
+        action="store_true",
+        default=False,
+        dest="fixture_mode",
+        help="Run labelled fixture researchers and workers; no live calls",
+    )
+    research_pack_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        dest="dry_run",
+        help="Load the task set and stop rule; make no model calls",
     )

@@ -77,6 +77,48 @@ def test_review_result_pass_and_fail_mapping() -> None:
         assert out is not None and out.status is sd._DraftStatus.REVIEW_FAILED
 
 
+def test_verbose_finding_does_not_hide_next_defect_from_revision() -> None:
+    prompts: list[str] = []
+    review = ReviewResult(
+        status="PASS",
+        reviewer="ocr",
+        route_id="cc/claude",
+        findings=["Duplicate approvals. " + "x" * 510, "Reject stale SHA"],
+    )
+
+    def draft(prompt: str, budget: Any) -> tuple[sd._DraftBundle, None]:
+        prompts.append(prompt)
+        return _bundle(), None
+
+    bundle, failure = sd._run_revision_loop(
+        "BASE", draft=draft, gates=[lambda *_: sd._evaluate_review_result(review)], max_revisions=1
+    )
+    assert bundle is None and failure is not None
+    assert failure.status is sd._DraftStatus.REVIEW_FAILED
+    assert len(failure.detail) <= 500
+    assert "PASS with 2 finding" in failure.detail
+    assert prompts[1].index("Duplicate approvals") < prompts[1].index("Reject stale SHA")
+
+
+def test_many_verbose_defects_keep_their_identifiers_and_redact_before_clipping() -> None:
+    findings = [f"D{i:02}: " + "x" * 70 for i in range(15)]
+    findings[0] = "D00: " + "y" * 16 + " ghp_" + "a" * 24
+    failure = sd._evaluate_review_result(
+        ReviewResult(status="FAIL", reviewer="ocr", route_id="cc/claude", findings=findings)
+    )
+    assert failure is not None and len(failure.detail) <= 500
+    assert "ghp_" not in failure.detail
+    assert "D00:" in failure.detail and "D14:" in failure.detail
+
+
+def test_short_findings_that_fit_are_not_dropped() -> None:
+    findings = [f"Defect {i}" for i in range(21)]
+    failure = sd._evaluate_review_result(
+        ReviewResult(status="FAIL", reviewer="ocr", route_id="cc/claude", findings=findings)
+    )
+    assert failure is not None and "Defect 20" in failure.detail
+
+
 class FakeClock:
     def __init__(self) -> None:
         self.now = 1000.0

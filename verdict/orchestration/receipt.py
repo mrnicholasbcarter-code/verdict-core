@@ -26,6 +26,8 @@ Event ``data`` conventions read by the receipt (extra keys are ignored):
   ``route_id``, ``blocking``                       * ``reassign``/``cooldown``/``controller``: free-form
 * ``hydrate``: ``context_bytes``, ``prompt_tokens_estimated``, ``sources`` list (projected as
   ``sources_count``), ``truncated`` — per-attempt context-pack evidence (omitted when absent)
+* ``pack_miss``: ``slicing_miss``, ``research_miss`` — PK1 miss attribution after a failed check
+* ``pack_withdraw``: ``item_ids`` — global-pack items withdrawn after a verified contradiction
 
 ``no_change_nodes`` is a derived summary of implement nodes whose validated
 attempt emitted an ok ``no_change`` barrier (zero file changes). It is omitted
@@ -495,6 +497,9 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
                     pending_route = ""
                     pending_effort = None
             row["fault_injected"] = bool(row["fault_injected"] or data.get("fault_injected"))
+            fault_type = data.get("fault_type")
+            if isinstance(fault_type, str) and fault_type:
+                row["fault_type"] = fault_type
             if event.type == "terminal":
                 ok = data.get("ok") is True
                 row["outcome"] = "success" if ok else "failure"
@@ -945,18 +950,28 @@ def build_run_receipt(
             or any(e.type == "plan_ready" for e in events)
         ):
             raise OrchestrationError(f"missing or empty {GRAPH_FILE} for a run that was planned")
+    generation = None
+    if (run_dir.parent.name == "runs" and run_dir.name.startswith("story-")) or (
+        run_dir / "prior-plan"
+    ).exists():
+        from verdict.story_lifecycle.replan import current_generation
+
+        generation = current_generation(run_dir, events_digest=_preread_events_digest)
+        if generation and graph != generation.graph:
+            raise OrchestrationError("replan_generation_unverifiable")
+    current = events[generation.prior_event_count :] if generation else events
     plan_nodes = graph.nodes if graph is not None else ()
 
     by_node: dict[str, list[RunEvent]] = {n.node_id: [] for n in plan_nodes}
-    for event in events:
+    for event in current:
         if event.node_id in by_node:
             by_node[event.node_id].append(event)
     nodes = [_node_record(n.node_id, n.kind.value, by_node[n.node_id]) for n in plan_nodes]
 
     started = next((e for e in events if e.type == "run_started"), None)
-    finished = [e for e in events if e.type == "run_finished"]
+    finished = [e for e in current if e.type == "run_finished"]
     barriers: dict[str, dict[str, Any]] = {}
-    for event in events:
+    for event in current:
         if event.type == "barrier":
             name = str(event.data.get("name") or event.node_id or "integration")
             barriers[name] = {"name": name, "ok": event.data.get("ok") is True, "seq": event.seq}
@@ -991,7 +1006,7 @@ def build_run_receipt(
         "unattested": route_identity_counts["unattested"],
         "mechanical": route_identity_counts["mechanical"],
     }
-    no_change_nodes = _no_change_implement_nodes(graph, events, nodes) if graph else []
+    no_change_nodes = _no_change_implement_nodes(graph, current, nodes) if graph else []
 
     receipt: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA,
@@ -1014,7 +1029,7 @@ def build_run_receipt(
         },
         "reassignments": _free("reassign"),
         "cooldowns": _free("cooldown"),
-        "review": _review_block(run_dir, events),
+        "review": _review_block(run_dir, current),
         "controller_events": _free("controller"),
         "planner_attempts": [
             {"seq": e.seq, "at": e.at, **dict(e.data)}
@@ -1038,6 +1053,8 @@ def build_run_receipt(
         "started_at": (started.at if started else events[0].at) if events else None,
         "finished_at": finished[-1].at if finished else None,
     }
+    if generation:
+        receipt["plan_replacement_digest"] = generation.link_digest
     if started and isinstance(started.data.get("retry_budget"), Mapping):
         receipt["retry_budget"] = dict(started.data["retry_budget"])
     # BOD-225: never capture fresh producer values during receipt replay.
@@ -1054,6 +1071,31 @@ def build_run_receipt(
     # Derived, omitted when empty so committed proof receipts still verify.
     if no_change_nodes:
         receipt["no_change_nodes"] = no_change_nodes
+    pack_misses = [e for e in current if e.type == "pack_miss"]
+    if pack_misses:
+        slicing = 0
+        research = 0
+        for event in pack_misses:
+            try:
+                slicing += int(event.data.get("slicing_miss") or 0)
+            except (TypeError, ValueError):
+                slicing += 0
+            try:
+                research += int(event.data.get("research_miss") or 0)
+            except (TypeError, ValueError):
+                research += 0
+        receipt["slicing_miss"] = slicing
+        receipt["research_miss"] = research
+    pack_withdrawals = [e for e in current if e.type == "pack_withdraw"]
+    if pack_withdrawals:
+        receipt["pack_withdrawals"] = [
+            {
+                "seq": event.seq,
+                "node_id": event.node_id,
+                "item_ids": list(event.data.get("item_ids") or []),
+            }
+            for event in pack_withdrawals
+        ]
     # route identity tracking: add route_identity_warning if any successful attempt had a mismatch
     if has_successful_mismatch:
         receipt["route_identity_warning"] = (

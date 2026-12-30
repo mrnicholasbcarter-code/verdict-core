@@ -353,6 +353,8 @@ def _cmd_bench(args: argparse.Namespace) -> None:
         _cmd_bench_context_lift(args)
     elif args.bench_command == "fusion-plan":
         _cmd_bench_fusion_plan(args)
+    elif args.bench_command == "research-pack":
+        _cmd_bench_research_pack(args)
 
 
 def _cmd_bench_context_lift(args: argparse.Namespace) -> None:
@@ -376,13 +378,47 @@ def _cmd_bench_context_lift(args: argparse.Namespace) -> None:
             print(f"{context_lift_service.TIMER} {status}: {result.get('plan')}")
         return
 
-    from verdict.context_lift import _RECEIPT_FIELDS, run_context_lift
+    from verdict.context_lift import (
+        _FORWARDING_RECEIPT_FIELDS,
+        _RECEIPT_FIELDS,
+        run_context_lift,
+        run_context_lift_forwarding,
+    )
     from verdict.live_routing import DEFAULT_GATEWAY
     from verdict.paths import verdict_home
 
     base_url = getattr(args, "base_url", None) or DEFAULT_GATEWAY
     execute = not getattr(args, "dry_run", False)
     allow_priced = getattr(args, "allow_priced", False)
+    forwarding = getattr(args, "forwarding", False)
+
+    if forwarding:
+        try:
+            result = run_context_lift_forwarding(
+                base_url=base_url, execute=execute, allow_priced=allow_priced
+            )
+        except FileNotFoundError as exc:
+            print(str(exc), file=sys.stderr)
+            sys.exit(2)
+        raw = result.get("receipt") or {}
+        receipt = {k: raw.get(k) for k in _FORWARDING_RECEIPT_FIELDS}
+        home = verdict_home()
+        out_dir = home / "context-lift"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime("%Y%m%dT%H%M%SZ")
+        out_file = out_dir / f"ctx-forwarding-{stamp}.json"
+        receipt["invocation_id"] = os.environ.get("INVOCATION_ID") or None
+        payload = _json.dumps(receipt, indent=2)
+        out_file.write_text(payload, encoding="utf-8")
+        (out_dir / "latest-forwarding.json").write_text(payload, encoding="utf-8")
+        conclusion = receipt.get("conclusion", "unknown")
+        if getattr(args, "json", False):
+            print(payload)
+        else:
+            print(f"context-lift-forwarding: {conclusion}; evidence written to {out_file}")
+        # OpenSpec: the forwarding bench exits 0 on blocked routes.
+        return
 
     result = run_context_lift(base_url=base_url, execute=execute, allow_priced=allow_priced)
     # Build evidence from an explicit allowlist so that internal fields such as
@@ -604,6 +640,106 @@ def _cmd_bench_fusion_plan(args: argparse.Namespace) -> None:
     else:
         print(f"fusion-plan bench: {len(all_reports)} goal(s) run; results in {out_dir}")
         print(summary_text)
+
+
+def _cmd_bench_research_pack(args: argparse.Namespace) -> None:
+    """``verdict bench research-pack``: RS1 three-arm research-stage bench."""
+    from verdict.paths import verdict_home
+    from verdict.research_pack_bench import (
+        ResearchBenchError,
+        run_research_pack_bench,
+        write_report,
+    )
+
+    stop_rule = Path(args.stop_rule) if getattr(args, "stop_rule", None) else None
+    task_set = (
+        Path(args.task_set)
+        if getattr(args, "task_set", None)
+        else (Path("benchmarks/fixtures/research-pack-tasks.json"))
+    )
+    repo = Path(args.repo) if getattr(args, "repo", None) else Path.cwd()
+    fixture_mode = bool(getattr(args, "fixture_mode", False))
+    if getattr(args, "dry_run", False):
+        from verdict.bench_harness import load_task_set
+        from verdict.research_pack_bench import load_stop_rule
+
+        try:
+            rule = load_stop_rule(stop_rule)
+            tasks = load_task_set(task_set)
+        except (ResearchBenchError, Exception) as exc:
+            print(f"research-pack bench refused: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        print(f"research-pack bench: dry-run; {len(tasks)} task(s); stop_rule_sha256={rule.digest}")
+        return
+
+    if not fixture_mode:
+        print(
+            "research-pack bench refused: live runs need --fixture-mode in this "
+            "build, or a post-merge live worker; pass --dry-run to validate inputs",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+
+    def _fixture_worker(task: object, pack: str, route: str, budget: int) -> dict[str, object]:
+        del task, route
+        clipped = pack[: max(0, budget * 4)]
+        return {"passed": bool(clipped.strip()), "frontier_tokens": 0, "free_tokens": 0}
+
+    def _fixture_researchers(task: object, call_cap: int, token_cap: int) -> list[dict[str, str]]:
+        findings: list[dict[str, str]] = []
+        owned = getattr(task, "owned_files", ())
+        excerpt = max(1, min(200, token_cap * 4))
+        repo_root = repo.resolve()
+        for rel in list(owned)[: max(0, call_cap)]:
+            path = (repo / str(rel)).resolve()
+            try:
+                path.relative_to(repo_root)
+            except ValueError:
+                continue
+            if path.is_file():
+                try:
+                    if path.stat().st_size > 262_144:
+                        continue
+                    with path.open("r", encoding="utf-8") as handle:
+                        text = handle.read(excerpt)
+                except (OSError, UnicodeDecodeError):
+                    continue
+                findings.append(
+                    {
+                        "claim": text.splitlines()[0] if text else str(rel),
+                        "source": str(rel),
+                        "tool": "read_file",
+                    }
+                )
+        return findings
+
+    try:
+        report = run_research_pack_bench(
+            task_set=task_set,
+            stop_rule=stop_rule,
+            repo=repo,
+            worker_route=str(getattr(args, "worker_route", None) or "fixture/worker"),
+            worker_budget=4096
+            if getattr(args, "worker_budget", None) is None
+            else int(args.worker_budget),
+            worker=_fixture_worker,
+            researchers=_fixture_researchers,
+            allow_live=False,
+            max_calls=getattr(args, "max_calls", None),
+            max_tokens=getattr(args, "max_tokens", None),
+            fixture_mode=True,
+        )
+    except ResearchBenchError as exc:
+        print(f"research-pack bench refused: {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+    out_dir = verdict_home() / "research-bench"
+    write_report(report, out_dir)
+    if getattr(args, "json", False):
+        payload = {k: v for k, v in report.items() if k != "markdown"}
+        print(json.dumps(payload, indent=2))
+    else:
+        print(report["markdown"], end="")
+        print(f"research-pack bench: report in {out_dir}")
 
 
 def _cmd_demo(args: argparse.Namespace) -> None:
@@ -1313,6 +1449,10 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
         from verdict.closeout.cli import main as closeout_main
 
         raise SystemExit(closeout_main(args))
+    elif args.command == "self-build-proof":
+        from verdict.commands.self_build_proof import main as self_build_proof_main
+
+        raise SystemExit(self_build_proof_main(args))
     elif args.command == "census":
         from verdict.census_passports import cmd_census
 
@@ -1488,8 +1628,12 @@ def dispatch(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
 
         if args.story_command == "run":
             action, payload = "story-run", {"number": args.number}
+            if getattr(args, "capacity", ""):
+                payload["capacity"] = args.capacity
         elif args.story_command == "clear-block":
             action, payload = "story-clear-block", {"number": args.number, "reason": args.reason}
+            if args.replan:
+                payload["replan"] = True
         else:
             raise SystemExit(f"unknown story command: {args.story_command}")
         result = run_action(action, payload)

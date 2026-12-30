@@ -44,6 +44,7 @@ from verdict.story_lifecycle.machine import (
     block_not_installed,
     transition,
 )
+from verdict.story_lifecycle.recovery import recover_takeover
 from verdict.story_lifecycle.repository import repository_state_dir
 from verdict.story_lifecycle.research import ResearchBasis
 
@@ -96,6 +97,7 @@ class StageContext:
     processed_control_ids: frozenset[str] = frozenset()
     supervisor_restarts: int = 0
     node_checkpoint: NodeCheckpoint | None = None
+    clock: Callable[[], float] = time.time
 
 
 class PreDispatchError(RuntimeError):
@@ -191,6 +193,10 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             return StoryResult(StoryState.FAILED, story_id)
         if state in _STOPPED:
             return StoryResult(state, story_id)
+        if lease.recovering or state is StoryState.RECOVERING:
+            state = recover_takeover(state, ledger=ledger, lease=lease)
+            if state in _STOPPED:
+                return StoryResult(state, story_id)
         reconcile_reader = ports.reconcile_run
 
         def _reconcile() -> Mapping[str, Any] | None:
@@ -291,33 +297,55 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
         )
 
 
-def clear_block(repository: Path, issue: int, *, reason: str, ports: Ports) -> StoryResult:
+def clear_block(
+    repository: Path, issue: int, *, reason: str, ports: Ports, replan: bool = False
+) -> StoryResult:
     """Operator resume: clear BLOCKED to INTAKE with one fenced transition."""
     if not isinstance(reason, str) or not reason.strip():
         raise ValueError("blocked_reason_required")
+    if type(replan) is not bool:
+        raise ValueError("invalid_request")
     identity = ports.resolver(repository)
     state_home = repository_state_dir(repository, home=ports.home, resolver=ports.resolver)
     intake = IntakeGate(ports.intake)
     accepted = intake.accept(identity.repository, issue)
     digest = str(accepted["content_digest"])
     story_id = f"story-{issue}-{digest[:12]}"
-    ledger = StageLedger(state_home, story_id)
+    ledger = StageLedger(state_home, story_id, reject_symlinks=replan)
     if _state(ledger.fold()) is not StoryState.BLOCKED:
         raise ValueError("story_not_blocked")
     run_dir = state_home.parent / "runs" / story_id
-    with StoryLease.acquire(ledger, ttl_seconds=30, run_dir=run_dir) as lease:
+    # Authorization must not take over an uncertain writer or clean up its artifacts.
+    with StoryLease.acquire(ledger, ttl_seconds=30, run_dir=None if replan else run_dir) as lease:
         state = _state(ledger.fold())
         if state is not StoryState.BLOCKED:
             raise ValueError("story_not_blocked")
-        state = transition(
-            state,
-            StoryEvent.CLEAR_BLOCK,
-            {"reason": reason},
-            ledger=ledger,
-            fence=lease.fence,
-            lease=lease,
-        )
-        return StoryResult(state, story_id)
+
+        def clear() -> StoryResult:
+            evidence: dict[str, Any] = {"reason": reason}
+            if replan:
+                from verdict.story_lifecycle.replan import prove_replan
+
+                evidence["replan"] = prove_replan(
+                    lease,
+                    BindingStore(state_home, identity.repository, issue, digest),
+                    accepted,
+                    run_dir,
+                    ports.clock,
+                )
+            target = transition(
+                state,
+                StoryEvent.CLEAR_BLOCK,
+                evidence,
+                ledger=ledger,
+                fence=lease.fence,
+                lease=lease,
+            )
+            return StoryResult(target, story_id)
+
+        if replan:
+            return cast(StoryResult, intake.recheck(accepted, clear))
+        return clear()
 
 
 def _dispatch(
@@ -378,9 +406,30 @@ def _dispatch(
         return apply(StoryEvent.FAIL, {"reason": "unknown_budget", "budget": budget_name})
     next_ordinal = budget_state.ordinals.get(budget_name, 0) + 1
     dispatch_id = f"{ctx.story_id}:{budget_name}:{next_ordinal}"
+    replay = None
+    if state is StoryState.PLAN:
+        from verdict.story_lifecycle.replan import replan_dispatch
+
+        try:
+            replay = replan_dispatch(entries, ctx.story_id)
+        except (ValueError, KeyError, TypeError):
+            return block("replan_not_proven")
     try:
-        # Intake-gated fsynced debit lands before any dispatch; a crash never refunds it.
-        debit(lease, intake, expected, budget_name, dispatch_id=dispatch_id, clock=ports.clock)
+        if replay is None:
+            # Intake-gated fsynced debit lands before any dispatch; a crash never refunds it.
+            debit(lease, intake, expected, budget_name, dispatch_id=dispatch_id, clock=ports.clock)
+        else:
+            # A resumed replacement reconciles the original dispatch, even at its cap.
+            dispatch_id, _ = replay
+            confirmed = intake.recheck(
+                expected, lambda: replan_dispatch(ledger.fold(), ctx.story_id)
+            )
+            if confirmed != replay:
+                return block("replan_not_proven")
+            if not 0 <= ports.clock() < budget_state.deadline:
+                return apply(
+                    StoryEvent.FAIL, {"reason": "budget_exhausted", "budget": "wall_deadline"}
+                )
     except BudgetExhaustedError:
         # debit() already appended and flushed the FAILED transition naming the budget.
         return StoryState.FAILED
@@ -398,20 +447,22 @@ def _dispatch(
     }
     port_ctx = replace(
         ctx,
+        clock=ports.clock,
         budget_remaining=dict(after_debit.remaining),
         processed_control_ids=frozenset(unmatched_control_ids),
         supervisor_restarts=after_debit.spent.get("supervisor_restarts", 0),
         node_checkpoint=NodeCheckpoint(lease),
     )
     result = lease.perform_effect(lambda: port(port_ctx))
-    if isinstance(result, StageResult) and not result.charge_budget:
+    if replay is None and isinstance(result, StageResult) and not result.charge_budget:
         reason = str(result.evidence.get("reason") or "pre_model_failure")
         void_debit(lease, dispatch_id=dispatch_id, reason=reason)
 
     # Record that this dispatch returned so its debit is not an unmatched crash debit.
-    lease.append(
-        "outcome", {"dispatch_id": dispatch_id, "status": "returned", "stage": state.value}
-    )
+    if replay is None or not replay[1]:
+        lease.append(
+            "outcome", {"dispatch_id": dispatch_id, "status": "returned", "stage": state.value}
+        )
 
     if result is None:
         return state

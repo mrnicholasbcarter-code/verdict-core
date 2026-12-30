@@ -24,6 +24,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -92,6 +93,16 @@ from verdict.orchestration.effort import (
     task_kind_for_node,
 )
 from verdict.orchestration.explain import missing_proof_hint
+from verdict.orchestration.forwarding import write_validated_results
+from verdict.orchestration.global_pack import (
+    GlobalPackError,
+    attribute_misses,
+    extract_facts,
+    load_global_pack,
+    load_slice_sidecar,
+    save_global_pack,
+    withdraw_contradicted,
+)
 from verdict.orchestration.health_cache import (
     PERMIT_PROOF_MAX_VALIDITY_SECONDS,
     DispatchPermit,
@@ -175,6 +186,60 @@ _WORKER_SAFETY_RESERVE = 512
 # syntax, corrupting their content.  Only these extensions are passed to
 # ruff check --fix / ruff format.
 _RUFF_PYTHON_EXTENSIONS: frozenset[str] = frozenset((".py", ".pyi"))
+_VERIFICATION_FEEDBACK_LIMIT = 2000
+_GATE_OUTPUT_LIMIT = 600
+_TRUNCATION_MARKER = "\n...\n"
+
+
+def _truncate_head_tail(text: str, limit: int) -> str:
+    """Bound *text* to *limit* chars while keeping both head and tail."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if limit <= len(_TRUNCATION_MARKER) + 1:
+        return text[:limit]
+    available = limit - len(_TRUNCATION_MARKER)
+    head = available // 2
+    tail = available - head
+    return f"{text[:head]}{_TRUNCATION_MARKER}{text[-tail:]}"
+
+
+def _sanitize_verification_feedback(text: str) -> str:
+    """Redact credentials from verification feedback without the 300-char audit cap."""
+    sanitized = redact_text(text)
+    sanitized = re.sub(r"bearer\s+[a-z0-9._-]+", "REDACTED", sanitized, flags=re.IGNORECASE)
+    sanitized = re.sub(r"sk-[a-z0-9]+", "REDACTED", sanitized, flags=re.IGNORECASE)
+    sanitized = re.sub(r"\b(?:gh[opusr]|github_pat)_[A-Za-z0-9_]+", "REDACTED", sanitized)
+    sanitized = re.sub(
+        r"(api[_-]?key|token|secret)[=:\s]+[a-z0-9._-]+", "REDACTED", sanitized, flags=re.IGNORECASE
+    )
+    return sanitized
+
+
+def _format_verification_gate_failures(
+    gate_reasons: list[str], *, limit: int = _VERIFICATION_FEEDBACK_LIMIT
+) -> str:
+    """Combine all newly failing gate reasons within *limit* chars without starving later gates."""
+    prefix = "verification_failed: "
+    sep = "\n\n"
+    if len(gate_reasons) == 1:
+        return prefix + _truncate_head_tail(gate_reasons[0], max(0, limit - len(prefix)))
+    remaining = limit - len(prefix) - len(sep) * (len(gate_reasons) - 1)
+    formatted: dict[int, str] = {}
+    pending = list(range(len(gate_reasons)))
+    while pending:
+        share = max(1, remaining // len(pending))
+        short = [i for i in pending if len(gate_reasons[i]) <= share]
+        if not short:
+            for i in pending:
+                formatted[i] = _truncate_head_tail(gate_reasons[i], share)
+            break
+        for i in short:
+            formatted[i] = gate_reasons[i]
+            remaining -= len(gate_reasons[i])
+            pending.remove(i)
+    return prefix + sep.join(formatted[i] for i in range(len(gate_reasons)))
 
 
 class EventSink(Protocol):
@@ -189,6 +254,19 @@ async def subprocess_runner(argv: Sequence[str], cwd: Path, timeout: float) -> t
     try:
         child_env = dict(os.environ)
         scrub_fencing_env(child_env)
+        if child_env.get("VERDICT_S06_CI_FAILURE") == "1":
+            from verdict.orchestration.s06_faults import record_fault_evidence
+
+            record_fault_evidence(
+                {
+                    "fault_type": "ci_failure",
+                    "fault_fired": True,
+                    "ci_gate_failed": True,
+                    "source": "repo_gate",
+                    "detail": "s06 ci_failure injected",
+                }
+            )
+            return 1, "s06 ci_failure injected"
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
@@ -333,6 +411,9 @@ class NodeRun:
     # Bounded verification/ownership evidence from the last failed attempt,
     # appended to every retry, including a retry on another route.
     failure_feedback: str = ""
+    # Bounded, secret-redacted verification verdict (up to 2000 chars) from
+    # the last failed _validate() call; kept separate from failure events.
+    verification_feedback: str = ""
     rehydrated_routes: set[str] = field(default_factory=set)
     excluded_pools: set[str] = field(default_factory=set)
     selected_context_window: int | None = None
@@ -1687,6 +1768,7 @@ class DagRuntime:
                     return
                 continue
             if ok:
+                run.verification_feedback = ""
                 return
             run.failure_feedback = ""
             if failures:
@@ -1699,11 +1781,14 @@ class DagRuntime:
                         "RESULT: BLOCKED naming the file."
                     )
                 elif last.category == "verification_failed":
-                    run.failure_feedback = last.evidence[-2000:]
+                    run.failure_feedback = (run.verification_feedback or last.evidence)[
+                        -_VERIFICATION_FEEDBACK_LIMIT:
+                    ]
                 elif last.category == "diff_rejected":
                     # fix(retry-clean-base): pass the diff rejection reason as advisory
                     # context so the next worker knows what search/replace failed.
                     run.failure_feedback = last.evidence[-2000:]
+            run.verification_feedback = ""
             if failures and failures[-1].action == "RETRY_INFRA":
                 # Gateway-local transient: same route is still healthy; wait and retry.
                 await asyncio.sleep(min(failures[-1].cooldown_seconds, 60.0))
@@ -1824,7 +1909,7 @@ class DagRuntime:
             )
             fixable = code not in GATE_UNAVAILABLE_EXIT_CODES or not worker_fixable_only
             if code != 0 and fixable:
-                message = f"repo_gate_failed: {gate.name} exit {code}: {out[-600:]}"
+                message = f"repo_gate_failed: {gate.name} exit {code}: {_truncate_head_tail(out, _GATE_OUTPUT_LIMIT)}"
                 if gate_environment is not None:
                     environment_reason = environment_reason or (
                         f"environment_error: repo_gate_failed: {gate.name} exit {code}: "
@@ -1999,6 +2084,9 @@ class DagRuntime:
         run.commit = base
         run.history.append(
             {"attempt": run.attempt, "route_id": "", "outcome": "validated", "commit": base}
+        )
+        write_validated_results(
+            self.run_dir, node, output="", git_head=base, repo=self.repo, base=base
         )
         self._set(run, NodeState.VALIDATED, commit=base)
 
@@ -2476,6 +2564,7 @@ class DagRuntime:
                     error=terminal.error,
                     attempt=run.attempt,
                     fault_injected=terminal.executor_kind == "fault-injected",
+                    **({"fault_type": terminal.fault_type} if terminal.fault_type else {}),
                     **(
                         {
                             "usage": {
@@ -2573,6 +2662,9 @@ class DagRuntime:
                     return False
                 self._set(run, NodeState.TERMINAL_SUCCESS)
                 verdict = await self._validate(run, worktree, base)
+                self._update_global_pack_after_validate(
+                    node, terminal.output, verdict, failed=verdict is not None
+                )
                 if verdict is not None:
                     failed = WorkerTerminal(
                         ok=False, model=run.route_id, error=verdict, harness=terminal.harness
@@ -2615,6 +2707,9 @@ class DagRuntime:
                             ),
                         ),
                     )
+                    run.verification_feedback = _truncate_head_tail(
+                        _sanitize_verification_feedback(verdict), _VERIFICATION_FEEDBACK_LIMIT
+                    )
                     return await self._fail(run, failed, failures, worktree, validated=True)
                 run.commit = await self.git.commit_all(
                     worktree, f"verdict({node.node_id}): {node.objective[:60]} [{run.route_id}]"
@@ -2634,6 +2729,14 @@ class DagRuntime:
                     }
                 )
                 self._persist_research_pack(node, hydrated, base, evidence)
+                write_validated_results(
+                    self.run_dir,
+                    node,
+                    output=terminal.output,
+                    git_head=run.commit,
+                    repo=self.repo,
+                    base=base,
+                )
                 if force_staged:
                     self._set(
                         run, NodeState.VALIDATED, commit=run.commit, force_staged=force_staged
@@ -2772,6 +2875,56 @@ class DagRuntime:
             (directory / f"{node_id}-a{attempt}.json").write_text(json.dumps(record, indent=1))
         except OSError:
             pass
+
+    def _update_global_pack_after_validate(
+        self, node: WorkNode, verified_text: str, verdict: str | None, *, failed: bool
+    ) -> None:
+        """Withdraw contradicted items, or attribute misses after a failed check."""
+        try:
+            pack = load_global_pack(self.run_dir)
+        except (GlobalPackError, OSError, ValueError):
+            return
+        if not failed:
+            updated = withdraw_contradicted(pack, verified_text, node_id=node.node_id)
+            if updated.pack_id != pack.pack_id:
+                save_global_pack(self.run_dir, updated)
+                withdrawn = [
+                    item.item_id
+                    for item in updated.items
+                    if item.withdrawn
+                    and not any(old.item_id == item.item_id and old.withdrawn for old in pack.items)
+                ]
+                self.events.emit(
+                    "pack_withdraw",
+                    node.node_id,
+                    item_ids=withdrawn,
+                    reason="contradicted_by_verified_result",
+                )
+            return
+        facts = extract_facts(f"{verified_text}\n{verdict or ''}")
+        if not facts:
+            self.events.emit(
+                "pack_miss",
+                node.node_id,
+                slicing_miss=0,
+                research_miss=0,
+                slicing_facts=[],
+                research_facts=[],
+            )
+            return
+        try:
+            node_slice = load_slice_sidecar(self.run_dir, node.node_id, pack)
+        except (GlobalPackError, OSError, ValueError, json.JSONDecodeError):
+            return
+        misses = attribute_misses(pack, node_slice, facts)
+        self.events.emit(
+            "pack_miss",
+            node.node_id,
+            slicing_miss=misses.slicing_miss,
+            research_miss=misses.research_miss,
+            slicing_facts=list(misses.slicing_facts),
+            research_facts=list(misses.research_facts),
+        )
 
     def _persist_research_pack(
         self,
@@ -2990,6 +3143,7 @@ class DagRuntime:
             route_id=run.route_id,
             evidence=failure.evidence[:300],
             fault_injected=terminal.executor_kind == "fault-injected",
+            **({"fault_type": terminal.fault_type} if terminal.fault_type else {}),
             attempt=run.attempt,
             **(
                 {"permit_id": permit.permit_id, "permit_epoch": permit.epoch}
@@ -3724,9 +3878,13 @@ class DagRuntime:
                 # this node newly broke, so every failing gate is checked.
                 failed: list[str] = []
                 await self._run_repo_gates(run, worktree, worker_fixable_only=True, failed=failed)
-                for gate_reason in failed:
-                    if not await self._gate_fails_on_base(gate_reason, base):
-                        return f"verification_failed: {gate_reason[:600]}"
+                newly_failed = [
+                    gate_reason
+                    for gate_reason in failed
+                    if not await self._gate_fails_on_base(gate_reason, base)
+                ]
+                if newly_failed:
+                    return _format_verification_gate_failures(newly_failed)
         else:
             self.events.emit(
                 "verify", node.node_id, ok=True, exit_code=0, command="(none: non-code node)"

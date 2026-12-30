@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import re
 from collections.abc import Mapping
 from pathlib import Path
@@ -16,10 +15,11 @@ from verdict.orchestration.ci_repair_repro import (
 )
 from verdict.orchestration.ci_repair_store import CiRepairRecordError, record_ci_repair_exhausted
 from verdict.orchestration.ci_repair_worktree import create_repair_worktree
-from verdict.orchestration.deliver_service import read_delivery_record, write_delivery_record
+from verdict.orchestration.deliver_service import read_delivery_record
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
+from verdict.story_lifecycle.repair_lineage import repair_head_from_ledger, walk_repair_lineage
 from verdict.story_lifecycle.wait_checks_stage import read_checks, read_pr
 
 
@@ -42,13 +42,19 @@ def make_ci_repair_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        expected_head = (record.integration_commit or "").lower()
+        delivery_head = (record.integration_commit or "").lower()
+        expected_head = repair_head_from_ledger(ctx.ledger, delivery_head=delivery_head)
+        if expected_head is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "repair_chain_unverified"})
         snapshot = read_pr(record.pr_url, ctx=ctx, root=root, deps=injected)
         if snapshot is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
         live_head = str(snapshot.get("head_sha") or "").lower()
         if live_head != expected_head:
-            return StageResult(StoryEvent.BLOCK, {"reason": "head_moved"})
+            if walk_repair_lineage(run_dir, delivery_head=delivery_head, target_head=live_head):
+                expected_head = live_head
+            else:
+                return StageResult(StoryEvent.BLOCK, {"reason": "head_moved"})
         observed = read_checks(live_head, ctx=ctx, root=root, deps=injected)
         if not isinstance(observed, Mapping):
             return StageResult(StoryEvent.BLOCK, {"reason": "checks_unavailable"})
@@ -170,14 +176,42 @@ def make_ci_repair_port(
         branch = (record.branch or "").strip()
         if not branch:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        pushed = _push_repair(
-            injected,
-            branch=branch,
-            expected_head=expected_head,
-            new_head=new_head,
-            worktree=worktree,
-            command_exec=command_exec,
+        from verdict.story_lifecycle.effects import Effect, EffectGate
+
+        gate = EffectGate(ctx.lease, ctx.identity.repository, issue)
+        repair_effect = Effect(
+            stage="CI_REPAIR",
+            kind="repair_push",
+            target=branch,
+            ordinal=int(injected.get("repair_attempts_spent") or 0),
+            identity={"branch": branch, "parent": expected_head, "head": new_head},
+            retry_safety="content-addressed",
         )
+
+        def _repair_dispatch(_identity: dict[str, Any]) -> dict[str, Any]:
+            ok = _push_repair(
+                injected,
+                branch=branch,
+                expected_head=expected_head,
+                new_head=new_head,
+                worktree=worktree,
+                command_exec=command_exec,
+            )
+            return {"pushed": ok, "head": new_head}
+
+        def _repair_reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
+            reader = injected.get("repair_head_reader")
+            live = reader(branch) if callable(reader) else None
+            if str(live or "").lower() == new_head:
+                return {"identity": identity, "state": "pushed", "head": new_head}
+            return None
+
+        pushed_result = gate.run(repair_effect, _repair_dispatch, _repair_reconcile)
+        pushed = isinstance(pushed_result, Mapping) and (
+            pushed_result.get("pushed") is True or pushed_result.get("state") == "pushed"
+        )
+        if pushed_result is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "effect_unconfirmed"})
         if not pushed:
             return StageResult(
                 StoryEvent.BLOCK,
@@ -187,24 +221,30 @@ def make_ci_repair_port(
                     "worktree": str(worktree),
                 },
             )
-        if new_head != expected_head and _SHA.fullmatch(new_head) and record.branch:
-            with __import__("contextlib").suppress(OSError, ValueError):
-                write_delivery_record(
-                    run_dir, dataclasses.replace(record, integration_commit=new_head)
-                )
-        return StageResult(
-            StoryEvent.REPAIR_COMPLETED,
-            {
-                "new_head": new_head,
-                "head_sha": new_head,
-                "pushed": True,
-                "rerun_classification": rerun.classification,
-                "failed_checks": [],
-                "reproduction_exit_code": reproduced.exit_code,
-                "reproduction_output_digest": reproduced.output_digest,
-                "worktree": str(worktree),
-            },
-        )
+        fixer_family = injected.get("fixer_family")
+        if fixer_family is None:
+            if isinstance(flow_result, Mapping):
+                fixer_family = flow_result.get("fixer_family")
+            else:
+                fixer_family = getattr(flow_result, "fixer_family", None)
+        if fixer_family is not None and (
+            not isinstance(fixer_family, str) or not fixer_family.strip()
+        ):
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_malformed"})
+        repair_evidence = {
+            "parent_head": expected_head,
+            "new_head": new_head,
+            "head_sha": new_head,
+            "pushed": True,
+            "rerun_classification": rerun.classification,
+            "failed_checks": [],
+            "reproduction_exit_code": reproduced.exit_code,
+            "reproduction_output_digest": reproduced.output_digest,
+            "worktree": str(worktree),
+        }
+        if isinstance(fixer_family, str):
+            repair_evidence["fixer_family"] = fixer_family.strip().lower()
+        return StageResult(StoryEvent.REPAIR_COMPLETED, repair_evidence)
 
     return _port
 

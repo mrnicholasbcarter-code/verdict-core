@@ -309,6 +309,35 @@ def test_mixed_and_naive_cooldowns_do_not_disappear():
     assert row["rate_limited_until"]["other"].startswith("9999-")
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("expiry", ["2099-01-02T00:00:00Z", "malformed"])
+def test_redacted_window_collisions_keep_latest_restriction(reverse, expiry):
+    windows = [
+        ("bad one", expiry),
+        ("bad two", "2099-01-01T00:00:00Z"),
+        ("unknown", "2099-01-03T00:00:00Z"),
+    ]
+    if reverse:
+        windows.reverse()
+    rows = run.sanitize_connections(
+        [
+            {
+                "provider": "codex",
+                "authType": "oauth",
+                "isActive": True,
+                "testStatus": "active",
+                "providerSpecificData": {"codexScopeRateLimitedUntil": dict(windows)},
+            }
+        ]
+    )
+    kept = rows[0]["rate_limited_until"]
+    assert set(kept) == {"unknown"}
+    if expiry == "malformed":
+        assert kept["unknown"].startswith("9999-")
+    else:
+        assert kept["unknown"] == "2099-01-03T00:00:00Z"
+
+
 @pytest.mark.parametrize(
     "field", ["email", "apiKey", "accessToken", "refreshToken", "name", "providerSpecificData"]
 )
