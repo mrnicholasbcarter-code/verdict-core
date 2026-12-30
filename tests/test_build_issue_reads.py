@@ -1088,19 +1088,18 @@ def test_epic() -> None:
     assert_refused(run(scope("type/story", "epic")), "epic_issue")
 
 
-@pytest.mark.parametrize("size", ["size:L", "size:XL"])
-def test_oversized_is_needs_splitting(size: str) -> None:
-    assert_refused(run(scope("type/story", size)), "needs_splitting")
+def test_oversized_is_needs_splitting() -> None:
+    assert_refused(run(scope("type/story", "size:XL")), "needs_splitting")
 
 
-@pytest.mark.parametrize("labels", [(), ("size:XS",), ("size:S",), ("size:M",)])
-def test_no_size_label_is_required_and_small_ones_are_accepted(labels: tuple[str, ...]) -> None:
+@pytest.mark.parametrize("labels", [(), ("size:XS",), ("size:S",), ("size:M",), ("size:L",)])
+def test_no_size_label_is_required_and_up_to_l_is_accepted(labels: tuple[str, ...]) -> None:
     runner = scope("type/story", *labels)
     assert run(runner).outcome.status == "ok"
 
 
 def test_scope_reasons_are_reported_together_in_table_order() -> None:
-    runner = scope("type/story", "operator-only", "size:L")
+    runner = scope("type/story", "operator-only", "size:XL")
     assert_refused(run(runner), "operator_only", "needs_splitting")
     every = scope("operator-only", "epic", "size:XL", state="CLOSED")
     assert_refused(
@@ -1126,7 +1125,7 @@ def test_provenance_and_scope_share_one_tier_in_table_order() -> None:
     timeline = story_events(event("LabeledEvent", OTHER_USER, "2026-12-09T09:00:00Z"))
     body = with_issue(
         "metadata_ok",
-        labels=labelled("type/story", "operator-only", "size:L"),
+        labels=labelled("type/story", "operator-only", "size:XL"),
         timelineItems=timeline,
         userContentEdits=FOREIGN_EDIT,
     )

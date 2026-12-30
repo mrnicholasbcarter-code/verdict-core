@@ -54,12 +54,19 @@ from verdict.repository_identity import RepositoryIdentity, resolve_repository
 from verdict.security import redact_text
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
+from verdict.story_lifecycle.size_policy import (
+    LEGACY_DRAFT_LIMITS,
+    DraftLimits,
+    bound_draft_limits,
+    story_size,
+)
 
 _T = TypeVar("_T")
 _SCHEMA = "verdict.spec_draft/1"
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 _CAP = 32
+_DRAFTED_SIZES = ("size:XS", "size:S", "size:M", "size:L", "unlabelled")
 _DETAIL_LIMIT = 500
 #: Gate findings one revision prompt may carry, so a draft can answer all of them.
 _FEEDBACK_LIMIT = 12_000
@@ -386,16 +393,43 @@ def _issue_state_dir(home: Path, repository: str, issue: int, content_digest: st
     return _issue_base_dir(home, repository, issue) / content_digest.lower()
 
 
+@dataclass(frozen=True)
+class _DraftAllowance:
+    """What one attempt may still use, and how it records a call before sending it."""
+
+    calls: int
+    wall_seconds: float
+    record_call: Callable[[], None]
+
+
+#: One draft call may run this long, so a crashed attempt is charged up to it after its last call.
+_DRAFT_CALL_SECONDS = 600.0
+
+
+def _draft_seconds_spent(state: _DraftState, limits: DraftLimits) -> float:
+    """Sum finished attempts, and charge a crashed one to the end of its last possible call."""
+    total = 0.0
+    for attempt in state.attempts:
+        if "seconds" in attempt:
+            total += float(attempt["seconds"])
+            continue
+        sent = [c["elapsed"] for c in state.calls if c.get("attempt") == attempt["attempt"]]
+        last = float(max(sent, default=0.0))
+        total += min(last + _DRAFT_CALL_SECONDS, limits.wall_seconds)
+    return total
+
+
 def _reserve_draft_attempt(
     *,
     home: Path,
     repository: str,
     issue: int,
     content_digest: str,
-    run: Callable[[], _DraftOutcome],
+    run: Callable[[_DraftAllowance], _DraftOutcome],
     clock: Callable[[], float] = time.time,
+    limits: DraftLimits = LEGACY_DRAFT_LIMITS,
 ) -> _DraftOutcome:
-    """Durably record a started attempt before ``run``; bound to 3 per content digest."""
+    """Durably record a started attempt before ``run`` and each draft call before it is sent."""
     state_dir = _issue_state_dir(home, repository, issue, content_digest)
     base = _issue_base_dir(home, repository, issue)
     base.mkdir(parents=True, exist_ok=True)
@@ -411,27 +445,65 @@ def _reserve_draft_attempt(
             state = _DraftState(
                 repository=repository, issue_number=issue, content_digest=content_digest.lower()
             )
-        attempts = [a for a in state.attempts if a.get("content_digest") == content_digest.lower()]
-        if len(attempts) >= 3:
+        attempts = [
+            a
+            for a in state.attempts
+            if a.get("content_digest") == content_digest.lower() and not a.get("refunded")
+        ]
+        if len(attempts) >= limits.attempts:
             return _DraftOutcome(
-                _DraftStatus.ATTEMPTS_EXHAUSTED, "attempt_limit_3", charge_budget=False
+                _DraftStatus.ATTEMPTS_EXHAUSTED,
+                f"attempt_limit_{limits.attempts}",
+                charge_budget=False,
             )
-        stamp = datetime.fromtimestamp(clock(), tz=timezone.utc).isoformat()
+        calls_left, seconds_left = limits.calls, limits.wall_seconds
+        if limits.per_story:
+            calls_left -= len(state.calls)
+            seconds_left -= _draft_seconds_spent(state, limits)
+            if calls_left < 1 or seconds_left <= 0:
+                spent = "calls" if calls_left < 1 else "time"
+                return _DraftOutcome(
+                    _DraftStatus.BUDGET_EXHAUSTED, f"story_draft_{spent}", charge_budget=False
+                )
+        begun = clock()
+        stamp = datetime.fromtimestamp(begun, tz=timezone.utc).isoformat()
         previous_state = state
-        started = {
+        number = len(state.attempts) + 1
+        started: dict[str, Any] = {
             "status": "started",
-            "attempt": len(attempts) + 1,
+            "attempt": number,
             "content_digest": content_digest.lower(),
             "started_at": stamp,
         }
         state = replace(state, attempts=tuple([*state.attempts, started]))
         _write_draft_state(state_dir, state)
-        outcome = run()
+
+        live = state
+
+        def record_call() -> None:
+            nonlocal live
+            elapsed = max(0.0, clock() - begun)
+            live = replace(live, calls=(*live.calls, {"attempt": number, "elapsed": elapsed}))
+            _write_draft_state(state_dir, live)
+
+        outcome = run(_DraftAllowance(calls_left, seconds_left, record_call))
         if not isinstance(outcome, _DraftOutcome):
             raise TypeError("attempt callback must return _DraftOutcome")
         status = _DraftStatus(outcome.status)
+        state = live
+        if any(call.get("attempt") == number for call in state.calls):
+            # Returning the attempt never returns the calls and time it used.
+            started["seconds"] = max(0.0, clock() - begun)
+            if not outcome.charge_budget:
+                started["refunded"] = True
+            state = replace(state, attempts=(*previous_state.attempts, started))
+        elif outcome.charge_budget:
+            started["seconds"] = max(0.0, clock() - begun)
+            state = replace(state, attempts=(*previous_state.attempts, started))
+        else:
+            state = previous_state
         state = replace(
-            state if outcome.charge_budget else previous_state,
+            state,
             outcome={"status": status.value, "detail": outcome.detail, "pr_url": outcome.pr_url},
         )
         _write_draft_state(state_dir, state)
@@ -604,17 +676,6 @@ def _sanitize_draft_text(text: str) -> str:
     return "".join(kept).replace("\r\n", "\n").strip()
 
 
-def _select_size_label(labels: Sequence[str]) -> str | None:
-    canonical: set[str] = set()
-    for label in labels:
-        low = label.strip().casefold()
-        if low == "size:s":
-            canonical.add("size:S")
-        elif low == "size:m":
-            canonical.add("size:M")
-    return next(iter(canonical)) if len(canonical) == 1 else None
-
-
 @dataclass(frozen=True)
 class _DraftInput:
     title: str
@@ -642,9 +703,10 @@ def _extract_draft_input(entry: VerifiedIntake) -> tuple[_DraftInput | None, _Dr
         or not (outcome_raw is None or isinstance(outcome_raw, str))
     ):
         return None, _DraftOutcome(_DraftStatus.INTAKE_UNVERIFIED, "intake_malformed")
-    size = _select_size_label(labels)
-    if size is None:
-        return None, _DraftOutcome(_DraftStatus.SIZE_NOT_DRAFTED, "size:S or size:M required")
+    try:
+        size = story_size(labels) or "unlabelled"
+    except ValueError as exc:
+        return None, _DraftOutcome(_DraftStatus.SIZE_NOT_DRAFTED, str(exc))
     return (
         _DraftInput(
             title=_sanitize_draft_text(title),
@@ -1346,7 +1408,7 @@ _INSTRUCTIONS = (
 def _build_fenced_prompt(
     data: _DraftInput, *, nonce_factory: Callable[[], str] | None = None, repo_context: str = ""
 ) -> str:
-    if not isinstance(data, _DraftInput) or data.size not in ("size:S", "size:M"):
+    if not isinstance(data, _DraftInput) or data.size not in _DRAFTED_SIZES:
         raise ValueError("invalid draft input")
     serialized = json.dumps(
         {
@@ -1895,6 +1957,7 @@ class _RevisionBudget:
     max_calls: int = 8
     clock: Callable[[], float] = time.monotonic
     calls: int = 0
+    record_call: Callable[[], None] = lambda: None
     started: float = field(init=False)
 
     def __post_init__(self) -> None:
@@ -1906,6 +1969,7 @@ class _RevisionBudget:
     def charge_call(self) -> bool:
         if self.expired() or self.calls >= self.max_calls:
             return False
+        self.record_call()
         self.calls += 1
         return True
 
@@ -2017,9 +2081,12 @@ def _run_revision_loop(
     max_revisions: int = 2,
     max_calls: int = 8,
     wall_seconds: float = 2400.0,
+    record_call: Callable[[], None] = lambda: None,
 ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
-    """Run ordered gates with at most two cross-gate revisions and budget ceilings."""
-    budget = _RevisionBudget(wall_seconds=wall_seconds, max_calls=max_calls, clock=clock)
+    """Run ordered gates with bounded cross-gate revisions and budget ceilings."""
+    budget = _RevisionBudget(
+        wall_seconds=wall_seconds, max_calls=max_calls, clock=clock, record_call=record_call
+    )
     prompt = initial_prompt
     feedback: list[str] = []
     while True:
@@ -2666,9 +2733,7 @@ def _draft_spec(
     publish_runner: Callable[[list[str], Path], Any] | None = None,
     base_ref: str = "origin/main",
     revision: int = 1,
-    max_revisions: int = 2,
-    max_calls: int = 8,
-    wall_seconds: float = 2400.0,
+    limits: DraftLimits = LEGACY_DRAFT_LIMITS,
     clock: Callable[[], float] = time.time,
     resolver: Callable[[Path], RepositoryIdentity] | None = None,
     verifier: Callable[..., VerifiedIntake] | None = None,
@@ -2736,9 +2801,9 @@ def _draft_spec(
     if _exists:
         return _DraftOutcome(_DraftStatus.CHANGE_EXISTS, change_id, charge_budget=False)
 
-    def _attempt() -> _DraftOutcome:
+    def _attempt(allowance: _DraftAllowance) -> _DraftOutcome:
         if live_factory is None:
-            return _run_gates()
+            return _run_gates(allowance)
         from verdict.planner_band import PlannerBandConfigError, PlannerBandError
 
         try:
@@ -2764,9 +2829,10 @@ def _draft_spec(
             return _DraftOutcome(
                 _DraftStatus.ROUTE_UNAVAILABLE, "selector_unavailable", charge_budget=False
             )
-        return _run_gates(**live)
+        return _run_gates(allowance, **live)
 
     def _run_gates(
+        allowance: _DraftAllowance,
         *,
         draft_call: Callable[
             [str, _RevisionBudget], tuple[_DraftBundle | None, _DraftOutcome | None]
@@ -2782,7 +2848,10 @@ def _draft_spec(
         base_plan: Any = base_plan,
         publish_runner: Callable[[list[str], Path], Any] | None = publish_runner,
         set_repo_context: Callable[[str], None] | None = None,
+        set_attempt_seconds: Callable[[float], None] | None = None,
     ) -> _DraftOutcome:
+        if set_attempt_seconds is not None:
+            set_attempt_seconds(allowance.wall_seconds)
         repo_context = _collect_repo_grounding(Path(root), base_sha, data)
         if set_repo_context is not None:
             set_repo_context(repo_context)
@@ -2856,9 +2925,10 @@ def _draft_spec(
                 draft=_stamped_draft,
                 gates=[_shape_gate, _validate_gate, _builder_gate, _review_gate],
                 clock=clock,
-                max_revisions=max_revisions,
-                max_calls=max_calls,
-                wall_seconds=wall_seconds,
+                max_revisions=limits.revisions,
+                max_calls=allowance.calls,
+                wall_seconds=allowance.wall_seconds,
+                record_call=allowance.record_call,
             )
         except RuntimeError as exc:
             return _DraftOutcome(_DraftStatus.LIVE_CHECK_FAILED, str(exc))
@@ -2933,6 +3003,7 @@ def _draft_spec(
         content_digest=content_digest,
         run=_attempt,
         clock=clock,
+        limits=limits,
     )
 
 
@@ -3097,7 +3168,8 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
                 home=Path(home),
                 issue=ctx.issue,
                 publish_gate=_publish_gate,
-                **payload,
+                limits=bound_draft_limits(ctx.ledger.fold()),
+                **{"clock": ctx.clock, **payload},
             )
         except (OSError, RuntimeError, ValueError, TypeError) as exc:
             return StageResult(
@@ -3393,6 +3465,11 @@ def _build_live_specify_draft_deps(
     # pool already excludes, so the review stays independent of whichever route answered.
     builder_routes = [r for r in builder_pool if route_family(r) in excluded_families]
     attempt_deadline = _monotonic() + _ATTEMPT_WALL_SECONDS
+
+    def _set_attempt_seconds(seconds: float) -> None:
+        nonlocal attempt_deadline
+        attempt_deadline = _monotonic() + seconds
+
     reviewer_pool: list[str] = []
     for route_id in _ordered_ids([*worker_verdicts, *frontier_verdicts]):
         if route_family(route_id) not in excluded_families and route_id not in reviewer_pool:
@@ -3565,6 +3642,7 @@ def _build_live_specify_draft_deps(
         "base_plan": base_plan,
         "publish_runner": _publish_runner,
         "set_repo_context": _set_repo_context,
+        "set_attempt_seconds": _set_attempt_seconds,
     }
 
 

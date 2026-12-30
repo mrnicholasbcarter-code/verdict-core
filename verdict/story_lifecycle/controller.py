@@ -47,6 +47,7 @@ from verdict.story_lifecycle.machine import (
 from verdict.story_lifecycle.recovery import recover_takeover
 from verdict.story_lifecycle.repository import repository_state_dir
 from verdict.story_lifecycle.research import ResearchBasis
+from verdict.story_lifecycle.size_policy import StoryPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +135,8 @@ class Ports:
         default_factory=lambda: dict(DEFAULT_BUDGET_CEILINGS)
     )
     wall_seconds: float = 86400.0
+    #: Limits for a story that is not bound yet. A bound story keeps the ones in its ledger.
+    bind_policy: Callable[[Mapping[str, Any]], StoryPolicy] | None = None
     clock: Callable[[], float] = time.time
 
     def seal_completion(
@@ -186,6 +189,9 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
         return StoryResult(StoryState.FAILED, story_id)
     if state in _STOPPED:
         return StoryResult(state, story_id)
+    policy = None
+    if ports.bind_policy is not None and all(e.kind != "story_bound" for e in ledger.fold()):
+        policy = ports.bind_policy(accepted)  # refuses an unusable size before any write
     run_dir = state_home.parent / "runs" / story_id
     with StoryLease.acquire(ledger, ttl_seconds=30, run_dir=run_dir) as lease:
         state = _state(ledger.fold())
@@ -213,8 +219,9 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             start_run=ports.start_run,
             lease=lease,
             reconcile_run=_reconcile if reconcile_reader is not None else None,
-            budget_ceilings=ports.budget_ceilings,
-            wall_seconds=ports.wall_seconds,
+            budget_ceilings={**ports.budget_ceilings, **(policy.ceilings if policy else {})},
+            wall_seconds=policy.wall_seconds if policy else ports.wall_seconds,
+            draft_limits=policy.draft.fields() if policy else None,
         )
         if bound.get("story_id") != story_id:
             raise ValueError("binding_conflict")

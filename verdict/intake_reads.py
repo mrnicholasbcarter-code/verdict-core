@@ -77,7 +77,7 @@ WRITE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN", "WRITE"})
 STORY_TAG = "type/story"
 OPERATOR_ONLY_TAG = "operator-only"
 EPIC_TAG = "epic"
-OVERSIZED_TAGS = ("size:L", "size:XL")
+OVERSIZED_TAGS = ("size:XL",)
 # The kinds a drift can name, in the order a decision lists them.
 CHANGED_KINDS = ("operator", "permission", "author", "state", "body_edit", "labels", "blockers")
 

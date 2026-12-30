@@ -84,6 +84,7 @@ class FakeIntake:
             "seq": 7,
             "decision_sha256": "a" * 64,
             "content_digest": DIGEST,
+            "labels": [],
         }
 
     def recheck_eligibility(self, expected: object, authorize: Any) -> dict[str, Any]:

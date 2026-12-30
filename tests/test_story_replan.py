@@ -110,6 +110,7 @@ def preflight_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BlockedR
         build_ports(42, root=repo, home=home),
         intake=FakeIntake(identity.repository),
         budget_ceilings=DEFAULT_BUDGET_CEILINGS | {"specify": 1, "plan": 2},
+        bind_policy=None,
         specify=lambda ctx: StageResult(StoryEvent.DESIGN_STARTED, {}),
         stages={
             StoryState.WAIT_APPROVAL: lambda ctx: StageResult(
