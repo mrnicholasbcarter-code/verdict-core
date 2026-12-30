@@ -21,7 +21,7 @@ exist to serve this. New work must say how it advances it.
 
 ## NOW
 
-The [release-readiness queue](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness) tracks the first milestone of #1432. Prove that Verdict can turn an eligible GitHub issue into an independently reviewed, CI-green PR without a dictated plan or model list (#1602). A human merges, then the installed result must pass verification (#1603). The guarded automatic merge design in [ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md) is separate from this milestone.
+The [release-readiness queue](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness) tracks the first milestone of #1432. Prove that Verdict can turn an eligible GitHub issue into an independently reviewed, CI-green PR without a dictated plan or model list (#1602). The PR merges automatically once [ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md#amendment-2-automatic-merge-from-the-first-delivery) merge authority is enabled; until then the operator merges. The installed result must then pass verification (#1603). The milestone does not wait for that merge authority.
 
 - Before a live run, compare installed and target revisions (#1597). Check service and gateway health (#1444), documentation preflight (#1529) and `verdict acceptance status` (#1530) separately. A healthy service does not imply green acceptance.
 - [Workers](docs/guides/harnesses.md): OpenCode by default. ACP stays opt-in; #1453 excluded process shutdown. Check ADR-056 before unattended use.

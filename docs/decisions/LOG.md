@@ -537,3 +537,15 @@ weakened test. Reversible.
 ## D41: checked, read-only build-issue intake (operator, 2026-12-18)
 
 The accepted #1502 design implements the first `build-issue` intake slice: the operator names an issue, fixed GitHub reads establish standing, provenance, scope, text, and direct dependency facts, and Verdict appends a digest-verified decision record. Refused and failed records do not retain issue text. An accepted record is still untrusted and is not authorization to act later; #1271 and #1434 must call `verify_intake` followed immediately by `recheck_eligibility`. #1434 owns run binding. Intake does not call a model or mutate GitHub.
+
+## D42: automatic merges, and a same-family review waiver while the VPS is offline (operator, 2026-12-30; ADR-052 Amendment 2)
+
+* **Automatic merges:** the operator wants merges to be automatic for agent-handled pull requests and for Verdict's own. For Verdict's own, [ADR-052 Amendment 2](../adr/ADR-052-github-issue-to-ready-pr.md#amendment-2-automatic-merge-from-the-first-delivery) removes the wait for three deliveries. Every other Amendment 1 condition stays and automatic merge remains off.
+* **Review waiver:** for pull requests the Claude cloud session handles while the VPS is offline, a fresh Claude reviewer with no shared context may stand in for the cross-family review in AGENTS.md. No other model family is reachable from that session.
+  * The review comment must say it is a same-family review under this waiver, with the exact head SHA. It must not be worded as an independent review.
+  * It needs every check on that head to have finished and passed.
+  * It never applies to pull requests Verdict produces, and it cannot satisfy ADR-052 A1 condition 4.
+  * It ends when the VPS is back.
+* **vgate:** `~/bin/vgate` exists only on the VPS. These pull requests run the repository's own gates instead and say so.
+* **Risk accepted:** a same-family reviewer can share the author's blind spots. Search for "operator waiver 2026-12-30" in pull request comments to find changes to re-review later.
+* **Amends:** the 2026-12-26 decision on #1432; D40.

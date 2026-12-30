@@ -1,6 +1,6 @@
 # ADR-052: Verdict builds a GitHub issue through to a ready PR
 
-**Original ADR:** Accepted by the operator on 2026-11-23. **[Amendment 1](#amendment-1-narrow-automatic-merge-option-b): Accepted by the operator on 2026-12-14.** It amends Decisions 3 and 6 and the first three Consequences. Acceptance enables nothing by itself: automatic merge also needs the implementation and the A5 prerequisites demonstrated, then the operator's separate signed grant for one story (A5, steps 2 and 3). Until then the original text governs and Verdict never merges.
+**Original ADR:** Accepted by the operator on 2026-11-23. **[Amendment 1](#amendment-1-narrow-automatic-merge-option-b): Accepted by the operator on 2026-12-14.** It amends Decisions 3 and 6 and the first three Consequences. Acceptance enables nothing by itself: automatic merge also needs the implementation and the A5 prerequisites demonstrated, then the operator's separate signed grant for one story (A5, steps 2 and 3). Until then the original text governs and Verdict never merges. **[Amendment 2](#amendment-2-automatic-merge-from-the-first-delivery): Accepted by the operator on 2026-12-30.** It removes one waiting condition from Amendment 1 and enables nothing by itself.
 **Date:** 2026-11-23
 **Deciders:** Operator
 **Relates to:** [ADR-036](ADR-036-goal-to-receipt-orchestration.md) (goal-to-receipt orchestration), [ADR-049](ADR-049-cost-policy-and-unknown-handling.md) (cost policy), [ADR-051](ADR-051-planner-frontier-from-ratings.md) (frontier planner), [AGENTS.md](../../AGENTS.md) (release train, Definition of Done)
@@ -167,7 +167,7 @@ Authorization and implementation are separate pull requests (S04). The implement
 - Replace the build PR or rebind the run at identical SHAs. Reject the old signature. With the trusted ledger unavailable, reject automatic merge; verify that manual readiness still requires fresh independent review, all required CI and vgate and cannot reuse stale evidence.
 - Raise low to medium before first opt-in and again after a valid opt-in. Reject signing alone, approval without a changed design, reuse of the old label after revised approval and reuse of the prior signature. Exercise successful requalification only after changed design approval and merge, a fresh operator label, a fresh valid signature and all other gates. Repeat refusal with an unreadable signature store.
 - Race two controllers for the proof grant, interrupt before and after submission and lose the server reply. At most one submission can occur. Restart must reconcile, never resubmit. Simulate manual retargeting during the final gap and verify that the wrong destination blocks closeout.
-- Respect the order on #1432: delivery fixes, intake and design/repair work, then three consecutive unscoped runs to a ready PR before S04. Those runs do not merge automatically and are distinct from the live merge proof in A6.
+- Respect the order on #1432: delivery fixes, intake and design/repair work, then three consecutive unscoped runs to a ready PR before S04. Those runs do not merge automatically and are distinct from the live merge proof in A6. **Amended (Amendment 2, accepted 2026-12-30):** the three runs are no longer required.
 
 ### A6. Enablement, measure, reversal
 
@@ -183,3 +183,17 @@ The same single-use rule applies after proof mode. Interruption or timeout never
 At enablement the operator pins the approved governance revision in the trusted policy. Require continuing agreement with the effective governance on `main` through the A1 commit point. A missing, superseded, reverted or mismatched authorization disables automation. Before reverting the amendment, switch off the trusted authority, drain or reconcile every in-flight merge and verify that none can commit under the withdrawn policy. A checkout edit alone cannot revoke an external credential.
 
 Measure: operator interventions per merged story; READY stops by failed condition; auto-merged stories later reverted or followed by a fix. Remove `merge:auto` for one story or switch authority off globally to restore operator-only merging, subject to the commit point in A1.
+
+## Amendment 2: automatic merge from the first delivery
+
+**Status:** Accepted by the operator on 2026-12-30 (session instruction: automatic merges, not human merges; scope confirmed as both agent-handled pull requests and Verdict's own). This acceptance does not enable automatic merge.
+**Amends:** the last bullet of Amendment 1, A5. It also replaces the 2026-12-26 operator decision on [#1432](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1432#issuecomment-8101862713) to keep operator merges for the first three Verdict deliveries.
+
+1. **No waiting count.** A story that meets every condition of A1 may merge automatically once A5 and A6 are satisfied, including the first story Verdict delivers. Three consecutive ready runs are not a prerequisite.
+2. **Release proof.** #1602 and #1603 may use an automatic merge when A1, A5 and A6 all hold. Otherwise the operator merges and the proof records it as a manual step.
+3. **Everything else stands.** The `merge:auto` label and its signed confirmation, the risk tiers, the operator-approved design, the cross-family review and green checks on the exact head, the pinned merge, the separate merge identity, the demonstrated server enforcement and the default-off switch are unchanged. If the A5 enforcement cannot be demonstrated, automatic merge stays off.
+4. **Design approval is unchanged.** Decision 2 still needs the operator. [#1776](https://github.com/mrnicholasbcarter-code/verdict-core/pull/1776) proposes changing that separately and is not adopted here.
+
+**Risk accepted:** automatic merge can start with less delivery history. The compensating controls are A1 to A6, and A6 still limits the first merge to one story under a single-use signed grant.
+
+**Follow-up:** `_merge_binding_guard` in `verdict/orchestration/merge_guard.py` still refuses with fewer than three ready runs. The merge path work in #1436 removes that check. Until then the code is stricter than this text.

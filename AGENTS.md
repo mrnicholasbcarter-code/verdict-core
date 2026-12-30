@@ -163,6 +163,7 @@ How stories are sliced, reviewed and measured is in the
    checks on it. The amendment was accepted on
    2026-12-14, but the exception stays off until the S04 guards (#1436) are
    built and enabled and the operator grants it; until then Verdict never merges.
+   Amendment 2 (2026-12-30) removes the wait for three deliveries, nothing else.
 
 **Keep GitHub stories current.** Whenever a PR changes status, its owner must
 update each linked GitHub story in the same operation. Record the PR link,
@@ -182,11 +183,14 @@ of these hold on the current head SHA, without asking the operator:
 - A cross-family review is attested on that exact SHA, as a PR comment whose
   first line is `Independent review (<model>) head=<40-char sha> verdict=APPROVE`.
   A review kept only in a handoff folder does not count until it is posted.
+  While the VPS is offline, pull requests the Claude cloud session handles may
+  use the labelled same-family review in [D42](docs/decisions/LOG.md) instead.
 
 This does not apply to the issue-to-ready-PR workflow
 ([ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md)): for PRs that Verdict
-produces through it, readiness is not merge permission, and only the operator
-merges. Do not extend automatic merging to them.
+produces through it, readiness is not merge permission. The operator merges
+them until ADR-052 merge authority is enabled (Amendments 1 and 2); then only
+Verdict's own merge component may merge them automatically.
 
 Merge each ready PR on its own. Do not combine PRs into one integration PR
 unless step 5 applies. Never use `--admin` or `--no-verify`. A PR that fails any
