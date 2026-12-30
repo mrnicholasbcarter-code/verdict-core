@@ -1288,6 +1288,35 @@ async def test_prime_never_probes_an_address_the_dispatch_check_did_not_approve(
     assert (result.category, sent) == (preflight.SETUP_FAULT, [])
 
 
+@pytest.mark.asyncio
+async def test_a_refused_address_is_not_approved_for_a_siblings_probe(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    import httpx
+
+    from verdict.orchestration import model_preflight as preflight
+    from verdict.orchestration.runtime import DagRuntime
+
+    sent: list[str] = []
+    transport = httpx.MockTransport(lambda r: sent.append(str(r.url)) or httpx.Response(500))
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
+    runtime = object.__new__(DagRuntime)
+    runtime.executor = _prime(tmp_path, "http://bound.test/v1")
+    runtime.dispatch_authority = SimpleNamespace(
+        gateway_origin="http://bound.test", worker_serve_origin=None
+    )
+    assert runtime._origin_problem("a", "cc/s0", tmp_path, release=True) is None
+    _prime(tmp_path, "http://other.test/v1")
+    assert runtime._origin_problem("b", "cc/s0", tmp_path, release=True) is not None
+    result = await preflight.qualify_before_dispatch(
+        runtime.executor, route_id="cc/s0", prompt="", tools=True
+    )
+    assert (result.category, sent) == (preflight.SETUP_FAULT, [])
+
+
 @pytest.mark.parametrize("value", ["9" * 400, "²", "-1", "soon"])
 def test_an_unusable_retry_after_never_breaks_the_wait(value: str) -> None:
     from types import SimpleNamespace
