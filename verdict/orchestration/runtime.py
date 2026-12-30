@@ -325,6 +325,9 @@ class RuntimePolicy:
     escalation_tier0_capacity_classes: frozenset[CapacityClass] = frozenset(
         {CapacityClass.SUBSCRIPTION, CapacityClass.FREE}
     )
+    # #1725: False stops the node when no stronger route qualifies, instead of going
+    # back to routes no stronger than the ones whose work was already judged wrong.
+    escalation_fallback: bool = True
 
 
 @dataclass(frozen=True)
@@ -751,6 +754,8 @@ class WorkerHandoffs(Protocol):
 
     def open(self, graph: WorkGraph, resumed: Mapping[str, tuple[str, str]]) -> str: ...
 
+    def restore(self, nodes: Mapping[str, NodeRun]) -> None: ...
+
     def assign(self, run: NodeRun, commits: Mapping[str, str]) -> str: ...
 
     def authorize(self, run: NodeRun, commits: Mapping[str, str]) -> str: ...
@@ -759,9 +764,9 @@ class WorkerHandoffs(Protocol):
 
     def brief(self, node_id: str) -> str: ...
 
-    def release(self, node_id: str, reason: str) -> None: ...
+    def release(self, run: NodeRun, reason: str) -> None: ...
 
-    def blocked(self, node_id: str, reason: str) -> None: ...
+    def blocked(self, run: NodeRun, reason: str) -> None: ...
 
     def guard(self, node_id: str) -> None: ...
 
@@ -1344,7 +1349,7 @@ class DagRuntime:
                         "node_state", run.node.node_id, state="BLOCKED", reason=run.reason
                     )
                     if self.handoffs is not None:
-                        self.handoffs.blocked(run.node.node_id, run.reason)
+                        self.handoffs.blocked(run, run.reason)
                     changed = True
 
     # ------------------------------------------------------------------ node
@@ -1359,10 +1364,10 @@ class DagRuntime:
             await self._drive(node_id)
         except (Exception, asyncio.CancelledError) as exc:
             if self.handoffs is not None and run.state is not NodeState.VALIDATED:
-                self.handoffs.blocked(node_id, f"{type(exc).__name__}: {exc}")
+                self.handoffs.blocked(run, f"{type(exc).__name__}: {exc}")
             raise
         if self.handoffs is not None and run.state is NodeState.BLOCKED:
-            self.handoffs.blocked(node_id, run.reason)
+            self.handoffs.blocked(run, run.reason)
 
     async def _drive(self, node_id: str) -> None:
         run = self.nodes[node_id]
@@ -1414,7 +1419,16 @@ class DagRuntime:
             # failures), try a stricter selection first.  If that leaves no eligible
             # route, fall back to the full admitted set so the budget stays bounded.
             _esc_ceiling = run.escalation_tier_ceiling
-            if _esc_ceiling is not None:
+            _strongest_failed = (
+                not self.policy.escalation_fallback
+                and run.last_selected_tier == 0
+                and run.judged_failure_count >= _ESCALATION_JUDGED_FAILURE_THRESHOLD
+                and bool(failures)
+                and failures[-1].category in _ESCALATION_JUDGED_CATEGORIES
+            )
+            _esc_considered: tuple[RouteVerdict, ...] = ()
+            _esc_post: dict[str, int] = {}
+            if _esc_ceiling is not None and not _strongest_failed:
                 _esc_requirements = TaskRequirements.for_node(
                     run.node,
                     exclude_routes=frozenset(tried),
@@ -1434,6 +1448,9 @@ class DagRuntime:
             choice: RouteVerdict | None = None
             considered: tuple[RouteVerdict, ...] = ()
             _post: dict[str, int] = {}
+            _strict = _strongest_failed or (
+                _esc_ceiling is not None and not self.policy.escalation_fallback
+            )
             if _esc_choice is not None:
                 # Escalation found a stronger route within the admitted set.
                 _cap_data: dict[str, Any] = (
@@ -1469,6 +1486,8 @@ class DagRuntime:
                     }
                 )
                 choice, considered, _post = _esc_choice, _esc_considered, _esc_post
+            elif _strict:
+                considered, _post, _is_reroute = _esc_considered, _esc_post, False
             else:
                 # When the tier-0 escalation ceiling is active but the restricted
                 # selection found no qualifying route (no subscription/free tier-0
@@ -1609,6 +1628,24 @@ class DagRuntime:
                     # Cancelled or out of time: the pool was not found empty.
                     run.reason += f"; reroute selection stopped ({_inactive})"
                     _category = NO_ROUTE_DEADLINE if _inactive == "deadline" else NO_ROUTE_CANCELLED
+                if _strict:
+                    run.reason = (
+                        f"escalation_exhausted: no stronger route than {run.route_id}; "
+                        + run.reason
+                    )
+                    if not _strongest_failed:  # that failure already emitted this event
+                        self.events.emit(
+                            "escalation_exhausted",
+                            node_id,
+                            from_tier=run.last_selected_tier,
+                            judged_failure_count=run.judged_failure_count,
+                            reason="at_strongest_tier"
+                            if _esc_ceiling == 0
+                            else "no_stronger_route",
+                            capacity_classes_allowed=[
+                                c.value for c in sorted(run.escalation_capacity_classes or ())
+                            ],
+                        )
                 self.events.emit("eligibility", node_id, **counts, **_evidence, selected=None)
                 self._set(run, NodeState.BLOCKED, reason=run.reason)
                 self.events.emit(
@@ -1825,7 +1862,7 @@ class DagRuntime:
                 run.verification_feedback = ""
                 return
             if self.handoffs is not None:
-                self.handoffs.release(node_id, failures[-1].category if failures else "failed")
+                self.handoffs.release(run, failures[-1].category if failures else "failed")
             run.failure_feedback = ""
             if failures:
                 last = failures[-1]

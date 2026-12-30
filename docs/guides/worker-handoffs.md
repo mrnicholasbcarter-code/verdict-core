@@ -48,6 +48,14 @@ The records never grant budget. The ledger's debits decide, and a restart return
 
 Reconcile an ambiguous attempt before retrying. A commit on a worker's branch alone is not a validated result.
 
+## When a worker keeps failing
+
+- **Rejected work:** after two rejected attempts, the node moves only to a stronger route that passes the ordinary eligibility checks. If there is none, or the strongest tier itself fails, the node stops with `escalation_exhausted`.
+- **Provider failures:** a rate limit or timeout changes the route but does not count as rejected work.
+- **After a crash:** if no send is left unconfirmed, the node keeps its failures, excluded routes, level and attempt count. The next worker is shown what the earlier attempts got wrong.
+
+Each route change and its reason is in the child record's `decisions`.
+
 ## Review
 
 A review counts only for the exact commit, plan and saved results it read. The reviewer's route must not have worked on any part of the story, even in an attempt that failed or in an earlier run. A rejection covers the same results after they are merged again. A rejection stays in force until an operator clears the block, and a later rejection withdraws an approval. Verdict links the receipt to the parent only after that approval.

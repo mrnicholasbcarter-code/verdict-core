@@ -1843,6 +1843,8 @@ async def run_golden_path(
         return GoldenRunResult(
             run_dir, RunOutcome.BLOCKED.value, handoff_problem, run_dir / "receipt.json"
         )
+    if handoffs is not None:
+        handoffs.restore(runtime.nodes)
     result = await runtime.run()
     if checkpoint_save is not None:
         if supervisor_state is None:
