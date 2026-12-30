@@ -38,6 +38,12 @@ _GATEWAY_BUSY_RE = re.compile(
     re.IGNORECASE,
 )
 
+
+def is_gateway_busy(text: str) -> bool:
+    """Whether the gateway shed a request locally, before any provider saw it."""
+    return _GATEWAY_BUSY_RE.search(text) is not None
+
+
 # Maximum cooldown cap (24 hours in seconds)
 MAX_COOLDOWN_SECONDS = 86400
 
@@ -217,6 +223,15 @@ class FailureIntelligence:
                 scope="none",
                 evidence=_sanitize_error(error_text),
             )
+        if error_text == "preflight_refused":
+            # The send boundary found no fresh proof, so no worker ran on this route.
+            return FailureClassification(
+                category="preflight_refused",
+                action="REROUTE",
+                cooldown_seconds=0,
+                scope="none",
+                evidence=error_text,
+            )
         if error_text.startswith("harness_configuration:"):
             return FailureClassification(
                 category="harness_configuration",
@@ -259,7 +274,7 @@ class FailureIntelligence:
         # Gateway-local admission shed (OmniRoute chat_admission_busy, upstream
         # issue #13648): the provider/model was never contacted, so it must not
         # cool down the route or provider. Retry the same route after a short wait.
-        if _GATEWAY_BUSY_RE.search(error_text):
+        if is_gateway_busy(error_text):
             return FailureClassification(
                 category="gateway_busy",
                 action="RETRY_INFRA",

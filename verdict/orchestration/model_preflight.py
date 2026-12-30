@@ -20,6 +20,10 @@ from typing import Any
 
 PREFLIGHT_VERSION = 1
 PREFLIGHT_TTL = timedelta(minutes=5)
+#: Proof must outlive the worktree and permit work between the last check and the send.
+DISPATCH_MARGIN_SECONDS = 60.0
+#: The gateway shed the probe before it reached a provider. No route is at fault.
+GATEWAY_BUSY = "probe_gateway_busy"
 _SYNC_PROBE_TIMEOUT_SECONDS = 30.0
 #: Same ceiling as ``discovery.toolprobe``: room for a reasoning model to answer, bounded spend.
 PROBE_MAX_TOKENS = 512
@@ -72,8 +76,11 @@ def read_tool_reply(contract: PreflightContract, response: Any) -> dict[str, Any
     headers = getattr(response, "headers", {})
     if status != 200:
         retry = headers.get("retry-after")
+        from verdict.orchestration.recovery import is_gateway_busy
+
         return {
             "status": status,
+            "gateway_busy": is_gateway_busy(str(getattr(response, "text", ""))),
             "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
         }
     refused = {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
@@ -159,13 +166,13 @@ def reset_qualified_contract(token: contextvars.Token[tuple[str, str, float] | N
     _qualified_contract.reset(token)
 
 
-def contract_already_qualified(contract: PreflightContract) -> bool:
+def contract_already_qualified(contract: PreflightContract, margin_seconds: float = 0.0) -> bool:
     value = _qualified_contract.get()
     return (
         value is not None
         and value[0] == contract.digest
         and value[1] == contract.route_id
-        and value[2] > datetime.now(timezone.utc).timestamp()
+        and value[2] - margin_seconds > datetime.now(timezone.utc).timestamp()
     )
 
 
@@ -399,6 +406,9 @@ def probe_route(
     fault = answer.get("setup_fault")
     if isinstance(fault, str) and fault:
         return _fail(contract, SETUP_FAULT, at, [fault])
+    if answer.get("gateway_busy") is True:
+        retry = answer.get("retry_after")
+        return _fail(contract, GATEWAY_BUSY, at, retry_after=retry if type(retry) is int else None)
     if answer.get("status") in (401, 403):
         return _fail(contract, "probe_auth_refused", at, ["auth_refused"])
     if answer.get("status") == 429:
@@ -409,6 +419,9 @@ def probe_route(
             contract, "probe_quota_refused", at, ["quota_reset_required"], retry_after=retry
         )
     flags = _tool_pass(contract, answer)
+    status = answer.get("status")
+    if flags and type(status) is int and status not in (0, 200):
+        flags = [f"http_{status}"]
     if flags:
         return _fail(contract, "probe_contract_refused", at, flags)
     result = PreflightResult(

@@ -1185,3 +1185,34 @@ async def test_a_dated_model_name_passes_when_the_gateway_names_the_route(monkey
         tools=True,
     )
     assert result.passed, result
+
+
+def test_proof_about_to_expire_is_renewed_before_the_worktree_work() -> None:
+    import time
+
+    from verdict.orchestration import model_preflight as preflight
+
+    contract = preflight.contract_for_executor(
+        object(), route_id="cc/s0", phase="worker", prompt="", tools=True
+    )
+    token = preflight._qualified_contract.set((contract.digest, "cc/s0", time.time() + 30))
+    try:
+        assert preflight.contract_already_qualified(contract)
+        assert not preflight.contract_already_qualified(contract, preflight.DISPATCH_MARGIN_SECONDS)
+    finally:
+        preflight.reset_qualified_contract(token)
+
+
+def test_a_refused_http_status_is_recorded() -> None:
+    from types import SimpleNamespace
+
+    from verdict.orchestration import model_preflight as preflight
+
+    contract = preflight.contract_for_executor(
+        object(), route_id="cc/s0", phase="worker", prompt="", tools=True
+    )
+    answer = preflight.read_tool_reply(
+        contract, SimpleNamespace(status_code=502, headers={}, text="bad gateway")
+    )
+    result = preflight.probe_route(contract, SimpleNamespace(probe=lambda _: answer))
+    assert (result.category, result.evidence) == ("probe_contract_refused", ("http_502",))

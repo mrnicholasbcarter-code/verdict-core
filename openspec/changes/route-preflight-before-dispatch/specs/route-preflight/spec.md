@@ -29,8 +29,12 @@ The runtime SHALL qualify the selected route with a bounded, no-write probe of t
 A qualification SHALL apply only to the contract digest and route it was issued for, only until its expiry, and only to the executor instance that was probed.
 
 #### Scenario: Proof expired while waiting for a slot
-- **WHEN** a node obtains a worker slot after its qualification expired
+- **WHEN** a node obtains a worker slot after its qualification expired, or with under a minute of it left
 - **THEN** the same route is qualified again before anything is dispatched, and it is not excluded for having waited
+
+#### Scenario: The gateway sheds the probe
+- **WHEN** the gateway answers that it is busy, before any provider saw the probe
+- **THEN** the same route is probed again after a short wait, within the node's attempt bound
 
 #### Scenario: The node that owns a shared probe is cancelled
 - **WHEN** other nodes wait on that probe
@@ -44,7 +48,7 @@ A qualification SHALL apply only to the contract digest and route it was issued 
 The story lifecycle SHALL void the EXECUTE charge when a run ended on preflight refusals with no worker attempt.
 
 #### Scenario: Every route is refused
-- **WHEN** no worker attempt was made because all routes failed preflight
+- **WHEN** no worker attempt was made because all routes for a node of any kind failed preflight
 - **THEN** the story is BLOCKED and its EXECUTE debit is voided
 
 #### Scenario: Another node's worker ran

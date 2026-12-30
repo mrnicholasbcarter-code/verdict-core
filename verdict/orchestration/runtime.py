@@ -1635,6 +1635,7 @@ class DagRuntime:
             # selector choose another eligible route. No worktree or dispatch
             # permit is created for this route.
             from verdict.orchestration.model_preflight import (
+                GATEWAY_BUSY,
                 contract_for_executor,
                 qualify_before_dispatch,
                 reset_qualified_contract,
@@ -1657,7 +1658,9 @@ class DagRuntime:
             if not _qualified.passed:
                 if self._preflight_stops_node(run, choice.route_id, _qualified):
                     return
-                tried.add(choice.route_id)
+                busy = _qualified.category == GATEWAY_BUSY
+                if not busy:
+                    tried.add(choice.route_id)
                 revocations += 1
                 if revocations > self.policy.max_attempts_per_node:
                     run.reason = "no preflight-qualified route"
@@ -1671,6 +1674,8 @@ class DagRuntime:
                         evidence=run.reason,
                     )
                     return
+                if busy:  # the route is still good: wait like a shed worker call does
+                    await _sleep(min(_qualified.retry_after or 15.0, 60.0))
                 continue
             previous = run.route_id
             run.attempt += 1
@@ -2203,6 +2208,7 @@ class DagRuntime:
         async with self._slots:
             if run.node.kind in {NodeKind.IMPLEMENT, NodeKind.RESEARCH}:
                 from verdict.orchestration.model_preflight import (
+                    DISPATCH_MARGIN_SECONDS,
                     contract_already_qualified,
                     contract_for_executor,
                     qualify_before_dispatch,
@@ -2217,7 +2223,7 @@ class DagRuntime:
                     tools=True,
                     node_id=node.node_id,
                 )
-                if not contract_already_qualified(current):
+                if not contract_already_qualified(current, DISPATCH_MARGIN_SECONDS):
                     self.events.emit(
                         "preflight",
                         node.node_id,
@@ -3272,6 +3278,7 @@ class DagRuntime:
             "bad_request",
             "upstream_temporary",
             "gateway_busy",
+            "preflight_refused",
             "transport_temporary",
             "no_final_answer",
             "empty_output",

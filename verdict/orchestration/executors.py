@@ -2017,7 +2017,7 @@ class _PrimePreflight:
         if base.endswith("/v1"):
             base = base[:-3]
         key = resolve_api_key() or os.environ.get("OPENAI_API_KEY", "").strip()
-        headers = {"content-type": "application/json"}
+        headers = {**omniroute_evidence_headers(), "content-type": "application/json"}
         if key:
             headers["authorization"] = f"Bearer {key}"
         try:

@@ -12,6 +12,7 @@ import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
@@ -2997,7 +2998,7 @@ def _records(events: Any, graph: WorkGraph) -> list[dict[str, Any]]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("research_first", [False, True])
+@pytest.mark.parametrize(("refused", "research_first"), [("a", False), ("a", True), ("r", True)])
 @pytest.mark.parametrize(
     ("category", "routes"),
     [
@@ -3008,7 +3009,12 @@ def _records(events: Any, graph: WorkGraph) -> list[dict[str, Any]]:
     ],
 )
 async def test_receipt_says_preflight_refused_only_when_no_worker_ran(
-    repo: Path, monkeypatch: pytest.MonkeyPatch, category: str, routes: int, research_first: bool
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    category: str,
+    routes: int,
+    refused: str,
+    research_first: bool,
 ) -> None:
     """The story controller voids the EXECUTE debit on that reason, so it must be true."""
     import verdict.orchestration.model_preflight as preflight
@@ -3022,21 +3028,74 @@ async def test_receipt_says_preflight_refused_only_when_no_worker_ran(
     rt, ev, _ = make(repo, graph, ex, [f"cc/s{i}" for i in range(routes)])
     qualify = preflight.qualify_before_dispatch
 
-    async def refuse_a(executor: Any, **kwargs: Any) -> Any:
-        if kwargs["node_id"] != "a":
+    async def refuse(executor: Any, **kwargs: Any) -> Any:
+        if kwargs["node_id"] != refused:
             return await qualify(executor, **kwargs)
         contract = preflight.contract_for_executor(
             executor, route_id=kwargs["route_id"], phase="worker", prompt="", tools=True
         )
         return preflight._fail(contract, category, preflight._clock_now(None))
 
-    monkeypatch.setattr(preflight, "qualify_before_dispatch", refuse_a)
+    monkeypatch.setattr(preflight, "qualify_before_dispatch", refuse)
     await rt.run()
     records = _records(ev, graph)
+    worker_ran = research_first and refused == "a"
     _, reason = completion_verdict(
         {"schema": RECEIPT_SCHEMA, "claimed_outcome": "BLOCKED", "nodes": records}
     )
     assert records[-1]["attempts"] == []
     assert records[-1]["final_state"] == "BLOCKED"
-    assert len(ex.calls) == int(research_first)
-    assert (reason == "preflight_refused") is not research_first
+    assert len(ex.calls) == int(worker_ran)
+    assert (reason == "preflight_refused") is not worker_ran
+
+
+@pytest.mark.asyncio
+async def test_a_busy_gateway_is_waited_out_on_the_same_route(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import verdict.orchestration.model_preflight as preflight
+    from verdict.orchestration import runtime as runtime_mod
+
+    graph = WorkGraph("g", (node("a"),))
+    ex = Executor({}, delay=0.01)
+    rt, ev, _ = make(repo, graph, ex, ["cc/s0", "cc/s1"])
+    qualify = preflight.qualify_before_dispatch
+    asked: list[str] = []
+    waits: list[float] = []
+
+    async def shed_once(executor: Any, **kwargs: Any) -> Any:
+        asked.append(kwargs["route_id"])
+        if len(asked) > 1:
+            return await qualify(executor, **kwargs)
+        contract = preflight.contract_for_executor(
+            executor, route_id=kwargs["route_id"], phase="worker", prompt="", tools=True
+        )
+        response = SimpleNamespace(
+            status_code=503, headers={"retry-after": "4"}, text='{"code":"chat_admission_busy"}'
+        )
+        answer = preflight.read_tool_reply(contract, response)
+        return preflight.probe_route(contract, SimpleNamespace(probe=lambda _: answer))
+
+    async def no_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(preflight, "qualify_before_dispatch", shed_once)
+    monkeypatch.setattr(runtime_mod, "_sleep", no_wait)
+    await rt.run()
+    assert asked[0] == asked[1]
+    assert waits == [4]
+    assert _records(ev, graph)[0]["final_state"] == "VALIDATED"
+
+
+def test_a_send_refused_for_stale_proof_does_not_blame_the_route() -> None:
+    from verdict.orchestration.recovery import FailureIntelligence
+
+    failure = FailureIntelligence().classify(
+        WorkerTerminal(ok=False, error="preflight_refused", model="cc/s0"),
+        now=datetime.now(timezone.utc),
+    )
+    assert (failure.category, failure.scope, failure.cooldown_seconds) == (
+        "preflight_refused",
+        "none",
+        0,
+    )

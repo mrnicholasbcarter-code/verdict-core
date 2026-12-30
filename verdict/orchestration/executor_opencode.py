@@ -1294,7 +1294,10 @@ async def probe_through_serve(
                 json=tool_probe_body(contract.route_id),
             )
     except httpx.ConnectError:
-        return _setup_fault("verdict serve does not answer at its configured address")
+        return _setup_fault(
+            "verdict serve does not answer at its configured address",
+            help_text="start it, then check it with 'verdict doctor'",
+        )
     if response.status_code in {403, 503}:
         try:
             body = response.json()
@@ -1307,8 +1310,8 @@ async def probe_through_serve(
     return read_tool_reply(contract, response)
 
 
-def _setup_fault(reason: str) -> dict[str, Any]:
-    return {"setup_fault": f"harness_configuration: {reason}; {_CREDENTIAL_HELP}"}
+def _setup_fault(reason: str, *, help_text: str = _CREDENTIAL_HELP) -> dict[str, Any]:
+    return {"setup_fault": f"harness_configuration: {reason}; {help_text}"}
 
 
 class _UnsignableError(Exception):
