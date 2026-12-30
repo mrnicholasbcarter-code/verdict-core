@@ -438,45 +438,39 @@ def test_permit_attempt_id_is_stable_for_the_same_run_dir(tmp_path: Path) -> Non
 
 
 async def test_permit_cache_calls_do_not_block_the_event_loop(repo: Path, monkeypatch: Any) -> None:
+    """The loop must answer during each cache call. Nothing is timed, so a busy machine passes."""
     import asyncio
-    import time
 
     from verdict.orchestration import runtime as runtime_module
 
-    class SlowCache(HealthCache):
+    loop = asyncio.get_running_loop()
+    answered: set[str] = set()
+
+    def ask_loop(call: str) -> None:
+        # From the loop's own thread, or while the loop waits on this one, this never returns.
+        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=10)
+        answered.add(call)
+
+    class AskingCache(HealthCache):
         def commit_dispatch(self, *args: Any, **kwargs: Any) -> Any:
-            time.sleep(0.3)
+            ask_loop("commit_dispatch")
             return super().commit_dispatch(*args, **kwargs)
 
         def revocation_epoch(self, *args: Any, **kwargs: Any) -> int:
-            time.sleep(0.3)
+            ask_loop("revocation_epoch")
             return super().revocation_epoch(*args, **kwargs)
 
         def record_revocation(self, *args: Any, **kwargs: Any) -> int:
-            time.sleep(0.3)
+            ask_loop("record_revocation")
             return super().record_revocation(*args, **kwargs)
 
-    monkeypatch.setattr(runtime_module, "HealthCache", SlowCache)
+    monkeypatch.setattr(runtime_module, "HealthCache", AskingCache)
     ex, rt, _ = _two_route_run(repo, "auth")
-    gaps: list[float] = []
-    stop = asyncio.Event()
-
-    async def ticker() -> None:
-        last = time.monotonic()
-        while not stop.is_set():
-            await asyncio.sleep(0.01)
-            now = time.monotonic()
-            gaps.append(now - last)
-            last = now
-
-    tick = asyncio.create_task(ticker())
     result = await rt.run()
-    stop.set()
-    await tick
     assert result.outcome is RunOutcome.COMPLETE, result.reason
     assert ex.states_at_send == [PERMIT_STATE_MAYBE_SENT] * 2
     assert _cache().revocation_epoch(_scope("cc/s")) == 1
-    assert max(gaps) < 0.25, f"event loop stalled {max(gaps):.2f}s on a permit cache call"
+    assert answered == {"commit_dispatch", "revocation_epoch", "record_revocation"}
 
 
 async def test_permit_commit_reads_the_clock_at_commit_time(repo: Path, monkeypatch: Any) -> None:
