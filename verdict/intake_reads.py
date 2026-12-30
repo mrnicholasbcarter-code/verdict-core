@@ -55,7 +55,7 @@ import json
 import re
 import subprocess
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import InitVar, dataclass, field
 from datetime import datetime
 from enum import Enum
@@ -77,7 +77,7 @@ WRITE_PERMISSIONS = frozenset({"ADMIN", "MAINTAIN", "WRITE"})
 STORY_TAG = "type/story"
 OPERATOR_ONLY_TAG = "operator-only"
 EPIC_TAG = "epic"
-OVERSIZED_TAGS = ("size:L", "size:XL")
+OVERSIZED_TAGS = ("size:XL",)
 # The kinds a drift can name, in the order a decision lists them.
 CHANGED_KINDS = ("operator", "permission", "author", "state", "body_edit", "labels", "blockers")
 
@@ -733,9 +733,11 @@ def _metadata_from(standing: StandingSnapshot, node: Mapping[str, Any]) -> Metad
             )
         )
     events.sort(key=lambda e: e.created_at)
-    story = [e.created_at for e in events if e.tag == STORY_TAG]
-    if STORY_TAG in tags and story and story.count(story[-1]) > 1:
-        raise _invalid("two story label events share the latest instant")
+    for name in _operator_tags(tags):
+        applied = [e.created_at for e in events if e.tag == name]
+        if applied and applied.count(applied[-1]) > 1:
+            kind = "story" if name == STORY_TAG else "size"
+            raise _invalid(f"two {kind} label events share the latest instant")
     if standing.state is None:
         raise _invalid("an issue without a state")
     return MetadataSnapshot(
@@ -774,20 +776,26 @@ def standing_reasons(snapshot: StandingSnapshot) -> tuple[str, ...]:
     return tuple(reasons)
 
 
+def _operator_tags(tags: Iterable[str]) -> tuple[str, ...]:
+    """Labels that grant work or set its limits, so only the operator may apply them."""
+    return tuple(tag for tag in tags if tag == STORY_TAG or tag.casefold().startswith("size:"))
+
+
 def provenance_reasons(snapshot: MetadataSnapshot) -> tuple[str, ...]:
     """Tier 2 provenance: ``body_edited_by_other`` and ``label_applied_by_other`` (D4 rules 3, 4)."""
     viewer = snapshot.standing.viewer
     reasons: list[str] = []
     if any(r.deleted or not _is_operator(r.editor, viewer) for r in snapshot.revisions):
         reasons.append("body_edited_by_other")
-    if STORY_TAG in snapshot.tags:
-        latest = [e for e in snapshot.events if e.tag == STORY_TAG][-1:]
+    for tag in _operator_tags(snapshot.tags):
+        latest = [e for e in snapshot.events if e.tag == tag][-1:]
         if (
             not latest
             or latest[0].kind != "LabeledEvent"
             or not _is_operator(latest[0].actor, viewer)
         ):
             reasons.append("label_applied_by_other")
+            break
     return tuple(reasons)
 
 

@@ -34,6 +34,7 @@ from verdict.story_lifecycle.repository import (
     reserve_run,
     write_state_file,
 )
+from verdict.story_lifecycle.size_policy import story_policy
 from verdict.story_lifecycle.verify_stage import make_verify_port as make_verify_port
 from verdict.story_lifecycle.wait_checks_stage import make_wait_checks_port as make_wait_checks_port
 from verdict.story_lifecycle.wait_merge_stage import make_wait_merge_port as make_wait_merge_port
@@ -61,6 +62,7 @@ class _IntakePort:
             "seq": entry.seq,
             "decision_sha256": entry.decision_digest,
             "content_digest": entry.decision["content_digest"],
+            "labels": entry.decision.get("labels"),
         }
 
     def recheck_eligibility(
@@ -265,4 +267,5 @@ def build_ports(
         specify=specify,
         stages=stages,
         budget_ceilings=ceilings,
+        bind_policy=story_policy,
     )

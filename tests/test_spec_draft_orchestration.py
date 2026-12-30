@@ -135,7 +135,7 @@ def test_unverified_intake_short_circuits_before_model_call(tmp_path: Path) -> N
 
 def test_size_label_refusal_short_circuits_without_spending_attempt(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
-    entry = _entry(labels=("size:L",))
+    entry = _entry(labels=("size:XL",))
     calls: list[str] = []
 
     def draft(prompt: str, budget: Any) -> Any:
@@ -391,14 +391,23 @@ def test_publish_true_delegates_to_publisher_for_draft_pr_only(
 
 
 def _ctx(repo: Path) -> Any:
+    from verdict.story_lifecycle.budget import budget_fields
     from verdict.story_lifecycle.lease import StoryLease
     from verdict.story_lifecycle.ledger import StageLedger
 
     home = repo.parent / f"lease-{time.time_ns()}"
     ledger = StageLedger(home, "story-spec-draft")
     lease = StoryLease.acquire(ledger, ttl_seconds=30)
+    lease.append(
+        "story_bound", budget_fields({"specify": 3}, story_started_at=0.0, wall_seconds=9e9)
+    )
     return SimpleNamespace(
-        identity=SimpleNamespace(repository=REPO), repository=repo, issue=ISSUE, lease=lease
+        identity=SimpleNamespace(repository=REPO),
+        repository=repo,
+        issue=ISSUE,
+        lease=lease,
+        ledger=ledger,
+        clock=time.time,
     )
 
 
@@ -602,7 +611,7 @@ def test_boundary_port_intake_failure_is_not_charged(tmp_path: Path) -> None:
 def test_boundary_port_size_failure_is_not_charged(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     home = tmp_path / "home"
-    entry = _entry(labels=())
+    entry = _entry(labels=("size:XL",))
     port = sd.make_specify_boundary_port(home=home, verifier=lambda *a, **k: entry)
     result = port(_ctx(repo))
     assert result and result.event is StoryEvent.BLOCK

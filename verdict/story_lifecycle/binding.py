@@ -311,6 +311,7 @@ def bind_first_run(
     reconcile_run: Callable[[], Mapping[str, Any] | None] | None = None,
     budget_ceilings: Mapping[str, int] | None = None,
     wall_seconds: float = 86400.0,
+    draft_limits: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Recheck and bind an issue before recording or dispatching run start."""
     accepted = intake.accept(repository, issue)
@@ -333,6 +334,7 @@ def bind_first_run(
                 lease=lease,
                 budget_ceilings=budget_ceilings,
                 wall_seconds=wall_seconds,
+                draft_limits=draft_limits,
             ),
         )
         intake.recheck(
@@ -377,7 +379,7 @@ def bind_first_run(
         _append(
             ledger,
             "story_bound",
-            _story_bound_fields(bound, budget_ceilings, wall_seconds),
+            _story_bound_fields(bound, budget_ceilings, wall_seconds, draft_limits),
             fence=fence,
             lease=lease,
         )
@@ -398,7 +400,10 @@ def bind_first_run(
 
 
 def _story_bound_fields(
-    binding: Mapping[str, Any], ceilings: Mapping[str, int] | None, wall_seconds: float
+    binding: Mapping[str, Any],
+    ceilings: Mapping[str, int] | None,
+    wall_seconds: float,
+    draft_limits: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     # Local absolute import avoids the budget -> binding IntakeGate import cycle.
     from verdict.story_lifecycle.budget import DEFAULT_BUDGET_CEILINGS, budget_fields
@@ -415,6 +420,8 @@ def _story_bound_fields(
         story_started_at=started_at,
         wall_seconds=wall_seconds,
     )
+    if draft_limits is not None:
+        policy["draft"] = dict(draft_limits)
     return {"self_digest": str(binding["self_digest"]), **policy}
 
 
@@ -426,6 +433,7 @@ def _ensure_story_bound(
     lease: StoryLease | None,
     budget_ceilings: Mapping[str, int] | None = None,
     wall_seconds: float = 86400.0,
+    draft_limits: Mapping[str, Any] | None = None,
 ) -> None:
     entries = ledger.fold()
     bound_entries = [entry for entry in entries if entry.kind == "story_bound"]
@@ -438,7 +446,7 @@ def _ensure_story_bound(
     _append(
         ledger,
         "story_bound",
-        _story_bound_fields(binding, budget_ceilings, wall_seconds),
+        _story_bound_fields(binding, budget_ceilings, wall_seconds, draft_limits),
         fence=fence,
         lease=lease,
     )

@@ -180,7 +180,7 @@ def test_attempt_is_persisted_started_before_callback_and_capped_at_three(tmp_pa
     sd = _import_module()
     seen: list[int] = []
 
-    def callback() -> Any:
+    def callback(_allowance: Any) -> Any:
         current = sd._read_draft_state(sd._issue_state_dir(tmp_path, REPO, ISSUE, "a" * 64))
         assert current is not None and current.attempts[-1]["status"] == "started"
         seen.append(len(current.attempts))
@@ -197,7 +197,7 @@ def test_attempt_is_persisted_started_before_callback_and_capped_at_three(tmp_pa
         repository=REPO,
         issue=ISSUE,
         content_digest="a" * 64,
-        run=lambda: pytest.fail("fourth attempt must not run"),
+        run=lambda _a: pytest.fail("fourth attempt must not run"),
     )
     assert out4.status.value == "attempts_exhausted" and seen == [1, 2, 3]
 
@@ -211,7 +211,7 @@ def test_changed_content_digest_resets_attempt_budget(tmp_path: Path) -> None:
                 repository=REPO,
                 issue=ISSUE,
                 content_digest=digest,
-                run=lambda: sd._DraftOutcome("shape_invalid"),
+                run=lambda _a: sd._DraftOutcome("shape_invalid"),
             )
             assert out.status.value == "shape_invalid"
 
@@ -222,7 +222,7 @@ def test_sigkilled_writer_leaves_started_attempt_spent(tmp_path: Path) -> None:
 import os, signal, sys
 from pathlib import Path
 from verdict.orchestration import spec_draft as sd
-def kill():
+def kill(_allowance):
     os.kill(os.getpid(), signal.SIGKILL)
     raise AssertionError('unreachable')
 sd._reserve_draft_attempt(home=Path(sys.argv[1]), repository='acme/widgets', issue=42, content_digest='b'*64, run=kill)
@@ -239,7 +239,7 @@ sd._reserve_draft_attempt(home=Path(sys.argv[1]), repository='acme/widgets', iss
         repository=REPO,
         issue=ISSUE,
         content_digest="b" * 64,
-        run=lambda: pytest.fail("spent attempts after SIGKILL must not run callback"),
+        run=lambda _a: pytest.fail("spent attempts after SIGKILL must not run callback"),
     )
     assert out.status.value == "attempts_exhausted"
 
@@ -258,7 +258,7 @@ def test_concurrent_issue_lock_returns_already_running_without_running_callback(
             repository=REPO,
             issue=ISSUE,
             content_digest="c" * 64,
-            run=lambda: pytest.fail("locked run must not invoke callback"),
+            run=lambda _a: pytest.fail("locked run must not invoke callback"),
         )
         assert out.status.value == "already_running"
     finally:
@@ -511,8 +511,8 @@ def test_real_recheck_against_on_disk_intake_log_never_refreshes_expected(
     assert problem is None and result is True and ran == [True]
 
 
-@pytest.mark.parametrize("labels", [["size:L"], ["type/story"], ["size:S", "size:M"]])
-def test_size_gate_refuses_large_missing_or_conflicting_labels(labels: list[str]) -> None:
+@pytest.mark.parametrize("labels", [["size:XL"], ["size:huge"], ["size:S", "size:M"]])
+def test_size_gate_refuses_oversized_unknown_or_conflicting_labels(labels: list[str]) -> None:
     sd = _import_module()
     entry = intake_record.VerifiedIntake(
         1,

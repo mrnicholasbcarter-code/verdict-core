@@ -998,13 +998,33 @@ def event(kind: str, actor: Body | None, at: str, tag: str = "type/story") -> Bo
     return {"__typename": kind, "createdAt": at, "label": {"name": tag}, "actor": actor}
 
 
+#: The synthetic issue has this label, and GitHub records who applied every label.
+SIZE_EVENT = event("LabeledEvent", EDITOR, "2026-12-08T08:00:00Z", tag="size:M")
+
+
 def test_a_label_removed_after_being_applied_is_missing_not_foreign() -> None:
     timeline = story_events(
+        SIZE_EVENT,
         event("LabeledEvent", EDITOR, "2026-12-09T09:00:00Z"),
         event("UnlabeledEvent", EDITOR, "2026-12-10T09:00:00Z"),
     )
     runner = metadata_refusal(timelineItems=timeline, labels=labelled("size:M"))
     assert_refused(run(runner), "missing_story_label")
+
+
+@pytest.mark.parametrize("actor", [EDITOR, OTHER_USER, None])
+def test_only_the_operator_may_set_the_size(actor: Body | None) -> None:
+    events = [event("LabeledEvent", EDITOR, "2026-12-09T09:00:00Z")]
+    if actor is not None:
+        events.append(event("LabeledEvent", actor, "2026-12-09T10:00:00Z", tag="size:L"))
+    fields = {"timelineItems": story_events(*events), "labels": labelled("type/story", "size:L")}
+    replies = [ok("standing_ok")]
+    replies += [ok(name, with_issue(name, **fields)) for name in ("metadata_ok", "text_ok")]
+    result = run(FakeRunner(*replies))
+    if actor is EDITOR:
+        assert result.outcome.status == "ok", result.outcome
+    else:
+        assert_refused(result, "label_applied_by_other")
 
 
 def test_a_label_applied_by_another_actor_is_refused() -> None:
@@ -1020,6 +1040,7 @@ def test_a_label_with_no_event_or_a_deleted_actor_is_refused() -> None:
 
 def test_the_latest_label_event_decides_and_order_is_by_time() -> None:
     timeline = story_events(
+        SIZE_EVENT,
         event("LabeledEvent", EDITOR, "2026-12-11T09:00:00Z"),
         event("LabeledEvent", OTHER_USER, "2026-12-09T09:00:00Z"),
     )
@@ -1061,7 +1082,7 @@ def scope(*names: str, state: str = "OPEN") -> FakeRunner:
         *(
             event("LabeledEvent", EDITOR, "2026-12-09T09:00:00Z", tag=n)
             for n in names
-            if n == "type/story"
+            if n == "type/story" or n.startswith("size:")
         )
     )
     metadata = with_issue(
@@ -1088,19 +1109,18 @@ def test_epic() -> None:
     assert_refused(run(scope("type/story", "epic")), "epic_issue")
 
 
-@pytest.mark.parametrize("size", ["size:L", "size:XL"])
-def test_oversized_is_needs_splitting(size: str) -> None:
-    assert_refused(run(scope("type/story", size)), "needs_splitting")
+def test_oversized_is_needs_splitting() -> None:
+    assert_refused(run(scope("type/story", "size:XL")), "needs_splitting")
 
 
-@pytest.mark.parametrize("labels", [(), ("size:XS",), ("size:S",), ("size:M",)])
-def test_no_size_label_is_required_and_small_ones_are_accepted(labels: tuple[str, ...]) -> None:
+@pytest.mark.parametrize("labels", [(), ("size:XS",), ("size:S",), ("size:M",), ("size:L",)])
+def test_no_size_label_is_required_and_up_to_l_is_accepted(labels: tuple[str, ...]) -> None:
     runner = scope("type/story", *labels)
     assert run(runner).outcome.status == "ok"
 
 
 def test_scope_reasons_are_reported_together_in_table_order() -> None:
-    runner = scope("type/story", "operator-only", "size:L")
+    runner = scope("type/story", "operator-only", "size:XL")
     assert_refused(run(runner), "operator_only", "needs_splitting")
     every = scope("operator-only", "epic", "size:XL", state="CLOSED")
     assert_refused(
@@ -1126,7 +1146,7 @@ def test_provenance_and_scope_share_one_tier_in_table_order() -> None:
     timeline = story_events(event("LabeledEvent", OTHER_USER, "2026-12-09T09:00:00Z"))
     body = with_issue(
         "metadata_ok",
-        labels=labelled("type/story", "operator-only", "size:L"),
+        labels=labelled("type/story", "operator-only", "size:XL"),
         timelineItems=timeline,
         userContentEdits=FOREIGN_EDIT,
     )
@@ -2154,6 +2174,7 @@ def test_two_story_label_events_at_the_latest_instant_are_invalid_not_guessed() 
 
 def test_a_tie_below_the_latest_story_event_does_not_matter() -> None:
     timeline = story_events(
+        SIZE_EVENT,
         event("LabeledEvent", OTHER_USER, "2026-12-08T09:00:00Z"),
         event("LabeledEvent", EDITOR, "2026-12-08T09:00:00Z"),
         event("LabeledEvent", EDITOR, "2026-12-09T09:00:00Z"),
@@ -2161,17 +2182,22 @@ def test_a_tie_below_the_latest_story_event_does_not_matter() -> None:
     assert run(consistent_timeline(timeline)).outcome.status == "ok"
 
 
-def test_a_tie_between_other_labels_does_not_matter() -> None:
-    timeline = story_events(
-        event("LabeledEvent", EDITOR, "2026-12-09T09:00:00Z"),
-        event("LabeledEvent", EDITOR, "2026-12-10T09:00:00Z", tag="size:M"),
-        event("UnlabeledEvent", EDITOR, "2026-12-10T09:00:00Z", tag="size:M"),
-    )
-    assert run(consistent_timeline(timeline)).outcome.status == "ok"
+def test_a_tie_matters_for_a_size_label_but_not_for_one_that_grants_nothing() -> None:
+    def tied(tag: str) -> Body:
+        return story_events(
+            SIZE_EVENT,
+            event("LabeledEvent", EDITOR, "2026-12-09T09:00:00Z"),
+            event("LabeledEvent", EDITOR, "2026-12-10T09:00:00Z", tag=tag),
+            event("UnlabeledEvent", EDITOR, "2026-12-10T09:00:00Z", tag=tag),
+        )
+
+    assert run(consistent_timeline(tied("horizon:now"))).outcome.status == "ok"
+    assert_failed(run(consistent_timeline(tied("size:M"))), "github_response_invalid")
 
 
 def test_the_latest_story_actor_is_the_maximum_time_whatever_the_node_order() -> None:
     timeline = story_events(
+        SIZE_EVENT,
         event("LabeledEvent", EDITOR, "2026-12-11T09:00:00Z"),
         event("LabeledEvent", OTHER_USER, "2026-12-09T09:00:00Z"),
         event("LabeledEvent", OTHER_USER, "2026-12-10T09:00:00Z"),
