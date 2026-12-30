@@ -2940,3 +2940,14 @@ async def test_preflight_quota_refusal_stops_without_trying_next_route(repo: Pat
         preflight.qualify_before_dispatch = original
     assert outcome.outcome is RunOutcome.BLOCKED
     assert ex.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_passing_preflight_records_its_proof_before_dispatch(repo: Path) -> None:
+    rt, ev, _ = make(repo, WorkGraph("g", (node("a"),)), Executor({}, delay=0.01), ["cc/s"])
+    await rt.run()
+    proof = ev.of("preflight")[0]
+    assert proof["passed"] is True
+    assert proof["route_id"] == "cc/s"
+    assert proof["contract_digest"] and proof["expires_at"] > proof["observed_at"]
+    assert ev.of("dispatch")

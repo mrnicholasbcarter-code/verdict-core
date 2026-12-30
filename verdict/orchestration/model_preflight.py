@@ -48,7 +48,9 @@ _FIELDS = frozenset({"dependencies", "attachments", "return_schema"})
 _qualified_contract: contextvars.ContextVar[tuple[str, str, float] | None] = contextvars.ContextVar(
     "verdict_qualified_contract", default=None
 )
-_preflight_inflight: dict[str, asyncio.Future[PreflightResult]] = {}
+# Keyed by contract and executor instance: two executors of one type may use
+# different gateways or credentials, so one's proof says nothing about the other.
+_preflight_inflight: dict[tuple[str, int], asyncio.Future[PreflightResult]] = {}
 
 
 def _expiry_epoch(value: str) -> float:
@@ -452,14 +454,15 @@ async def qualify_before_dispatch(
             _iso(_clock_now(None) + PREFLIGHT_TTL),
             contract_digest=contract.digest,
         )
-    existing = _preflight_inflight.get(contract.digest)
+    effective = _effective_executor(executor, node_id)
+    flight = (contract.digest, id(effective))
+    existing = _preflight_inflight.get(flight)
     if existing is not None:
         return await asyncio.shield(existing)
     loop = asyncio.get_running_loop()
     pending: asyncio.Future[PreflightResult] = loop.create_future()
-    _preflight_inflight[contract.digest] = pending
+    _preflight_inflight[flight] = pending
     try:
-        effective = _effective_executor(executor, node_id)
         make = getattr(effective, "preflight_mechanism", None)
         mechanism = make() if callable(make) else None
         if mechanism is None:
@@ -495,4 +498,4 @@ async def qualify_before_dispatch(
             pending.set_result(_fail(contract, "probe_exception", _clock_now(None), ["cancelled"]))
         raise
     finally:
-        _preflight_inflight.pop(contract.digest, None)
+        _preflight_inflight.pop(flight, None)

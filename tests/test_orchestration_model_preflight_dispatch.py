@@ -1003,3 +1003,39 @@ async def test_cancelled_single_flight_waiters_receive_refusal_result():
     assert isinstance(results[0], asyncio.CancelledError)
     assert results[1].passed is False
     assert results[1].category == "probe_exception"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_qualification_never_shares_proof_between_executors() -> None:
+    import asyncio
+
+    from verdict.orchestration.model_preflight import qualify_before_dispatch
+
+    class Live:
+        preflight_test_double = False
+
+        def __init__(self, *, ok: bool) -> None:
+            self.ok = ok
+
+        def preflight_mechanism(self) -> Any:
+            return self
+
+        async def probe(self, contract: Any) -> dict[str, Any]:
+            await asyncio.sleep(0.02)
+            if not self.ok:
+                return {"status": 401}
+            return {
+                "ok": True,
+                "route_id": contract.route_id,
+                "model_id": contract.model_id,
+                "content_type": "application/json",
+                "tool_name": "submit",
+                "arguments": {"answer": "ok"},
+            }
+
+    good, bad = await asyncio.gather(
+        qualify_before_dispatch(Live(ok=True), route_id="cc/test", prompt="", tools=True),
+        qualify_before_dispatch(Live(ok=False), route_id="cc/test", prompt="", tools=True),
+    )
+    assert good.passed
+    assert not bad.passed and bad.category == "probe_auth_refused"

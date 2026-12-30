@@ -1691,6 +1691,17 @@ class DagRuntime:
                     )
                     return
                 continue
+            self.events.emit(
+                "preflight",
+                node_id,
+                route_id=choice.route_id,
+                passed=True,
+                category=_qualified.category,
+                evidence=list(_qualified.evidence),
+                contract_digest=_qualified.contract_digest,
+                observed_at=_qualified.observed_at,
+                expires_at=_qualified.expires_at,
+            )
             previous = run.route_id
             run.attempt += 1
             run.route_id = choice.route_id
