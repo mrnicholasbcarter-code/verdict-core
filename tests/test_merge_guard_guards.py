@@ -87,7 +87,6 @@ def _binding() -> dict[str, Any]:
         "bound_head_sha": HEAD,
         "base_sha": BASE,
         "bound_base_sha": BASE,
-        "consecutive_unscoped_ready_runs": 3,
     }
 
 
@@ -144,6 +143,7 @@ def _submit() -> dict[str, Any]:
         "pr": 17,
         "head_sha": HEAD,
         "submission_ledger": {("org/repo", 17, HEAD): {"state": "claimed", "submission_count": 0}},
+        "server_enforcement_verified": True,
     }
 
 
@@ -201,7 +201,6 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
         ("_merge_binding_guard", _binding, "ledger_revision", 8, "revision"),
         ("_merge_binding_guard", _binding, "bound_head_sha", "c" * 40, "head"),
         ("_merge_binding_guard", _binding, "bound_base_sha", "c" * 40, "base"),
-        ("_merge_binding_guard", _binding, "consecutive_unscoped_ready_runs", 2, "ready"),
         ("_merge_checks_guard", _checks, "expected_head_sha", "c" * 40, "head"),
         ("_merge_checks_guard", _checks, "expected_base_sha", "c" * 40, "base"),
         ("_merge_checks_guard", _checks, "ruleset_readable", False, "ruleset"),
@@ -234,6 +233,17 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
             [{**_checks()["checks"][0], "conclusion": "failure"}],
             "green",
         ),
+        *(
+            (
+                "_merge_checks_guard",
+                _checks,
+                "checks",
+                [{**_checks()["checks"][0], "conclusion": conclusion}],
+                "green",
+            )
+            for conclusion in ("skipped", "neutral", "cleared", "cancelled", "SUCCESS", None)
+        ),
+        ("_merge_submit_guard", _submit, "server_enforcement_verified", False, "enforcement"),
         ("_merge_review_guard", _review, "reviewer_identity", "author-1", "independent"),
         ("_merge_review_guard", _review, "reviewer_family", "family-a", "family"),
         ("_merge_review_guard", _review, "reviewed_head_sha", "c" * 40, "head"),
@@ -295,6 +305,7 @@ def test_guards_refuse_invalid_or_stale_evidence(
         ("_merge_review_guard", _review, "reviewer_identity"),
         ("_merge_scope_guard", _scope, "risk_tier"),
         ("_merge_submit_guard", _submit, "submission_ledger"),
+        ("_merge_submit_guard", _submit, "server_enforcement_verified"),
         ("_merge_isolation_guard", _isolation, "runtime_trusted"),
     ],
 )

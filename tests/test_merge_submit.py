@@ -68,11 +68,8 @@ def test_refuses_interrupted_ci_repair() -> None:
 
 def test_refuses_missing_server_side_enforcement() -> None:
     evidence = _submit()
-    # The guard has no evidence field for server-side enforcement. A missing
-    # submission claim is the available pure-guard refusal; enforcement itself
-    # must be checked by an external integration test.
-    evidence["submission_ledger"] = {}
-    assert merge_guard._merge_submit_guard(evidence) is not None
+    evidence["server_enforcement_verified"] = False
+    assert "enforcement" in (merge_guard._merge_submit_guard(evidence) or "")
 
 
 def test_wrong_destination_blocks_closeout() -> None:
