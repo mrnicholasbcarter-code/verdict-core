@@ -415,6 +415,7 @@ def test_even_verified_receipts_need_positive_preflight_proof(
         "missing_leases",
         "stale_fence",
         "missing_wait_approval",
+        "worker_started",
     ],
 )
 def test_inconsistent_ledger_never_authorizes(preflight_block: BlockedRun, case: str) -> None:
@@ -463,6 +464,9 @@ def test_inconsistent_ledger_never_authorizes(preflight_block: BlockedRun, case:
             if e.fields.get("budget") != "wait_approval"
             and e.fields.get("stage") != "WAIT_APPROVAL"
         ]
+    elif case == "worker_started":
+        saved = next(e for e in entries if e.kind == "handoff")
+        saved.fields["children"]["widget"]["attempts"] = [{"attempt": 1}]
     elif case == "prior_request":
         transitions["design_started"]["replan"] = {}
     run.ledger.path.unlink()

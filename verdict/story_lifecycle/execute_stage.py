@@ -97,7 +97,8 @@ def make_execute_port(
             clock=ctx.clock,
         )
         completed = _completed_receipt(run_dir, injected)
-        if completed is not None:
+        # A receipt whose review was refused is not reused: the same results are reviewed again.
+        if completed is not None and book.approved():
             if generation and verify_run_receipt(run_dir, repair=False):
                 return StageResult(
                     StoryEvent.BLOCK, {"reason": "receipt_mismatch"}, charge_budget=False

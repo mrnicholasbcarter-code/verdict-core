@@ -87,8 +87,8 @@ _PARENT: dict[str, type] = {
 }
 _PHASES = {"ready", "assigned", "dispatched", "accepted", "verified"}
 _RECOVERY = {
-    "stale_head": "check out the recorded target commit, or replan the story",
-    "changed_scope": "replan the story from the approved design",
+    "stale_head": "check out the recorded target commit",
+    "changed_scope": "restore the recorded plan, or cancel the story and start it again",
     "missing_evidence": "restore the named evidence, then clear the block",
     "dependency_unresolved": "finish the named dependency first",
     "conflicting_ownership": "let the current owner finish, or restart the coordinator",
@@ -689,13 +689,10 @@ class HandoffBook:
             {name: [c["scope"], c["result"]] for name, c in sorted(children.items())}
         )
 
-    def reviewed(self, commit: str, review: ReviewResult) -> str:
-        """Record one independent verdict on the integrated result. Returns why it fails."""
-        self.lease.perform_effect(lambda: None)
-        entries, children, parent = self._state()
-        assert parent is not None and self.graph is not None
-        children = {n.node_id: children[n.node_id] for n in self.graph.nodes}
-        producers = {
+    def producers(self) -> frozenset[str]:
+        """Every route that ever worked on the story, in this run or an earlier one."""
+        _entries, children, _parent = self._state()
+        return frozenset(
             str(route)
             for child in children.values()
             for route in (
@@ -703,7 +700,14 @@ class HandoffBook:
                 *(attempt["route_id"] for attempt in child["attempts"]),
             )
             if route
-        }
+        )
+
+    def reviewed(self, commit: str, review: ReviewResult) -> str:
+        """Record one independent verdict on the integrated result. Returns why it fails."""
+        self.lease.perform_effect(lambda: None)
+        entries, children, parent = self._state()
+        assert parent is not None and self.graph is not None
+        children = {n.node_id: children[n.node_id] for n in self.graph.nodes}
         verdict = "approve" if review.passed else "reject" if review.status == "FAIL" else "error"
         submission = {
             "reviewer": review.reviewer,
@@ -715,22 +719,22 @@ class HandoffBook:
         cleared = sum(
             e.kind == "transition" and e.fields.get("event") == "clear_block" for e in entries
         )
-        # The id names the question asked, so a second answer to it is a conflict.
-        review_id = canonical_digest(
-            [self._key(), review.route_id, commit, submission["context"], cleared]
-        )
+        # The id names the question asked, so a second answer to it is a conflict. The merge
+        # commit is not part of it: merging the same results again gives another commit.
+        context = submission["context"]
+        review_id = canonical_digest([self._key(), review.route_id, context, cleared])
         known = [r for r in parent["reviews"] if r["id"] == review_id]
         same = any({k: r[k] for k in submission} == submission for r in known)
         previous = [r for r in known if r["verdict"] != "error"]  # no answer is not a verdict
         problem = ""
-        if not (review.route_id or review.reviewer) or review.route_id in producers:
+        if not (review.route_id or review.reviewer) or review.route_id in self.producers():
             problem = "self_review"
         elif verdict != "approve":
             problem = "review_rejected" if verdict == "reject" else "review_unavailable"
-        elif any({k: r[k] for k in submission} != submission for r in previous):
+        elif any(r["verdict"] != verdict for r in previous):
             problem = "review_conflict"
         elif any(
-            r["verdict"] == "reject" and r["result"] == commit and r["cleared"] == cleared
+            r["verdict"] == "reject" and r["context"] == context and r["cleared"] == cleared
             for r in parent["reviews"]
         ):
             problem = "review_rejected"
@@ -770,6 +774,11 @@ class HandoffBook:
             result = child["result"]
             if self._result_digest(node.node_id, result["commit"]) != result["evidence"]:
                 raise HandoffBlockedError("missing_evidence", f"{node.node_id} changed")
+
+    def approved(self) -> bool:
+        """Whether the results were approved. A run from before handoffs has only its receipt."""
+        _entries, _children, parent = self._state()
+        return parent is None or parent["phase"] == "verified"
 
     def finish(self, graph: WorkGraph, proof: Mapping[str, str]) -> str:
         """Link the sealed receipt to the verified parent, once."""

@@ -764,6 +764,8 @@ class WorkerHandoffs(Protocol):
 
     def accept(self, run: NodeRun) -> None: ...
 
+    def producers(self) -> frozenset[str]: ...
+
     def reviewed(self, commit: str, review: ReviewResult) -> str: ...
 
 
@@ -1349,7 +1351,7 @@ class DagRuntime:
         run = self.nodes[node_id]
         try:
             await self._drive(node_id)
-        except Exception as exc:
+        except (Exception, asyncio.CancelledError) as exc:
             if self.handoffs is not None and run.state is not NodeState.VALIDATED:
                 self.handoffs.blocked(node_id, f"{type(exc).__name__}: {exc}")
             raise
@@ -4206,6 +4208,8 @@ class DagRuntime:
                 for route in (r.route_id, *(h.get("route_id", "") for h in r.history))
                 if route
             )
+            if self.handoffs is not None:
+                implementers |= self.handoffs.producers()  # earlier runs worked on it too
             families = frozenset(route_family(r) for r in implementers)
             review = None
             for level, excluded_families in (("family", families), ("route", frozenset())):

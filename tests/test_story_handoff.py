@@ -15,6 +15,7 @@ from test_orch_runtime import Classifier, Selector
 from test_story_execute_stage import APPROVAL, FakeIntake, _init_repo, _plan_deps
 
 from verdict.orchestration.contracts import (
+    NodeKind,
     ReviewFinding,
     ReviewResult,
     WorkerTerminal,
@@ -474,6 +475,21 @@ def test_a_rejection_stays_until_an_operator_clears_it(bench: Bench) -> None:
     assert book.reviewed(commits["two"], PASS) == ""
 
 
+def test_merging_the_same_results_again_does_not_undo_a_rejection(bench: Bench) -> None:
+    book, commits = _accepted(bench)
+    assert "review_rejected" in book.reviewed(commits["two"], FAIL)
+    _git(bench.repo, "commit", "--allow-empty", "-qm", "the same results, merged again")
+    again = _git(bench.repo, "rev-parse", "HEAD")
+    assert "review_conflict" in book.reviewed(again, PASS)
+    assert "review_rejected" in book.reviewed(again, replace(PASS, route_id="gm/second"))
+
+
+def test_an_approval_may_be_repeated_after_another_merge(bench: Bench) -> None:
+    book, commits = _accepted(bench)
+    assert book.reviewed(commits["two"], PASS) == ""
+    assert book.reviewed(commits["one"], PASS) == ""
+
+
 def test_a_later_rejection_withdraws_the_approval(bench: Bench) -> None:
     book, commits = _accepted(bench)
     assert book.reviewed(commits["two"], PASS) == ""
@@ -515,8 +531,9 @@ def test_the_watch_row_shows_the_next_action(bench: Bench) -> None:
 
 
 class Worker:
-    def __init__(self, log: Path, die_on: str = "", fail: str = "") -> None:
-        self.log, self.die_on, self.fail = log, die_on, fail
+    def __init__(self, log: Path, die_on: str = "", fail: str = "", hang: str = "") -> None:
+        self.log, self.die_on, self.fail, self.hang = log, die_on, fail, hang
+        self.fail_route = ""
 
     async def run(
         self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
@@ -526,22 +543,28 @@ class Worker:
             stream.write(f"{name} earlier={'EARLIER_ATTEMPTS' in prompt}\n")
         if name == self.die_on:
             os._exit(9)
-        if name == self.fail:
+        if name == self.hang:
+            await asyncio.sleep(60)
+        if name == self.fail or route_id == self.fail_route:
             return WorkerTerminal(ok=False, model=route_id, error="worker broke")
         (cwd / f"{name}.txt").write_text(name)
         return WorkerTerminal(ok=True, output="RESULT: DONE", model=route_id, stop_reason="stop")
 
 
 class Judge:
-    def __init__(self, log: Path, die: bool = False) -> None:
-        self.log, self.die = log, die
+    """Answers from the first route it was not told to avoid, as the real reviewer does."""
 
-    async def review(self, **_kwargs: Any) -> ReviewResult:
+    def __init__(self, log: Path, die: bool = False, answer: ReviewResult = PASS) -> None:
+        self.log, self.die, self.answer = log, die, answer
+
+    async def review(self, **kwargs: Any) -> ReviewResult:
         with self.log.open("a") as stream:
             stream.write("review\n")
         if self.die:
             os._exit(9)
-        return PASS
+        pool = ["cc/worker", "cx/other", self.answer.route_id]
+        route = next(r for r in pool if r not in kwargs["exclude_routes"])
+        return replace(self.answer, route_id=route)
 
 
 @dataclass
@@ -589,22 +612,26 @@ def live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Live:
 
     def execute(**kwargs: Any) -> Any:
         kwargs.pop("execution_base")
+        worker = Worker(log, *(knobs.get(k, "") for k in ("die_on", "fail", "hang")))
+        worker.fail_route = knobs.get("fail_route", "")
         if knobs.get("die_before_ack"):
             monkeypatch.setattr(HandoffBook, "accept", lambda *_a: os._exit(9))
         return asyncio.run(
             run_golden_path(
                 **kwargs,
                 selector=Selector(["cc/worker", "cx/other", "gm/third"]),
-                executor=Worker(log, knobs.get("die_on", ""), knobs.get("fail", "")),
+                executor=worker,
                 classifier=Classifier(),
-                reviewer=Judge(log, knobs.get("die_in_review", False)),
+                reviewer=Judge(log, knobs.get("die_in_review", False), knobs.get("answer", PASS)),
                 policy=RuntimePolicy(
-                    require_review=True, max_attempts_per_node=knobs.get("attempts", 2)
+                    require_review=True,
+                    max_attempts_per_node=knobs.get("attempts", 2),
+                    run_deadline_seconds=knobs.get("deadline", 600.0),
                 ),
             )
         )
 
-    deps = _plan_deps([]) | {"planner": lambda ctx: GRAPH, "runner": execute}
+    deps = _plan_deps([]) | {"planner": lambda ctx: knobs.get("graph", GRAPH), "runner": execute}
     ports = replace(
         build_ports(42, root=repo, home=home),
         intake=FakeIntake(identity.repository),
@@ -664,6 +691,7 @@ def test_a_failed_worker_is_replaced_and_a_blocked_node_reaches_the_parent(live:
     assert [a["route_id"] for a in one["attempts"]] == ["cc/worker", "cx/other"]
     assert all(a["status"].startswith("failed") for a in one["attempts"])
     assert (one["owner"], children["two"]["attempts"]) == ("", [])
+    assert children["two"]["blockers"][0]["detail"] == "dependency blocked: one"
 
 
 def test_a_moved_checkout_stops_the_story_before_any_worker_starts(live: Live) -> None:
@@ -690,3 +718,83 @@ def test_clearing_a_block_returns_no_attempts_and_continues_from_the_record(live
     clear_block(live.repo, 42, ports=live.ports, reason="one more attempt allowed")
     assert live.go().state is StoryState.VERIFY
     assert live.lines() == [*before, "two earlier=True", "review"]
+
+
+TWO_LEAVES = WorkGraph("two separate files", (_node("one"), _node("two")))
+
+
+@pytest.mark.parametrize("kill", [False, True])
+def test_the_reviewer_is_told_every_route_that_worked_earlier(live: Live, kill: bool) -> None:
+    # cc/worker fails node one and is replaced; the review then stops the run.
+    live.knobs["fail_route"] = "cc/worker"
+    if kill:
+        live.die(die_in_review=True)
+    else:
+        live.knobs["answer"] = ReviewResult("ERROR", "ocr", "gm/reviewer")
+        assert live.go().state is StoryState.BLOCKED
+        live.knobs["answer"] = PASS
+        clear_block(live.repo, 42, ports=live.ports, reason="reviewer is back")
+    assert live.go().state is StoryState.VERIFY
+    _children, parent = fold_handoffs(live.ledger.fold())
+    assert parent is not None and parent["reviews"][-1]["route_id"] == "gm/reviewer"
+
+
+def test_a_killed_rejection_is_not_lost_when_the_leaves_are_merged_again(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    live.knobs["graph"] = TWO_LEAVES
+    reviewed = HandoffBook.reviewed
+
+    def reject_and_die(*args: Any) -> str:
+        reviewed(*args)
+        os._exit(9)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HandoffBook, "reviewed", reject_and_die)
+        live.die(answer=FAIL)
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2030-01-01T00:00:00Z")  # another merge commit
+    assert live.go().state is StoryState.BLOCKED
+    _children, parent = fold_handoffs(live.ledger.fold())
+    assert parent is not None
+    first, second = parent["reviews"]
+    assert first["result"] != second["result"] and first["context"] == second["context"]
+    assert (first["verdict"], second["verdict"]) == ("reject", "approve")
+    runs = live.ledger.directory.parents[2] / "runs" / live.ledger.directory.name
+    events = [json.loads(line) for line in (runs / "events.jsonl").read_text().splitlines()]
+    end = next(e["data"] for e in reversed(events) if e["type"] == "run_finished")
+    assert end["outcome"] == "BLOCKED" and "review_conflict" in end["reason"]
+    clear_block(live.repo, 42, ports=live.ports, reason="rejection judged wrong")
+    assert live.go().state is StoryState.VERIFY
+
+
+def test_a_worker_stopped_by_the_deadline_is_released_and_reported(live: Live) -> None:
+    live.knobs.update(hang="one", deadline=2.0)
+    assert live.go().state is StoryState.BLOCKED
+    children, parent = fold_handoffs(live.ledger.fold())
+    assert (children["one"]["phase"], children["one"]["owner"]) == ("ready", "")
+    assert children["one"]["attempts"][0]["status"] == "failed: CancelledError: "
+    assert parent is not None and parent["phase"] == "blocked"
+    assert parent["blockers"][0]["detail"].startswith("one: CancelledError")
+
+
+def test_a_merge_node_is_recorded_like_any_other(live: Live) -> None:
+    merge = replace(_node("both", ("one", "two")), kind=NodeKind.INTEGRATE, owned_files=())
+    merge = replace(merge, verification_command=("test", "-f", "two.txt"))
+    live.knobs["graph"] = WorkGraph("merge them", (*TWO_LEAVES.nodes, merge))
+    assert live.go().state is StoryState.VERIFY
+    children, _parent = fold_handoffs(live.ledger.fold())
+    assert children["both"]["phase"] == "verified" and children["both"]["result"]["commit"]
+    assert [a["route_id"] for a in children["both"]["attempts"]] == [""]
+
+
+def test_a_result_is_not_committed_after_ownership_moved(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(_book: HandoffBook, node_id: str) -> None:
+        raise HandoffBlockedError("conflicting_ownership", node_id)
+
+    monkeypatch.setattr(HandoffBook, "guard", refuse)
+    assert live.go().state is StoryState.BLOCKED
+    children, _parent = fold_handoffs(live.ledger.fold())
+    assert children["one"]["result"] == {}
+    assert "review" not in live.lines()

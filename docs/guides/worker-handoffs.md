@@ -50,7 +50,7 @@ A worker that finished but whose result was not yet recorded as validated counts
 
 ## Review
 
-A review counts only for the exact commit, plan and saved results it read. The reviewer's route must not have written any part of the result. A rejection stays in force until an operator clears the block, and a later rejection withdraws an approval. Verdict links the receipt to the parent only after that approval.
+A review counts only for the exact commit, plan and saved results it read. The reviewer's route must not have worked on any part of the story, even in an attempt that failed or in an earlier run. A rejection covers the same results after they are merged again. A rejection stays in force until an operator clears the block, and a later rejection withdraws an approval. Verdict links the receipt to the parent only after that approval.
 
 ## Fixing a blocked story
 
