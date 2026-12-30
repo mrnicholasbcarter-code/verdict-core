@@ -778,6 +778,8 @@ class DagRuntime:
         # node_id -> route_id. Shared with the selector's load callback so concurrent
         # selections spread across routes; reserved at SELECTION time, not dispatch.
         self.inflight: dict[str, str] = inflight if inflight is not None else {}
+        #: Seconds to wait before asking a route again whose proof renewal the gateway shed.
+        self._busy_renewals: dict[str, float] = {}
         # Allowlisted effort facts only. None means the inventory was not supplied.
         self.model_rows = _effort_rows(model_rows)
         self._run_started_monotonic: float | None = None
@@ -1636,6 +1638,7 @@ class DagRuntime:
             # permit is created for this route.
             from verdict.orchestration.model_preflight import (
                 GATEWAY_BUSY,
+                busy_wait_seconds,
                 contract_for_executor,
                 qualify_before_dispatch,
                 reset_qualified_contract,
@@ -1675,7 +1678,7 @@ class DagRuntime:
                     )
                     return
                 if busy:  # the route is still good: wait like a shed worker call does
-                    await _sleep(min(_qualified.retry_after or 15.0, 60.0))
+                    await _sleep(busy_wait_seconds(_qualified))
                 continue
             previous = run.route_id
             run.attempt += 1
@@ -1740,7 +1743,9 @@ class DagRuntime:
                 self.inflight.pop(node_id, None)
                 if run.state is NodeState.BLOCKED:
                     return  # the second probe stopped the node, not just this route
-                tried.add(choice.route_id)
+                busy_wait = self._busy_renewals.pop(node_id, None)
+                if busy_wait is None:
+                    tried.add(choice.route_id)
                 revocations += 1
                 if revocations > self.policy.max_attempts_per_node:
                     run.reason = "pre-dispatch revalidation kept revoking selections"
@@ -1754,6 +1759,8 @@ class DagRuntime:
                         evidence=run.reason,
                     )
                     return
+                if busy_wait is not None:  # the slot is free again while this node waits
+                    await _sleep(busy_wait)
                 continue
             if ok:
                 run.verification_feedback = ""
@@ -2209,6 +2216,8 @@ class DagRuntime:
             if run.node.kind in {NodeKind.IMPLEMENT, NodeKind.RESEARCH}:
                 from verdict.orchestration.model_preflight import (
                     DISPATCH_MARGIN_SECONDS,
+                    GATEWAY_BUSY,
+                    busy_wait_seconds,
                     contract_already_qualified,
                     contract_for_executor,
                     qualify_before_dispatch,
@@ -2245,6 +2254,8 @@ class DagRuntime:
                     use_qualified_contract(current, renewed)
                     self._emit_preflight(node.node_id, run.route_id, renewed)
                     if not renewed.passed:
+                        if renewed.category == GATEWAY_BUSY:
+                            self._busy_renewals[node.node_id] = busy_wait_seconds(renewed)
                         self._preflight_stops_node(run, run.route_id, renewed)
                         return None
             # BOD-223: the node may have waited for a slot while a sibling's

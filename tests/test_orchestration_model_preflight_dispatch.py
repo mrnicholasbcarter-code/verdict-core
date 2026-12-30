@@ -949,8 +949,8 @@ async def test_a_cancelled_probe_owner_does_not_refuse_the_waiting_node():
         async def probe(self, contract):
             nonlocal started
             started += 1
-            if started == 1:
-                await asyncio.sleep(10)
+            # Every real probe waits on the network, so the second waiter can join the takeover.
+            await asyncio.sleep(10 if started == 1 else 0.05)
             return {"status": 429, "retry_after": 7}
 
     class Live:
@@ -1216,3 +1216,30 @@ def test_a_refused_http_status_is_recorded() -> None:
     )
     result = preflight.probe_route(contract, SimpleNamespace(probe=lambda _: answer))
     assert (result.category, result.evidence) == ("probe_contract_refused", ("http_502",))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [503, 429])
+@pytest.mark.parametrize("kind", ["direct", "prime"])
+async def test_a_probe_shed_by_the_gateway_is_reported_as_busy(monkeypatch, kind, status) -> None:
+    from types import SimpleNamespace
+
+    import httpx
+
+    from verdict.orchestration import model_preflight as preflight
+    from verdict.orchestration.executors import DirectGatewayExecutor, _PrimePreflight
+
+    body = {"error": {"code": "chat_admission_busy", "message": "busy"}}
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(status, json=body, headers={"retry-after": "4"})
+    )
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
+    executor = DirectGatewayExecutor("http://gateway.invalid", "test-key")
+    mechanism = executor.preflight_mechanism() if kind == "direct" else _PrimePreflight(object())
+    contract = preflight.contract_for_executor(
+        executor, route_id="cc/s0", phase="worker", prompt="", tools=True
+    )
+    answer = await mechanism.probe(contract)
+    result = preflight.probe_route(contract, SimpleNamespace(probe=lambda _: answer))
+    assert (result.category, result.retry_after) == ("probe_gateway_busy", 4)

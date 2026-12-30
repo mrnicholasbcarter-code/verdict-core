@@ -64,6 +64,23 @@ def tool_probe_body(route_id: str) -> dict[str, Any]:
     }
 
 
+def read_error_reply(response: Any) -> dict[str, Any]:
+    """Reduce a non-200 reply to what the gate acts on: status, busy gateway and retry time."""
+    from verdict.orchestration.recovery import is_gateway_busy
+
+    retry = getattr(response, "headers", {}).get("retry-after")
+    return {
+        "status": getattr(response, "status_code", 0),
+        "gateway_busy": is_gateway_busy(str(getattr(response, "text", ""))),
+        "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
+    }
+
+
+def busy_wait_seconds(result: PreflightResult) -> float:
+    """How long to leave a busy gateway alone, as a shed worker call would."""
+    return min(float(result.retry_after or 15), 60.0)
+
+
 def read_tool_reply(contract: PreflightContract, response: Any) -> dict[str, Any]:
     """Reduce an HTTP reply to the fields the gate checks.
 
@@ -75,14 +92,7 @@ def read_tool_reply(contract: PreflightContract, response: Any) -> dict[str, Any
     status = getattr(response, "status_code", 0)
     headers = getattr(response, "headers", {})
     if status != 200:
-        retry = headers.get("retry-after")
-        from verdict.orchestration.recovery import is_gateway_busy
-
-        return {
-            "status": status,
-            "gateway_busy": is_gateway_busy(str(getattr(response, "text", ""))),
-            "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
-        }
+        return read_error_reply(response)
     refused = {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
     if check_served(contract.route_id, served_identity_from_headers(headers)).status != "verified":
         return refused

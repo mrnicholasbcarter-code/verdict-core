@@ -1293,7 +1293,7 @@ async def probe_through_serve(
                 headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
                 json=tool_probe_body(contract.route_id),
             )
-    except httpx.ConnectError:
+    except (httpx.ConnectError, httpx.ConnectTimeout):
         return _setup_fault(
             "verdict serve does not answer at its configured address",
             help_text="start it, then check it with 'verdict doctor'",

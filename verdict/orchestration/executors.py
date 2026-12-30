@@ -2041,7 +2041,7 @@ class _DirectPreflightMechanism:
     async def probe(self, contract: Any) -> dict[str, Any]:
         import httpx
 
-        from verdict.orchestration.model_preflight import PROBE_MAX_TOKENS
+        from verdict.orchestration.model_preflight import PROBE_MAX_TOKENS, read_error_reply
 
         base = self.executor.base_url.rstrip("/")
         payload = {
@@ -2064,11 +2064,7 @@ class _DirectPreflightMechanism:
             return {"status": 0}
         status = getattr(response, "status_code", 0)
         if status != 200:
-            retry = getattr(response, "headers", {}).get("retry-after")
-            return {
-                "status": status,
-                "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
-            }
+            return read_error_reply(response)
         from verdict.served_identity import check_served, served_identity_from_headers
 
         headers = getattr(response, "headers", {})

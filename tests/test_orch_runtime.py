@@ -3087,6 +3087,48 @@ async def test_a_busy_gateway_is_waited_out_on_the_same_route(
     assert _records(ev, graph)[0]["final_state"] == "VALIDATED"
 
 
+@pytest.mark.asyncio
+async def test_a_busy_gateway_during_renewal_keeps_the_route(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import verdict.orchestration.model_preflight as preflight
+    from verdict.orchestration import runtime as runtime_mod
+
+    graph = WorkGraph("g", (node("a"),))
+    ex = Executor({}, delay=0.01)
+    rt, ev, _ = make(repo, graph, ex, ["cc/s0", "cx/g"])
+    qualify = preflight.qualify_before_dispatch
+    asked: list[str] = []
+    waits: list[float] = []
+
+    async def shed_the_renewal(executor: Any, **kwargs: Any) -> Any:
+        asked.append(kwargs["route_id"])
+        passed = await qualify(executor, **kwargs)
+        if len(asked) == 1:
+            soon = datetime.now(timezone.utc) + timedelta(seconds=30)
+            return replace(passed, expires_at=preflight._iso(soon))
+        if len(asked) == 2:
+            contract = preflight.contract_for_executor(
+                executor, route_id=kwargs["route_id"], phase="worker", prompt="", tools=True
+            )
+            return preflight._fail(
+                contract, preflight.GATEWAY_BUSY, preflight._clock_now(None), retry_after=4
+            )
+        return passed
+
+    async def no_wait(seconds: float) -> None:
+        waits.append(seconds)
+
+    monkeypatch.setattr(preflight, "qualify_before_dispatch", shed_the_renewal)
+    monkeypatch.setattr(runtime_mod, "_sleep", no_wait)
+    await rt.run()
+    assert len(set(asked)) == 1
+    assert waits == [4]
+    assert [route for _, route in ex.calls] == asked[:1]
+    record = _records(ev, graph)[0]
+    assert (record["final_state"], len(record["attempts"])) == ("VALIDATED", 1)
+
+
 def test_a_send_refused_for_stale_proof_does_not_blame_the_route() -> None:
     from verdict.orchestration.recovery import FailureIntelligence
 
