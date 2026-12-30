@@ -13,6 +13,10 @@ The system SHALL bind a new story with draft revisions and execution attempts of
 - **WHEN** the labels include `size:XL`, more than one size, or an unknown size
 - **THEN** the story is refused with `needs_splitting` or `ambiguous_size`, and no ledger, binding or run is created
 
+#### Scenario: Size label applied by someone else
+- **WHEN** the operator did not apply the issue's current size label
+- **THEN** intake refuses the story with `label_applied_by_other`
+
 ### Requirement: Limits are fixed at binding
 The system SHALL read a bound story's limits only from its ledger. New defaults, changed labels and caller overrides SHALL NOT change them.
 
@@ -21,12 +25,12 @@ The system SHALL read a bound story's limits only from its ledger. New defaults,
 - **THEN** its ledger prefix, ceilings, deadline and draft limits are unchanged
 
 ### Requirement: Draft calls and time are bounded for the whole story
-The system SHALL save each draft call before sending it, and SHALL count calls and drafting time across all attempts of a story. Exhaustion SHALL stop drafting without a model call.
+The system SHALL save each draft call, and the longest time each drafting step may take, before starting it. It SHALL count calls and drafting time across all attempts of a story. Exhaustion SHALL stop drafting without a model call.
 
 #### Scenario: Attempt returned without charge
 - **WHEN** an attempt that made calls is not charged
 - **THEN** its calls and time still count
 
-#### Scenario: Crash during a draft call
-- **WHEN** the process dies after a call was saved
-- **THEN** the next attempt counts that call and the longest time it could have taken
+#### Scenario: Crash during any drafting step
+- **WHEN** the process dies in a draft call, a validator, the builder, the reviewer or publication
+- **THEN** the next attempt counts the calls made and the longest time that step could have taken

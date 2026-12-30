@@ -14,7 +14,7 @@ Non-goals: separate counters for infrastructure and malformed failures (#1722), 
 - **Store draft limits in the same entry.** A `draft` field holds attempts, revisions, calls and seconds. An entry without it keeps the old limits: 3 attempts, each with 2 revisions, 8 calls and 40 minutes.
 - **Count draft calls and time across attempts.** 24 calls and 2 hours equal the old maximum of three attempts, so ten attempts do not raise that maximum. Each call is saved before it is sent.
 - **Returned attempts keep their cost.** When an attempt is not charged, its calls and time still count.
-- **Charge a crash conservatively.** A crashed attempt is charged up to its last call plus one full 10-minute call. Time between attempts is not charged.
+- **Charge a crash conservatively.** Before each step (draft call, validators, builder, reviewer, publication) the longest time it may take is saved, so a crash is charged to the end of the step it was in. A crash while publishing uses up the rest. An attempt that fails normally is charged what it used, a clock set backwards returns nothing, and time between attempts is not charged.
 
 ## Risks / Trade-offs
 
@@ -23,7 +23,7 @@ Non-goals: separate counters for infrastructure and malformed failures (#1722), 
 
 ## Security / trust implications
 
-Labels come only from the verified intake decision, which already checks who applied them. Missing label evidence refuses.
+Labels come only from the verified intake decision. A size label now sets how much work a story may do, so intake refuses one that the operator did not apply, as it already did for `type/story`. Missing label evidence refuses.
 
 ## Routing / context / memory implications
 
@@ -31,7 +31,7 @@ None. Route choice, context packs and memory do not change.
 
 ## Migration / rollback
 
-No migration. After a rollback, a story bound with a `draft` field keeps its ceilings and deadline; the older code ignores the field and applies its own draft limits.
+No migration. After a rollback, a story bound with a `draft` field keeps its ceilings and deadline; the older code ignores the field and applies its own draft limits. It also counts returned attempts, so it stops earlier, never later.
 
 ## ADR impact
 

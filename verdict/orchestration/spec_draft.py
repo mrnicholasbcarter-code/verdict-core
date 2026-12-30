@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import math
 import os
 import posixpath as _posixpath
 import posixpath as _pp
@@ -400,23 +401,28 @@ class _DraftAllowance:
     calls: int
     wall_seconds: float
     record_call: Callable[[], None]
+    #: Durably charge the time a step may take before it starts, in case it never returns.
+    record_step: Callable[[float], None]
 
 
-#: One draft call may run this long, so a crashed attempt is charged up to it after its last call.
+#: The longest each step may run. A crashed attempt is charged to the end of its last step.
 _DRAFT_CALL_SECONDS = 600.0
+_VALIDATE_STEP_SECONDS = 1200.0  # three validators of 300 s each, plus the scratch checkout
+_BUILDER_STEP_SECONDS = 1800.0  # _BUILDER_CALL_LIMIT routes
+_PUBLISH_STEP_SECONDS = math.inf  # hooks and pushes: charge all that is left
 
 
-def _draft_seconds_spent(state: _DraftState, limits: DraftLimits) -> float:
-    """Sum finished attempts, and charge a crashed one to the end of its last possible call."""
-    total = 0.0
-    for attempt in state.attempts:
-        if "seconds" in attempt:
-            total += float(attempt["seconds"])
-            continue
-        sent = [c["elapsed"] for c in state.calls if c.get("attempt") == attempt["attempt"]]
-        last = float(max(sent, default=0.0))
-        total += min(last + _DRAFT_CALL_SECONDS, limits.wall_seconds)
-    return total
+def _steady(clock: Callable[[], float]) -> Callable[[], float]:
+    """Seconds since now. A wall clock set backwards cannot return time already used."""
+    wall, steady = clock(), time.monotonic()
+    return lambda: max(0.0, clock() - wall, time.monotonic() - steady)
+
+
+def _draft_seconds_spent(state: _DraftState) -> float:
+    """Sum the seconds each attempt used, or reserved before it crashed."""
+    # An attempt from before times were recorded is charged everything it was allowed.
+    unrecorded = LEGACY_DRAFT_LIMITS.wall_seconds
+    return sum(float(a.get("seconds", unrecorded)) for a in state.attempts)
 
 
 def _reserve_draft_attempt(
@@ -459,13 +465,14 @@ def _reserve_draft_attempt(
         calls_left, seconds_left = limits.calls, limits.wall_seconds
         if limits.per_story:
             calls_left -= len(state.calls)
-            seconds_left -= _draft_seconds_spent(state, limits)
+            seconds_left -= _draft_seconds_spent(state)
             if calls_left < 1 or seconds_left <= 0:
                 spent = "calls" if calls_left < 1 else "time"
                 return _DraftOutcome(
                     _DraftStatus.BUDGET_EXHAUSTED, f"story_draft_{spent}", charge_budget=False
                 )
         begun = clock()
+        elapsed = _steady(clock)
         stamp = datetime.fromtimestamp(begun, tz=timezone.utc).isoformat()
         previous_state = state
         number = len(state.attempts) + 1
@@ -474,31 +481,39 @@ def _reserve_draft_attempt(
             "attempt": number,
             "content_digest": content_digest.lower(),
             "started_at": stamp,
+            "seconds": min(_DRAFT_CALL_SECONDS, seconds_left),
         }
         state = replace(state, attempts=tuple([*state.attempts, started]))
         _write_draft_state(state_dir, state)
 
         live = state
 
-        def record_call() -> None:
-            nonlocal live
-            elapsed = max(0.0, clock() - begun)
-            live = replace(live, calls=(*live.calls, {"attempt": number, "elapsed": elapsed}))
+        def record_step(seconds: float) -> None:
+            started["seconds"] = min(elapsed() + seconds, max(elapsed(), seconds_left))
             _write_draft_state(state_dir, live)
 
-        outcome = run(_DraftAllowance(calls_left, seconds_left, record_call))
+        def record_call() -> None:
+            nonlocal live
+            live = replace(live, calls=(*live.calls, {"attempt": number, "elapsed": elapsed()}))
+            record_step(_DRAFT_CALL_SECONDS)
+
+        try:
+            outcome = run(_DraftAllowance(calls_left, seconds_left, record_call, record_step))
+        except Exception:
+            record_step(0.0)  # it stopped here, so charge only what it used
+            raise
         if not isinstance(outcome, _DraftOutcome):
             raise TypeError("attempt callback must return _DraftOutcome")
         status = _DraftStatus(outcome.status)
         state = live
         if any(call.get("attempt") == number for call in state.calls):
             # Returning the attempt never returns the calls and time it used.
-            started["seconds"] = max(0.0, clock() - begun)
+            started["seconds"] = elapsed()
             if not outcome.charge_budget:
                 started["refunded"] = True
             state = replace(state, attempts=(*previous_state.attempts, started))
         elif outcome.charge_budget:
-            started["seconds"] = max(0.0, clock() - begun)
+            started["seconds"] = elapsed()
             state = replace(state, attempts=(*previous_state.attempts, started))
         else:
             state = previous_state
@@ -2874,6 +2889,7 @@ def _draft_spec(
             return _check_draft_size_and_shape(bundle, data.acceptance_check)
 
         def _validate_gate(bundle: _DraftBundle, _budget: _RevisionBudget) -> _DraftOutcome | None:
+            allowance.record_step(_VALIDATE_STEP_SECONDS)
             holder: list[_DraftOutcome | None] = []
 
             def _check(change_dir: Path, _rels: tuple[Path, ...]) -> _DraftOutcome:
@@ -2900,6 +2916,7 @@ def _draft_spec(
         def _builder_gate(bundle: _DraftBundle, _budget: _RevisionBudget) -> _DraftOutcome | None:
             if builder_call is None:
                 return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "no builder callable")
+            allowance.record_step(_BUILDER_STEP_SECONDS)
             return _evaluate_builder_payload(builder_call(bundle))
 
         def _review_gate(bundle: _DraftBundle, _budget: _RevisionBudget) -> _DraftOutcome | None:
@@ -2907,6 +2924,7 @@ def _draft_spec(
                 return rev_problem or _DraftOutcome(
                     _DraftStatus.NO_INDEPENDENT_REVIEWER, "no reviewer callable"
                 )
+            allowance.record_step(_DRAFT_CALL_SECONDS)
             return _evaluate_review_result(reviewer_call(rev_route, bundle))
 
         base_draft_call = effective_draft
@@ -2924,7 +2942,7 @@ def _draft_spec(
                 _build_fenced_prompt(data, repo_context=repo_context),
                 draft=_stamped_draft,
                 gates=[_shape_gate, _validate_gate, _builder_gate, _review_gate],
-                clock=clock,
+                clock=_steady(clock),
                 max_revisions=limits.revisions,
                 max_calls=allowance.calls,
                 wall_seconds=allowance.wall_seconds,
@@ -2985,6 +3003,7 @@ def _draft_spec(
             pub_box.append(out)
             return out
 
+        allowance.record_step(_PUBLISH_STEP_SECONDS)
         staged_pub = _stage_draft_in_scratch(
             Path(root),
             issue=issue,

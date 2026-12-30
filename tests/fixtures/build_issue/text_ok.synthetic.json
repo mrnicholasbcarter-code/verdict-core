@@ -63,7 +63,7 @@
             ]
           },
           "timelineItems": {
-            "totalCount": 1,
+            "totalCount": 2,
             "pageInfo": {
               "hasNextPage": false
             },
@@ -73,6 +73,18 @@
                 "createdAt": "2026-12-09T09:00:00Z",
                 "label": {
                   "name": "type/story"
+                },
+                "actor": {
+                  "__typename": "User",
+                  "login": "octo",
+                  "databaseId": 1001
+                }
+              },
+              {
+                "__typename": "LabeledEvent",
+                "createdAt": "2026-12-09T09:00:00Z",
+                "label": {
+                  "name": "size:M"
                 },
                 "actor": {
                   "__typename": "User",

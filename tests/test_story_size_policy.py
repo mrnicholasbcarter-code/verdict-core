@@ -213,7 +213,9 @@ def test_draft_time_is_counted_across_attempts_without_the_gaps_between_them(
     assert out.detail == "story_draft_time"
 
 
-def test_a_crashed_attempt_is_charged_its_calls_and_one_full_call_of_time(tmp_path: Path) -> None:
+def test_a_crash_while_drafting_is_charged_its_calls_and_one_full_call_of_time(
+    tmp_path: Path,
+) -> None:
     now = [0.0]
 
     def crash(allowance: Any) -> sd._DraftOutcome:
@@ -232,6 +234,94 @@ def test_a_crashed_attempt_is_charged_its_calls_and_one_full_call_of_time(tmp_pa
 
     reserve(tmp_path, look, lambda: now[0])
     assert left == [(22, 7200 - 700)]
+
+
+@pytest.mark.parametrize(
+    ("step", "reserved"),
+    [("draft", 600), ("validate", 1200), ("builder", 1800), ("review", 600), ("publish", 7200)],
+)
+def test_a_crash_in_any_step_is_charged_the_time_that_step_may_take(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str, reserved: int
+) -> None:
+    from tests.test_spec_draft_orchestration import (
+        _base_kwargs,
+        _bundle,
+        _entry,
+        _repo,
+        _validator_ok,
+    )
+    from tests.test_spec_draft_orchestration import _pass_review as passed
+
+    now = [0.0]
+    began: list[float] = []
+    allowed: list[float] = []
+    published = sd._DraftOutcome(sd._DraftStatus.AWAITING_APPROVAL, "ok", pr_url="https://x/1")
+
+    def at(name: str, value: Any) -> Any:
+        if name == step and not began:
+            began.append(now[0])
+            raise KeyboardInterrupt
+        now[0] += 10
+        return value
+
+    reserve_attempt = sd._reserve_draft_attempt
+
+    def watched(**kw: Any) -> sd._DraftOutcome:
+        run = kw.pop("run")
+
+        def record(allowance: Any) -> sd._DraftOutcome:
+            allowed.append(allowance.wall_seconds)
+            return run(allowance)
+
+        return reserve_attempt(run=record, **kw)
+
+    monkeypatch.setattr(sd, "_reserve_draft_attempt", watched)
+    repo = _repo(tmp_path)
+
+    def draft() -> sd._DraftOutcome:
+        return sd._draft_spec(
+            root=repo,
+            home=tmp_path / "home",
+            issue=42,
+            limits=LIMITS,
+            clock=lambda: now[0],
+            draft_call=lambda _p, _b: at("draft", (_bundle(), None)),
+            builder_call=lambda _b: at("builder", '{"blocking": []}'),
+            reviewer_call=lambda r, b: at("review", passed(r, b)),
+            publish=True,
+            publisher=lambda **_kw: at("publish", published),
+            **{
+                **_base_kwargs(_entry()),
+                "validator_runner": lambda a, c: at("validate", _validator_ok(a, c)),
+            },
+        )
+
+    with pytest.raises(KeyboardInterrupt):
+        draft()
+    out = draft()
+    left = LIMITS.wall_seconds - began[0] - reserved
+    if left > 0:
+        assert allowed[1:] == [pytest.approx(left, abs=5)]
+    else:
+        assert (len(allowed), out.detail) == (1, "story_draft_time")
+
+
+def test_a_failed_attempt_is_charged_what_it_used_even_if_the_clock_goes_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steady = [0.0]
+    monkeypatch.setattr(sd.time, "monotonic", lambda: steady[0])
+    wall = iter([5000.0, 5000.0])
+    left: list[float] = []
+
+    def fail(_allowance: Any) -> sd._DraftOutcome:
+        steady[0] += 900
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError):
+        reserve(tmp_path, fail, lambda: next(wall, 100.0))
+    reserve(tmp_path, lambda a: left.append(a.wall_seconds) or failed(), lambda: 0.0)
+    assert left == [7200 - 900]
 
 
 def test_an_older_story_keeps_three_attempts_of_eight_calls(tmp_path: Path) -> None:

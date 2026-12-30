@@ -9,6 +9,8 @@
 
 - [x] 2.1 Keep earlier ledgers' limits, deadline and bytes. Verify: `test_an_older_ledger_keeps_its_limits_deadline_and_bytes`.
 - [x] 2.2 Count draft calls and time across attempts, including returned and crashed ones. Verify: the drafting tests in `tests/test_story_size_policy.py`.
+- [x] 2.3 Reserve each step's longest time before it starts. Verify: `test_a_crash_in_any_step_is_charged_the_time_that_step_may_take`.
+- [x] 2.4 Refuse a size label the operator did not apply. Verify: `test_only_the_operator_may_set_the_size`.
 
 ## 3. Live check
 
