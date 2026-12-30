@@ -438,8 +438,59 @@ def test_a_crash_between_the_two_state_files_keeps_the_draft_readable(
         monkeypatch.setattr(sd, "_atomic_write_bytes", write)
         kept = sd._read_draft_state(tmp_path)
         assert kept is not None and len(kept.calls) == stop_after
+    # Stopped again and again before the file is replaced: the kept version stays readable.
+    for calls in (4, 5, 6):
+
+        def before_file(path: Path, data: bytes) -> None:
+            if path.name == "spec-draft.json":
+                raise OSError("disk full")
+            write(path, data)
+
+        monkeypatch.setattr(sd, "_atomic_write_bytes", before_file)
+        with pytest.raises(OSError, match="disk full"):
+            sd._write_draft_state(tmp_path, state(calls))
+        monkeypatch.setattr(sd, "_atomic_write_bytes", write)
+        kept = sd._read_draft_state(tmp_path)
+        assert kept is not None and len(kept.calls) == 2
     sd._write_draft_state(tmp_path, state(3))
     assert len((tmp_path / "spec-draft.sha256").read_text().split()) == 1
     (tmp_path / "spec-draft.json").write_text("{}")
     with pytest.raises(ValueError, match="digest mismatch"):
         sd._read_draft_state(tmp_path)
+    monkeypatch.setattr(sd, "_atomic_write_bytes", before_file)
+    with pytest.raises(OSError, match="disk full"):  # a stopped write does not accept it either
+        sd._write_draft_state(tmp_path, state(4))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        sd._read_draft_state(tmp_path)
+
+
+def test_nothing_is_published_once_the_drafting_time_is_used(tmp_path: Path) -> None:
+    from tests.test_spec_draft_orchestration import (
+        _base_kwargs,
+        _bundle,
+        _entry,
+        _pass_review,
+        _repo,
+    )
+
+    now = [0.0]
+    published: list[int] = []
+
+    def slow_review(route: str, bundle: Any) -> Any:
+        now[0] += LIMITS.wall_seconds
+        return _pass_review(route, bundle)
+
+    out = sd._draft_spec(
+        root=_repo(tmp_path),
+        home=tmp_path / "home",
+        issue=42,
+        limits=LIMITS,
+        clock=lambda: now[0],
+        draft_call=lambda _p, _b: (_bundle(), None),
+        builder_call=lambda _b: '{"blocking": []}',
+        reviewer_call=slow_review,
+        publish=True,
+        publisher=lambda **_kw: published.append(1),
+        **_base_kwargs(_entry()),
+    )
+    assert (out.detail, published) == ("time limit before publication", [])

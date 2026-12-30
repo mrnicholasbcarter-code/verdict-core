@@ -357,8 +357,11 @@ def _write_draft_state(state_dir: Path, state: _DraftState) -> Path:
     digest = hashlib.sha256(data).hexdigest() + "\n"
     if path.exists() and sidecar.exists():
         # Name both versions while the file is replaced, so a crash here leaves a readable one.
-        old = sidecar.read_text(encoding="ascii").split()[0:1]
-        _atomic_write_bytes(sidecar, (digest + "".join(f"{d}\n" for d in old)).encode("ascii"))
+        # Keep the digest that matches the file now: an earlier write may have stopped here too.
+        current = hashlib.sha256(path.read_bytes()).hexdigest()
+        # A file that matches neither is never named, so tampered state cannot become valid.
+        if current in sidecar.read_text(encoding="ascii").lower().split():
+            _atomic_write_bytes(sidecar, f"{digest}{current}\n".encode("ascii"))
     _atomic_write_bytes(path, data)
     _atomic_write_bytes(sidecar, digest.encode("ascii"))
     return path
@@ -1756,6 +1759,7 @@ def _failed_drafter_terminal(terminal: Any) -> WorkerTerminal:
         status_code=_http_status_code(getattr(terminal, "status_code", None)),
         stop_reason=str(getattr(terminal, "stop_reason", "") or ""),
         retry_after_seconds=float(retry_after) if isinstance(retry_after, (int, float)) else None,
+        served_check=getattr(terminal, "served_check", None),
     )
 
 
@@ -1772,12 +1776,16 @@ def _recovery_class(terminal: Any) -> str:
     """Class a failed call from its status, stop reason and executor token, never its text."""
     if getattr(terminal, "ok", False):
         return ""
+    error = str(getattr(terminal, "error", "") or "").partition(":")[0]
+    served = getattr(terminal, "served_check", None) or {}
+    if error == "model_mismatch" or served.get("status") == "mismatch":
+        return ""  # another model answered: never spend on it again, however the reply ended
     status = _http_status_code(getattr(terminal, "status_code", None))
     if status is not None:  # the error is then the provider's own text
         return "infrastructure" if status in _OUTAGE_STATUSES else ""
     if getattr(terminal, "stop_reason", "") == "length":
         return "malformed"
-    return _FAILURE_TOKENS.get(str(getattr(terminal, "error", "") or "").partition(":")[0], "")
+    return _FAILURE_TOKENS.get(error, "")
 
 
 class _GateCallError(Exception):
@@ -3647,6 +3655,7 @@ def _build_live_specify_draft_deps(
                 continue
             output = getattr(terminal, "output", None)
             if getattr(terminal, "ok", False) and isinstance(output, str):
+                gone.update(classes)
                 return output
             classes.add(_recovery_class(terminal))
             # Only the leading category: the rest of an error is provider text.
@@ -3655,10 +3664,10 @@ def _build_live_specify_draft_deps(
             builder_routes.remove(route)
         reason = ", ".join(failures) or "no route left"
         # Every failure must be a provider's, and any malformed reply uses the smaller counter.
+        # Earlier revisions count too, because the routes they lost stay removed.
         gone.update(classes)
-        classes = classes or gone  # no route left: earlier revisions used them all up
-        recovery = "malformed" if "malformed" in classes else "infrastructure"
-        if "" in classes or not classes:
+        recovery = "malformed" if "malformed" in gone else "infrastructure"
+        if "" in gone or not gone:
             recovery = ""
         raise _GateCallError(f"builder call failed: {reason}", recovery)
 
@@ -3704,6 +3713,12 @@ def _build_live_specify_draft_deps(
             )
             if getattr(terminal, "ok", False):
                 parsed = _load_gate_json(str(getattr(terminal, "output", "")))
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("status") == "FAIL"
+                    and parsed.get("findings")
+                ):
+                    recovery = ""  # a negative review, even if its findings are misshapen
                 if (
                     isinstance(parsed, dict)
                     and isinstance(parsed.get("status"), str)

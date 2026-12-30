@@ -57,7 +57,10 @@ class BlockedRun:
 
 
 @pytest.fixture
-def preflight_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BlockedRun:
+def preflight_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> BlockedRun:
+    outages = getattr(request, "param", 0)
     repo, home = tmp_path / "repo", tmp_path / "home"
     monkeypatch.setenv("VERDICT_HOME", str(home))
     _init_repo(repo)
@@ -105,13 +108,23 @@ def preflight_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BlockedR
             )
         )
 
+    failed: list[int] = []
+
+    def specify(_ctx: Any) -> StageResult:
+        if len(failed) < outages:
+            failed.append(1)
+            return StageResult(StoryEvent.BLOCK, {"reason": "x"}, recovery="infrastructure")
+        return StageResult(StoryEvent.DESIGN_STARTED, {})
+
     deps = _plan_deps([]) | {"planner": plan, "runner": execute}
     ports = replace(
         build_ports(42, root=repo, home=home),
         intake=FakeIntake(identity.repository),
-        budget_ceilings=DEFAULT_BUDGET_CEILINGS | {"specify": 1, "plan": 2},
+        budget_ceilings=DEFAULT_BUDGET_CEILINGS
+        | {"specify": 1, "plan": 2}
+        | ({"specify_infrastructure": 5} if outages else {}),
         bind_policy=None,
-        specify=lambda ctx: StageResult(StoryEvent.DESIGN_STARTED, {}),
+        specify=specify,
         stages={
             StoryState.WAIT_APPROVAL: lambda ctx: StageResult(
                 StoryEvent.DESIGN_APPROVED, {"merge_sha": APPROVAL.merge_sha}
@@ -120,13 +133,19 @@ def preflight_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> BlockedR
             StoryState.EXECUTE: make_execute_port(root=repo, home=home, issue=42, deps=deps),
         },
     )
-    for _ in range(6):
+    for _ in range(6 + outages):
         result = advance(repo, 42, ports=ports)
     assert result.state is StoryState.BLOCKED
     run_dir = runs / result.story_id
     ledger = StageLedger(runs.parent / "lifecycle", result.story_id)
     assert not verify_run_receipt(run_dir, repair=False)
     return BlockedRun(repo, ports, ledger, run_dir, graph, calls)
+
+
+@pytest.mark.parametrize("preflight_block", [2], indirect=True)
+def test_a_returned_design_attempt_does_not_prevent_replan(preflight_block: BlockedRun) -> None:
+    assert sum(e.kind == "debit_move" for e in preflight_block.ledger.fold()) == 2
+    assert preflight_block.clear().state is StoryState.INTAKE
 
 
 def test_only_proven_preflight_block_allows_replan(preflight_block: BlockedRun) -> None:

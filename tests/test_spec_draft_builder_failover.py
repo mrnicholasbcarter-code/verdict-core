@@ -134,6 +134,19 @@ def test_exhausted_routes_report_no_route_left_without_another_attempt(
     assert len(called) == 4
 
 
+def test_a_denied_route_is_remembered_when_later_routes_have_an_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    denied = SimpleNamespace(ok=False, output="", error="auth", status_code=403)
+    busy = SimpleNamespace(ok=False, output="", error="quota", status_code=429)
+    results: dict[str, Any] = {row.route_id: busy for row in ROWS}
+    results |= {"strong/qwen-one-32b:free": denied, "strong/qwen-two-32b:free": OK}
+    payload, _, deps = _call(tmp_path, monkeypatch, results)
+    assert payload == {"blocking": []}
+    results["strong/qwen-two-32b:free"] = busy
+    assert _answer(deps, b"revised")["recovery"] == ""
+
+
 def test_four_revisions_can_exceed_the_route_cap_gate_evaluation_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

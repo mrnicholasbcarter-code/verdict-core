@@ -134,6 +134,46 @@ def test_the_ledger_refuses_a_second_or_foreign_refund(harness: Harness) -> None
             fold_budget([*entries, replace(move, seq=len(entries) + 1, fields=fields)])
 
 
+def test_only_specify_attempts_move_and_never_past_the_counter(harness: Harness) -> None:
+    from dataclasses import replace
+
+    ports = in_specify(harness, lambda _c: stop("malformed"))
+    advance(harness.repo, 42, ports=harness.ports(**ports))
+    entries = harness.ledger.fold()
+    at = next(i for i, e in enumerate(entries) if e.kind == "debit_move")
+    charged = max(i for i, e in enumerate(entries[:at]) if e.kind == "debit")
+    plan = replace(entries[charged], fields={**entries[charged].fields, "budget": "plan"})
+    bound = next(i for i, e in enumerate(entries) if e.kind == "story_bound")
+    none_left = dict(entries[bound].fields)
+    none_left["ceilings"] = {**none_left["ceilings"], MALFORMED: 0}
+    fold_budget(entries)
+    for index, entry in ((charged, plan), (bound, replace(entries[bound], fields=none_left))):
+        with pytest.raises(ValueError, match="invalid_debit_move"):
+            fold_budget([*entries[:index], entry, *entries[index + 1 :]])
+
+
+def test_the_run_loop_waits_before_it_tries_an_outage_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.actions import registry
+    from verdict.story_lifecycle.controller import StoryResult
+
+    slept: list[float] = []
+    results = iter(
+        [
+            StoryResult(StoryState.SPECIFY, "s", 15.0),
+            StoryResult(StoryState.SPECIFY, "s", 30.0),
+            StoryResult(StoryState.WAIT_APPROVAL, "s"),
+        ]
+    )
+    monkeypatch.setattr(registry, "verdict_home", lambda: tmp_path)
+    monkeypatch.setattr("verdict.story_run.build_ports", lambda *_a, **_k: object())
+    monkeypatch.setattr(controller, "advance", lambda *_a, **_k: next(results))
+    monkeypatch.setattr(registry.time, "sleep", slept.append)
+    registry._action_story_run(number=7)
+    assert slept == [15.0, 30.0]
+
+
 def terminal(**fields: Any) -> Any:
     return SimpleNamespace(**{"ok": False, "output": "", "error": "", **fields})
 
@@ -152,6 +192,9 @@ def terminal(**fields: Any) -> Any:
         (terminal(status_code=402), ""),
         (terminal(status_code=403, error="malformed"), ""),
         (terminal(error="model_mismatch"), ""),
+        (terminal(error="model_mismatch", stop_reason="length"), ""),
+        (terminal(error="empty_output", served_check={"status": "mismatch"}), ""),
+        (terminal(error="empty_output", served_check={"status": "match"}), "malformed"),
         (terminal(error="something new"), ""),
         (terminal(output="timeout: please retry, status 429"), ""),
         (terminal(ok=True, output="malformed"), ""),
@@ -161,6 +204,8 @@ def test_failures_are_classed_from_typed_fields_never_from_model_text(
     reply: Any, expected: str
 ) -> None:
     assert sd._recovery_class(reply) == expected
+    if not reply.ok:
+        assert sd._classify_failed_drafter_call(reply).recovery == expected
 
 
 def loop(outcomes: list[sd._DraftOutcome], revisions: int) -> sd._DraftOutcome:
