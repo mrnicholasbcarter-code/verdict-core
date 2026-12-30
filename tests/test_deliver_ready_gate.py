@@ -682,3 +682,16 @@ def test_ready_gate_passes_repo_when_supplied() -> None:
     for call in gh.calls:
         if call[:2] == ["gh", "pr"] and len(call) > 2 and call[2] in {"view", "ready"}:
             assert call[call.index("--repo") + 1] == "acme/repo"
+
+
+@pytest.mark.parametrize("review_head", ["", "f" * 40])
+def test_review_not_bound_to_the_head_is_a_review_failure_not_a_moved_head(
+    review_head: str,
+) -> None:
+    plan = _plan_at("family")
+    plan = replace(plan, review=replace(plan.review, head_sha=review_head))
+
+    outcome = run_pr_ready_gate(plan, pr_ref=PR, head_sha=HEAD, runner=FakeGh())
+
+    assert not outcome.ready
+    assert outcome.reason is PrReadyReason.REVIEW_FAILED

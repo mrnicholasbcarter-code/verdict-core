@@ -276,3 +276,50 @@ def test_command_detector_fails_closed_on_review_bypasses(command: list[str] | s
     assert command_mutates_github(command) is True
     with pytest.raises(IsolationError, match="mutation"):
         authorize_command("reviewer", command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "env -S 'gh pr merge 1'",
+        "env --split-string 'gh pr merge 1'",
+        "sudo gh pr merge 1",
+        "xargs gh pr merge",
+        "setsid gh pr merge 1",
+        "command gh pr merge 1",
+        "eval gh pr merge 1",
+        "exec gh pr merge 1",
+        "python3 -c 'import os; os.system(1)'",
+        ["node", "-e", "1"],
+        "(git push)",
+        "{ gh pr merge 1; }",
+        "! gh pr merge 1",
+        "FOO=1 gh pr merge 1",
+        "cat <(gh pr merge 1)",
+        "git update-ref refs/heads/main abc",
+        "git revert HEAD",
+        "git pull",
+        "git send-pack origin main",
+        "git some-alias",
+    ],
+)
+def test_launchers_prefixes_and_unlisted_git_verbs_fail_closed(command: list[str] | str) -> None:
+    assert command_mutates_github(command) is True
+    with pytest.raises(IsolationError, match="mutation"):
+        authorize_command("reviewer", command)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git status",
+        "git -C /tmp/repo diff --stat",
+        "FOO=1 git log -1",
+        "(git show HEAD)",
+        ["python3", "script.py"],
+        ["/opt/bin/ocr", "review", "--repo", "/srv/git", "--from", "a", "--to", "b"],
+    ],
+)
+def test_read_commands_stay_allowed(command: list[str] | str) -> None:
+    assert command_mutates_github(command) is False
+    authorize_command("reviewer", command)

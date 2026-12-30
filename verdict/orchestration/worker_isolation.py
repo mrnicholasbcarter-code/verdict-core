@@ -5,6 +5,10 @@ resolved real paths so ``..``, ``.`` and symlink escapes cannot leave that
 directory. GitHub mutation is detected from the command surface (binary, verb
 and HTTP method), not from a frozen list of full command strings. Missing role,
 output directory or command fields refuse.
+
+The command check catches mistakes; it is not a sandbox. A script file or an
+unfamiliar binary can still do anything the process may do, so containment rests
+on removed credentials (``isolate_worker_env``) and the worker sandbox.
 """
 
 from __future__ import annotations
@@ -52,8 +56,29 @@ _GH_READ_PAIRS = frozenset(
     }
 )
 _HTTP_READ_METHODS = frozenset({"GET", "HEAD"})
-_GIT_WRITE_VERBS = frozenset(
-    {"push", "commit", "merge", "rebase", "tag", "am", "cherry-pick", "reset"}
+# Allowlist: an unlisted verb (or an alias) may rewrite refs, so it refuses.
+_GIT_READ_VERBS = frozenset(
+    {
+        "blame",
+        "cat-file",
+        "describe",
+        "diff",
+        "diff-tree",
+        "for-each-ref",
+        "grep",
+        "log",
+        "ls-files",
+        "ls-tree",
+        "merge-base",
+        "name-rev",
+        "rev-list",
+        "rev-parse",
+        "shortlog",
+        "show",
+        "show-ref",
+        "status",
+        "version",
+    }
 )
 _GIT_GLOBAL_VALUE_FLAGS = frozenset(
     {
@@ -69,6 +94,32 @@ _GIT_GLOBAL_VALUE_FLAGS = frozenset(
 )
 _SHELL_BINARIES = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
 _WRAPPER_BINARIES = frozenset({"env", "timeout", "nice", "nohup", "stdbuf", "time"})
+# These run another command in ways not parsed here, so the whole command refuses.
+_OPAQUE_LAUNCHERS = frozenset(
+    {
+        ".",
+        "builtin",
+        "chroot",
+        "command",
+        "doas",
+        "eval",
+        "exec",
+        "find",
+        "flock",
+        "ionice",
+        "parallel",
+        "script",
+        "setsid",
+        "source",
+        "strace",
+        "sudo",
+        "unshare",
+        "watch",
+        "xargs",
+    }
+)
+_INTERPRETERS = ("python", "perl", "ruby", "node", "php")
+_INLINE_CODE_FLAGS = ("-c", "-e", "-E", "-p", "-r", "--eval", "--print")
 _CHAIN_TOKENS = frozenset({"&&", "||", ";", "|", "&"})
 _GH_API_BODY_FLAGS = frozenset({"-f", "--raw-field", "-F", "--field", "--input"})
 _CURL_BODY_FLAGS = frozenset(
@@ -227,7 +278,7 @@ def _tokens(command: Sequence[str] | str | None) -> list[str]:
 
 def _expand_commands(command: Sequence[str] | str | None) -> list[list[str]]:
     if isinstance(command, str):
-        if "$(" in command or "`" in command:
+        if any(marker in command for marker in ("$(", "`", "<(", ">(")):
             return []
         if _has_unquoted_chain(command):
             parts = _split_shell_chain(command)
@@ -245,7 +296,12 @@ def _expand_commands(command: Sequence[str] | str | None) -> list[list[str]]:
             return _split_token_chain(tokens)
     if not tokens:
         return []
+    tokens = _strip_shell_prefix(tokens)
+    if not tokens:
+        return []
     binary = Path(tokens[0]).name.lower()
+    if binary in _OPAQUE_LAUNCHERS or _runs_inline_code(binary, tokens[1:]):
+        return []
     if binary in _SHELL_BINARIES:
         if "-c" not in tokens:
             return []
@@ -260,6 +316,29 @@ def _expand_commands(command: Sequence[str] | str | None) -> list[list[str]]:
     if unwrapped is not tokens and unwrapped != tokens:
         return _expand_commands(unwrapped)
     return [unwrapped]
+
+
+def _strip_shell_prefix(tokens: Sequence[str]) -> list[str]:
+    """Drop grouping (``(``, ``{``), negation and ``NAME=value`` before the command."""
+    words = list(tokens)
+    while words:
+        first = words[0]
+        name, separator, _value = first.partition("=")
+        if first in {"{", "!", "("} or (separator and name.isidentifier()):
+            words.pop(0)
+        elif first.startswith("("):
+            words[0] = first.lstrip("(")
+        else:
+            break
+    if words:
+        words[0] = words[0].rstrip(")")
+    return [word for word in words if word]
+
+
+def _runs_inline_code(binary: str, arguments: Sequence[str]) -> bool:
+    return binary.startswith(_INTERPRETERS) and any(
+        argument.startswith(_INLINE_CODE_FLAGS) for argument in arguments
+    )
 
 
 def _has_unquoted_chain(command: str) -> bool:
@@ -321,12 +400,7 @@ def _unwrap_tokens(tokens: Sequence[str]) -> list[str] | None:
     words = list(tokens)
     if not words:
         return []
-    first = words[0]
-    if first.startswith("(") or first.endswith(")"):
-        stripped = first.strip("()")
-        rest = [stripped, *words[1:]] if stripped else list(words[1:])
-        return rest
-    binary = Path(first).name.lower()
+    binary = Path(words[0]).name.lower()
     if binary == "env":
         index = 1
         while index < len(words) and (
@@ -336,6 +410,8 @@ def _unwrap_tokens(tokens: Sequence[str]) -> list[str] | None:
             if words[index] == "--":
                 index += 1
                 break
+            if words[index].startswith(("-S", "--split-string")):
+                return None  # env re-parses this string as a command line
             if words[index] in {"-u", "--unset", "-C", "--chdir"}:
                 index += 2
                 continue
@@ -473,7 +549,7 @@ def _git_mutates(tokens: Sequence[str]) -> bool:
     verb = _git_subcommand(tokens)
     if not verb:
         return True
-    return verb in _GIT_WRITE_VERBS
+    return verb not in _GIT_READ_VERBS
 
 
 def _read_only_git_write(command: Sequence[str] | str | None) -> bool:

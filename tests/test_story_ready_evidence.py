@@ -87,7 +87,9 @@ def test_ready_consumes_finalized_ocr_review(
         events_digest,
         None,
         (),
-        ReviewEvidence("PASS", review.reviewer, review.route_id, 0, "family", ("claude",), "gpt"),
+        ReviewEvidence(
+            "PASS", review.reviewer, review.route_id, 0, "family", ("claude",), "gpt", head_sha=head
+        ),
         identity.repository,
     )
     runner = ReadyGhRunner(

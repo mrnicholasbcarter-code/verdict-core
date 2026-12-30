@@ -746,10 +746,10 @@ def collect_pr_ready_evidence(
     )
     if not readiness.ready:
         stop = _stop(
-            PrReadyReason.HEAD_MOVED
+            PrReadyReason.REVIEW_FAILED
+            if readiness.reason.startswith("review")
+            else PrReadyReason.HEAD_MOVED
             if "head" in readiness.reason
-            else PrReadyReason.REVIEW_FAILED
-            if "review" in readiness.reason
             else PrReadyReason.CI_RED,
             f"exact-head merge readiness refused: {readiness.reason}",
             review_ran=review_ran,
