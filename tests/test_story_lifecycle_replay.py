@@ -481,7 +481,15 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
         run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "events.jsonl").write_text(
-            '{"type":"run_finished","data":{"outcome":"COMPLETE"}}\n'
+            json.dumps(
+                {
+                    "seq": 1,
+                    "at": "t",
+                    "type": "run_finished",
+                    "data": {"outcome": "COMPLETE", "integration_ref": HEAD},
+                }
+            )
+            + "\n"
         )
         receipt = run_dir / "receipt.json"
         receipt.write_text(
@@ -490,7 +498,7 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
                     "schema": "verdict.receipt.v1",
                     "run_id": kwargs["run_id"],
                     "claimed_outcome": "COMPLETE",
-                    "integration": {"ok": True, "commit": HEAD},
+                    "integration": {"ok": True},
                     "review": {"status": "PASS"},
                 }
             )

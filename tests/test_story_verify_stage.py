@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from test_orch_runtime import Classifier, Executor, Reviewer, Selector
 
-from verdict.orchestration.contracts import WorkGraph, WorkNode
-from verdict.orchestration.run import GoldenRunResult
+from verdict.orchestration.contracts import WorkerTerminal, WorkGraph, WorkNode
+from verdict.orchestration.deliver import DeliverPlan, plan_delivery
+from verdict.orchestration.deliver_service import DeliverRunRequest
+from verdict.orchestration.run import GoldenRunResult, run_golden_path
+from verdict.orchestration.runtime import RuntimePolicy
 from verdict.repository_identity import resolve_repository
 from verdict.story_lifecycle.controller import Ports, StageResult, advance
 from verdict.story_lifecycle.lease import StoryLease
@@ -98,7 +104,17 @@ def _execute_deps() -> dict[str, Any]:
         run_dir.mkdir(parents=True, exist_ok=True)
         events_path = run_dir / "events.jsonl"
         receipt_path = run_dir / "receipt.json"
-        events_path.write_text('{"type":"run_finished","data":{"outcome":"COMPLETE"}}\n')
+        events_path.write_text(
+            json.dumps(
+                {
+                    "seq": 1,
+                    "at": "t",
+                    "type": "run_finished",
+                    "data": {"outcome": "COMPLETE", "integration_ref": "f" * 40},
+                }
+            )
+            + "\n"
+        )
         receipt_path.write_text(
             json.dumps(
                 {
@@ -106,7 +122,7 @@ def _execute_deps() -> dict[str, Any]:
                     "run_id": kwargs["run_id"],
                     "claimed_outcome": "COMPLETE",
                     "events_digest": "sha256:" + ("c" * 64),
-                    "integration": {"ok": True, "commit": "f" * 40},
+                    "integration": {"ok": True},
                     "review": {"status": "PASS"},
                 }
             )
@@ -298,3 +314,69 @@ def test_verify_stale_approval_blocks(tmp_path: Path) -> None:
     )
     result, _ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
     assert result.state is StoryState.BLOCKED
+
+
+async def _write_widget(_prompt: str, *, route_id: str, cwd: Path, **_kw: Any) -> WorkerTerminal:
+    (cwd / "pkg").mkdir(exist_ok=True)
+    (cwd / "pkg/widget.py").write_text("")
+    return WorkerTerminal(ok=True, output="RESULT: DONE", model=route_id, stop_reason="stop")
+
+
+def _real_run(**kwargs: Any) -> GoldenRunResult:
+    """The real orchestrator, git, event log and receipt; only the models are scripted."""
+    kwargs.pop("execution_base")
+    executor = Executor({})
+    executor.run = _write_widget  # type: ignore[method-assign, assignment]
+    return asyncio.run(
+        run_golden_path(
+            **kwargs,
+            selector=Selector(["cc/worker"]),
+            executor=executor,
+            classifier=Classifier(),
+            reviewer=Reviewer(),
+            policy=RuntimePolicy(require_review=True),
+        )
+    )
+
+
+def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "t")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "t@example.org")
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+    _init_repo(repo)
+    graph = _graph()
+    node = replace(graph.nodes[0], verification_command=("test", "-f", "pkg/widget.py"))
+    approved = {"design_checker": lambda **_kw: (APPROVAL, None), "change_id": APPROVAL.change_id}
+    monkeypatch.setattr(f"{__name__}._graph", lambda: replace(graph, nodes=(node,)))
+    monkeypatch.setattr(f"{__name__}._execute_deps", lambda: approved | {"runner": _real_run})
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=approved)
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.DELIVER)
+    assert result.state is StoryState.DELIVER
+    sealed = next(e.fields for e in ledger.fold() if e.kind == "run_sealed")
+    run_dir = home / "repos" / resolve_repository(repo).key / "runs" / result.story_id
+    plan = plan_delivery(DeliverRunRequest(run_dir=run_dir, issue_number=42, repo_root=repo))
+    assert isinstance(plan, DeliverPlan), plan
+    assert sealed["integration_commit"] == plan.integration_commit
+    git = ["git", "cat-file", "-t", plan.integration_commit]
+    assert subprocess.check_output(git, cwd=repo, text=True) == "commit\n"
+
+
+def test_verify_blocks_a_run_that_recorded_no_commit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+
+    def forget_commit(run_dir: Path) -> list[str]:
+        (run_dir / "events.jsonl").write_text("")
+        return []
+
+    verify_port = make_verify_port(
+        root=repo, home=home, issue=42, deps=_verify_deps(receipt_verifier=forget_commit)
+    )
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    assert not any(entry.kind == "run_sealed" for entry in ledger.fold())

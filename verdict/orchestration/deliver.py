@@ -143,7 +143,8 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def _integration_commit(events: list[RunEvent]) -> str:
+def integration_commit(events: list[RunEvent]) -> str:
+    """The commit a finished run integrated. The receipt does not carry it."""
     finished = [e for e in events if e.type == "run_finished"]
     if finished:
         ref = finished[-1].data.get("integration_ref")
@@ -325,7 +326,7 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
         )
 
     nodes = tuple(_node_summary(_as_mapping(n)) for n in receipt.get("nodes") or [])
-    integration = _integration_commit(events)
+    integration = integration_commit(events)
     implement_ids = {n.node_id for n in nodes if n.kind == NodeKind.IMPLEMENT.value}
     unchanged = {str(n) for n in receipt.get("no_change_nodes") or []}
     if not integration:

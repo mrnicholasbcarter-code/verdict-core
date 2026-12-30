@@ -8,7 +8,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.receipt import completion_verdict, verify_run_receipt
+from verdict.orchestration.contracts import OrchestrationError
+from verdict.orchestration.deliver import integration_commit
+from verdict.orchestration.receipt import EventLog, completion_verdict, verify_run_receipt
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _bound_digest, _fresh_approval, _reserved_run_dir
@@ -67,7 +69,11 @@ def make_verify_port(
         recorded = completed.fields.get("content_digest")
         if bound and recorded not in {None, bound}:
             return StageResult(StoryEvent.BLOCK, {"reason": "design_not_approved"})
-        commit = _integration_commit(receipt)
+        # The receipt binds events.jsonl by digest, so read the commit where DELIVER reads it.
+        try:
+            commit = integration_commit(EventLog(events_path, repair=False).read())
+        except (OrchestrationError, OSError, ValueError):
+            commit = ""
         if not commit:
             return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
         sealed = next(
@@ -116,12 +122,3 @@ def _read_receipt(path: Path) -> dict[str, Any]:
 
 def _file_digest(path: Path) -> str:
     return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _integration_commit(receipt: Mapping[str, Any]) -> str:
-    integration = receipt.get("integration")
-    if isinstance(integration, Mapping):
-        commit = str(integration.get("commit") or "")
-        if commit:
-            return commit
-    return str(receipt.get("integration_commit") or "")

@@ -113,7 +113,15 @@ def _execute_deps() -> dict[str, Any]:
         run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "events.jsonl").write_text(
-            '{"type":"run_finished","data":{"outcome":"COMPLETE"}}\n'
+            json.dumps(
+                {
+                    "seq": 1,
+                    "at": "t",
+                    "type": "run_finished",
+                    "data": {"outcome": "COMPLETE", "integration_ref": HEAD},
+                }
+            )
+            + "\n"
         )
         receipt_path = run_dir / "receipt.json"
         receipt_path.write_text(
@@ -123,7 +131,7 @@ def _execute_deps() -> dict[str, Any]:
                     "run_id": kwargs["run_id"],
                     "claimed_outcome": "COMPLETE",
                     "events_digest": "sha256:" + ("c" * 64),
-                    "integration": {"ok": True, "commit": HEAD},
+                    "integration": {"ok": True},
                     "review": {"status": "PASS"},
                 }
             )
