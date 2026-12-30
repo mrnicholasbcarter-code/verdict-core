@@ -22,6 +22,16 @@ ROWS = [
 ]
 
 
+def _answer(deps: dict[str, Any], text: bytes = b"text") -> dict[str, Any]:
+    """The builder's reply, or ``failed`` when no route it may use gave one."""
+    try:
+        return json.loads(
+            deps["builder_call"](SimpleNamespace(files=lambda: {"proposal.md": text}))
+        )
+    except sd._GateCallError as exc:
+        return {"failed": str(exc), "recovery": exc.recovery}
+
+
 def _call(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, results: dict[str, Any]
 ) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
@@ -36,8 +46,7 @@ def _call(
 
     monkeypatch.setattr(AnswerOnlyExecutor, "run", run)
     deps = _deps(tmp_path, ROWS)
-    bundle = SimpleNamespace(files=lambda: {"proposal.md": b"text"})
-    return json.loads(deps["builder_call"](bundle)), called, deps
+    return _answer(deps), called, deps
 
 
 OK = SimpleNamespace(ok=True, output='{"blocking": []}', error="")
@@ -82,7 +91,7 @@ def test_exhausted_calls_are_bounded_reported_and_skip_the_reviewer_family(
         "strong/qwen-three-32b:free",
     ]
     assert not set(called) & set(deps["reviewer_candidates"])
-    [reason] = payload["blocking"]
+    reason = payload["failed"]
     assert reason.startswith("builder call failed")
     assert all(f"{route} (quota)" in reason for route in called)
     assert "secret" not in reason
@@ -92,7 +101,7 @@ def test_route_attempt_cap_resets_and_falls_back_to_the_next_route(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     payload, called, deps = _call(tmp_path, monkeypatch, {"strong/qwen-four-32b:free": OK})
-    [reason] = payload["blocking"]
+    reason = payload["failed"]
     assert reason.startswith("builder call failed")
     assert all(f"{route} (quota)" in reason for route in called)
     assert called == [
@@ -101,9 +110,7 @@ def test_route_attempt_cap_resets_and_falls_back_to_the_next_route(
         "strong/qwen-three-32b:free",
     ]
 
-    payload = json.loads(
-        deps["builder_call"](SimpleNamespace(files=lambda: {"proposal.md": b"revised again"}))
-    )
+    payload = _answer(deps, b"revised again")
     assert payload == {"blocking": []}
     assert called == [
         "strong/qwen-one-32b:free",
@@ -117,17 +124,13 @@ def test_exhausted_routes_report_no_route_left_without_another_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, called, deps = _call(tmp_path, monkeypatch, {})
-    [failure_reason] = json.loads(
-        deps["builder_call"](SimpleNamespace(files=lambda: {"proposal.md": b"revised"}))
-    )["blocking"]
+    failure_reason = _answer(deps, b"revised")["failed"]
     assert failure_reason.startswith("builder call failed")
     assert "strong/qwen-four-32b:free (quota)" in failure_reason
     assert len(called) == 4
 
-    payload = json.loads(
-        deps["builder_call"](SimpleNamespace(files=lambda: {"proposal.md": b"revised again"}))
-    )
-    assert payload == {"blocking": ["builder call failed: no route left"]}
+    payload = _answer(deps, b"revised again")
+    assert payload == {"failed": "builder call failed: no route left", "recovery": ""}
     assert len(called) == 4
 
 
@@ -179,8 +182,35 @@ def test_calls_never_run_past_the_attempt_wall_clock(
     monkeypatch.setattr(AnswerOnlyExecutor, "run", run)
     deps = _deps(tmp_path, ROWS)
     now[0] = 1700.0  # drafting used most of the 2400 seconds
-    bundle = SimpleNamespace(files=lambda: {"proposal.md": b"text"})
-    [reason] = json.loads(deps["builder_call"](bundle))["blocking"]
+    payload = _answer(deps)
+    reason = payload["failed"]
+    assert payload["recovery"] == "infrastructure"
     assert timeouts == [600.0, 100.0]
     assert now[0] == 2400.0
     assert reason.startswith("builder call failed") and "time limit reached" in reason
+
+
+def _fails(**fields: Any) -> SimpleNamespace:
+    return SimpleNamespace(**{"ok": False, "output": "", "error": "", **fields})
+
+
+@pytest.mark.parametrize(
+    ("replies", "recovery"),
+    [
+        ([_fails(status_code=429)] * 4, "infrastructure"),
+        ([TimeoutError(), _fails(error="timeout"), _fails(status_code=503)], "infrastructure"),
+        ([_fails(status_code=429), _fails(stop_reason="length")] * 2, "malformed"),
+        ([_fails(status_code=429), _fails(status_code=403)] * 2, ""),
+        ([_fails(status_code=429), RuntimeError("unknown")] * 2, ""),
+    ],
+)
+def test_a_builder_failure_is_recoverable_only_when_every_route_failed_that_way(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replies: list[Any], recovery: str
+) -> None:
+    routes = [r.route_id for r in ROWS if not r.route_id.startswith("reviewerfam")]
+    results = dict(zip(routes, replies, strict=False))
+    payload, _, deps = _call(tmp_path, monkeypatch, results)
+    assert payload["recovery"] == recovery
+    if len(replies) == 4:  # the last route fails too, then none is left
+        assert _answer(deps)["recovery"] == recovery
+        assert _answer(deps)["recovery"] == recovery

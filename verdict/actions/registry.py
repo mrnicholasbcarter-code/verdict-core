@@ -7,6 +7,7 @@ logic lives here.
 from __future__ import annotations
 
 import contextlib
+import time
 from collections.abc import Callable
 from typing import Any, Literal, cast
 
@@ -3075,6 +3076,8 @@ def _action_story_run(**kwargs: Any) -> ActionResult:
         for _ in range(100):
             result = advance(root, issue, ports=ports)
             state = result.state
+            if result.retry_after:
+                time.sleep(result.retry_after)
             if state in {
                 StoryState.DONE,
                 StoryState.BLOCKED,

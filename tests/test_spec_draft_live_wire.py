@@ -188,8 +188,8 @@ def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Pa
     assert sd._evaluate_builder_payload(deps["builder_call"](bundle)) is None
     assert executor.calls[0]["tools"] is False
     assert executor.calls[0]["route_id"] == deps["builder_route"]
-    failed_builder = sd._evaluate_builder_payload(deps["builder_call"](bundle))
-    assert failed_builder is not None
+    with pytest.raises(sd._GateCallError):
+        deps["builder_call"](bundle)
 
     review = deps["reviewer_call"]("pc/gemini-gamma:free", bundle)
     assert sd._evaluate_review_result(review) is None

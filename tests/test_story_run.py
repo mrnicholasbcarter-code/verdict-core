@@ -270,6 +270,7 @@ def test_story_run_action_threads_capacity_to_build_ports(
     class _FakeAdvanceResult:
         state = StoryState.DONE
         story_id = "s-42"
+        retry_after = 0.0
 
     monkeypatch.setattr("verdict.story_run.build_ports", fake_build_ports)
     monkeypatch.setattr(
