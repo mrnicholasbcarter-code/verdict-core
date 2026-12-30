@@ -587,6 +587,7 @@ class WorkerTerminal:
     # "requirement_waivers"}}`` (``verdict.orchestration.serve_evidence``). None for every executor
     # that signs nothing, and for an attempt that never launched a worker.
     worker_assignment: dict[str, Any] | None = None
+    fault_type: str = ""  # S06 labeled fault; empty when no S06 fault was injected
 
 
 # Node-level FAIL_CLOSED categories recorded when no route could be selected. They
@@ -631,6 +632,8 @@ EVENT_TYPES = frozenset(
         "plan_repair_started",  # planner asked the same route to fix an invalid plan
         "plan_repair_terminal",
         "hydrate",
+        "pack_miss",
+        "pack_withdraw",
         "topology",
         "eligibility",
         "node_state",

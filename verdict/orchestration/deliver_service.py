@@ -74,8 +74,10 @@ from verdict.orchestration.ready_gate import (
     collect_pr_ready_evidence,
     run_pr_ready_gate,
 )
+from verdict.orchestration.receipt import _parse_events_bytes
 from verdict.paths import verdict_home
 from verdict.repository_identity import OriginResolutionError, resolve_repository, same_repository
+from verdict.story_lifecycle.review_coverage import _read_confined_bounded
 
 DELIVERY_FILE = "delivery.json"
 DELIVERY_DIGEST_FILE = "delivery.sha256"
@@ -179,10 +181,16 @@ class DeliveryRecord:
     binding: str = "bound"
     repository: str = ""
     evidence: str = ""
+    ready_evidence_digest: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": DELIVERY_SCHEMA,
+            **(
+                {"ready_evidence_digest": self.ready_evidence_digest}
+                if self.ready_evidence_digest
+                else {}
+            ),
             "run_id": self.run_id,
             "issue_number": self.issue_number,
             "pr_url": self.pr_url,
@@ -476,6 +484,7 @@ def read_delivery_record(run_dir: Path) -> DeliveryRecord | None:
         binding=str(raw.get("binding") or "bound"),
         repository=str(raw.get("repository") or ""),
         evidence=str(raw.get("evidence") or ""),
+        ready_evidence_digest=str(raw.get("ready_evidence_digest") or ""),
     )
 
 
@@ -752,10 +761,14 @@ class _DeliveryEvidence:
     checks: tuple[dict[str, str], ...]
     collected_at: str
     ci_polls: int
+    producer_families: tuple[str, ...] | None = None
+    fixer_families: tuple[str, ...] | None = None
+    review_fields: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": EVIDENCE_SCHEMA,
+            **self.review_fields,
             "repository": self.repository,
             "pr_url": self.pr_url,
             "head_sha": self.head_sha,
@@ -766,7 +779,77 @@ class _DeliveryEvidence:
             "checks": [dict(item) for item in self.checks],
             "collected_at": self.collected_at,
             "ci_polls": self.ci_polls,
+            "producer_families": (
+                list(self.producer_families) if self.producer_families is not None else None
+            ),
+            "fixer_families": list(self.fixer_families)
+            if self.fixer_families is not None
+            else None,
         }
+
+
+def _bind_review(
+    run_dir: Path, plan: DeliverPlan, ev: _DeliveryEvidence, extra: ReviewResult | None
+) -> _DeliveryEvidence:
+    """Recover the successful OCR attempt, not the ready gate's summary hash."""
+    attempts: tuple[Mapping[str, object], ...]
+    ref: object
+    summary_fields: dict[str, Any] = {}
+    if extra is not None:
+        attempts = extra.attempts
+        ref = extra.raw_ref
+        directory = "deliver-review"
+    else:
+        data = _read_confined_bounded(run_dir, "events.jsonl")
+        if not data or _digest(data) != plan.events_digest:
+            return ev
+        try:
+            events = _parse_events_bytes(data, run_dir / "events.jsonl")
+        except (ValueError, TypeError, AttributeError, RecursionError):
+            return ev
+        review = next((e.data for e in reversed(events) if e.type == "review"), {})
+        if review.get("status") != "PASS" or review.get("route_id") != ev.reviewer_route:
+            return ev
+        summary_fields = {
+            "findings_lost": review.get("findings_lost"),
+            "unresolved_findings": review.get("findings"),
+        }
+        ref = review.get("raw_ref")
+        directory = "review"
+        attempts = tuple(e.data for e in events if e.type == "review_attempt")
+    attempt = next((a for a in reversed(attempts) if a.get("status") == "PASS"), {})
+    relative = f"{directory}/ocr-raw.json"
+    if (
+        not isinstance(ref, str)
+        or ref != attempt.get("raw_ref")
+        or ref not in {relative, str(run_dir / relative), str(run_dir.absolute() / relative)}
+        or attempt.get("route_id") != ev.reviewer_route
+        or attempt.get("head_at_start") != ev.head_sha
+        or attempt.get("head_at_end") != ev.head_sha
+    ):
+        return ev
+    raw = _read_confined_bounded(run_dir, relative)
+    if not raw or _digest(raw) != attempt.get("review_digest"):
+        return ev
+    fields = {
+        **ev.review_fields,
+        "head_at_start": attempt.get("head_at_start"),
+        "head_at_end": attempt.get("head_at_end"),
+        "diff_digest": attempt.get("diff_digest"),
+        "findings_lost": (
+            attempt["findings_lost"]
+            if "findings_lost" in attempt
+            else summary_fields.get("findings_lost")
+        ),
+        "unresolved_findings": (
+            attempt["unresolved_findings"]
+            if "unresolved_findings" in attempt
+            else summary_fields.get("unresolved_findings")
+        ),
+    }
+    return dataclasses.replace(
+        ev, review_digest=_digest(raw), review_fields={**fields, "raw_ref": relative}
+    )
 
 
 def _write_delivery_evidence(run_dir: Path, evidence: _DeliveryEvidence) -> Path:
@@ -778,11 +861,14 @@ def _write_delivery_evidence(run_dir: Path, evidence: _DeliveryEvidence) -> Path
 
 def _read_delivery_evidence(run_dir: Path) -> _DeliveryEvidence | None:
     path = run_dir / EVIDENCE_FILE
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        data = _read_confined_bounded(run_dir, EVIDENCE_FILE)
+        if data is None:
+            raise ValueError("unsafe evidence")
+        raw = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError("delivery-ready-evidence.json unreadable") from exc
     if not isinstance(raw, dict) or raw.get("schema") != EVIDENCE_SCHEMA:
         raise ValueError("delivery-ready-evidence.json bad schema")
@@ -844,6 +930,30 @@ def _read_delivery_evidence(run_dir: Path) -> _DeliveryEvidence | None:
         checks=tuple(checks),
         collected_at=values["collected_at"],
         ci_polls=polls,
+        producer_families=(
+            tuple(raw["producer_families"])
+            if isinstance(raw.get("producer_families"), list)
+            and all(isinstance(item, str) for item in raw["producer_families"])
+            else None
+        ),
+        fixer_families=(
+            tuple(raw["fixer_families"])
+            if isinstance(raw.get("fixer_families"), list)
+            and all(isinstance(item, str) for item in raw["fixer_families"])
+            else None
+        ),
+        review_fields={
+            k: raw[k]
+            for k in (
+                "raw_ref",
+                "head_at_start",
+                "head_at_end",
+                "diff_digest",
+                "findings_lost",
+                "unresolved_findings",
+            )
+            if k in raw
+        },
     )
 
 
@@ -888,7 +998,13 @@ def _evidence_valid_for(
 
 
 def _remove_transients(run_dir: Path) -> None:
-    for name in (PENDING_FILE, EVIDENCE_FILE):
+    record = read_delivery_record(run_dir)
+    names = (
+        (PENDING_FILE,)
+        if record and record.ready_evidence_digest
+        else (PENDING_FILE, EVIDENCE_FILE)
+    )
+    for name in names:
         with contextlib.suppress(OSError):
             _unlink_fsynced(run_dir / name)
 
@@ -1154,6 +1270,15 @@ def _write_final_or_outcome(
 ) -> DeliverOutcome:
     record = dataclasses.replace(record, retained_worktrees=retained)
     try:
+        if record.ready:
+            persisted = _read_delivery_evidence(run_dir)
+            if persisted and persisted.review_fields:
+                record = dataclasses.replace(
+                    record,
+                    ready_evidence_digest=_digest(
+                        json.dumps(persisted.to_dict(), sort_keys=True).encode()
+                    ),
+                )
         record_path = write_delivery_record(run_dir, record)
     except OSError:
         return _attach_retained(
@@ -1293,6 +1418,7 @@ def _gate_and_mark_draft(
 
     review_wt: ReviewWorktree | None = None
     gate: PrReadyOutcome
+    extra: ReviewResult | None = None
     try:
         with contextlib.ExitStack() as review_stack:
             if plan.review.level != "family" and reviewer is not None:
@@ -1308,8 +1434,10 @@ def _gate_and_mark_draft(
                 wt_path = review_stack.enter_context(review_wt)
 
                 def scoped(request: CrossFamilyReviewRequest) -> ReviewResult:
+                    nonlocal extra
                     assert reviewer is not None
-                    return reviewer(dataclasses.replace(request, repo=wt_path))
+                    extra = reviewer(dataclasses.replace(request, repo=wt_path))
+                    return extra
 
                 gate_reviewer: CrossFamilyReviewer | None = scoped
             else:
@@ -1338,7 +1466,15 @@ def _gate_and_mark_draft(
                     checks=ev.checks,
                     collected_at=stamp,
                     ci_polls=ev.polls,
+                    producer_families=plan.review.implementer_families,
+                    fixer_families=(),
                 )
+                evidence = _bind_review(run_dir, plan, evidence, extra)
+                has_raw_review = bool(evidence.review_fields.get("raw_ref"))
+                if not has_raw_review and getattr(request, "content_digest", None):
+                    return PrReadyOutcome(
+                        False, PrReadyReason.REVIEW_FAILED, "review_coverage_unverified"
+                    )
                 try:
                     _write_delivery_evidence(run_dir, evidence)
                 except OSError:
@@ -1558,6 +1694,14 @@ def _adopt_ready_pr(
         )
 
     # Ordinary revalidation on current accepted head without calling `gh pr ready`.
+    extra: ReviewResult | None = None
+
+    def capture(request: CrossFamilyReviewRequest) -> ReviewResult:
+        nonlocal extra
+        assert reviewer is not None
+        extra = reviewer(request)
+        return extra
+
     ev, rev_retained = revalidate_head(
         plan,
         pr_url=snapshot.url,
@@ -1566,7 +1710,7 @@ def _adopt_ready_pr(
         home=home,
         repository=origin_repo,
         repository_key=identity_key,
-        reviewer=reviewer,
+        reviewer=capture if reviewer is not None else None,
         runner=active_runner,
         deadline_s=deadline_s,
         holder_scan=holder_scan,
@@ -1602,7 +1746,7 @@ def _adopt_ready_pr(
         ci_polls=ev.polls,
     )
     try:
-        _write_delivery_evidence(run_dir, evidence)
+        _write_delivery_evidence(run_dir, _bind_review(run_dir, plan, evidence, extra))
     except OSError:
         return _attach_retained(
             _outcome(

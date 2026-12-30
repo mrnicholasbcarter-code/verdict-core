@@ -65,6 +65,12 @@ def _isolate_verdict_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "VERDICT_CONTROLLER_LAUNCH",
         "VERDICT_CONTROLLER_OPERATION",
         "VERDICT_CONTROLLER_CGROUP_ROOT",
+        "VERDICT_HINDSIGHT_TOKEN",
+        "VERDICT_HINDSIGHT_URL",
+        "VERDICT_HINDSIGHT_BACKEND",
+        "VERDICT_HINDSIGHT_GCP_URL",
+        "VERDICT_HINDSIGHT_CLOUDFLARE_URL",
+        "VERDICT_HINDSIGHT_BANK",
     ):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("VERDICT_RECEIPTS_DB", ":memory:")

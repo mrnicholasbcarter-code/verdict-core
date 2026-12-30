@@ -26,6 +26,8 @@ Event ``data`` conventions read by the receipt (extra keys are ignored):
   ``route_id``, ``blocking``                       * ``reassign``/``cooldown``/``controller``: free-form
 * ``hydrate``: ``context_bytes``, ``prompt_tokens_estimated``, ``sources`` list (projected as
   ``sources_count``), ``truncated`` — per-attempt context-pack evidence (omitted when absent)
+* ``pack_miss``: ``slicing_miss``, ``research_miss`` — PK1 miss attribution after a failed check
+* ``pack_withdraw``: ``item_ids`` — global-pack items withdrawn after a verified contradiction
 
 ``no_change_nodes`` is a derived summary of implement nodes whose validated
 attempt emitted an ok ``no_change`` barrier (zero file changes). It is omitted
@@ -495,6 +497,9 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
                     pending_route = ""
                     pending_effort = None
             row["fault_injected"] = bool(row["fault_injected"] or data.get("fault_injected"))
+            fault_type = data.get("fault_type")
+            if isinstance(fault_type, str) and fault_type:
+                row["fault_type"] = fault_type
             if event.type == "terminal":
                 ok = data.get("ok") is True
                 row["outcome"] = "success" if ok else "failure"
@@ -1059,6 +1064,31 @@ def build_run_receipt(
     # Derived, omitted when empty so committed proof receipts still verify.
     if no_change_nodes:
         receipt["no_change_nodes"] = no_change_nodes
+    pack_misses = [e for e in current if e.type == "pack_miss"]
+    if pack_misses:
+        slicing = 0
+        research = 0
+        for event in pack_misses:
+            try:
+                slicing += int(event.data.get("slicing_miss") or 0)
+            except (TypeError, ValueError):
+                slicing += 0
+            try:
+                research += int(event.data.get("research_miss") or 0)
+            except (TypeError, ValueError):
+                research += 0
+        receipt["slicing_miss"] = slicing
+        receipt["research_miss"] = research
+    pack_withdrawals = [e for e in current if e.type == "pack_withdraw"]
+    if pack_withdrawals:
+        receipt["pack_withdrawals"] = [
+            {
+                "seq": event.seq,
+                "node_id": event.node_id,
+                "item_ids": list(event.data.get("item_ids") or []),
+            }
+            for event in pack_withdrawals
+        ]
     # route identity tracking: add route_identity_warning if any successful attempt had a mismatch
     if has_successful_mismatch:
         receipt["route_identity_warning"] = (

@@ -51,6 +51,15 @@ def test_ready_green_checks_do_not_authorize_merge(tmp_path: Path) -> None:
 def _write_evidence(
     run_dir: Path, *, repository: str, head: str = HEAD, review_status: str = "PASS"
 ) -> None:
+    import hashlib
+
+    raw_payload = {
+        "head": head,
+        "manifest": {"coverage": {"selected": ["pkg/widget.py"], "completed": ["pkg/widget.py"]}},
+    }
+    raw = (json.dumps(raw_payload, sort_keys=True) + "\n").encode()
+    raw_path = run_dir / "review-raw.json"
+    raw_path.write_bytes(raw)
     payload = {
         "schema": "verdict.delivery-ready-evidence/v1",
         "repository": repository,
@@ -59,7 +68,15 @@ def _write_evidence(
         "reviewer_route": "review/other-family",
         "reviewer_family": "other",
         "review_status": review_status,
-        "review_digest": "sha256:" + ("a" * 64),
+        "review_digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+        "raw_ref": str(raw_path),
+        "head_at_start": head,
+        "head_at_end": head,
+        "diff_digest": "sha256:" + ("d" * 64),
+        "findings_lost": 0,
+        "unresolved_findings": 0,
+        "producer_families": ["producer"],
+        "fixer_families": [],
         "checks": [{"name": "lint", "status": "completed", "conclusion": "success"}],
         "collected_at": "2026-12-25T00:00:00Z",
         "ci_polls": 1,
@@ -189,16 +206,23 @@ def test_ci_repair_enabled_policy_runs_injected_primitives(tmp_path: Path) -> No
     def repair_flow(**_kwargs: Any) -> None:
         calls.append("repair")
 
+    def create_worktree(_head: str, destination: Path) -> Path:
+        calls.append("worktree")
+        destination.mkdir(parents=True)
+        return destination
+
+    def read_repair_checks(_worktree: Path) -> Any:
+        calls.append("rerun")
+        return red["checks"]
+
     deps = _wait_deps(
         check_reader=lambda _head: red,
         repair_policy=policy,
         repair_command=["pytest", "-q"],
         repair_command_exec=lambda _argv, _cwd: (0, "passed locally"),
-        repair_worktree_create=lambda _head, destination: (
-            calls.append("worktree") or destination.mkdir(parents=True) or destination
-        ),
+        repair_worktree_create=create_worktree,
         repair_flow=repair_flow,
-        repair_check_reader=lambda _worktree: calls.append("rerun") or red["checks"],
+        repair_check_reader=read_repair_checks,
     )
     wait_port = make_wait_checks_port(root=repo, home=home, issue=42, deps=deps)
     repair_port = make_ci_repair_port(root=repo, home=home, issue=42, deps=deps)
@@ -229,8 +253,8 @@ def test_ci_repair_success_pushes_and_returns_repair_completed(tmp_path: Path) -
         commands.append(tuple(argv))
         return (0, "passed")
 
-    def repair_flow(**_kwargs: Any) -> str:
-        return new_head
+    def repair_flow(**_kwargs: Any) -> dict[str, str]:
+        return {"head": new_head, "fixer_family": "GPT"}
 
     deps = _wait_deps(
         check_reader=lambda _head: red,
@@ -257,7 +281,29 @@ def test_ci_repair_success_pushes_and_returns_repair_completed(tmp_path: Path) -
     )
     assert done.fields["evidence"]["pushed"] is True
     assert done.fields["evidence"]["new_head"] == new_head
+    assert done.fields["evidence"]["fixer_family"] == "gpt"
     assert any(cmd[:2] == ("git", "push") for cmd in commands)
+    from verdict.orchestration.deliver_service import read_delivery_record
+
+    record = read_delivery_record(home / "repos" / identity.key / "runs" / result.story_id)
+    assert record is not None and record.integration_commit == HEAD
+
+    live_checks = [{"name": "lint", "status": "completed", "conclusion": "success"}]
+    wait_port = make_wait_checks_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_wait_deps(
+            pr_reader=lambda _url: {"state": "OPEN", "head_sha": new_head},
+            check_reader=lambda _head: {
+                "state": "green",
+                "head_sha": new_head,
+                "checks": live_checks,
+            },
+        ),
+    )
+    checked, _identity = _resume(repo, home, StoryState.WAIT_CHECKS, wait_port)
+    assert checked.state is StoryState.READY
 
 
 def test_ci_repair_third_attempt_stops_before_running(tmp_path: Path) -> None:
@@ -274,6 +320,15 @@ def test_ci_repair_third_attempt_stops_before_running(tmp_path: Path) -> None:
 
     def repair_flow(**_kwargs: Any) -> None:
         calls.append("repair")
+
+    def create_worktree(_head: str, destination: Path) -> Path:
+        calls.append("worktree")
+        destination.mkdir(parents=True)
+        return destination
+
+    def read_repair_checks(_worktree: Path) -> Any:
+        calls.append("rerun")
+        return red["checks"]
 
     deps = _wait_deps(
         check_reader=lambda _head: red,

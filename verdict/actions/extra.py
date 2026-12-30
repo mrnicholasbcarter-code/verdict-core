@@ -885,9 +885,13 @@ def _action_prove_at_rest_census(**kwargs: Any) -> ActionResult:
             data={"error": f"cannot read inventory file: {exc}"}, ok=False, exit_code=2
         )
     now = datetime.now(timezone.utc)
+    state_path = kwargs.get("state_path")
+    resolved_cache = Path(state_path).expanduser() if state_path else default_cache_path()
+    cache: HealthCache | None = None
     if isinstance(raw, Mapping) and "inventory" in raw:
+        cache = HealthCache(resolved_cache)
         routes = routes_from_evidence(
-            raw.get("inventory") or [], raw.get("connections") or [], now=now
+            raw.get("inventory") or [], raw.get("connections") or [], now=now, health_cache=cache
         )
     elif isinstance(raw, list):
         from verdict.orchestration.contracts import CapacityClass
@@ -924,9 +928,8 @@ def _action_prove_at_rest_census(**kwargs: Any) -> ActionResult:
             ok=False,
             exit_code=2,
         )
-    state_path = kwargs.get("state_path")
-    resolved_cache = Path(state_path).expanduser() if state_path else default_cache_path()
-    cache = HealthCache(resolved_cache)
+    if cache is None:
+        cache = HealthCache(resolved_cache)
     data = census_report(routes, cache, now=now)
     data["inventory_path"] = str(resolved_inventory)
     return ActionResult(data=data)

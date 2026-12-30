@@ -58,9 +58,9 @@ class OutcomeShadowNotConfiguredError(ValueError):
 
 # Bounds applied BEFORE verify_run_receipt / receipt rebuild.
 DEFAULT_MAX_ROOTS = 8
-DEFAULT_MAX_EVENTS_BYTES = 2_000_000
+DEFAULT_MAX_EVENTS_BYTES = 8_388_608
 DEFAULT_MAX_EVENTS_LINES = 20_000
-DEFAULT_MAX_RECEIPT_BYTES = 512_000
+DEFAULT_MAX_RECEIPT_BYTES = 4_194_304
 # Index entries checked per resolve when the roots env var is absent.
 DEFAULT_MAX_INDEX_CANDIDATES = 32
 DEFAULT_MAX_INDEX_TAIL_BYTES = 64_000
@@ -668,7 +668,7 @@ def load_verified_outcome_observations(
 
     Discovers ``implement``-role attempts per root with
     :func:`load_shadow_rows_from_run` (same bounds as the shadow reader: caps
-    8 roots / 2MB events / 20000 lines / 512KB receipt), then joins only
+    8 roots / 8MiB events / 20000 lines / 4MiB receipt), then joins only
     independently verified ``checker_result`` rows via
     :func:`load_checked_attempts`. Only a joined row supplies
     ``observed_at``/``quality_credit``; nothing here fabricates or falls back

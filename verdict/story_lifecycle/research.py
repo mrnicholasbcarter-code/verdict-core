@@ -2,15 +2,84 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from verdict.context_pack import ContextPack, ContextPackCompiler, ContextPlan
+from verdict.providers.collect import collect_provider_units
+from verdict.providers.sha import resolve_source_sha
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 
 Runner = Callable[..., Any]
+
+_HEX40_RE = re.compile(r"[0-9a-fA-F]{40}")
+_HEX64_RE = re.compile(r"[0-9a-fA-F]{64}")
+_RISK_TIERS = frozenset({"low", "medium", "high"})
+
+
+def _optional_hex_field(evidence: Mapping[str, Any], key: str, pattern: re.Pattern[str]) -> str:
+    """Absent or unparseable optional evidence records unproven; malformed types stay invalid."""
+    value = evidence.get(key)
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"design_approval_evidence_invalid:{key}")
+    return value if pattern.fullmatch(value) else ""
+
+
+def _declared_risk(evidence: Mapping[str, Any]) -> str:
+    """Absent or unparseable risk records ``risk_undeclared`` and never authorizes."""
+    declared = evidence.get("risk_tier")
+    recorded = evidence.get("risk")
+    if declared is not None and recorded is not None and declared != recorded:
+        raise ValueError("design_approval_evidence_invalid:risk")
+    value = declared if declared is not None else recorded
+    if isinstance(value, str) and value in _RISK_TIERS:
+        return value
+    return "risk_undeclared"
+
+
+def _optional_fingerprint(evidence: Mapping[str, Any]) -> list[list[Any]]:
+    """Preserve an absent or empty fingerprint; malformed entries stay invalid."""
+    value = evidence.get("tasks_fingerprint")
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("design_approval_evidence_invalid:tasks_fingerprint")
+    items: list[list[Any]] = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            raise ValueError("design_approval_evidence_invalid:tasks_fingerprint")
+        number, flag, digest = item
+        if not isinstance(number, str) or not isinstance(flag, bool) or not isinstance(digest, str):
+            raise ValueError("design_approval_evidence_invalid:tasks_fingerprint")
+        items.append([number, flag, digest])
+    return items
+
+
+def record_design_approval(lease: StoryLease, evidence: Mapping[str, Any]) -> None:
+    """Record design approval; absent or unparseable optional evidence stays unproven."""
+    if not isinstance(evidence, Mapping):
+        raise ValueError("design_approval_evidence_invalid:evidence")
+    design_digest = _optional_hex_field(evidence, "design_digest", _HEX64_RE)
+    spec_revision_digest = _optional_hex_field(evidence, "spec_revision_digest", _HEX64_RE)
+    merge_sha = _optional_hex_field(evidence, "merge_sha", _HEX40_RE)
+    risk = _declared_risk(evidence)
+    fingerprint = _optional_fingerprint(evidence)
+    lease.append(
+        "design_approved",
+        {
+            "design_digest": design_digest,
+            "spec_revision_digest": spec_revision_digest,
+            "tasks_fingerprint": fingerprint,
+            "risk": risk,
+            "merge_sha": merge_sha,
+        },
+    )
 
 
 class ResearchBasis:
@@ -63,6 +132,45 @@ class ResearchBasis:
         revision = self._read_head(repository)
         self._append("execution_base", {"base_revision": revision}, fence=fence)
         return revision
+
+    def node_pack(
+        self,
+        node: Any,
+        *,
+        repo: Path,
+        token_budget: int = 2048,
+        run_dir: Path | None = None,
+        query: str | None = None,
+        source_sha: str | None = None,
+        timeout_seconds: float = 1.5,
+    ) -> ContextPack:
+        """Compile a provenance-bound node pack from the provider stack."""
+        objective = query or str(getattr(node, "objective", "") or "context")
+        owned = tuple(getattr(node, "owned_files", ()) or ())
+        required = tuple(getattr(node, "required_context", ()) or ())
+        depends = tuple(getattr(node, "depends_on", ()) or ())
+        node_id = str(getattr(node, "node_id", "") or "node")
+        sha = source_sha or resolve_source_sha(repo)
+        units, _omissions, _observed = collect_provider_units(
+            repo=repo,
+            query=objective,
+            token_budget=token_budget,
+            source_sha=sha,
+            timeout_seconds=timeout_seconds,
+            node_id=node_id,
+            owned_files=owned,
+            required_context=required,
+            run_dir=run_dir,
+            depends_on=depends,
+        )
+        plan = ContextPlan(
+            plan_id=f"node-pack:{node_id}",
+            candidate_id="research-basis",
+            token_budget=token_budget if token_budget >= 1 else 1,
+        )
+        if token_budget < 1:
+            units = ()
+        return ContextPackCompiler().compile_units(units, plan)
 
     def pack_node(
         self,

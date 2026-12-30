@@ -93,6 +93,16 @@ from verdict.orchestration.effort import (
     task_kind_for_node,
 )
 from verdict.orchestration.explain import missing_proof_hint
+from verdict.orchestration.forwarding import write_validated_results
+from verdict.orchestration.global_pack import (
+    GlobalPackError,
+    attribute_misses,
+    extract_facts,
+    load_global_pack,
+    load_slice_sidecar,
+    save_global_pack,
+    withdraw_contradicted,
+)
 from verdict.orchestration.health_cache import (
     PERMIT_PROOF_MAX_VALIDITY_SECONDS,
     DispatchPermit,
@@ -245,6 +255,19 @@ async def subprocess_runner(argv: Sequence[str], cwd: Path, timeout: float) -> t
     try:
         child_env = dict(os.environ)
         scrub_fencing_env(child_env)
+        if child_env.get("VERDICT_S06_CI_FAILURE") == "1":
+            from verdict.orchestration.s06_faults import record_fault_evidence
+
+            record_fault_evidence(
+                {
+                    "fault_type": "ci_failure",
+                    "fault_fired": True,
+                    "ci_gate_failed": True,
+                    "source": "repo_gate",
+                    "detail": "s06 ci_failure injected",
+                }
+            )
+            return 1, "s06 ci_failure injected"
         process = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(cwd),
@@ -1999,6 +2022,9 @@ class DagRuntime:
         run.history.append(
             {"attempt": run.attempt, "route_id": "", "outcome": "validated", "commit": base}
         )
+        write_validated_results(
+            self.run_dir, node, output="", git_head=base, repo=self.repo, base=base
+        )
         self._set(run, NodeState.VALIDATED, commit=base)
 
     def _hydrator_takes_budget(self) -> bool:
@@ -2451,6 +2477,7 @@ class DagRuntime:
                     error=terminal.error,
                     attempt=run.attempt,
                     fault_injected=terminal.executor_kind == "fault-injected",
+                    **({"fault_type": terminal.fault_type} if terminal.fault_type else {}),
                     **(
                         {
                             "usage": {
@@ -2548,6 +2575,9 @@ class DagRuntime:
                     return False
                 self._set(run, NodeState.TERMINAL_SUCCESS)
                 verdict = await self._validate(run, worktree, base)
+                self._update_global_pack_after_validate(
+                    node, terminal.output, verdict, failed=verdict is not None
+                )
                 if verdict is not None:
                     failed = WorkerTerminal(
                         ok=False, model=run.route_id, error=verdict, harness=terminal.harness
@@ -2612,6 +2642,14 @@ class DagRuntime:
                     }
                 )
                 self._persist_research_pack(node, hydrated, base, evidence)
+                write_validated_results(
+                    self.run_dir,
+                    node,
+                    output=terminal.output,
+                    git_head=run.commit,
+                    repo=self.repo,
+                    base=base,
+                )
                 if force_staged:
                     self._set(
                         run, NodeState.VALIDATED, commit=run.commit, force_staged=force_staged
@@ -2750,6 +2788,56 @@ class DagRuntime:
             (directory / f"{node_id}-a{attempt}.json").write_text(json.dumps(record, indent=1))
         except OSError:
             pass
+
+    def _update_global_pack_after_validate(
+        self, node: WorkNode, verified_text: str, verdict: str | None, *, failed: bool
+    ) -> None:
+        """Withdraw contradicted items, or attribute misses after a failed check."""
+        try:
+            pack = load_global_pack(self.run_dir)
+        except (GlobalPackError, OSError, ValueError):
+            return
+        if not failed:
+            updated = withdraw_contradicted(pack, verified_text, node_id=node.node_id)
+            if updated.pack_id != pack.pack_id:
+                save_global_pack(self.run_dir, updated)
+                withdrawn = [
+                    item.item_id
+                    for item in updated.items
+                    if item.withdrawn
+                    and not any(old.item_id == item.item_id and old.withdrawn for old in pack.items)
+                ]
+                self.events.emit(
+                    "pack_withdraw",
+                    node.node_id,
+                    item_ids=withdrawn,
+                    reason="contradicted_by_verified_result",
+                )
+            return
+        facts = extract_facts(f"{verified_text}\n{verdict or ''}")
+        if not facts:
+            self.events.emit(
+                "pack_miss",
+                node.node_id,
+                slicing_miss=0,
+                research_miss=0,
+                slicing_facts=[],
+                research_facts=[],
+            )
+            return
+        try:
+            node_slice = load_slice_sidecar(self.run_dir, node.node_id, pack)
+        except (GlobalPackError, OSError, ValueError, json.JSONDecodeError):
+            return
+        misses = attribute_misses(pack, node_slice, facts)
+        self.events.emit(
+            "pack_miss",
+            node.node_id,
+            slicing_miss=misses.slicing_miss,
+            research_miss=misses.research_miss,
+            slicing_facts=list(misses.slicing_facts),
+            research_facts=list(misses.research_facts),
+        )
 
     def _persist_research_pack(
         self,
@@ -2990,6 +3078,7 @@ class DagRuntime:
             route_id=run.route_id,
             evidence=failure.evidence[:300],
             fault_injected=terminal.executor_kind == "fault-injected",
+            **({"fault_type": terminal.fault_type} if terminal.fault_type else {}),
             attempt=run.attempt,
             **(
                 {"permit_id": permit.permit_id, "permit_epoch": permit.epoch}

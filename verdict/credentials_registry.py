@@ -250,6 +250,13 @@ CREDENTIALS: tuple[CredentialSpec, ...] = (
         optional=True,
         live_check=None,
     ),
+    CredentialSpec(
+        env_name="VERDICT_HINDSIGHT_TOKEN",
+        purpose="Optional bearer token for live Hindsight recall in worker context packs",
+        features=("context-providers", "worker-context"),
+        optional=True,
+        live_check=None,
+    ),
     # Legacy names - being renamed to TYPESAFE_* by TYPESAFE credentials migration (parallel PR, not yet merged)
     CredentialSpec(
         env_name="OPENJEV_API_KEY",

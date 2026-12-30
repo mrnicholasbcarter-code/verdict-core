@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import email.message
 import functools
 import hashlib
+import http.client
 import json
 import os
 import signal
@@ -57,11 +59,23 @@ from verdict.orchestration.contracts import (
 )
 from verdict.orchestration.credential_pools import POOL_COOLDOWN_CATEGORIES, backend_model, pool_of
 from verdict.orchestration.explain import missing_proof_hint
+from verdict.orchestration.forwarding import build_shared_core_unit, build_upstream_units
+from verdict.orchestration.global_pack import (
+    GlobalPackError,
+    load_or_build_global_pack,
+    observe_repo_revision,
+    pad_to_budget,
+    record_slice_sidecar,
+    refresh_stale_items,
+    save_global_pack,
+    slice_for_node,
+)
 from verdict.orchestration.harness import DEFAULT_REGISTRY
 from verdict.orchestration.planner import FrontierPlanner, PlanValidationError, hydrate_node_prompt
 from verdict.orchestration.worker_context import (
     ResearchPack,
     WorkerPrompt,
+    merge_coordinator_context,
     observe_research_sources,
     project_research_pack,
     reuse_research_pack,
@@ -82,6 +96,33 @@ from verdict.orchestration.receipt import (
     write_run_receipt,
 )
 from verdict.orchestration.runtime import DagRuntime, DispatchAuthority, RuntimePolicy
+
+
+def _clean_repo_revision(repo: Path) -> str | None:
+    """Return HEAD only for a clean worktree eligible for global-pack reuse."""
+    try:
+        status = subprocess.run(
+            [
+                "git",
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--",
+                ".",
+                ":(exclude).verdict/runs",
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+        if status.stdout.strip():
+            return None
+        return observe_repo_revision(repo)
+    except (OSError, subprocess.SubprocessError, GlobalPackError):
+        return None
+
 
 # OpenSpec spec_changed marker
 SPEC_CHANGED = "spec_changed"
@@ -190,11 +231,106 @@ def _get_json(url: str, *, api_key: str | None, timeout: float) -> Any:
         return json.loads(response.read(64 * 1024 * 1024))
 
 
+#: One gateway read, retries included. Selection makes two, and acceptance stops
+#: ``choose`` after 180 seconds and systemd stops the Prime sync after 90.
+_GATEWAY_READ_BUDGET = 60.0
+
+
+def _get_json_retry(
+    url: str,
+    *,
+    api_key: str | None,
+    timeout: float,
+    budget: float = _GATEWAY_READ_BUDGET,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Any:
+    deadline = clock() + budget
+    last: BaseException | None = None
+    kind = "connection dropped"
+    attempts = 0
+    for attempt in range(1, 4):
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        attempts = attempt
+        try:
+            return _get_json(url, api_key=api_key, timeout=min(timeout, remaining))
+        except urllib.error.HTTPError as exc:
+            last, kind = exc, f"HTTP {exc.code}"
+            if exc.code not in {502, 503, 504}:
+                raise
+        except urllib.error.URLError as exc:
+            last = exc
+            if isinstance(exc.reason, TimeoutError):
+                kind = "timeout"
+            elif isinstance(exc.reason, ConnectionRefusedError):
+                kind = "connection refused"
+            elif isinstance(
+                exc.reason, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
+            ):
+                kind = "connection dropped"
+            else:
+                raise
+        except TimeoutError as exc:
+            last, kind = exc, "timeout"
+        except (http.client.IncompleteRead, http.client.BadStatusLine) as exc:
+            last, kind = exc, "connection dropped"
+        except (
+            ConnectionRefusedError,
+            ConnectionResetError,
+            BrokenPipeError,
+            ConnectionAbortedError,
+        ) as exc:
+            last = exc
+            kind = (
+                "connection refused"
+                if isinstance(exc, ConnectionRefusedError)
+                else "connection dropped"
+            )
+        if attempt == 3:
+            break
+        remaining = deadline - clock()
+        if remaining <= 0:
+            break
+        sleep(min((1, 3)[attempt - 1], remaining))
+    if last is None:
+        raise OrchestrationError("gateway GET deadline expired (0 attempts)")
+    message = f"gateway GET failed ({kind}; {attempts} attempts)"
+    if isinstance(last, urllib.error.HTTPError):
+        raise urllib.error.HTTPError(
+            "", last.code, message, email.message.Message(), None
+        ) from None
+    if isinstance(last, (urllib.error.URLError, http.client.HTTPException)):
+        raise urllib.error.URLError(message) from None
+    raise type(last)(message) from None
+
+
 def fetch_inventory(
-    gateway: str, *, api_key: str | None, timeout: float = 30
+    gateway: str,
+    *,
+    api_key: str | None,
+    timeout: float | None = None,
+    budget: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
     """DISCOVERED: live OmniRoute /v1/models rows (discovery only, not availability)."""
-    raw = _get_json(gateway.rstrip("/") + "/v1/models", api_key=api_key, timeout=timeout)
+    effective_timeout = 30 if timeout is None else timeout
+    if budget is not None:
+        effective_budget = budget
+    elif timeout is not None:
+        effective_budget = float(timeout)
+    else:
+        effective_budget = _GATEWAY_READ_BUDGET
+    raw = _get_json_retry(
+        gateway.rstrip("/") + "/v1/models",
+        api_key=api_key,
+        timeout=effective_timeout,
+        budget=effective_budget,
+        clock=clock,
+        sleep=sleep,
+    )
     data = raw.get("data") if isinstance(raw, Mapping) else None
     if not isinstance(data, list):
         raise OrchestrationError("OmniRoute /v1/models returned no data array")
@@ -255,7 +391,14 @@ def sanitize_connections(raw: Any) -> list[dict[str, Any]]:
 
 
 def fetch_connections(
-    gateway: str, *, api_key: str | None, timeout: float = 30, include_quota: bool = False
+    gateway: str,
+    *,
+    api_key: str | None,
+    timeout: float | None = None,
+    include_quota: bool = False,
+    budget: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
     if "VERDICT_CONNECTIONS_SNAPSHOT" in os.environ:
         from verdict.orchestration.connections_snapshot import read_connections_snapshot
@@ -268,10 +411,24 @@ def fetch_connections(
     providers_key = (
         resolve_management_token() if origin == "http://127.0.0.1:20128" else None
     ) or api_key
-    raw = _get_json(origin + "/api/providers", api_key=providers_key, timeout=timeout)
+    effective_timeout = 30 if timeout is None else timeout
+    if budget is not None:
+        effective_budget = budget
+    elif timeout is not None:
+        effective_budget = float(timeout)
+    else:
+        effective_budget = _GATEWAY_READ_BUDGET
+    raw = _get_json_retry(
+        origin + "/api/providers",
+        api_key=providers_key,
+        timeout=effective_timeout,
+        budget=effective_budget,
+        clock=clock,
+        sleep=sleep,
+    )
     rows = raw.get("connections") if isinstance(raw, Mapping) else raw
     if include_quota and isinstance(rows, list):
-        attach_quota(rows, gateway, api_key=api_key, timeout=min(timeout, 10))
+        attach_quota(rows, gateway, api_key=api_key, timeout=min(effective_timeout, 10))
     return sanitize_connections(raw)
 
 
@@ -1369,6 +1526,7 @@ async def run_golden_path(
         context_budget_bytes: int = 60_000,
         context_plan: ContextPlan | None = None,
         mandatory_suffix: str = "",
+        constraints: str = "",
     ) -> WorkerPrompt:
         """Hydrate a node prompt, reusing a persisted research pack when available.
 
@@ -1380,7 +1538,58 @@ async def run_golden_path(
         """
         pack_path = run_dir / "context_artifacts" / f"{node.node_id}.json"
         prepared = None
-        if pack_path.exists():
+        repo_revision = _clean_repo_revision(cwd) or ""
+        if repo_revision:
+            try:
+                global_pack = load_or_build_global_pack(run_dir, graph, repo=cwd, goal=goal)
+                global_pack = refresh_stale_items(global_pack, cwd)
+                save_global_pack(run_dir, global_pack)
+                node_slice = slice_for_node(
+                    global_pack,
+                    node,
+                    repo=cwd,
+                    max_context_bytes=context_budget_bytes,
+                    context_plan=context_plan,
+                    mandatory_prompt_tokens=estimate_tokens(mandatory_suffix) + 1,
+                )
+                record_slice_sidecar(run_dir, node_slice)
+                core_items = tuple(item for item in node_slice.items if item.scope.shared_core)
+                if not core_items:
+                    core_items = node_slice.items[:1]
+                core_text = "\n".join(item.content for item in core_items)
+                core_slice = node_slice.__class__(
+                    node.node_id,
+                    node_slice.pack_id,
+                    tuple(item.item_id for item in core_items),
+                    core_items,
+                    node_slice.omitted_item_ids,
+                    node_slice.context.__class__(
+                        core_text, None, node_slice.context.budget_source, ()
+                    ),
+                )
+                control = pad_to_budget(core_slice, node_slice, global_pack.items)
+                control_path = run_dir / "context_artifacts" / f"{node.node_id}.control.json"
+                control_path.write_text(
+                    json.dumps(
+                        {
+                            "node_id": node.node_id,
+                            "pack_id": control.pack_id,
+                            "item_ids": list(control.item_ids),
+                            "tokens": estimate_tokens(control.context.text),
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                prepared = node_slice.context
+            except GlobalPackError:
+                # A bound pack that cannot be rebuilt is not replaced by a silent fallback.
+                raise
+            except (OSError, ValueError, json.JSONDecodeError):
+                prepared = None
+        if prepared is None and pack_path.exists():
             try:
                 research = ResearchPack.from_dict(json.loads(pack_path.read_text()))
                 repo_revision = _git_head(cwd)
@@ -1399,9 +1608,10 @@ async def run_golden_path(
             except (ValueError, OSError, json.JSONDecodeError, subprocess.SubprocessError):
                 # Stale pack or unreadable worktree: build fresh context.
                 prepared = None
+        prompt: WorkerPrompt
         if prepared is not None:
             try:
-                return hydrate_node_prompt(
+                prompt = hydrate_node_prompt(
                     node,
                     repo=cwd,
                     goal=goal,
@@ -1415,15 +1625,71 @@ async def run_golden_path(
             except ValueError:
                 # Prepared context exceeds the budget: build fresh instead.
                 prepared = None
-        return hydrate_node_prompt(
-            node,
-            repo=cwd,
+                prompt = hydrate_node_prompt(
+                    node,
+                    repo=cwd,
+                    goal=goal,
+                    max_context_bytes=context_budget_bytes,
+                    max_prompt_bytes=context_budget_bytes,
+                    context_plan=context_plan,
+                    mandatory_suffix=mandatory_suffix,
+                    structured=True,
+                )
+        else:
+            prompt = hydrate_node_prompt(
+                node,
+                repo=cwd,
+                goal=goal,
+                max_context_bytes=context_budget_bytes,
+                max_prompt_bytes=context_budget_bytes,
+                context_plan=context_plan,
+                mandatory_suffix=mandatory_suffix,
+                structured=True,
+            )
+        shared, shared_omissions = build_shared_core_unit(
+            run_id=run_dir.name,
             goal=goal,
+            constraints=constraints,
+            required_context=node.required_context,
+        )
+        upstream, upstream_omissions = build_upstream_units(
+            run_dir=run_dir, run_id=run_dir.name, node=node
+        )
+        extra = tuple(unit for unit in ((shared,) if shared is not None else ()) + upstream)
+        merged = merge_coordinator_context(
+            prompt.context,
+            extra,
+            (*shared_omissions, *upstream_omissions),
+            repo=cwd,
             max_context_bytes=context_budget_bytes,
-            max_prompt_bytes=context_budget_bytes,
             context_plan=context_plan,
-            mandatory_suffix=mandatory_suffix,
-            structured=True,
+            mandatory_prompt_tokens=prompt.mandatory_prompt_tokens,
+        )
+        if merged.text and merged.text != prompt.context.text:
+            text = prompt.text.replace(prompt.context.text, merged.text, 1)
+        elif merged.text and prompt.context.text not in prompt.text:
+            text = prompt.text + "\n" + merged.text
+        else:
+            text = prompt.text
+        if merged.pack is not None:
+            try:
+                from verdict.story_lifecycle.ledger import StageLedger
+                from verdict.story_lifecycle.research import ResearchBasis
+
+                story_id = run_dir.name
+                ledger = StageLedger(run_dir, story_id)
+                ResearchBasis(ledger).record_context_consumption(
+                    merged.pack,
+                    expected_digest=merged.pack.digest,
+                    consumer_role="worker",
+                    run_id=run_dir.name,
+                    story_id=story_id,
+                    fence=1,
+                )
+            except (OSError, ValueError):
+                pass
+        return WorkerPrompt(
+            text, merged, prompt.mandatory_prompt_tokens, prompt.mandatory_prompt_bytes
         )
 
     def prompt_for(
@@ -1442,6 +1708,7 @@ async def run_golden_path(
             context_budget_bytes=context_budget_bytes,
             context_plan=context_plan,
             mandatory_suffix=mandatory_suffix,
+            constraints=constraints,
         )
 
     runtime = DagRuntime(

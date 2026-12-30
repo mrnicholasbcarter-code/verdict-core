@@ -44,6 +44,7 @@ from verdict.story_lifecycle.machine import (
     block_not_installed,
     transition,
 )
+from verdict.story_lifecycle.recovery import recover_takeover
 from verdict.story_lifecycle.repository import repository_state_dir
 from verdict.story_lifecycle.research import ResearchBasis
 
@@ -192,6 +193,10 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             return StoryResult(StoryState.FAILED, story_id)
         if state in _STOPPED:
             return StoryResult(state, story_id)
+        if lease.recovering or state is StoryState.RECOVERING:
+            state = recover_takeover(state, ledger=ledger, lease=lease)
+            if state in _STOPPED:
+                return StoryResult(state, story_id)
         reconcile_reader = ports.reconcile_run
 
         def _reconcile() -> Mapping[str, Any] | None:

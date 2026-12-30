@@ -224,6 +224,8 @@ def _wait_deps(**overrides: Any) -> dict[str, Any]:
         },
         "clock": lambda: 1_798_156_800.0,
         "ci_deadline_s": 3600,
+        "ready_marker": lambda _url, _head: {"ready": True},
+        "diff_digest_reader": lambda _base, _head: "sha256:" + ("d" * 64),
     }
     deps.update(overrides)
     return deps

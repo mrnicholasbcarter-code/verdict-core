@@ -107,6 +107,14 @@ def repo(tmp_path):
     return root
 
 
+@pytest.fixture(autouse=True)
+def _isolate_live_providers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "verdict.orchestration.worker_context.collect_provider_units",
+        lambda **kwargs: ((), (), "unknown"),
+    )
+
+
 def expected_revision(repo, path):
     if path == "code://symbols":
         return subprocess.check_output(

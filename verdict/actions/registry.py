@@ -173,6 +173,15 @@ LAUNCH: dict[str, LaunchSpec] = {
         entry="verdict.orchestration.deliver_service:deliver_run",
         section="Orchestration",
     ),
+    "self-build-proof": LaunchSpec(
+        reason=(
+            "main (SelfBuildProof.run_proof): runs doctor, story lifecycle, S06 "
+            "metrics and labeled fault recovery, writing a proof report; "
+            "long-running proof pipeline"
+        ),
+        entry="verdict.orchestration.self_build_proof:run_proof_entry",
+        section="Health",
+    ),
     "closeout.run": LaunchSpec(
         reason=(
             "run_command (cycle.run_story): takes the closeout lock, then runs each declared "
@@ -274,6 +283,16 @@ LAUNCH: dict[str, LaunchSpec] = {
             "VERDICT_HOME/fusion-bench/; long-running benchmark tool"
         ),
         entry="verdict.fusion_plan_bench:run_fusion_plan_bench",
+        section="Development",
+    ),
+    "bench.research-pack": LaunchSpec(
+        reason=(
+            "_cmd_bench_research_pack (run_research_pack_bench): RS1 three-arm "
+            "research-stage bench comparing a retrieval pack, free researchers "
+            "plus synthesis, and a size-matched control; writes a JSON report; "
+            "long-running benchmark tool"
+        ),
+        entry="verdict.research_pack_bench:run_research_pack_bench",
         section="Development",
     ),
     "benchmark": LaunchSpec(

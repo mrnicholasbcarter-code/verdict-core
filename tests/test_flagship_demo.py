@@ -26,6 +26,28 @@ from verdict.trusted_change_report import canonical_report_payload, compute_repo
 ROOT = Path(__file__).parents[1]
 
 
+def test_readiness_digest_import_does_not_require_cryptography() -> None:
+    script = """
+import builtins
+original_import = builtins.__import__
+def guarded_import(name, *args, **kwargs):
+    if name == 'cryptography' or name.startswith('cryptography.'):
+        raise ModuleNotFoundError('blocked cryptography for isolated import test')
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = guarded_import
+from verdict.story_lifecycle.readiness import git_diff_digest
+assert callable(git_diff_digest)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_fixture_has_one_eligible_candidate_and_explains_exclusions() -> None:
     result = build_demo_result()
 

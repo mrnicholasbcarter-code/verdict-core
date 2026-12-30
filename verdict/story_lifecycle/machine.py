@@ -211,6 +211,23 @@ def transition(
             lease.append("merge_observed", dict(evidence))
         else:
             ledger.append("merge_observed", dict(evidence), fence=fence)
+    target = item.target
+    if event == StoryEvent.RECOVERY_COMPLETED:
+        resume = evidence.get("resume_state")
+        if resume is not None:
+            try:
+                restored = StoryState(str(resume))
+            except ValueError as exc:
+                raise InvalidTransitionError("invalid_transition") from exc
+            if restored in {
+                StoryState.RECOVERING,
+                StoryState.MERGE,
+                StoryState.DONE,
+                StoryState.CANCELLED,
+                StoryState.FAILED,
+            }:
+                raise InvalidTransitionError("invalid_transition")
+            target = restored
     if event == StoryEvent.MERGE_WAIT_STARTED and (
         not evidence.get("repository")
         or not evidence.get("base_branch")
@@ -220,7 +237,7 @@ def transition(
         raise InvalidTransitionError("merged_head_mismatch")
     if not item.guard(evidence):
         raise InvalidTransitionError("invalid_transition")
-    fields: dict[str, Any] = {"from": state.value, "to": item.target.value, "event": event.value}
+    fields: dict[str, Any] = {"from": state.value, "to": target.value, "event": event.value}
     if event == StoryEvent.BLOCK:
         fields["reason"] = evidence["reason"]
         if "stage" in evidence:
@@ -248,8 +265,14 @@ def transition(
     if lease is None:
         ledger.append("transition", fields, fence=fence)
     else:
+        if event is StoryEvent.DESIGN_APPROVED:
+            # Replan expects no work between the PLAN transition and its debit.
+            # Record the evidence only after all transition guards have passed.
+            from verdict.story_lifecycle.research import record_design_approval
+
+            record_design_approval(lease, evidence)
         lease.append("transition", fields)
-    return item.target
+    return target
 
 
 def block_not_installed(

@@ -237,6 +237,41 @@ def add_parsers(subparsers: Any) -> None:
             "--executor sets the fallback for unmapped nodes."
         ),
     )
+    orch.add_argument(
+        "--proof-mode",
+        action="store_true",
+        help="Enable S06 proof hooks: labeled fault injection and measurement emission",
+    )
+    orch.add_argument(
+        "--fault",
+        choices=("planner_timeout", "worker_crash", "ci_failure", "network_partition"),
+        default=None,
+        help="S06 labeled fault; requires --proof-mode",
+    )
+    orch.add_argument(
+        "--measurement-output",
+        default=None,
+        metavar="PATH",
+        help="Write S06 measurements JSON after the run; requires --proof-mode",
+    )
+    orch.add_argument(
+        "--issue-created-at",
+        default=None,
+        metavar="TIMESTAMP",
+        help="GitHub issue created_at for S06 metrics; required with --measurement-output",
+    )
+    orch.add_argument(
+        "--interventions-manual",
+        type=int,
+        default=None,
+        help="Manual intervention count for S06 metrics; required with --measurement-output",
+    )
+    orch.add_argument(
+        "--interventions-authorized",
+        type=int,
+        default=None,
+        help="Authorized approval count for S06 metrics; required with --measurement-output",
+    )
 
     watch = subparsers.add_parser("watch", help="Live view of a Verdict orchestration run")
     watch.add_argument("run", help="Run id or run directory")
@@ -638,6 +673,15 @@ def _executor(args: argparse.Namespace) -> WorkerExecutor:
     faults, state = _faults_and_state(args)
     if faults:
         executor = FaultInjectingExecutor(executor, faults, state=state)
+    fault = getattr(args, "fault", None)
+    if getattr(args, "proof_mode", False) and fault == "worker_crash":
+        from verdict.orchestration.s06_executor import S06LabeledExecutor
+
+        executor = S06LabeledExecutor(executor, "worker_crash")
+    else:
+        from verdict.orchestration.s06_executor import wrap_from_env
+
+        executor = wrap_from_env(executor, role="worker")
     return executor
 
 
@@ -677,6 +721,15 @@ def _planner_executor(args: argparse.Namespace) -> WorkerExecutor:
     faults, state = _faults_and_state(args)
     if faults:
         executor = FaultInjectingExecutor(executor, faults, state=state)
+    fault = getattr(args, "fault", None)
+    if getattr(args, "proof_mode", False) and fault == "planner_timeout":
+        from verdict.orchestration.s06_executor import S06LabeledExecutor
+
+        executor = S06LabeledExecutor(executor, "planner_timeout")
+    else:
+        from verdict.orchestration.s06_executor import wrap_from_env
+
+        executor = wrap_from_env(executor, role="planner")
     return executor
 
 
@@ -866,6 +919,81 @@ def _check_spec_design_gate(repo: Path, change_id: str, home: Path | None = None
 
 
 def _orchestrate(args: argparse.Namespace) -> int:
+    proof_error = _validate_proof_mode(args)
+    if proof_error is not None:
+        print(f"BLOCKED: {proof_error}", file=sys.stderr)
+        return 2
+    try:
+        proof_session = _enter_proof_mode(args)
+    except (OSError, RuntimeError) as exc:
+        print(f"BLOCKED: {exc}", file=sys.stderr)
+        return 2
+    try:
+        return _orchestrate_body(args)
+    finally:
+        _exit_proof_mode(proof_session)
+
+
+def _validate_proof_mode(args: argparse.Namespace) -> str | None:
+    proof_mode = bool(getattr(args, "proof_mode", False))
+    fault = getattr(args, "fault", None)
+    measurement = getattr(args, "measurement_output", None)
+    if (fault or measurement) and not proof_mode:
+        return "--fault and --measurement-output require --proof-mode"
+    if proof_mode and measurement:
+        path = Path(str(measurement))
+        if path.exists() and path.is_dir():
+            return "--measurement-output must be a file path"
+    return None
+
+
+def _enter_proof_mode(args: argparse.Namespace) -> dict[str, Any] | None:
+    if not getattr(args, "proof_mode", False):
+        return None
+    from verdict.orchestration.s06_faults import CI_FAILURE_ENV, FaultHarness
+
+    session: dict[str, Any] = {"harness": None}
+    fault = getattr(args, "fault", None)
+    if fault == "ci_failure":
+        session["ci_previous"] = os.environ.get(CI_FAILURE_ENV)
+        os.environ[CI_FAILURE_ENV] = "1"
+    elif fault == "network_partition":
+        from verdict.orchestration.s06_faults import S06FaultError, parse_serve_endpoint
+
+        harness = FaultHarness()
+        host, port = parse_serve_endpoint(getattr(args, "serve_url", None))
+        try:
+            harness.arm_network_partition(host=host, port=port)
+        except S06FaultError as exc:
+            raise RuntimeError(f"network_partition failed closed: {exc}") from exc
+        session["harness"] = harness
+        session["port"] = port
+        session["partition"] = True
+    if fault:
+        os.environ["VERDICT_S06_FAULT"] = fault
+        session["fault_env"] = True
+    return session
+
+
+def _exit_proof_mode(session: dict[str, Any] | None) -> None:
+    if not session:
+        return
+    from verdict.orchestration.s06_faults import CI_FAILURE_ENV
+
+    harness = session.get("harness")
+    if harness is not None:
+        harness.clear_network_partition()
+        harness.clear_ci_failure()
+    if session.get("fault_env"):
+        os.environ.pop("VERDICT_S06_FAULT", None)
+    previous = session.get("ci_previous")
+    if previous is None and "ci_previous" in session:
+        os.environ.pop(CI_FAILURE_ENV, None)
+    elif previous is not None:
+        os.environ[CI_FAILURE_ENV] = previous
+
+
+def _orchestrate_body(args: argparse.Namespace) -> int:
     from verdict.orchestration.contracts import OrchestrationError, WorkGraph
     from verdict.orchestration.recovery import FailureIntelligence
     from verdict.orchestration.review import REVIEW_BUDGET_CEILING, OpenCodeReviewer
@@ -1119,6 +1247,41 @@ def _orchestrate(args: argparse.Namespace) -> int:
     if viewer is not None:
         viewer.join(timeout=5)
     receipt = json.loads(result.receipt_path.read_text()) if result.receipt_path.exists() else {}
+    measurement_path = getattr(args, "measurement_output", None)
+    if getattr(args, "proof_mode", False) and measurement_path:
+        from verdict.orchestration.s06_metrics import S06MetricsError, compute_s06_metrics
+
+        created = str(getattr(args, "issue_created_at", None) or "")
+        if not created:
+            print("BLOCKED: proof-mode measurements require --issue-created-at", file=sys.stderr)
+            return 2
+        manual = getattr(args, "interventions_manual", None)
+        authorized = getattr(args, "interventions_authorized", None)
+        if manual is None or authorized is None:
+            print(
+                "BLOCKED: proof-mode measurements require --interventions-manual "
+                "and --interventions-authorized",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            measured = compute_s06_metrics(
+                {
+                    "issue_created_at": created,
+                    "ready_at": receipt.get("finished_at"),
+                    "merged_at": None,
+                    "done_at": None,
+                    "receipt": receipt or None,
+                    "interventions_manual": int(manual),
+                    "interventions_authorized": int(authorized),
+                }
+            )
+        except S06MetricsError as exc:
+            print(f"BLOCKED: measurements failed closed: {exc}", file=sys.stderr)
+            return 2
+        Path(str(measurement_path)).write_text(
+            json.dumps(measured, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
     if args.json:
         print(json.dumps(receipt, indent=2, default=str))
     else:

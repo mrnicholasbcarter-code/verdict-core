@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import json
 import os
@@ -53,6 +54,7 @@ from verdict.orchestration.controller_operations import (
     executor_timeout_within,
     owned_worker_command,
 )
+from verdict.orchestration.deliver_publish import run_command
 from verdict.orchestration.eligibility import _OPAQUE_PREFIXES
 from verdict.orchestration.health_cache import default_cache_path
 from verdict.orchestration.provider_catalog import aliased_pools_for
@@ -63,6 +65,7 @@ from verdict.orchestration.worker_isolation import (
     isolate_worker_env,
     write_isolated,
 )
+from verdict.story_lifecycle.review_coverage import _is_sha40, _read_confined_bounded
 
 __all__ = [
     "REVIEW_BUDGET_CEILING",
@@ -580,6 +583,13 @@ def _write_ocr_changed_test_include_rule(directory: Path, include_paths: Sequenc
     return path
 
 
+def _review_head(repo: Path, ref: str) -> str:
+    if not _is_sha40(ref):
+        return ""
+    result = run_command(["git", "rev-parse", "--verify", f"{ref}^{{commit}}"], repo)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
 class OpenCodeReviewer:
     """Independent, fail-closed semantic reviewer backed by the ``ocr`` CLI."""
 
@@ -731,9 +741,11 @@ class OpenCodeReviewer:
                     detail="ocr review timed out",
                 )
                 break
+            evidence: dict[str, object] = {}
             result = await self._review_once(
                 chosen.route_id,
                 repo=repo,
+                evidence=evidence,
                 base_ref=base_ref,
                 head_ref=head_ref,
                 background=background,
@@ -745,6 +757,7 @@ class OpenCodeReviewer:
                     "route_id": chosen.route_id,
                     "status": result.status,
                     "category": "findings_lost" if lost else "",
+                    **evidence,
                     "scope": "none",
                     "duration_seconds": round(time.monotonic() - started, 3),
                 }
@@ -846,6 +859,7 @@ class OpenCodeReviewer:
         self,
         route_id: str,
         *,
+        evidence: dict[str, object],
         repo: Path,
         base_ref: str,
         head_ref: str,
@@ -927,16 +941,26 @@ class OpenCodeReviewer:
                 authorize_command("reviewer", argv)
             except IsolationError as exc:
                 return self._error(route_id, str(raw_path), f"review isolation refused: {exc}")
+            raw_path.unlink(missing_ok=True)
+            start = _review_head(repo, head_ref)
             run = await _run_runner_bounded(
                 self._runner,
                 argv,
                 env=isolate_worker_env("reviewer", {"HOME": str(home_dir)}),
                 timeout_seconds=timeout_seconds,
             )
+            end = _review_head(repo, head_ref)
         finally:
             shutil.rmtree(home_dir, ignore_errors=True)
 
-        return self._interpret(run, raw_path, route_id, budget, budget_source)
+        result = self._interpret(run, raw_path, route_id, budget, budget_source, evidence=evidence)
+        if result.passed and start and start == end == head_ref and evidence:
+            from verdict.story_lifecycle.readiness import git_diff_digest
+
+            diff = git_diff_digest(repo, base_ref, start, runner=run_command)
+            if diff:
+                evidence.update(head_at_start=start, head_at_end=end, diff_digest=diff)
+        return result
 
     # -- internals ---------------------------------------------------------
 
@@ -968,6 +992,8 @@ class OpenCodeReviewer:
         route_id: str,
         token_budget_used: int = 0,
         token_budget_source: str = "",
+        *,
+        evidence: dict[str, object] | None = None,
     ) -> ReviewResult:
         raw_ref = str(raw_path)
         if "ocr review cleanup UNKNOWN" in run.stderr:
@@ -990,11 +1016,12 @@ class OpenCodeReviewer:
             )
         if run.exit_code != 0:
             return self._error(route_id, raw_ref, f"ocr review exited {run.exit_code}")
-        if not raw_path.exists():
-            return self._error(route_id, raw_ref, "ocr output file missing")
+        raw = _read_confined_bounded(raw_path.parent, raw_path.name)
+        if raw is None:
+            return self._error(route_id, raw_ref, "ocr output file missing, unsafe or oversized")
         try:
-            payload = json.loads(raw_path.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
+            payload = json.loads(raw.decode("utf-8"))
+        except (ValueError, RecursionError) as exc:
             return self._error(route_id, raw_ref, f"unparseable ocr output: {exc}")
         if not isinstance(payload, dict):
             return self._error(route_id, raw_ref, "ocr output was not an object")
@@ -1039,6 +1066,14 @@ class OpenCodeReviewer:
             detail = f"findings_lost: {lost} code_comment call(s) dropped by the review tool"
         else:
             status, detail = "PASS", ""
+        # Runtime persists attempts in the sealed event stream, unlike receipt summaries.
+        if status == "PASS" and evidence is not None:
+            evidence.update(
+                raw_ref=raw_ref,
+                review_digest="sha256:" + hashlib.sha256(raw).hexdigest(),
+                findings_lost=lost,
+                unresolved_findings=len(findings),
+            )
         # A real review pass is itself proof: the route executed a tool-using
         # review and passed verification. Mint session evidence so review proof
         # is not a bootstrap paradox — no route can ever get its first review
