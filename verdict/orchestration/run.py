@@ -97,6 +97,7 @@ from verdict.orchestration.receipt import (
 )
 from verdict.orchestration.runtime import DagRuntime, DispatchAuthority, RuntimePolicy
 from verdict.orchestration.worker_isolation import context_artifact_path
+from verdict.variants import builder_identity
 
 
 def _clean_repo_revision(repo: Path) -> str | None:
@@ -1691,7 +1692,11 @@ async def run_golden_path(
             except (OSError, ValueError):
                 pass
         return WorkerPrompt(
-            text, merged, prompt.mandatory_prompt_tokens, prompt.mandatory_prompt_bytes
+            text,
+            merged,
+            prompt.mandatory_prompt_tokens,
+            prompt.mandatory_prompt_bytes,
+            builder_identity(hydrate_node_prompt, hydrate_with_research_pack),
         )
 
     def prompt_for(
@@ -1714,6 +1719,7 @@ async def run_golden_path(
         )
 
     runtime = DagRuntime(
+        executor_label=DEFAULT_REGISTRY.label_for,
         repo=repo,
         run_dir=run_dir,
         graph=graph,

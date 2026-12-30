@@ -134,9 +134,14 @@ class RerouteSelector(HookSelector):
 
 
 def _run(
-    repo: Path, error: str, selector: Selector, *, allow_reroute: bool = False
+    repo: Path,
+    error: str,
+    selector: Selector,
+    *,
+    allow_reroute: bool = False,
+    run_name: str = "run-denial",
 ) -> tuple[RunOutcome, Events, RefusingExecutor]:
-    events = Events(repo.parent / "run-denial" / "events.jsonl")
+    events = Events(repo.parent / run_name / "events.jsonl")
     executor = RefusingExecutor(error)
     node_a = WorkNode(
         "a", "write a", owned_files=("a.txt",), verification_command=("sh", "-c", "test -f a.txt")
@@ -150,7 +155,7 @@ def _run(
     )
     runtime = DagRuntime(
         repo=repo,
-        run_dir=repo.parent / "run-denial",
+        run_dir=repo.parent / run_name,
         graph=WorkGraph("g", (node_a, node_b)),
         selector=selector,
         executor=executor,
@@ -179,7 +184,7 @@ def test_opt_in_reroute_uses_the_single_batch_and_keeps_default_off(repo: Path) 
 
     denied = _denial("provider_unhealthy")
     off_batch = RerouteSelector([REFUSED], batch=None)  # type: ignore[arg-type]
-    _run(repo, denied, off_batch)
+    _run(repo, denied, off_batch, run_name="run-default-off")
     assert off_batch.factories == 0, "default off means no batch is ever built"
 
     class ProbingSelector(RerouteSelector):

@@ -36,6 +36,7 @@ from verdict.orchestration.controller_operations import bounded_executor_call
 from verdict.orchestration.verification import resolve_verify_argv
 from verdict.orchestration.worker_context import WorkerContext, WorkerPrompt, build_worker_context
 from verdict.security import redact_text
+from verdict.variants import builder_identity
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL)
 
@@ -857,6 +858,10 @@ def hydrate_node_prompt(
     prompt = "\n".join(lines) + mandatory_suffix
     if structured:
         return WorkerPrompt(
-            prompt, context, estimate_tokens(mandatory_prompt) + 1, len(mandatory_prompt.encode())
+            prompt,
+            context,
+            estimate_tokens(mandatory_prompt) + 1,
+            len(mandatory_prompt.encode()),
+            builder_identity(hydrate_node_prompt),
         )
     return prompt

@@ -67,6 +67,7 @@ from verdict.outcome_records import (
     write_outcome_records,
 )
 from verdict.security import redact_text
+from verdict.variants import EXPOSURE_EVENT, LINEAGE_FIELDS
 
 RECEIPT_SCHEMA = "verdict.run-receipt/v1"
 EVENTS_FILE = "events.jsonl"
@@ -133,6 +134,10 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+class ExposureRefusedError(OrchestrationError):
+    """Nothing was written: this attempt is already exposed, or the log has another writer."""
+
+
 class EventLog:
     """Append-only JSONL event log with strictly increasing ``seq`` (resume-safe)."""
 
@@ -186,6 +191,9 @@ class EventLog:
                     stream.seek(-1, os.SEEK_END)
                     if stream.read(1) != b"\n":
                         raise OrchestrationError(f"torn tail in {self.path.name}; refusing append")
+                if type == EXPOSURE_EVENT:
+                    fcntl.flock(stream, fcntl.LOCK_EX)  # held until the append is on disk
+                    self._require_unexposed(node_id, clean.get("attempt"))
                 stream.seek(0, os.SEEK_END)
                 self._write_in_doubt = True
                 payload = (line + "\n").encode("utf-8")
@@ -196,6 +204,21 @@ class EventLog:
             self._seq = event.seq
             self._write_in_doubt = False
         return event
+
+    def _require_unexposed(self, node_id: str, attempt: Any) -> None:
+        """At most one exposure per node and attempt, across threads and processes (#1591)."""
+        if not node_id or type(attempt) is not int:
+            raise ExposureRefusedError("exposure needs a node and an attempt number")
+        events = self.read_complete()
+        if (events[-1].seq if events else 0) != self._seq:
+            raise ExposureRefusedError(f"{self.path.name} has another writer")
+        for event in events:
+            if (
+                event.type == EXPOSURE_EVENT
+                and event.node_id == node_id
+                and event.data.get("attempt") == attempt
+            ):
+                raise ExposureRefusedError(f"attempt {attempt} already has an exposure")
 
     def read_complete(self) -> list[RunEvent]:
         """Parse only the newline-terminated events, ignoring a line still being appended.
@@ -1153,6 +1176,28 @@ def _is_model_attempt(attempt: Mapping[str, Any]) -> bool:
     )
 
 
+def _profile_digests(run_dir: Path) -> dict[str, str]:
+    """Each planned node's profile identity; empty when the run kept no readable plan."""
+    from verdict.orchestration.runtime import node_profile_digest
+
+    try:
+        raw = _load_json(run_dir / GRAPH_FILE)
+        graph = WorkGraph.from_dict(
+            {k: v for k, v in raw.items() if k != "run_id"}, allow_merge_only_owned_files=True
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    return {node.node_id: node_profile_digest(node) for node in graph.nodes}
+
+
+def _lineage(node_events: list[RunEvent], attempt: int) -> dict[str, Any]:
+    """The exposure of exactly this attempt, or nothing. A neighbour is never used."""
+    for event in node_events:
+        if event.type == EXPOSURE_EVENT and event.data.get("attempt") == attempt:
+            return {name: event.data.get(name) for name in LINEAGE_FIELDS}
+    return {}
+
+
 def run_attempt_records(run_dir: Path, receipt: Mapping[str, Any]) -> list[AttemptRecord]:
     """Ledger rows for one run: a terminal row per model attempt, plus a checker row.
 
@@ -1170,6 +1215,7 @@ def run_attempt_records(run_dir: Path, receipt: Mapping[str, Any]) -> list[Attem
     goal = str(receipt.get("goal") or "")
     family = fingerprint_task(goal).task_family if goal.strip() else None
     events = EventLog(Path(run_dir) / EVENTS_FILE).read()
+    profiles = _profile_digests(Path(run_dir))
     records: list[AttemptRecord] = []
     for node in receipt.get("nodes") or []:
         node_id = str(node.get("node_id") or "")
@@ -1202,6 +1248,8 @@ def run_attempt_records(run_dir: Path, receipt: Mapping[str, Any]) -> list[Attem
                 "attempt_id": str(number),
                 "task_family": family,
                 "evidence_level": attempt.get("evidence_level"),
+                "profile_digest": profiles.get(node_id),
+                **_lineage(node_events, number),
             }
             records.append(
                 build_attempt_record(

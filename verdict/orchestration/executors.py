@@ -1927,6 +1927,10 @@ class MixedExecutor:
         """Node ids explicitly assigned to a non-default executor."""
         return frozenset(self._map)
 
+    def executor_for_node(self, node_id: str) -> WorkerExecutor:
+        """The executor this node's worker call goes to."""
+        return self._map.get(node_id, self._default)
+
     @staticmethod
     def _node_id_from_cwd(cwd: Path) -> str | None:
         """Return the node id when *cwd* is an attempt worktree, else None.

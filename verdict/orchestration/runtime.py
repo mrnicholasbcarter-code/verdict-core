@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import functools
 import hashlib
 import inspect
 import json
@@ -32,7 +33,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -110,8 +111,14 @@ from verdict.orchestration.health_cache import (
     HealthCache,
     default_cache_path,
 )
+from verdict.orchestration.model_preflight import PREFLIGHT_VERSION
 from verdict.orchestration.opencode_denial import PERMANENT_DENIAL_CODES
-from verdict.orchestration.recovery import RecoveryBudget, provider_error_policy_status
+from verdict.orchestration.receipt import ExposureRefusedError, capture_producer
+from verdict.orchestration.recovery import (
+    CLASSIFIER_VERSION,
+    RecoveryBudget,
+    provider_error_policy_status,
+)
 from verdict.orchestration.repo_gates import RepoGate, describe_gates, discover_repo_gates
 from verdict.orchestration.research_metrics import (
     measure_research_duplication,
@@ -150,6 +157,7 @@ from verdict.paths import verdict_home
 from verdict.relay import admission_proof, dispatch_scope
 from verdict.security import redact_text
 from verdict.subagent_selection import CONTEXT_LENGTH_CATEGORY
+from verdict.variants import EXPOSURE_EVENT, UnsafeExposureError, build_exposure, canonical_digest
 
 # Serve-denial recovery: run-scoped cooldowns, in seconds (never persisted).
 _DENIAL_PREFIX_COOLDOWN_S = 300.0
@@ -376,6 +384,26 @@ def node_profile_digest(node: WorkNode) -> str:
     }
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def runtime_policy_digest(policy: RuntimePolicy) -> str:
+    """Identity of the limits and code versions a run is controlled by (#1591)."""
+    values: dict[str, Any] = {}
+    for item in fields(policy):
+        value = getattr(policy, item.name)
+        values[item.name] = (
+            sorted(v.value for v in value) if isinstance(value, frozenset) else value
+        )
+    return canonical_digest(
+        {"policy": values, "classifier": CLASSIFIER_VERSION, "preflight": PREFLIGHT_VERSION}
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _running_revision() -> str | None:
+    """The commit this process was started from; a later checkout does not change it."""
+    revision = capture_producer()["git_sha"]
+    return revision if isinstance(revision, str) else None
 
 
 def _revocation_epoch(scope: DispatchScope) -> int:
@@ -767,7 +795,9 @@ class DagRuntime:
         inflight: dict[str, str] | None = None,
         dispatch_authority: DispatchAuthority | None = None,
         model_rows: Mapping[str, Mapping[str, Any]] | None = None,
+        executor_label: Callable[[object], str] = lambda executor: type(executor).__name__,
     ) -> None:
+        self.executor_label = executor_label
         self.repo, self.run_dir, self.graph = repo, run_dir, graph
         self.dispatch_authority = dispatch_authority
         self.selector, self.executor, self.classifier = selector, executor, classifier
@@ -2596,6 +2626,22 @@ class DagRuntime:
                     self._set(run, NodeState.BLOCKED, reason=reason)
                     await self.git.remove_worktree(worktree)
                     return True  # nothing was sent; do not reselect or retry
+                refused = await self._expose(run, plan, budget, hydrated, worktree)
+                if refused is not None:
+                    # Nothing was recorded, so nothing may be sent (#1591).
+                    reason = f"exposure_refused: {refused}"
+                    self._record_failure(
+                        run,
+                        WorkerTerminal(ok=False, error=reason),
+                        failures,
+                        failure=FailureClassification(
+                            "exposure_refused", "BLOCK", 0, "none", reason
+                        ),
+                    )
+                    run.reason = reason
+                    self._set(run, NodeState.BLOCKED, reason=reason)
+                    await self.git.remove_worktree(worktree)
+                    return True  # nothing was sent; do not reselect or retry
                 origin_pinned = False  # the executor's run() takes over the pin
                 run.dispatched_attempt = run.attempt
                 terminal = await self._execute(
@@ -3097,6 +3143,54 @@ class DagRuntime:
         except (OSError, ValueError, json.JSONDecodeError):
             # Research persistence is advisory; a run must never fail because of it.
             pass
+
+    async def _expose(
+        self,
+        run: NodeRun,
+        plan: ContextPlan,
+        budget: int,
+        hydrated: str | WorkerPrompt,
+        worktree: Path,
+    ) -> str | None:
+        """Commit what this attempt is about to run with; the reason when it was refused.
+
+        Observes the dispatch, never changes it. A failed or uncertain append raises, like
+        every other event, so the worker is not called and the append is not repeated.
+        """
+        pick = getattr(self.executor, "executor_for_node", None)
+        executor = pick(run.node.node_id) if callable(pick) else self.executor
+        gates: Any = {"disabled": True}
+        if self.policy.run_repo_gates:
+            try:
+                gates = describe_gates(discover_repo_gates(worktree))
+            except ValueError:
+                gates = None
+        settings = {
+            "route": run.route_id,
+            "capability_tier": run.last_selected_tier,
+            "policy": runtime_policy_digest(self.policy),
+            "context_strategy": canonical_digest(
+                [plan.retrieval_algorithm, plan.retrieval_version, plan.token_budget]
+            ),
+            "context_budget_bytes": budget,
+            "prompt": hydrated.prompt_id if isinstance(hydrated, WorkerPrompt) else None,
+            "repo_gates": None if gates is None else canonical_digest(gates),
+            "verification_command": canonical_digest(list(run.node.verification_command)),
+            "executor": self.executor_label(executor),
+            "executor_version": getattr(executor, "pinned_version", None),
+            "tools": None,  # no executor declares its tool names yet
+        }
+        try:
+            exposure = build_exposure(
+                settings,
+                attempt=run.attempt,
+                verdict_revision=await asyncio.to_thread(_running_revision),
+                work_base=run.worktree_base,
+            )
+            self.events.emit(EXPOSURE_EVENT, run.node.node_id, **exposure)
+        except (UnsafeExposureError, ExposureRefusedError) as exc:
+            return str(exc)
+        return None
 
     async def _execute(
         self,
