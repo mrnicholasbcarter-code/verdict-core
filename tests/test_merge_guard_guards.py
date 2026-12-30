@@ -34,7 +34,7 @@ def _trust() -> dict[str, Any]:
         "run": "run-1",
         "revision": 9,
         "head_repository": "org/repo",
-        "head_branch": "feature",
+        "head_branch": "verdict/issue-17-widget",
         "target_repository": "org/repo",
         "target_branch": "main",
         "head_sha": HEAD,
@@ -243,7 +243,31 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
             )
             for conclusion in ("skipped", "neutral", "cleared", "cancelled", "SUCCESS", None)
         ),
-        ("_merge_submit_guard", _submit, "server_enforcement_verified", False, "enforcement"),
+        *(
+            ("_merge_submit_guard", _submit, "server_enforcement_verified", value, "enforcement")
+            for value in (False, 1, "true")
+        ),
+        *(
+            ("_merge_trust_guard", _trust, "shared_login", value, "operator")
+            for value in (1, "true", "unknown", [], 0)
+        ),
+        *(
+            ("_merge_review_guard", _review, "author_families", value, "author family")
+            for value in ([""], [None], [1], ["unknown"], ["family-a", " "])
+        ),
+        ("_merge_review_guard", _review, "reviewer_family", "Unknown", "reviewer family"),
+        ("_merge_review_guard", _review, "reviewer_family", "FAMILY-A", "independent"),
+        ("_merge_review_guard", _review, "author_identities", ["  "], "authorship"),
+        (
+            "_merge_submit_guard",
+            _submit,
+            "submission_ledger",
+            {
+                ("org/repo", 17, HEAD): {"state": "claimed", "submission_count": 0},
+                ("org/repo", 17, BASE): {"state": "submitted", "submission_count": 1},
+            },
+            "another head",
+        ),
         ("_merge_review_guard", _review, "reviewer_identity", "author-1", "independent"),
         ("_merge_review_guard", _review, "reviewer_family", "family-a", "family"),
         ("_merge_review_guard", _review, "reviewed_head_sha", "c" * 40, "head"),

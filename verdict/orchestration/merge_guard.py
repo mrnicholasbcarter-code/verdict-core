@@ -82,7 +82,8 @@ def _merge_trust_guard(evidence: dict[str, Any]) -> str | None:
         return refusal
     if evidence["account_id"] != evidence["pinned_account_id"]:
         return f"{guard}: account does not match pinned trust"
-    if evidence["shared_login"] is True and evidence["operator_proof_valid"] is not True:
+    # Only a login known to be separate needs no operator proof: "unknown" is not separate.
+    if evidence["shared_login"] is not False and evidence["operator_proof_valid"] is not True:
         return f"{guard}: shared login lacks operator proof"
     key_text, anchor = evidence["pinned_public_key"], evidence["anchor_fingerprint"]
     if not isinstance(key_text, str) or not key_text or not isinstance(anchor, str) or not anchor:
@@ -258,6 +259,10 @@ def _merge_checks_guard(evidence: dict[str, Any]) -> str | None:
     return None
 
 
+def _known_family(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() not in {"", "unknown", "none"}
+
+
 _REVIEW_FIELDS = (
     "head_sha",
     "reviewed_head_sha",
@@ -290,16 +295,18 @@ def _merge_review_guard(evidence: dict[str, Any]) -> str | None:
         or not reviewer
     ):
         return f"{guard}: reviewer or authorship unknown"
-    if any(not isinstance(author, str) or not author for author in authors):
+    if any(not isinstance(author, str) or not author.strip() for author in authors):
         return f"{guard}: authorship unknown"
     if reviewer in authors:
         return f"{guard}: reviewer is not independent of author"
     author_families, reviewer_family = evidence["author_families"], evidence["reviewer_family"]
     if not isinstance(author_families, (list, tuple, set)) or not author_families:
         return f"{guard}: author family unknown"
-    if not isinstance(reviewer_family, str) or not reviewer_family:
+    if not all(_known_family(family) for family in author_families):
+        return f"{guard}: author family unknown"
+    if not _known_family(reviewer_family):
         return f"{guard}: reviewer family unknown"
-    if reviewer_family in author_families:
+    if reviewer_family.strip().lower() in {f.strip().lower() for f in author_families}:
         return f"{guard}: reviewer family is not independent"
     if evidence["full_diff_covered"] is not True:
         return f"{guard}: full diff coverage incomplete"
@@ -373,6 +380,8 @@ def _merge_submit_guard(evidence: dict[str, Any]) -> str | None:
     if not isinstance(ledger, dict):
         return f"{guard}: submission ledger unread"
     key = (repository, pr, head)
+    if any(isinstance(k, tuple) and k[:2] == key[:2] and k != key for k in ledger):
+        return f"{guard}: pull request already submitted at another head"
     if key not in ledger:
         return f"{guard}: submission ledger claim missing"
     entry = ledger[key]
@@ -520,19 +529,25 @@ def _consistency_refusal(evidence: dict[str, Any], policy: dict[str, Any] | None
     otherwise stand beside the checks and review of another.
     """
     guard = "merge_guard"
-    if evidence.get("policy") != policy:
+    signed_policy = evidence.get("policy")
+    if signed_policy != policy or not _is_enable_switch_on(signed_policy):
         return f"{guard}: signed policy is not the policy in force"
     binding = evidence.get("binding")
     if not isinstance(binding, dict):
         return f"{guard}: signed binding missing"
     for signed, field in _SIGNED_FIELDS.items():
         value = evidence.get(field)
-        if value is None or type(binding.get(signed)) is not type(value):
+        if value in (None, "") or type(value) is bool:
+            return f"{guard}: {field} unread"
+        if type(binding.get(signed)) is not type(value):
             return f"{guard}: signed {signed} unread"
         if binding[signed] != value:
             return f"{guard}: signed {signed} is not the {field} under evaluation"
     if evidence.get("bound_repository") != evidence["repository"]:
         return f"{guard}: bound repository is not the repository under evaluation"
+    head_branch = binding.get("head_branch")
+    if not isinstance(head_branch, str) or not head_branch.startswith("verdict/issue-"):
+        return f"{guard}: head branch is not a Verdict delivery branch"
     if binding.get("target_branch") != _TARGET_BRANCH:
         return f"{guard}: target branch is not {_TARGET_BRANCH}"
     return None

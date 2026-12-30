@@ -3,10 +3,17 @@
 ## ADDED Requirements
 
 ### Requirement: The guards judge one merge
-The system SHALL refuse a merge unless the signed repository, pull request, run, revision, head and base match the evidence that every other guard used, the signed policy is the policy in force and the target branch is `main`.
+The system SHALL refuse a merge unless the signed repository, pull request, run, revision, head and base match the repository, pull request, run, revision, head and base under evaluation, the head branch is a Verdict delivery branch, the signed policy is the policy in force and the target branch is `main`.
 
 #### Scenario: Evidence from two pull requests
 - **WHEN** each guard passes on its own fields but the signature names another pull request
+- **THEN** the merge is refused
+
+### Requirement: Unknown independence is not independence
+The system SHALL refuse a merge when any author family or the reviewer family is missing or unknown, and when a shared login cannot be ruled out without operator proof.
+
+#### Scenario: Unknown author family
+- **WHEN** one author's model family could not be determined
 - **THEN** the merge is refused
 
 ### Requirement: Server-side enforcement is demonstrated

@@ -14,6 +14,8 @@ Non-goals: collecting evidence, submitting a merge, turning the switch on.
 - **Compare after the guards pass.** The signed repository, pull request, run, revision, head and base must equal the fields the other guards used. The signed policy must be the policy in force, and the target must be `main`.
 - **Same-repository heads only.** The signed head repository must be the target repository, because Verdict delivers from its own branch.
 
+- **Not covered yet.** The review, scope and isolation evidence names no pull request, and the signature does not cover the label event, the approved design or the risk tier (A1.1). Whatever collects the evidence must bind them before the switch may be used.
+
 ## Risks / Trade-offs
 
 - A required check that GitHub reports as skipped blocks an automatic merge. The operator can still merge.
