@@ -54,6 +54,7 @@ from verdict.orchestration.prime_settings import (
     prime_retry_policy_problems,
 )
 from verdict.orchestration.research_metrics import extract_prime_research_fetches
+from verdict.orchestration.worker_isolation import isolate_worker_env
 from verdict.served_identity import check_served, served_identity_from_headers
 
 __all__ = [
@@ -281,7 +282,7 @@ class PrimeHeadlessExecutor:
         self._checked_origins: set[str] = set()
 
     def _child_env(self) -> dict[str, str]:
-        return {**os.environ, **self.env} if self.env is not None else dict(os.environ)
+        return isolate_worker_env("worker", {**os.environ, **(self.env or {})})
 
     def _prepare_launch(self) -> tempfile.TemporaryDirectory[str]:
         # PRIME_AGENT_CODING_AGENT_DIR replaces the WHOLE agent dir, so the

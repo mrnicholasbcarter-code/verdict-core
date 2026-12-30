@@ -10,15 +10,13 @@ from verdict.orchestration.merge_readiness import evaluate_merge_readiness
 
 HEAD = "a" * 40
 OTHER = "b" * 40
-BASE = "c" * 40
 
 
 def _ready(**overrides: object) -> dict[str, object]:
     evidence: dict[str, object] = {
         "head_sha": HEAD,
         "evidenced_head_sha": HEAD,
-        "base_sha": BASE,
-        "evidenced_base_sha": BASE,
+        "base_branch": "main",
         "checks": [
             {"name": "ci-ok", "status": "completed", "conclusion": "success", "head_sha": HEAD}
         ],
@@ -65,16 +63,8 @@ def test_review_must_pass_on_exact_head() -> None:
     assert evaluate_merge_readiness(_ready(review={})).reason == "review missing"
 
 
-def test_base_advance_fails_closed() -> None:
-    assert evaluate_merge_readiness(_ready(base_sha=OTHER)).reason == "base moved"
-    missing_base = _ready()
-    del missing_base["base_sha"]
-    del missing_base["evidenced_base_sha"]
-    assert evaluate_merge_readiness(missing_base).reason == "base missing"
-    branch_only = _ready(base_branch="main")
-    del branch_only["base_sha"]
-    del branch_only["evidenced_base_sha"]
-    assert evaluate_merge_readiness(branch_only).ready is True
+def test_missing_base_fails_closed() -> None:
+    assert evaluate_merge_readiness(_ready(base_branch=" ")).reason == "base missing"
 
 
 def test_empty_check_name_fails_closed() -> None:

@@ -2,11 +2,11 @@
 
 ## 1. Worker isolation
 
-- [x] 1.1 Add `worker_isolation.py` with real-path containment, role write bounds,
-      GitHub mutation refusal and token stripping. Verify: `tests/test_worker_isolation.py`
-      covers `..`, `.`, symlink escape, missing fields and mutation commands.
-- [x] 1.2 Wire reviewers, research pack writes and OpenCode worker env through the
-      isolation helpers. Verify: review and executor tests still pass.
+- [x] 1.1 Add `worker_isolation.py` with real-path containment and a worker environment
+      without GitHub credentials. Verify: `tests/test_worker_isolation.py` covers `..`, `.`,
+      symlink escape, missing fields, and real `git` and `gh` lookups that find no login.
+- [x] 1.2 Wire reviewer files, research packs and the OpenCode, ACP, Prime and reviewer
+      environments. Verify: `test_every_worker_launcher_isolates_its_environment`.
 
 ## 2. CI triage
 

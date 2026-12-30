@@ -145,7 +145,7 @@ from verdict.orchestration.worker_context import (
     observe_research_sources,
     reuse_research_pack,
 )
-from verdict.orchestration.worker_isolation import IsolationError
+from verdict.orchestration.worker_isolation import IsolationError, contained_path
 from verdict.paths import verdict_home
 from verdict.relay import admission_proof, dispatch_scope
 from verdict.security import redact_text
@@ -2856,30 +2856,15 @@ class DagRuntime:
         """
         if not isinstance(hydrated, WorkerPrompt):
             return
-        node_id = node.node_id
-        if (
-            not isinstance(node_id, str)
-            or not node_id
-            or node_id in {".", ".."}
-            or "/" in node_id
-            or "\\" in node_id
-            or Path(node_id).name != node_id
-        ):
-            raise IsolationError(f"invalid research pack node_id: {node_id!r}")
-        pack_dir = self.run_dir / "context_artifacts"
         try:
-            from verdict.orchestration.worker_isolation import authorize_write
-
-            trusted_pack_dir = authorize_write(
-                "researcher", pack_dir, output_dir=self.run_dir.resolve()
-            )
-            pack_path = authorize_write(
-                "researcher", trusted_pack_dir / f"{node_id}.json", output_dir=trusted_pack_dir
+            pack_path = contained_path(
+                self.run_dir.resolve() / "context_artifacts", f"{node.node_id}.json"
             )
         except IsolationError:
-            raise
-        except Exception:
+            return  # advisory: an unsafe location is skipped, never written and never fatal
+        if not pack_path.is_relative_to(self.run_dir.resolve()):
             return
+        pack_dir = pack_path.parent
         source_revisions = {
             str(src["path"]): str(src["revision"])
             for src in evidence.get("sources", [])

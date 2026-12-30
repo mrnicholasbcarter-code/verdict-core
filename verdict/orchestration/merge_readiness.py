@@ -2,7 +2,8 @@
 
 A pull request is merge-ready only when the live head, evidenced head, review
 and every check name the same 40-hex SHA, the review passed, and every check is
-green. Missing or empty critical fields fail closed.
+green. Missing or empty critical fields fail closed. It does not check whether the
+base advanced: the merge guards own that (#1436).
 """
 
 from __future__ import annotations
@@ -33,19 +34,9 @@ def evaluate_merge_readiness(evidence: Mapping[str, Any] | None) -> MergeReadine
         return MergeReadiness(False, "evidenced_head_sha missing or malformed", head)
     if head != evidenced:
         return MergeReadiness(False, "head moved", head)
-    base = evidence.get("base_sha")
-    evidenced_base = evidence.get("evidenced_base_sha")
     base_branch = evidence.get("base_branch")
-    if base is None and evidenced_base is None:
-        if not isinstance(base_branch, str) or not base_branch.strip():
-            return MergeReadiness(False, "base missing", head)
-    else:
-        live_base = _sha(base)
-        bound_base = _sha(evidenced_base)
-        if live_base is None or bound_base is None:
-            return MergeReadiness(False, "base_sha missing or malformed", head)
-        if live_base != bound_base:
-            return MergeReadiness(False, "base moved", head)
+    if not isinstance(base_branch, str) or not base_branch.strip():
+        return MergeReadiness(False, "base missing", head)
     checks = evidence.get("checks")
     if not isinstance(checks, Sequence) or isinstance(checks, (str, bytes)) or not checks:
         return MergeReadiness(False, "checks missing", head)

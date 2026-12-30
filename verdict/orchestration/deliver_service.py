@@ -822,7 +822,14 @@ def _bind_review(
     if (
         not isinstance(ref, str)
         or ref != attempt.get("raw_ref")
-        or ref not in {relative, str(run_dir / relative), str(run_dir.absolute() / relative)}
+        # The reviewer records a resolved path, so a symlinked runs directory needs both forms.
+        or ref
+        not in {
+            relative,
+            str(run_dir / relative),
+            str(run_dir.absolute() / relative),
+            str(run_dir.resolve() / relative),
+        }
         or attempt.get("route_id") != ev.reviewer_route
         or attempt.get("head_at_start") != ev.head_sha
         or attempt.get("head_at_end") != ev.head_sha

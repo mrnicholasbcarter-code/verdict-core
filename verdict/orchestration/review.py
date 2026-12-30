@@ -60,7 +60,6 @@ from verdict.orchestration.health_cache import default_cache_path
 from verdict.orchestration.provider_catalog import aliased_pools_for
 from verdict.orchestration.worker_isolation import (
     IsolationError,
-    authorize_command,
     authorize_write,
     isolate_worker_env,
     write_isolated,
@@ -937,17 +936,10 @@ class OpenCodeReviewer:
                 "--rule",
                 str(rule_path),
             ]
-            try:
-                authorize_command("reviewer", argv)
-            except IsolationError as exc:
-                return self._error(route_id, str(raw_path), f"review isolation refused: {exc}")
             raw_path.unlink(missing_ok=True)
             start = _review_head(repo, head_ref)
             run = await _run_runner_bounded(
-                self._runner,
-                argv,
-                env=isolate_worker_env("reviewer", {"HOME": str(home_dir)}),
-                timeout_seconds=timeout_seconds,
+                self._runner, argv, env={"HOME": str(home_dir)}, timeout_seconds=timeout_seconds
             )
             end = _review_head(repo, head_ref)
         finally:

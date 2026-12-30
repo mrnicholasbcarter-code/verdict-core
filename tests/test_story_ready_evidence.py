@@ -27,8 +27,9 @@ from verdict.story_lifecycle.machine import StoryEvent, StoryState
 from verdict.story_lifecycle.ready_stage import make_ready_port
 
 
+@pytest.mark.parametrize("symlinked", [False, True])
 def test_ready_consumes_finalized_ocr_review(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlinked: bool
 ) -> None:
     repo, base, head = _real_git_repo_with_two_commits(tmp_path)
     subprocess.run(["git", "branch", "widget"], cwd=repo, check=True)
@@ -41,6 +42,9 @@ def test_ready_consumes_finalized_ocr_review(
     )
     identity = resolve_repository(repo)
     home = tmp_path / "home"
+    if symlinked:
+        (tmp_path / "real-home").mkdir()
+        home.symlink_to(tmp_path / "real-home")
     monkeypatch.setenv("VERDICT_HOME", str(home))
     monkeypatch.setenv("TEST_OCR_KEY", "fixture")
     story = "story-42"
@@ -120,7 +124,7 @@ def test_ready_consumes_finalized_ocr_review(
     evidence = ds.read_ready_evidence(run)
     assert evidence is not None
     raw = Path(review.raw_ref)
-    assert run / evidence["raw_ref"] == raw
+    assert (run / evidence["raw_ref"]).resolve() == raw.resolve()
     assert evidence["review_digest"] == "sha256:" + hashlib.sha256(raw.read_bytes()).hexdigest()
     assert evidence["head_at_start"] == evidence["head_at_end"] == head
     assert "findings_lost" in evidence

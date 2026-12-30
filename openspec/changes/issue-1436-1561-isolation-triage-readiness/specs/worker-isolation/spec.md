@@ -2,18 +2,23 @@
 
 ## ADDED Requirements
 
-### Requirement: Read-only workers stay inside the output directory
-The system SHALL refuse a scout, researcher or reviewer write whose resolved
-path is outside that worker's output directory.
+### Requirement: Files written for read-only roles stay inside the output directory
+The system SHALL refuse to write a reviewer or research file whose resolved path is
+outside that role's output directory. A research pack is advisory, so it is skipped
+instead of failing the run.
 
 #### Scenario: Parent-segment or symlink escape
 - **WHEN** the candidate path uses `..` or a symlink that resolves outside the output directory
-- **THEN** the write is refused
+- **THEN** nothing is written there
 
-### Requirement: GitHub mutation is refused for non-delivery roles
-The system SHALL refuse a GitHub or git mutation command from a scout, researcher,
-reviewer or builder, and SHALL strip GitHub mutation tokens from those workers.
+### Requirement: Workers start without the operator's GitHub login
+The system SHALL start OpenCode, ACP, Prime and reviewer processes without GitHub token
+variables, the operator's `gh` login, git credential helpers or the SSH agent.
 
-#### Scenario: Merge or push from a reviewer
-- **WHEN** a reviewer command would merge, label, close or push
-- **THEN** the command is refused
+#### Scenario: A worker asks for a login
+- **WHEN** a worker process runs `gh auth token` or git asks its credential helpers for github.com
+- **THEN** neither returns the operator's credentials
+
+#### Scenario: A goal mentions GitHub
+- **WHEN** a run's goal starts with a GitHub URL
+- **THEN** the review runs normally

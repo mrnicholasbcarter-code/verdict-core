@@ -1570,3 +1570,15 @@ def test_review_returns_error_when_rule_file_symlink_escapes_out_dir(
     assert "review isolation refused" in result.detail
     assert outside.read_text(encoding="utf-8") == "keep-me"
     assert runner.calls == []
+
+
+def test_a_goal_that_starts_with_a_github_url_can_be_reviewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The goal is passed to ocr as free text. It is not a command to police."""
+    monkeypatch.setenv("TEST_OCR_KEY", "sk-secret-value")
+    runner = FakeRunner(OcrRun(exit_code=0, stdout="{}"))
+    goal = "https://github.com/acme/widgets/issues/12 merge the parser fix"
+    result = _run(_reviewer(tmp_path, FakeSelector(_verdict()), runner), background=goal)
+    assert "refused" not in result.detail
+    assert len(runner.calls) == 1
