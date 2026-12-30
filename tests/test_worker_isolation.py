@@ -131,17 +131,19 @@ def test_an_inherited_login_header_is_emptied() -> None:
     assert env["GIT_CONFIG_VALUE_0"] == ""
 
 
+@pytest.mark.parametrize("key", ["http.extraheader", "credential.helper"])
 @pytest.mark.parametrize("count", ["1", "not-a-number"])
-def test_a_login_header_past_the_config_count_is_emptied(count: str) -> None:
+def test_git_config_past_the_count_is_dropped(count: str, key: str) -> None:
     env = isolate_worker_env(
         "worker",
         {
             "GIT_CONFIG_COUNT": count,
-            "GIT_CONFIG_KEY_7": "http.extraheader",
-            "GIT_CONFIG_VALUE_7": "Authorization: basic fake-operator-login",
+            "GIT_CONFIG_KEY_7": key,
+            "GIT_CONFIG_VALUE_7": "fake-operator-login",
         },
     )
-    assert env["GIT_CONFIG_VALUE_7"] == ""
+    assert "GIT_CONFIG_KEY_7" not in env
+    assert "GIT_CONFIG_VALUE_7" not in env
 
 
 def test_missing_env_or_unknown_role_is_refused() -> None:

@@ -361,6 +361,42 @@ def test_withdraw_persists_and_emits_pack_withdraw(tmp_path: Path) -> None:
     assert any(row["type"] == "pack_withdraw" for row in events.rows)
 
 
+def test_failed_pack_save_does_not_undo_a_validated_node(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _git_repo(tmp_path)
+    pack = build_global_pack(_graph(), repo=repo)
+    run_dir = tmp_path / "run"
+    save_global_pack(run_dir, pack)
+    victim = next(item for item in pack.items if not item.scope.shared_core)
+    events = _Events()
+    runtime = DagRuntime(
+        repo=repo,
+        run_dir=run_dir,
+        graph=_graph(),
+        selector=object(),  # type: ignore[arg-type]
+        executor=object(),  # type: ignore[arg-type]
+        classifier=object(),  # type: ignore[arg-type]
+        events=events,  # type: ignore[arg-type]
+        prompt_for=lambda *_args, **_kwargs: "",
+    )
+    attempted: list[Path] = []
+
+    def disk_full(target: Path, _pack: object) -> None:
+        attempted.append(target)
+        raise OSError("disk full")
+
+    for module in ("runtime", "global_pack"):
+        monkeypatch.setattr(
+            f"verdict.orchestration.{module}.save_global_pack", disk_full, raising=False
+        )
+    runtime._update_global_pack_after_validate(
+        _graph().nodes[0], f"WITHDRAW_PACK_ITEM:{victim.item_id}", None, failed=False
+    )
+    assert attempted == [run_dir]
+    assert not any(row["type"] == "pack_withdraw" for row in events.rows)
+
+
 def test_budget_dropped_item_is_slicing_miss(tmp_path: Path) -> None:
     repo = _git_repo(tmp_path)
     pack = build_global_pack(_graph(), repo=repo)
@@ -479,6 +515,9 @@ def test_load_slice_sidecar_rejects_pack_id_and_missing_items(tmp_path: Path) ->
     run_dir = tmp_path / "run"
     sidecar = run_dir / "context_artifacts" / "alpha.slice.json"
     sidecar.parent.mkdir(parents=True, exist_ok=True)
+    sidecar.write_text("[]", encoding="utf-8")
+    with pytest.raises(GlobalPackError, match="not an object"):
+        load_slice_sidecar(run_dir, "alpha", pack)
     sidecar.write_text(
         json.dumps(
             {"node_id": "alpha", "pack_id": "wrong-pack", "item_ids": [], "omitted_item_ids": []}

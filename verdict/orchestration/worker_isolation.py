@@ -95,10 +95,13 @@ def isolate_worker_env(role: object, environ: Mapping[str, str] | None) -> dict[
     # Appended, so configuration the caller passed the same way still applies.
     count = env.get("GIT_CONFIG_COUNT", "0")
     index = int(count) if count.isdecimal() else 0
-    # An extra header can carry a login; empty resets git's list. Entries past the count
-    # are cleared too, because a worker could raise the count to reach them.
-    for key in [k for k in env if k.startswith("GIT_CONFIG_KEY_")]:
-        if env[key].lower().endswith(".extraheader"):
+    # Git ignores entries past the count, but a worker could raise the count to reach them.
+    live = {f"GIT_CONFIG_{part}_{i}" for i in range(index) for part in ("KEY", "VALUE")}
+    for key in [k for k in env if k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+        if key not in live:
+            del env[key]
+        elif env[key].lower().endswith(".extraheader") and "_KEY_" in key:
+            # An extra header can carry a login; empty resets git's list.
             env[key.replace("_KEY_", "_VALUE_", 1)] = ""
     env[f"GIT_CONFIG_KEY_{index}"] = "credential.helper"
     env[f"GIT_CONFIG_VALUE_{index}"] = ""

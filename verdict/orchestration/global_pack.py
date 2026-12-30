@@ -888,6 +888,8 @@ def load_slice_sidecar(run_dir: Path, node_id: str, pack: GlobalPack) -> NodeSli
     if not path.is_file():
         raise GlobalPackError("node slice is missing")
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise GlobalPackError("node slice is not an object")
     if data.get("pack_id") != pack.pack_id:
         raise GlobalPackError("node slice pack_id mismatch")
     item_ids = tuple(_require_str_tuple(data.get("item_ids"), "item_ids"))

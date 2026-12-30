@@ -2991,7 +2991,10 @@ class DagRuntime:
         if not failed:
             updated = withdraw_contradicted(pack, verified_text, node_id=node.node_id)
             if updated.pack_id != pack.pack_id:
-                save_global_pack(self.run_dir, updated)
+                try:
+                    save_global_pack(self.run_dir, updated)
+                except (GlobalPackError, OSError, ValueError):
+                    return  # advisory: a failed save must not undo a validated node
                 withdrawn = [
                     item.item_id
                     for item in updated.items
