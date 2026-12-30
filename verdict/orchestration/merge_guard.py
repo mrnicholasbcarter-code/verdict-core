@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,6 +51,15 @@ def _valid_sha(value: Any) -> bool:
         and len(value) == 40
         and all(character in "0123456789abcdef" for character in value)
     )
+
+
+_UNKNOWN_WORDS = frozenset({"", "?", "-", "unknown", "none", "null", "n/a", "na", "unresolved"})
+
+
+def _known(value: Any) -> str:
+    """The name in one spelling, or ``""`` when it names nobody: unknown is never independent."""
+    name = value.strip().casefold() if isinstance(value, str) else ""
+    return "" if name in _UNKNOWN_WORDS or name.startswith("unknown") else name
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -259,10 +269,6 @@ def _merge_checks_guard(evidence: dict[str, Any]) -> str | None:
     return None
 
 
-def _known_family(value: Any) -> bool:
-    return isinstance(value, str) and value.strip().lower() not in {"", "unknown", "none"}
-
-
 _REVIEW_FIELDS = (
     "head_sha",
     "reviewed_head_sha",
@@ -287,26 +293,22 @@ def _merge_review_guard(evidence: dict[str, Any]) -> str | None:
         return f"{guard}: review is not for exact head"
     if evidence["status"] != "PASS":
         return f"{guard}: review did not PASS"
-    authors, reviewer = evidence["author_identities"], evidence["reviewer_identity"]
-    if (
-        not isinstance(authors, (list, tuple, set))
-        or not authors
-        or not isinstance(reviewer, str)
-        or not reviewer
-    ):
+    authors, reviewer = evidence["author_identities"], _known(evidence["reviewer_identity"])
+    if not isinstance(authors, (list, tuple, set)) or not authors or not reviewer:
         return f"{guard}: reviewer or authorship unknown"
-    if any(not isinstance(author, str) or not author.strip() for author in authors):
+    if not all(_known(author) for author in authors):
         return f"{guard}: authorship unknown"
-    if reviewer in authors:
+    if reviewer in {_known(author) for author in authors}:
         return f"{guard}: reviewer is not independent of author"
-    author_families, reviewer_family = evidence["author_families"], evidence["reviewer_family"]
+    author_families = evidence["author_families"]
+    reviewer_family = _known(evidence["reviewer_family"])
     if not isinstance(author_families, (list, tuple, set)) or not author_families:
         return f"{guard}: author family unknown"
-    if not all(_known_family(family) for family in author_families):
+    if not all(_known(family) for family in author_families):
         return f"{guard}: author family unknown"
-    if not _known_family(reviewer_family):
+    if not reviewer_family:
         return f"{guard}: reviewer family unknown"
-    if reviewer_family.strip().lower() in {f.strip().lower() for f in author_families}:
+    if reviewer_family in {_known(family) for family in author_families}:
         return f"{guard}: reviewer family is not independent"
     if evidence["full_diff_covered"] is not True:
         return f"{guard}: full diff coverage incomplete"
@@ -380,8 +382,18 @@ def _merge_submit_guard(evidence: dict[str, Any]) -> str | None:
     if not isinstance(ledger, dict):
         return f"{guard}: submission ledger unread"
     key = (repository, pr, head)
-    if any(isinstance(k, tuple) and k[:2] == key[:2] and k != key for k in ledger):
-        return f"{guard}: pull request already submitted at another head"
+    for other in ledger:
+        if not (
+            isinstance(other, tuple)
+            and len(other) == 3
+            and isinstance(other[0], str)
+            and type(other[1]) is int
+            and _valid_sha(other[2])
+        ):
+            return f"{guard}: submission ledger key unread"
+        same_pr = (other[0].casefold(), other[1]) == (repository.casefold(), pr)
+        if same_pr and other != key:
+            return f"{guard}: pull request already submitted at another head"
     if key not in ledger:
         return f"{guard}: submission ledger claim missing"
     entry = ledger[key]
@@ -410,13 +422,9 @@ def _merge_isolation_guard(evidence: dict[str, Any]) -> str | None:
         return refusal
     if evidence["runtime_trusted"] is not True:
         return f"{guard}: runtime is not trusted"
-    runtime, candidate = evidence["runtime_identity"], evidence["candidate_identity"]
-    if (
-        not isinstance(runtime, str)
-        or not runtime
-        or not isinstance(candidate, str)
-        or not candidate
-    ):
+    runtime = _known(evidence["runtime_identity"])
+    candidate = _known(evidence["candidate_identity"])
+    if not runtime or not candidate:
         return f"{guard}: runtime or candidate identity unknown"
     if runtime == candidate:
         return f"{guard}: runtime identity shared with candidate"
@@ -470,6 +478,7 @@ _SIGNED_FIELDS = {
     "base_sha": "base_sha",
 }
 _TARGET_BRANCH = "main"
+_DELIVERY_BRANCH = re.compile(r"verdict/issue-[1-9][0-9]*(?:-[a-z0-9-]+)?")
 
 
 # ---------------------------------------------------------------------------
@@ -545,8 +554,12 @@ def _consistency_refusal(evidence: dict[str, Any], policy: dict[str, Any] | None
             return f"{guard}: signed {signed} is not the {field} under evaluation"
     if evidence.get("bound_repository") != evidence["repository"]:
         return f"{guard}: bound repository is not the repository under evaluation"
+    if not _known(evidence["run_id"]):
+        return f"{guard}: run_id unread"
+    if type(evidence["revision"]) is not int or evidence["revision"] < 0:
+        return f"{guard}: revision is not a revision number"
     head_branch = binding.get("head_branch")
-    if not isinstance(head_branch, str) or not head_branch.startswith("verdict/issue-"):
+    if not isinstance(head_branch, str) or not _DELIVERY_BRANCH.fullmatch(head_branch):
         return f"{guard}: head branch is not a Verdict delivery branch"
     if binding.get("target_branch") != _TARGET_BRANCH:
         return f"{guard}: target branch is not {_TARGET_BRANCH}"

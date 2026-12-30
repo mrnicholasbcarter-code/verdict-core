@@ -110,6 +110,8 @@ def _sign(evidence: dict[str, Any], policy: dict[str, Any], **binding: Any) -> d
         ({"head_repository": "fork/repo"}, "signed head_repository"),
         ({"pr": 17.0}, "signed pr"),
         ({"head_branch": "feature"}, "head branch"),
+        ({"head_branch": "verdict/issue-"}, "head branch"),
+        ({"head_branch": "verdict/issue-1/../x"}, "head branch"),
         ({"head_branch": None}, "head branch"),
     ],
 )
@@ -122,15 +124,75 @@ def test_a_validly_signed_but_wrong_binding_refuses(
 
 
 @pytest.mark.parametrize(
-    ("field", "signed_as", "empty"), [("run_id", "run", ""), ("revision", "revision", True)]
+    ("field", "signed_as", "value"),
+    [
+        *(("run_id", "run", value) for value in ("", " ", "unknown", 0, True, [])),
+        *(("revision", "revision", value) for value in (True, -1, 1.5, "unknown", "")),
+    ],
 )
-def test_an_empty_identity_refuses_even_when_consistent(
-    evidence: dict[str, Any], field: str, signed_as: str, empty: Any
+def test_an_unusable_run_or_revision_refuses_even_when_consistent(
+    evidence: dict[str, Any], field: str, signed_as: str, value: Any
 ) -> None:
-    signed = _sign(evidence, POLICY, **{signed_as: empty})
-    signed |= {field: empty, f"ledger_{field}": empty}
+    signed = _sign(evidence, POLICY, **{signed_as: value})
+    signed |= {field: value, f"ledger_{field}": value}
     (refusal,) = evaluate(signed, POLICY).refusals
-    assert refusal == f"merge_guard: {field} unread"
+    assert refusal.startswith(f"merge_guard: {field}")
+
+
+@pytest.mark.parametrize("author", ["Reviewer-1", "reviewer-1 "])
+def test_the_author_under_another_spelling_is_not_an_independent_reviewer(
+    evidence: dict[str, Any], author: str
+) -> None:
+    (refusal,) = evaluate({**evidence, "author_identities": [author]}, POLICY).refusals
+    assert "not independent" in refusal
+
+
+def test_the_worker_under_another_spelling_is_not_a_separate_runtime(
+    evidence: dict[str, Any],
+) -> None:
+    same = {"runtime_identity": "Runner", "candidate_identity": "runner "}
+    (refusal,) = evaluate({**evidence, **same}, POLICY).refusals
+    assert "shared with candidate" in refusal
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "ruleset_readable",
+        "full_diff_covered",
+        "impact_covered",
+        "runtime_trusted",
+        "ledger_available",
+        "event_history_complete",
+        "train_membership_known",
+        "repository_binding_verified",
+        "server_enforcement_verified",
+    ],
+)
+@pytest.mark.parametrize("value", [1, "true", False])
+def test_only_a_literal_true_is_a_yes(evidence: dict[str, Any], field: str, value: Any) -> None:
+    assert not evaluate({**evidence, field: value}, POLICY).allowed
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"author_families": []},
+        {"risk_tier": "high", "approved_risk_tier": "high"},
+        {"required_checks": [], "checks": []},
+        {"signed_payload": {}},
+    ],
+)
+def test_empty_or_high_risk_evidence_refuses(
+    evidence: dict[str, Any], change: dict[str, Any]
+) -> None:
+    assert not evaluate({**evidence, **change}, POLICY).allowed
+
+
+def test_a_repeated_check_refuses(evidence: dict[str, Any]) -> None:
+    twice = {**evidence, "checks": evidence["checks"] * 2}
+    (refusal,) = evaluate(twice, POLICY).refusals
+    assert "duplicate" in refusal
 
 
 def test_the_checkout_must_be_the_repository_under_evaluation(evidence: dict[str, Any]) -> None:

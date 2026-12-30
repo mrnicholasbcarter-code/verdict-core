@@ -10,10 +10,14 @@ The system SHALL refuse a merge unless the signed repository, pull request, run,
 - **THEN** the merge is refused
 
 ### Requirement: Unknown independence is not independence
-The system SHALL refuse a merge when any author family or the reviewer family is missing or unknown, and when a shared login cannot be ruled out without operator proof.
+The system SHALL refuse a merge when any author, reviewer, runtime or worker identity, any author family or the reviewer family is missing or unknown, when two of them that must differ are the same name in another spelling, and when a shared login cannot be ruled out without operator proof.
 
 #### Scenario: Unknown author family
 - **WHEN** one author's model family could not be determined
+- **THEN** the merge is refused
+
+#### Scenario: Reviewer is the author under another spelling
+- **WHEN** the reviewer and an author differ only in case or surrounding spaces
 - **THEN** the merge is refused
 
 ### Requirement: Server-side enforcement is demonstrated

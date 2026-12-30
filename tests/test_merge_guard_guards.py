@@ -257,7 +257,39 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
         ),
         ("_merge_review_guard", _review, "reviewer_family", "Unknown", "reviewer family"),
         ("_merge_review_guard", _review, "reviewer_family", "FAMILY-A", "independent"),
-        ("_merge_review_guard", _review, "author_identities", ["  "], "authorship"),
+        *(
+            ("_merge_review_guard", _review, "author_identities", value, "authorship")
+            for value in (["  "], ["unknown"], ["author-1", None])
+        ),
+        *(
+            ("_merge_review_guard", _review, "reviewer_identity", value, "unknown")
+            for value in (" ", "unknown", "None", "n/a", 1)
+        ),
+        *(
+            ("_merge_isolation_guard", _isolation, field, value, "identity unknown")
+            for field in ("runtime_identity", "candidate_identity")
+            for value in (" ", "unknown", "none")
+        ),
+        (
+            "_merge_submit_guard",
+            _submit,
+            "submission_ledger",
+            {
+                ("org/repo", 17, HEAD): {"state": "claimed", "submission_count": 0},
+                ("ORG/repo", 17, BASE): {"state": "submitted", "submission_count": 1},
+            },
+            "another head",
+        ),
+        (
+            "_merge_submit_guard",
+            _submit,
+            "submission_ledger",
+            {
+                ("org/repo", 17, HEAD): {"state": "claimed", "submission_count": 0},
+                ("org/repo", "17", BASE): {"state": "submitted", "submission_count": 1},
+            },
+            "key unread",
+        ),
         (
             "_merge_submit_guard",
             _submit,
