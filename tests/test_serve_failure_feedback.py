@@ -385,6 +385,19 @@ def test_helper_request_level_statuses_do_not_write(tmp_path: Path, status: int)
     assert not cache.path.exists()
 
 
+def test_helper_does_not_blame_the_route_when_the_gateway_was_busy(tmp_path: Path) -> None:
+    cache = HealthCache(tmp_path / "health.json")
+    result = relay_failure_feedback(
+        cache,
+        route_id="cc/model-a",
+        status_code=503,
+        body='{"error": {"code": "chat_admission_busy"}}',
+        now=NOW,
+    )
+    assert not result.recorded and result.reason == "gateway_busy"
+    assert not cache.path.exists()
+
+
 def test_helper_context_length_overflow_is_request_scoped(tmp_path: Path) -> None:
     cache = HealthCache(tmp_path / "health.json")
     result = relay_failure_feedback(

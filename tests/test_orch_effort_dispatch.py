@@ -247,17 +247,23 @@ async def test_fake_without_effort_parameter_still_runs(tmp_path: Path) -> None:
             return WorkerTerminal(ok=True, output="ok", model=route_id)
 
     fake = Fake()
-    terminal = await bounded_executor_call(
-        fake,
-        "prompt",
-        route_id="cc/sonnet",
-        cwd=tmp_path,
-        timeout_seconds=5,
-        run_dir=tmp_path,
-        phase="worker",
-        attempt_id="impl-a1",
-        effort="medium",
-    )
+    from tests.helpers.preflight import qualify_and_allow
+
+    _, token, reset = await qualify_and_allow(fake, route_id="cc/sonnet")
+    try:
+        terminal = await bounded_executor_call(
+            fake,
+            "prompt",
+            route_id="cc/sonnet",
+            cwd=tmp_path,
+            timeout_seconds=5,
+            run_dir=tmp_path,
+            phase="worker",
+            attempt_id="impl-a1",
+            effort="medium",
+        )
+    finally:
+        reset(token)
     assert terminal.ok
     assert fake.calls == 1
 

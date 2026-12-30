@@ -53,9 +53,12 @@ def test_runtime_worker_attempt_publishes_bounded_worker_lease(
     runtime.run_dir = tmp_path
     runtime.policy = RuntimePolicy(attempt_timeout_seconds=1200)
 
-    terminal = asyncio.run(
-        runtime._execute("prompt", "route", tmp_path, node_id="node-1", attempt=2)
-    )
+    from tests.helpers.preflight import qualified_context
+
+    with qualified_context(executor, route_id="route", node_id="node-1"):
+        terminal = asyncio.run(
+            runtime._execute("prompt", "route", tmp_path, node_id="node-1", attempt=2)
+        )
 
     assert terminal.error == "fixture"
     assert executor.timeout_seconds == operations.executor_timeout_within(900.0)
@@ -351,7 +354,12 @@ def test_runtime_execute_keeps_ownership_refused_local(tmp_path: Path) -> None:
     runtime.run_dir = tmp_path
     runtime.policy = RuntimePolicy(attempt_timeout_seconds=1)
 
-    terminal = asyncio.run(runtime._execute("prompt", "route", tmp_path, node_id="node", attempt=1))
+    from tests.helpers.preflight import qualified_context
+
+    with qualified_context(runtime.executor, route_id="route", node_id="node"):
+        terminal = asyncio.run(
+            runtime._execute("prompt", "route", tmp_path, node_id="node", attempt=1)
+        )
 
     assert terminal.error == "ownership_refused: fixture refusal"
     assert terminal.status_code == 125

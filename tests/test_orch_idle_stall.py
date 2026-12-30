@@ -107,7 +107,7 @@ async def test_silent_worker_is_killed_as_stalled_and_rerouted(repo: Path, tmp_p
         run_dir=run_dir,
         graph=graph,
         selector=Selector([SILENT, GOOD]),
-        executor=PrimeHeadlessExecutor(
+        executor=type("InlinePrime", (PrimeHeadlessExecutor,), {"preflight_test_double": True})(
             prime_bin=_fake_prime(tmp_path, pid_file), idle_output_seconds=IDLE
         ),
         classifier=FailureIntelligence(),

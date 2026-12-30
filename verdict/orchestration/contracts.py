@@ -636,6 +636,7 @@ EVENT_TYPES = frozenset(
         "pack_withdraw",
         "topology",
         "eligibility",
+        "preflight",
         "node_state",
         "selection",
         "dispatch",

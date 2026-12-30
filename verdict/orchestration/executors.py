@@ -309,6 +309,9 @@ class PrimeHeadlessExecutor:
             return None
         return url
 
+    def preflight_mechanism(self) -> Any:
+        return _PrimePreflight(self)
+
     def gateway_origin_for(self, node_id: str, *, route_id: str, cwd: Path) -> str | None:
         """Pin the launch dir for the send on ``route_id`` in ``cwd``; report its origin.
 
@@ -861,6 +864,10 @@ class FaultInjectingExecutor:
     def release_origin_pin(self, node_id: str, *, route_id: str, cwd: Path) -> None:
         release_executor_origin_pin(self.inner, node_id, route_id=route_id, cwd=cwd)
 
+    def preflight_mechanism(self) -> Any:
+        inner = getattr(self.inner, "preflight_mechanism", None)
+        return inner() if callable(inner) else None
+
     @staticmethod
     def _is_worker_attempt(cwd: Path) -> bool:
         """True when ``cwd`` is a node attempt worktree named ``<node>-a<N>``."""
@@ -931,6 +938,7 @@ class ScriptedExecutor:
     """Deterministic executor backed by a plain (sync or async) callable."""
 
     answer_only_supported = True
+    preflight_test_double = True
 
     def __init__(self, script: ScriptFn, *, gateway_origin: str | None = None) -> None:
         self.script = script
@@ -1036,6 +1044,10 @@ class DirectGatewayExecutor:
 
         self.api_key = api_key or resolve_api_key() or os.environ.get("OPENAI_API_KEY", "").strip()
         self.timeout_connect = timeout_connect
+
+    def preflight_mechanism(self) -> Any:
+        """Route-bound real tool probe; returns observations, never edits."""
+        return _DirectPreflightMechanism(self)
 
     def _headers(self) -> dict[str, str]:
         """Per-request headers, with the OmniRoute evidence opt-outs (BOD-219).
@@ -1906,6 +1918,10 @@ class MixedExecutor:
         self._map = dict(node_map)
         self._default = default
 
+    def preflight_mechanism(self) -> Any:
+        make = getattr(self._default, "preflight_mechanism", None)
+        return make() if callable(make) else None
+
     @property
     def mapped_node_ids(self) -> frozenset[str]:
         """Node ids explicitly assigned to a non-default executor."""
@@ -1974,3 +1990,127 @@ class MixedExecutor:
             run_id=run_id,
             node_id=node_id,
         )
+
+
+class _PrimePreflight:
+    """Read-only gateway probe for Prime's structured tool contract."""
+
+    def __init__(self, executor: Any) -> None:
+        self.executor = executor
+
+    async def probe(self, contract: Any) -> dict[str, Any]:
+        import httpx
+
+        from verdict.credentials_store import resolve_api_key
+        from verdict.orchestration.model_preflight import read_tool_reply, tool_probe_body
+
+        try:
+            launch = self.executor._prepare_launch()
+        except OSError as exc:
+            return {"setup_fault": f"Prime agent directory unreadable: {type(exc).__name__}"}
+        try:
+            base = self.executor._launch_origin(Path(launch.name))
+            # The key goes only to the address the dispatch check approved.
+            changed = self.executor._origin_problem(
+                Path(launch.name), self.executor._checked_origins
+            )
+        finally:
+            launch.cleanup()
+        if base is None or changed is not None:
+            return {"setup_fault": "Prime's gateway address is missing or changed"}
+        base = base.rstrip("/")
+        if base.endswith("/v1"):
+            base = base[:-3]
+        key = resolve_api_key() or os.environ.get("OPENAI_API_KEY", "").strip()
+        headers = {**omniroute_evidence_headers(), "content-type": "application/json"}
+        if key:
+            headers["authorization"] = f"Bearer {key}"
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.post(
+                    f"{base}/v1/chat/completions",
+                    headers=headers,
+                    json=tool_probe_body(contract.route_id),
+                )
+        except (httpx.TimeoutException, httpx.TransportError, OSError):
+            return {"status": 0}
+        return read_tool_reply(contract, response)
+
+
+class _DirectPreflightMechanism:
+    """A no-tools-write probe over the executor's own route/credentials/transport."""
+
+    def __init__(self, executor: Any) -> None:
+        self.executor = executor
+
+    async def probe(self, contract: Any) -> dict[str, Any]:
+        import httpx
+
+        from verdict.orchestration.model_preflight import PROBE_MAX_TOKENS, read_error_reply
+
+        base = self.executor.base_url.rstrip("/")
+        payload = {
+            "model": contract.route_id,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "Reply with a short safe result in this exact text form: FILE: probe.txt followed by a fenced block. Do not edit files.",
+                }
+            ],
+            "max_tokens": PROBE_MAX_TOKENS,
+            "stream": False,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                response = await client.post(
+                    f"{base}/v1/chat/completions", json=payload, headers=self.executor._headers()
+                )
+        except (httpx.TimeoutException, httpx.TransportError, OSError):
+            return {"status": 0}
+        status = getattr(response, "status_code", 0)
+        if status != 200:
+            return read_error_reply(response)
+        from verdict.served_identity import check_served, served_identity_from_headers
+
+        headers = getattr(response, "headers", {})
+        if (
+            check_served(contract.route_id, served_identity_from_headers(headers)).status
+            != "verified"
+        ):
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+        content_type = headers.get("content-type", "") if hasattr(headers, "get") else ""
+        if not content_type.startswith("application/json"):
+            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+        body = response.json()
+        choices = body.get("choices") or []
+        message = choices[0].get("message", {}) if choices else {}
+        text = message.get("content") if isinstance(message, Mapping) else None
+        if not isinstance(text, str) or not text.strip():
+            return {
+                "ok": False,
+                "route_id": contract.route_id,
+                "model_id": contract.model_id,
+                "content_type": "text/plain",
+                "text": text,
+            }
+        try:
+            files = DirectGatewayExecutor._extract_files(text)
+        except ValueError:
+            files = None
+        if files is None or "probe.txt" not in files:
+            return {
+                "ok": False,
+                "route_id": contract.route_id,
+                "model_id": contract.model_id,
+                "content_type": "text/plain",
+                "text": text,
+            }
+        return {
+            "ok": True,
+            "route_id": contract.route_id,
+            "model_id": contract.model_id,
+            "content_type": "application/json"
+            if isinstance(text, str) and text.strip()
+            else "text/plain",
+            "text": text,
+        }

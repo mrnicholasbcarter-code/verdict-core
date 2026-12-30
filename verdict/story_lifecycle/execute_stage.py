@@ -123,7 +123,11 @@ def make_execute_port(
         if result.outcome == "CANCELLED":
             return StageResult(StoryEvent.CANCEL, {"reason": result.reason or "cancelled"})
         if result.outcome != "COMPLETE":
-            return StageResult(StoryEvent.BLOCK, {"reason": result.reason or "execute_blocked"})
+            reason = result.reason or "execute_blocked"
+            # completion_verdict gives this exact reason only when no node of any kind
+            # was dispatched, so nothing was spent on a worker.
+            pre_dispatch = reason == "preflight_refused"
+            return StageResult(StoryEvent.BLOCK, {"reason": reason}, charge_budget=not pre_dispatch)
         return _completed(
             ctx, result.run_dir, graph, _read_receipt(result.receipt_path), reused=False
         )

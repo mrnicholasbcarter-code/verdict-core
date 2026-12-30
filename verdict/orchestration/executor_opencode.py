@@ -1251,6 +1251,71 @@ def _cleanup_attempt_dir(attempt_tmp: tempfile.TemporaryDirectory[str]) -> None:
         shutil.rmtree(attempt_tmp.name, ignore_errors=True)
 
 
+#: The run and node a preflight assignment names. It belongs to no attempt, so serve's receipts
+#: can never count it as worker evidence.
+_PREFLIGHT_ID = "verdict-preflight"
+_PREFLIGHT_ASSIGNMENT_SECONDS = 60
+
+
+async def probe_through_serve(
+    contract: Any,
+    *,
+    origin: str,
+    key_provider: Callable[[], bytes] | None,
+    clock: Callable[[], datetime] | None,
+) -> dict[str, Any]:
+    """One bounded tool-call request to serve, pinned to the contract's route.
+
+    Serve picks its own route for a caller without an assignment, so the probe carries a
+    short-lived signed one, exactly as a worker does. Nothing is launched or written.
+    ``setup_fault`` in the answer means this machine is not set up, not that the route failed.
+    """
+    import httpx
+
+    from verdict.orchestration.model_preflight import read_tool_reply, tool_probe_body
+
+    try:
+        key = await _to_thread_joined(key_provider or load_assignment_key)
+        token = mint_assignment(
+            key,
+            route_id=contract.route_id,
+            run_id=_PREFLIGHT_ID,
+            node_id=_PREFLIGHT_ID,
+            lifetime_seconds=_PREFLIGHT_ASSIGNMENT_SECONDS,
+            now=(clock or (lambda: datetime.now(timezone.utc)))(),
+        )
+    except AssignmentError as exc:
+        return _setup_fault(f"the worker assignment signing key is unavailable ({exc.reason})")
+    except Exception as exc:  # a custom provider; never let its message through
+        return _setup_fault(f"the preflight assignment cannot be signed ({type(exc).__name__})")
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                f"{origin.rstrip('/')}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=tool_probe_body(contract.route_id),
+            )
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        return _setup_fault(
+            "verdict serve does not answer at its configured address",
+            help_text="start it, then check it with 'verdict doctor'",
+        )
+    if response.status_code in {403, 503}:
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if body in (_SERVE_REFUSAL_BODY, _SERVE_NOT_CONFIGURED_BODY):
+            return _setup_fault(
+                f"verdict serve refused the worker assignment (HTTP {response.status_code})"
+            )
+    return read_tool_reply(contract, response)
+
+
+def _setup_fault(reason: str, *, help_text: str = _CREDENTIAL_HELP) -> dict[str, Any]:
+    return {"setup_fault": f"harness_configuration: {reason}; {help_text}"}
+
+
 class _UnsignableError(Exception):
     """No worker assignment can be signed for this attempt; the message is safe to record."""
 
@@ -1362,6 +1427,19 @@ class OpenCodeExecutor:
         from verdict.serve_service import resolve_serve_receipts_db
 
         return resolve_serve_receipts_db()
+
+    def preflight_mechanism(self) -> Any:
+        """Return the bounded, no-write route probe for this executor."""
+        return _OpenCodePreflight(self)
+
+    async def preflight_probe(self, contract: Any) -> dict[str, Any]:
+        """Ask serve for one tool call on the contract's route, under a signed assignment."""
+        return await probe_through_serve(
+            contract,
+            origin=self._serve_base_url,
+            key_provider=self._key_provider,
+            clock=self._clock,
+        )
 
     async def run(
         self,
@@ -1995,3 +2073,12 @@ class OpenCodeExecutor:
             session_ref=actual_session_id,
             usage=usage,
         )
+
+
+class _OpenCodePreflight:
+    def __init__(self, executor: Any) -> None:
+        self.executor = executor
+
+    async def probe(self, contract: Any) -> dict[str, Any]:
+        result: dict[str, Any] = await self.executor.preflight_probe(contract)
+        return result

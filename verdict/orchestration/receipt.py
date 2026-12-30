@@ -435,8 +435,13 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
     pending_probe_fields: dict[str, str] = {}
     pending_route = ""
     pending_effort: dict[str, Any] | None = None
+    preflight_refused = any(
+        event.type == "preflight" and event.data.get("passed") is False for event in events
+    )
     for event in events:
         data = event.data
+        if event.type == "failure" and preflight_refused and not attempts:
+            continue  # the node stopped before any dispatch: there is no attempt to record
         if event.type == "dispatch":
             current = _attempt_of(event, current + 1)
         elif event.type in {"terminal", "failure"}:
@@ -677,6 +682,9 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
         )
     else:
         final_state = NodeState.PLANNED.value
+    preflight_only = preflight_refused and not attempts
+    if final_state == NodeState.PLANNED.value and preflight_only:
+        final_state = NodeState.BLOCKED.value
     for number, row in attempts.items():
         # A dispatched attempt with no terminal that is not the node's live attempt
         # was abandoned (controller stall/crash) — never counted as success.
@@ -688,6 +696,7 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
         "final_state": final_state,
         "attempts": [attempts[k] for k in sorted(attempts)],
         "validated_by": validated_by,
+        **({"preflight_refused": True} if preflight_only else {}),
     }
     if commit:
         record["commit"] = commit
@@ -1457,6 +1466,12 @@ def completion_verdict(receipt: Mapping[str, Any]) -> tuple[str, str]:
         if receipt.get("graph_digest") is None and receipt.get("claimed_reason"):
             return blocked, str(receipt["claimed_reason"])
         return blocked, "no implement/integrate nodes to validate"
+    nodes = receipt.get("nodes") or []
+    if any(node.get("preflight_refused") for node in nodes) and not any(
+        node.get("attempts") or node.get("final_state") == NodeState.VALIDATED.value
+        for node in nodes
+    ):
+        return blocked, "preflight_refused"
     for node in work:
         if node.get("final_state") != NodeState.VALIDATED.value:
             return blocked, (

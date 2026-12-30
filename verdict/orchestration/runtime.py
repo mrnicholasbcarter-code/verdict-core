@@ -779,6 +779,8 @@ class DagRuntime:
         # node_id -> route_id. Shared with the selector's load callback so concurrent
         # selections spread across routes; reserved at SELECTION time, not dispatch.
         self.inflight: dict[str, str] = inflight if inflight is not None else {}
+        #: Seconds to wait before asking a route again whose proof renewal the gateway shed.
+        self._busy_renewals: dict[str, float] = {}
         # Allowlisted effort facts only. None means the inventory was not supplied.
         self.model_rows = _effort_rows(model_rows)
         self._run_started_monotonic: float | None = None
@@ -1631,6 +1633,63 @@ class DagRuntime:
                         )
                         return
                     continue
+            # Contract-bound qualification belongs before the worker budget is
+            # charged. A refused probe is a route failure: exclude it and let the
+            # selector choose another eligible route. No worktree or dispatch
+            # permit is created for this route.
+            from verdict.orchestration.model_preflight import (
+                GATEWAY_BUSY,
+                busy_wait_seconds,
+                contract_for_executor,
+                qualify_before_dispatch,
+                reset_qualified_contract,
+                use_qualified_contract,
+            )
+
+            _preflight_contract = contract_for_executor(
+                self.executor,
+                route_id=choice.route_id,
+                phase="worker",
+                prompt="",
+                tools=True,
+                node_id=node_id,
+            )
+            # The probe carries the gateway key, so it obeys the same origin rule as a send.
+            _origin_problem = self._origin_problem(
+                node_id, choice.route_id, self._worktrees / f"{node_id}-probe", release=True
+            )
+            if _origin_problem is not None:
+                self._deny_probe(run, choice.route_id, _origin_problem)
+                return
+            self.inflight[node_id] = choice.route_id  # siblings see it while this one probes
+            _qualified = await qualify_before_dispatch(
+                self.executor, route_id=choice.route_id, prompt="", tools=True, node_id=node_id
+            )
+            _preflight_token = use_qualified_contract(_preflight_contract, _qualified)
+            self._emit_preflight(node_id, choice.route_id, _qualified)
+            if not _qualified.passed:
+                self.inflight.pop(node_id, None)
+                if self._preflight_stops_node(run, choice.route_id, _qualified):
+                    return
+                busy = _qualified.category == GATEWAY_BUSY
+                if not busy:
+                    tried.add(choice.route_id)
+                revocations += 1
+                if revocations > self.policy.max_attempts_per_node:
+                    run.reason = "no preflight-qualified route"
+                    self._set(run, NodeState.BLOCKED, reason=run.reason)
+                    self.events.emit(
+                        "failure",
+                        node_id,
+                        category="preflight_refused",
+                        action="FAIL_CLOSED",
+                        route_id=choice.route_id,
+                        evidence=run.reason,
+                    )
+                    return
+                if busy:  # the route is still good: wait like a shed worker call does
+                    await _sleep(busy_wait_seconds(_qualified))
+                continue
             previous = run.route_id
             run.attempt += 1
             run.route_id = choice.route_id
@@ -1682,14 +1741,21 @@ class DagRuntime:
                     reason=failures[-1].category,
                     attempt=run.attempt,
                 )
-            ok = await self._attempt(run, failures)
+            try:
+                ok = await self._attempt(run, failures)
+            finally:
+                reset_qualified_contract(_preflight_token)
             if ok is None:
                 # BOD-223: evidence changed while this node waited for a slot.
                 # Nothing was dispatched; undo the binding and reselect.
                 run.attempt -= 1
                 run.route_id = previous
                 self.inflight.pop(node_id, None)
-                tried.add(choice.route_id)
+                if run.state is NodeState.BLOCKED:
+                    return  # the second probe stopped the node, not just this route
+                busy_wait = self._busy_renewals.pop(node_id, None)
+                if busy_wait is None:
+                    tried.add(choice.route_id)
                 revocations += 1
                 if revocations > self.policy.max_attempts_per_node:
                     run.reason = "pre-dispatch revalidation kept revoking selections"
@@ -1703,6 +1769,8 @@ class DagRuntime:
                         evidence=run.reason,
                     )
                     return
+                if busy_wait is not None:  # the slot is free again while this node waits
+                    await _sleep(busy_wait)
                 continue
             if ok:
                 run.verification_feedback = ""
@@ -2104,6 +2172,78 @@ class DagRuntime:
         )
         return True
 
+    def _emit_preflight(self, node_id: str, route_id: str, result: Any) -> None:
+        proof = (
+            {
+                "contract_digest": result.contract_digest,
+                "observed_at": result.observed_at,
+                "expires_at": result.expires_at,
+            }
+            if result.passed
+            else {}
+        )
+        self.events.emit(
+            "preflight",
+            node_id,
+            route_id=route_id,
+            passed=result.passed,
+            category=result.category,
+            evidence=list(result.evidence),
+            **proof,
+        )
+
+    def _preflight_stops_node(self, run: NodeRun, route_id: str, result: Any) -> bool:
+        """Block the node when trying another route would not help: a rate limit or a setup fault."""
+        from verdict.orchestration.model_preflight import SETUP_FAULT
+
+        if result.category == "probe_quota_refused":
+            category = run.reason = "preflight_quota_refused"
+            evidence = run.reason
+        elif result.category == SETUP_FAULT:
+            category = SETUP_FAULT
+            run.reason = f"non-recoverable: {SETUP_FAULT}"
+            evidence = "; ".join(result.evidence)
+        else:
+            return False
+        self._set(run, NodeState.BLOCKED, reason=run.reason)
+        self.events.emit(
+            "failure",
+            run.node.node_id,
+            category=category,
+            action="FAIL_CLOSED",
+            route_id=route_id,
+            evidence=evidence,
+        )
+        return True
+
+    def _origin_problem(
+        self, node_id: str, route_id: str, cwd: Path, *, release: bool = False
+    ) -> str | None:
+        """Why nothing may be sent for this node: its executor is not on the bound gateway."""
+        if self.dispatch_authority is None:
+            return None
+        origin = executor_gateway_origin(self.executor, node_id, route_id=route_id, cwd=cwd)
+        if release:
+            release_executor_origin_pin(self.executor, node_id, route_id=route_id, cwd=cwd)
+        return dispatch_origin_problem(
+            origin,
+            gateway_origin=self.dispatch_authority.gateway_origin,
+            worker_serve_origin=self.dispatch_authority.worker_serve_origin,
+        )
+
+    def _deny_probe(self, run: NodeRun, route_id: str, problem: str) -> None:
+        """Block the node before its probe: no route change fixes the executor's address."""
+        run.reason = f"dispatch_denied: {problem}"
+        self._set(run, NodeState.BLOCKED, reason=run.reason)
+        self.events.emit(
+            "failure",
+            run.node.node_id,
+            category="dispatch_denied",
+            action="BLOCK",
+            route_id=route_id,
+            evidence=run.reason,
+        )
+
     async def _attempt(self, run: NodeRun, failures: list[FailureClassification]) -> bool | None:
         """Run one attempt. ``None`` means revoked before dispatch (nothing ran)."""
         node = run.node
@@ -2111,6 +2251,57 @@ class DagRuntime:
         worktree = self._worktrees / f"{node.node_id}-a{run.attempt}"
         branch = f"verdict/run-{self.run_dir.name}/{node.node_id}-a{run.attempt}"
         async with self._slots:
+            if run.node.kind in {NodeKind.IMPLEMENT, NodeKind.RESEARCH}:
+                from verdict.orchestration.model_preflight import (
+                    DISPATCH_MARGIN_SECONDS,
+                    GATEWAY_BUSY,
+                    busy_wait_seconds,
+                    contract_already_qualified,
+                    contract_for_executor,
+                    qualify_before_dispatch,
+                    use_qualified_contract,
+                )
+
+                current = contract_for_executor(
+                    self.executor,
+                    route_id=run.route_id,
+                    phase="worker",
+                    prompt="",
+                    tools=True,
+                    node_id=node.node_id,
+                )
+                if not contract_already_qualified(current, DISPATCH_MARGIN_SECONDS):
+                    problem = self._origin_problem(
+                        node.node_id, run.route_id, worktree, release=True
+                    )
+                    if problem is not None:
+                        self._deny_probe(run, run.route_id, problem)
+                        return None  # nothing ran; the caller sees the blocked node
+                    self.events.emit(
+                        "preflight",
+                        node.node_id,
+                        route_id=run.route_id,
+                        passed=False,
+                        category="qualification_expired",
+                        evidence=[],
+                    )
+                    # Waiting for a slot outlived the proof. That is not the route's fault,
+                    # so ask the same route again while holding the slot. The caller resets
+                    # the context variable, whatever this sets.
+                    renewed = await qualify_before_dispatch(
+                        self.executor,
+                        route_id=run.route_id,
+                        prompt="",
+                        tools=True,
+                        node_id=node.node_id,
+                    )
+                    use_qualified_contract(current, renewed)
+                    self._emit_preflight(node.node_id, run.route_id, renewed)
+                    if not renewed.passed:
+                        if renewed.category == GATEWAY_BUSY:
+                            self._busy_renewals[node.node_id] = busy_wait_seconds(renewed)
+                        self._preflight_stops_node(run, run.route_id, renewed)
+                        return None
             # BOD-223: the node may have waited for a slot while a sibling's
             # failure cooled this route/provider. Re-check launch-critical
             # evidence now, immediately before dispatch, not only at binding.
@@ -2345,20 +2536,9 @@ class DagRuntime:
                     self._set(run, NodeState.BLOCKED, reason=reason)
                     await self.git.remove_worktree(worktree)
                     return True  # attempt settled locally; do not reselect
-                origin = executor_gateway_origin(
-                    self.executor, node.node_id, route_id=run.route_id, cwd=worktree
-                )
                 # Until the send starts, a denial must free what the check pinned.
                 origin_pinned = True
-                origin_problem = (
-                    None
-                    if self.dispatch_authority is None
-                    else dispatch_origin_problem(
-                        origin,
-                        gateway_origin=self.dispatch_authority.gateway_origin,
-                        worker_serve_origin=self.dispatch_authority.worker_serve_origin,
-                    )
-                )
+                origin_problem = self._origin_problem(node.node_id, run.route_id, worktree)
                 if origin_problem is not None:
                     # An unknown origin, or another one than the run binds:
                     # no route change fixes it.
@@ -3145,6 +3325,7 @@ class DagRuntime:
             "bad_request",
             "upstream_temporary",
             "gateway_busy",
+            "preflight_refused",
             "transport_temporary",
             "no_final_answer",
             "empty_output",

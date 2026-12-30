@@ -420,3 +420,11 @@ def test_an_excluded_record_with_a_task_outcome_is_refused() -> None:
         _rec("x", outcome="accepted", excluded_reason="environment_error")
     with pytest.raises(ValueError, match="outcome"):
         _rec("x", outcome="maybe")
+
+
+def test_a_run_refused_at_preflight_gets_no_task_label() -> None:
+    node = {"node_id": "a", "final_state": "BLOCKED", "attempts": [], "preflight_refused": True}
+    from verdict.decision_signals.calibration_labels import label_run
+
+    label = label_run({"outcome": "BLOCKED", "nodes": [node]})
+    assert (label["outcome"], label["excluded_reason"]) == (None, "preflight_refused")

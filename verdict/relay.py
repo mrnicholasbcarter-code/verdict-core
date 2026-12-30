@@ -344,6 +344,10 @@ def relay_failure_feedback(
     write. One failing model or request never blocks sibling routes, pools or
     the provider.
     """
+    from verdict.orchestration.recovery import is_gateway_busy  # imports this module's callers
+
+    if is_gateway_busy(body):  # the gateway shed it before any provider saw the route
+        return RelayFeedbackResult(False, "gateway_busy")
     failure = failure_class(status_code, error, body=body)
     category = _RELAY_FEEDBACK_CATEGORIES.get(failure)
     if category is None:

@@ -382,6 +382,27 @@ async def bounded_executor_call(
     from verdict.orchestration.contracts import WorkerTerminal, run_executor
 
     started = time.monotonic()
+    if phase == "worker":
+        from verdict.orchestration.model_preflight import (
+            contract_already_qualified,
+            contract_for_executor,
+        )
+
+        contract = contract_for_executor(
+            executor, route_id=route_id, phase=phase, prompt="", tools=True, node_id=node_id
+        )
+        # Runtime qualification is the only network probe. This final send
+        # boundary must never perform a second paid probe after a worktree or
+        # dispatch permit exists, and must fail closed when no fresh receipt
+        # reached it.
+        if not contract_already_qualified(contract):
+            return WorkerTerminal(
+                ok=False,
+                error="preflight_refused",
+                model=route_id,
+                duration_seconds=time.monotonic() - started,
+            )
+    started = time.monotonic()
     with operation_scope(
         run_dir, phase=phase, attempt_id=attempt_id, timeout_seconds=timeout_seconds
     ):

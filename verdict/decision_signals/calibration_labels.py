@@ -42,6 +42,7 @@ NON_TASK_FAILURES = frozenset(
         "gone",
         "unsupported",
         "gateway_busy",
+        "preflight_refused",
         "upstream_temporary",
         "transport_temporary",
     }
@@ -193,6 +194,8 @@ def label_run(
             for n, rows in model_nodes
             if n.get("final_state") != "VALIDATED"
         ]
+        # Every route was refused before a worker ran, so the node has no attempt to judge.
+        causes += ["preflight_refused" for n in nodes if n.get("preflight_refused")]
         if causes and None not in causes:
             outcome, excluded = None, str(causes[0])
 

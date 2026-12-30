@@ -468,6 +468,7 @@ graph = WorkGraph(
 executor = OpenCodeExecutor(
     opencode_bin={fake!r}, env={{"HOME": {home!r}, "PATH": {path!r}}}, idle_output_seconds=600.0
 )
+executor.preflight_test_double = True
 asyncio.run(
     run_golden_path(
         "write a",
