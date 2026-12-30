@@ -309,7 +309,8 @@ def test_revalidation_reviews_the_repair_head_not_the_integration_commit(tmp_pat
             ["git", "-C", str(wt), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
         ).stdout.strip()
         real_heads_in_review.append(out)
-        return ReviewResult("PASS", "ocr", "cx/gpt-5.5")
+        heads = {"head_at_start": out, "head_at_end": out}
+        return ReviewResult("PASS", "ocr", "cx/gpt-5.5", attempts=({"status": "PASS", **heads},))
 
     home = tmp_path / "vh"
     ev, retained = _ds.revalidate_head(
