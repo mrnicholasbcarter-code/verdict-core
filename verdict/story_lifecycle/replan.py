@@ -303,6 +303,7 @@ def _history(
                     "execution_base",
                     "debit_void",
                     "debit_move",
+                    "handoff",
                     "plan_recorded",
                     "checkpoint",
                     "design_approved",
