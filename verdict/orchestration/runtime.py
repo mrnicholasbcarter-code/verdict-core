@@ -145,7 +145,7 @@ from verdict.orchestration.worker_context import (
     observe_research_sources,
     reuse_research_pack,
 )
-from verdict.orchestration.worker_isolation import IsolationError, contained_path
+from verdict.orchestration.worker_isolation import IsolationError, context_artifact_path
 from verdict.paths import verdict_home
 from verdict.relay import admission_proof, dispatch_scope
 from verdict.security import redact_text
@@ -2857,13 +2857,9 @@ class DagRuntime:
         if not isinstance(hydrated, WorkerPrompt):
             return
         try:
-            pack_path = contained_path(
-                self.run_dir.resolve() / "context_artifacts", f"{node.node_id}.json"
-            )
+            pack_path = context_artifact_path(self.run_dir, f"{node.node_id}.json")
         except IsolationError:
             return  # advisory: an unsafe location is skipped, never written and never fatal
-        if not pack_path.is_relative_to(self.run_dir.resolve()):
-            return
         pack_dir = pack_path.parent
         source_revisions = {
             str(src["path"]): str(src["revision"])

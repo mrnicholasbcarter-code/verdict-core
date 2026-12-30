@@ -36,7 +36,8 @@ in bubblewrap by default, live pool proof.
 
 Workers and reviewers no longer inherit GitHub tokens, the `gh` login, git
 credential helpers or the SSH agent. This is not a sandbox: a process that runs as
-the operator's user can still open a credential file by its path. Unknown roles and
+the operator's user can still open a credential file by its path, and git still reads
+`~/.netrc` and `http.extraHeader`. Verification commands keep the operator's environment. Unknown roles and
 missing evidence refuse. CI repair cannot edit the new gate files. Merge authority
 is unchanged and remains off.
 
