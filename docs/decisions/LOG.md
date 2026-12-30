@@ -544,7 +544,7 @@ The accepted #1502 design implements the first `build-issue` intake slice: the o
 * **Review waiver:** for pull requests the Claude cloud session handles while the VPS is offline, a fresh Claude reviewer with no shared context may stand in for the cross-family review in AGENTS.md. No other model family is reachable from that session.
   * The review must approve that exact head. The first line of its comment must be `Same-family review (<model>) head=<40-char sha> verdict=APPROVE (operator waiver 2026-12-30)`. It must not be worded as an independent review.
   * It needs every check on that head to have finished and passed.
-  * It never applies to pull requests Verdict produces, and it cannot satisfy ADR-052 A1 condition 4.
+  * It never applies to pull requests Verdict produces, and it cannot satisfy ADR-052 A1 condition 4. ADR-052 A3, where the operator merges governance text, also covers Verdict's pull requests only.
   * It ends when the VPS is back.
 * **vgate:** `~/bin/vgate` exists only on the VPS. The operator approved skipping it for these pull requests on 2026-12-30 (session plan, item 3). They run the repository's own gates and must say that vgate did not run. This is not equivalent to vgate and it ends when the VPS is back.
 * **Risk accepted:** a same-family reviewer can share the author's blind spots. Search for "operator waiver 2026-12-30" in pull request comments to find changes to re-review later.

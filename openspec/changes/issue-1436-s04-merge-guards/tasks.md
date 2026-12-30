@@ -52,9 +52,6 @@ Each task is one PR. Tests live in `tests/` and are named in full.
       `::test_wrong_destination_blocks_closeout`, `::test_production_submitter_refuses`.
 - [ ] 2.8 [blocked: #1452] Isolation test only.
       Test: `test_merge_isolation.py::test_candidate_code_cannot_reach_merge_identity_label_approve_or_vgate_push`.
-- [ ] 2.9 [independent] `merge_binding.py`: remove the three-ready-run precondition
-      (ADR-052 Amendment 2, accepted 2026-12-30). Every other binding refusal stays.
-      Test: `test_merge_binding.py::test_first_delivery_needs_no_prior_ready_runs`.
 
 ## 3. Operator steps (not agent work)
 - [ ] 3.1 Pin the merge account ID and public key in operator policy and verify the fingerprint.
