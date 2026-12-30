@@ -88,7 +88,7 @@ _PARENT: dict[str, type] = {
 _PHASES = {"ready", "assigned", "dispatched", "accepted", "verified"}
 _RECOVERY = {
     "stale_head": "check out the recorded target commit",
-    "changed_scope": "restore the recorded plan, or cancel the story and start it again",
+    "changed_scope": "restore the recorded plan; to change the plan, change the issue and start a new story",
     "missing_evidence": "restore the named evidence, then clear the block",
     "dependency_unresolved": "finish the named dependency first",
     "conflicting_ownership": "let the current owner finish, or restart the coordinator",
@@ -774,11 +774,6 @@ class HandoffBook:
             result = child["result"]
             if self._result_digest(node.node_id, result["commit"]) != result["evidence"]:
                 raise HandoffBlockedError("missing_evidence", f"{node.node_id} changed")
-
-    def approved(self) -> bool:
-        """Whether the results were approved. A run from before handoffs has only its receipt."""
-        _entries, _children, parent = self._state()
-        return parent is None or parent["phase"] == "verified"
 
     def finish(self, graph: WorkGraph, proof: Mapping[str, str]) -> str:
         """Link the sealed receipt to the verified parent, once."""

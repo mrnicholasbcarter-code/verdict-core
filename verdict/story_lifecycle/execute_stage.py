@@ -97,8 +97,9 @@ def make_execute_port(
             clock=ctx.clock,
         )
         completed = _completed_receipt(run_dir, injected)
-        # A receipt whose review was refused is not reused: the same results are reviewed again.
-        if completed is not None and book.approved():
+        # A run that refused its review can leave a receipt that reads complete. It claims
+        # BLOCKED, and it stays on disk until the next run seals a new one.
+        if completed is not None and completed.get("claimed_outcome") == "COMPLETE":
             if generation and verify_run_receipt(run_dir, repair=False):
                 return StageResult(
                     StoryEvent.BLOCK, {"reason": "receipt_mismatch"}, charge_budget=False

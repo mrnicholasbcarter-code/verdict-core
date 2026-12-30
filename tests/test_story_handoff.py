@@ -23,6 +23,7 @@ from verdict.orchestration.contracts import (
     WorkNode,
 )
 from verdict.orchestration.forwarding import write_validated_results
+from verdict.orchestration.receipt import verify_run_receipt
 from verdict.orchestration.run import run_golden_path
 from verdict.orchestration.runtime import NodeRun, RuntimePolicy
 from verdict.repository_identity import resolve_repository
@@ -765,6 +766,29 @@ def test_a_killed_rejection_is_not_lost_when_the_leaves_are_merged_again(
     assert end["outcome"] == "BLOCKED" and "review_conflict" in end["reason"]
     clear_block(live.repo, 42, ports=live.ports, reason="rejection judged wrong")
     assert live.go().state is StoryState.VERIFY
+
+
+def test_the_receipt_of_a_refused_review_is_never_reused(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reviewed = HandoffBook.reviewed
+
+    def then_die(*args: Any) -> str:
+        reviewed(*args)
+        os._exit(9)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HandoffBook, "reviewed", then_die)
+        live.die(answer=FAIL)
+    assert live.go().state is StoryState.BLOCKED  # approved, but the rejection stands
+    clear_block(live.repo, 42, ports=live.ports, reason="rejection judged wrong")
+    with monkeypatch.context() as patch:
+        patch.setattr(HandoffBook, "reviewed", then_die)
+        live.die()  # approved this time, killed before the new receipt was sealed
+    assert live.go().state is StoryState.VERIFY
+    runs = live.ledger.directory.parents[2] / "runs" / live.ledger.directory.name
+    assert verify_run_receipt(runs, repair=False) == []
+    assert json.loads((runs / "receipt.json").read_text())["claimed_outcome"] == "COMPLETE"
 
 
 def test_a_worker_stopped_by_the_deadline_is_released_and_reported(live: Live) -> None:
