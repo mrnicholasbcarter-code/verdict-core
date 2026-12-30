@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock
@@ -12,6 +13,9 @@ import pytest
 from verdict.orchestration import controller_operations as operations
 from verdict.orchestration.contracts import WorkerTerminal
 from verdict.orchestration.model_preflight import PreflightResult
+from verdict.worker_assignment import verify_assignment
+
+_ASSIGNMENT_KEY = b"k" * 32
 
 
 def _allow_qualified(monkeypatch, route_id="provider/route-a"):
@@ -588,7 +592,9 @@ async def test_opencode_probe_accepts_only_matching_served_identity(
     from verdict.orchestration.model_preflight import contract_for_executor
 
     exe = OpenCodeExecutor(
-        serve_base_url="http://serve.local", serve_token_provider=lambda: "test-serve-token"
+        serve_base_url="http://serve.local",
+        serve_token_provider=lambda: "test-serve-token",
+        key_provider=lambda: _ASSIGNMENT_KEY,
     )
 
     class Response:
@@ -628,7 +634,9 @@ async def test_default_opencode_executor_has_a_real_bounded_probe(monkeypatch):
     from verdict.orchestration.executor_opencode import OpenCodeExecutor
 
     exe = OpenCodeExecutor(
-        serve_base_url="http://serve.local", serve_token_provider=lambda: "test-serve-token"
+        serve_base_url="http://serve.local",
+        serve_token_provider=lambda: "test-serve-token",
+        key_provider=lambda: _ASSIGNMENT_KEY,
     )
     calls = []
 
@@ -668,8 +676,12 @@ async def test_default_opencode_executor_has_a_real_bounded_probe(monkeypatch):
     )
     result = await mechanism.probe(contract)
     assert calls[0][0] == "http://serve.local:80/v1/chat/completions"
-    assert calls[0][1]["headers"]["Authorization"] == "Bearer test-serve-token"
-    assert calls[0][1]["json"]["tool_choice"] == "required"
+    bearer = calls[0][1]["headers"]["Authorization"].removeprefix("Bearer ")
+    assigned = verify_assignment(bearer, _ASSIGNMENT_KEY, now=datetime.now(timezone.utc))
+    assert assigned.route_id == "cc/test"
+    assert assigned.run_id == "verdict-preflight"  # never counted as a worker's request
+    assert calls[0][1]["json"]["tool_choice"] == "auto"
+    assert calls[0][1]["json"]["max_tokens"] == 512
     assert result["tool_name"] == "edit"
 
 
@@ -859,54 +871,6 @@ def test_mixed_executor_contract_uses_mapped_node_executor() -> None:
     assert c2.mode == "edit-tool"
 
 
-@pytest.mark.asyncio
-async def test_opencode_preflight_accepts_production_tuple_serve_token(monkeypatch):
-    import httpx
-
-    from verdict.orchestration.executor_opencode import OpenCodeExecutor
-    from verdict.orchestration.model_preflight import contract_for_executor
-
-    monkeypatch.setattr(
-        "verdict.serve_service.resolve_serve_token", lambda: ("production-token", "environment")
-    )
-    exe = OpenCodeExecutor(serve_base_url="http://serve.local")
-    seen = {}
-
-    class Client:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def post(self, url, **kwargs):
-            seen.update(kwargs)
-            return httpx.Response(
-                200,
-                headers={
-                    "content-type": "application/json",
-                    "x-omniroute-provider": "cc",
-                    "x-omniroute-model": "test",
-                },
-                json={
-                    "model": "cc/test",
-                    "choices": [
-                        {
-                            "message": {
-                                "tool_calls": [{"function": {"name": "edit", "arguments": "{}"}}]
-                            }
-                        }
-                    ],
-                },
-            )
-
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
-    contract = contract_for_executor(exe, route_id="cc/test", phase="worker", prompt="", tools=True)
-    result = await exe.preflight_mechanism().probe(contract)
-    assert seen["headers"]["Authorization"] == "Bearer production-token"
-    assert result["ok"] is True
-
-
 def test_prime_and_acp_executors_expose_preflight_mechanisms() -> None:
     from verdict.orchestration.acp_executor import ACPExecutor
     from verdict.orchestration.executors import PrimeHeadlessExecutor
@@ -976,14 +940,18 @@ async def test_prime_preflight_joins_canonical_v1_base_without_duplication(monke
 
 
 @pytest.mark.asyncio
-async def test_cancelled_single_flight_waiters_receive_refusal_result():
-    import asyncio
-
+async def test_a_cancelled_probe_owner_does_not_refuse_the_waiting_node():
     from verdict.orchestration.model_preflight import qualify_before_dispatch
+
+    started = 0
 
     class Mechanism:
         async def probe(self, contract):
-            await asyncio.sleep(10)
+            nonlocal started
+            started += 1
+            if started == 1:
+                await asyncio.sleep(10)
+            return {"status": 429, "retry_after": 7}
 
     class Live:
         preflight_test_double = False
@@ -992,17 +960,21 @@ async def test_cancelled_single_flight_waiters_receive_refusal_result():
             return Mechanism()
 
     ex = Live()
-    first = asyncio.create_task(qualify_before_dispatch(ex, route_id="cc/x", prompt="", tools=True))
+
+    def ask():
+        return asyncio.create_task(
+            qualify_before_dispatch(ex, route_id="cc/x", prompt="", tools=True)
+        )
+
+    first = ask()
     await asyncio.sleep(0)
-    second = asyncio.create_task(
-        qualify_before_dispatch(ex, route_id="cc/x", prompt="", tools=True)
-    )
+    waiters = [ask(), ask()]
     await asyncio.sleep(0.01)
     first.cancel()
-    results = await asyncio.gather(first, second, return_exceptions=True)
+    results = await asyncio.gather(first, *waiters, return_exceptions=True)
     assert isinstance(results[0], asyncio.CancelledError)
-    assert results[1].passed is False
-    assert results[1].category == "probe_exception"
+    assert [r.category for r in results[1:]] == ["probe_quota_refused"] * 2
+    assert started == 2  # one waiter took the probe over and the other shared it
 
 
 @pytest.mark.asyncio
@@ -1039,3 +1011,173 @@ async def test_concurrent_qualification_never_shares_proof_between_executors() -
     )
     assert good.passed
     assert not bad.passed and bad.category == "probe_auth_refused"
+
+
+@pytest.mark.parametrize("executor_name", ["opencode", "acp"])
+def test_the_probe_reaches_the_selected_route_through_the_real_serve_app(
+    monkeypatch, tmp_path: Path, executor_name: str
+) -> None:
+    """Serve ignores ``model`` without an assignment, so an unsigned probe tests another route."""
+    import json
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    import verdict.api as api
+    from tests.test_serve_route_pinning import _configure, _WorkerPinningIntelligence
+    from verdict.models import CONTEXT_WORKER_ASSIGNMENT
+    from verdict.orchestration import model_preflight
+    from verdict.orchestration.acp_executor import ACPExecutor
+    from verdict.orchestration.executor_opencode import OpenCodeExecutor
+    from verdict.proxy import UpstreamProxy
+
+    class Intelligence(_WorkerPinningIntelligence):
+        picked = "cc/own-pick"
+
+        async def route(self, task, criticality="medium", context=None, *, request_id=None):
+            assigned = (context or {}).get(CONTEXT_WORKER_ASSIGNMENT)
+            self.picked = assigned.route_id if assigned else "cc/own-pick"
+            return await super().route(task, criticality, context, request_id=request_id)
+
+        def _selected(self):
+            return self.picked
+
+        def _alternatives(self):
+            return []
+
+    sent: list[str] = []
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        model = json.loads(request.content)["model"]
+        sent.append(model)
+        provider, local = model.split("/", 1)
+        call = {"name": "edit", "arguments": '{"path":"probe.txt","content":"ok"}'}
+        return httpx.Response(
+            200,
+            headers={"x-omniroute-provider": provider, "x-omniroute-model": local},
+            json={
+                "id": "1",
+                "model": model,
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [{"id": "c", "type": "function", "function": call}],
+                        },
+                    }
+                ],
+            },
+        )
+
+    _configure(monkeypatch, tmp_path, Intelligence())
+    transport = httpx.MockTransport(upstream)
+    monkeypatch.setattr(
+        api,
+        "_build_proxy",
+        lambda: UpstreamProxy("http://upstream.test/v1", api_key="k", transport=transport),
+    )
+    executor = (
+        OpenCodeExecutor(serve_base_url="http://serve.local")
+        if executor_name == "opencode"
+        else ACPExecutor(serve_base_url="http://serve.local")
+    )
+    with TestClient(api.app) as serve:
+
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def post(self, url, *, headers, json):
+                return await asyncio.to_thread(
+                    serve.post, "/v1/chat/completions", headers=headers, json=json
+                )
+
+        # Only the probe looks this name up; the relay already holds its own client.
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
+        result = asyncio.run(
+            model_preflight.qualify_before_dispatch(
+                executor, route_id="cx/wanted", prompt="", tools=True
+            )
+        )
+    assert sent == ["cx/wanted"]
+    assert result.passed, result
+
+
+@pytest.mark.asyncio
+async def test_a_missing_signing_key_is_a_setup_fault_not_a_route_failure() -> None:
+    from verdict.orchestration.executor_opencode import OpenCodeExecutor
+    from verdict.orchestration.model_preflight import SETUP_FAULT, qualify_before_dispatch
+
+    def no_key() -> bytes:
+        raise RuntimeError("secret-looking detail")
+
+    result = await qualify_before_dispatch(
+        OpenCodeExecutor(serve_base_url="http://serve.local", key_provider=no_key),
+        route_id="cc/x",
+        prompt="",
+        tools=True,
+    )
+    assert result.category == SETUP_FAULT
+    assert result.evidence[0].startswith("harness_configuration: ")
+    assert "secret-looking" not in result.evidence[0]
+
+
+@pytest.mark.asyncio
+async def test_a_real_mapped_executor_is_probed_when_the_default_is_a_double() -> None:
+    from verdict.orchestration.executors import (
+        DirectGatewayExecutor,
+        MixedExecutor,
+        ScriptedExecutor,
+    )
+    from verdict.orchestration.model_preflight import qualify_before_dispatch
+
+    async def script(prompt, route, cwd):
+        return _terminal(route)
+
+    mixed = MixedExecutor(
+        node_map={"n": DirectGatewayExecutor("http://127.0.0.1:1", api_key="k")},
+        default=ScriptedExecutor(script),
+    )
+    real = await qualify_before_dispatch(mixed, route_id="cc/x", prompt="", tools=True, node_id="n")
+    double = await qualify_before_dispatch(
+        mixed, route_id="cc/x", prompt="", tools=True, node_id="other"
+    )
+    assert real.passed is False
+    assert double.evidence == ("test_double",)
+
+
+@pytest.mark.asyncio
+async def test_a_dated_model_name_passes_when_the_gateway_names_the_route(monkeypatch) -> None:
+    """The worker accepts this reply, so refusing it in the probe would lose a usable route."""
+    import httpx
+
+    from verdict.orchestration.executors import DirectGatewayExecutor
+    from verdict.orchestration.model_preflight import qualify_before_dispatch
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        text = "FILE: probe.txt\n```\nok\n```"
+        return httpx.Response(
+            200,
+            headers={"x-omniroute-provider": "cc", "x-omniroute-model": "sonnet"},
+            json={
+                "model": "sonnet-20260101",
+                "choices": [{"finish_reason": "stop", "message": {"content": text}}],
+            },
+        )
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient", lambda **kwargs: real_client(transport=httpx.MockTransport(reply))
+    )
+    result = await qualify_before_dispatch(
+        DirectGatewayExecutor("http://gateway.test", api_key="k"),
+        route_id="cc/sonnet",
+        prompt="",
+        tools=True,
+    )
+    assert result.passed, result

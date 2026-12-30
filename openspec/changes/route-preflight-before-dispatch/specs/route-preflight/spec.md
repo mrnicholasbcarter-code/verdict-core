@@ -17,12 +17,24 @@ The runtime SHALL qualify the selected route with a bounded, no-write probe of t
 - **WHEN** the probe is refused with a rate limit
 - **THEN** the node stops as BLOCKED without probing further routes
 
+#### Scenario: The machine is not set up
+- **WHEN** the probe cannot be signed, serve does not answer, or serve refuses the assignment
+- **THEN** the node stops as BLOCKED with a `harness_configuration` failure and no route is excluded
+
+#### Scenario: The executor sends through serve
+- **WHEN** an OpenCode or ACP route is probed
+- **THEN** the probe carries a signed assignment for exactly that route
+
 ### Requirement: Qualification is bound and expires
 A qualification SHALL apply only to the contract digest and route it was issued for, only until its expiry, and only to the executor instance that was probed.
 
 #### Scenario: Proof expired while waiting for a slot
 - **WHEN** a node obtains a worker slot after its qualification expired
-- **THEN** nothing is dispatched and the route is selected and qualified again
+- **THEN** the same route is qualified again before anything is dispatched, and it is not excluded for having waited
+
+#### Scenario: The node that owns a shared probe is cancelled
+- **WHEN** other nodes wait on that probe
+- **THEN** one of them probes again, and the route is not refused because of the cancellation
 
 #### Scenario: No fresh proof at the send boundary
 - **WHEN** a worker send has no matching, unexpired qualification
@@ -34,3 +46,7 @@ The story lifecycle SHALL void the EXECUTE charge when a run ended on preflight 
 #### Scenario: Every route is refused
 - **WHEN** no worker attempt was made because all routes failed preflight
 - **THEN** the story is BLOCKED and its EXECUTE debit is voided
+
+#### Scenario: Another node's worker ran
+- **WHEN** a node of any kind was dispatched before the refusals
+- **THEN** the EXECUTE debit stands

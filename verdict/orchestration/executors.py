@@ -2001,7 +2001,7 @@ class _PrimePreflight:
         import httpx
 
         from verdict.credentials_store import resolve_api_key
-        from verdict.served_identity import check_served, served_identity_from_headers
+        from verdict.orchestration.model_preflight import read_tool_reply, tool_probe_body
 
         launch = None
         base = ""
@@ -2025,66 +2025,11 @@ class _PrimePreflight:
                 response = await client.post(
                     f"{base}/v1/chat/completions",
                     headers=headers,
-                    json={
-                        "model": contract.route_id,
-                        "messages": [
-                            {"role": "user", "content": "Call edit with path and content."}
-                        ],
-                        "tools": [
-                            {
-                                "type": "function",
-                                "function": {
-                                    "name": "edit",
-                                    "parameters": {
-                                        "type": "object",
-                                        "properties": {
-                                            "path": {"type": "string"},
-                                            "content": {"type": "string"},
-                                        },
-                                        "required": ["path", "content"],
-                                    },
-                                },
-                            }
-                        ],
-                        "tool_choice": "required",
-                        "stream": False,
-                    },
+                    json=tool_probe_body(contract.route_id),
                 )
         except (httpx.TimeoutException, httpx.TransportError, OSError):
             return {"status": 0}
-        status = getattr(response, "status_code", 0)
-        if status != 200:
-            retry = getattr(response, "headers", {}).get("retry-after")
-            return {
-                "status": status,
-                "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
-            }
-        resp_headers = getattr(response, "headers", {})
-        if (
-            check_served(contract.route_id, served_identity_from_headers(resp_headers)).status
-            != "verified"
-        ):
-            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
-        if not str(resp_headers.get("content-type", "")).startswith("application/json"):
-            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
-        body = response.json()
-        choice = (body.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        call = (msg.get("tool_calls") or [{}])[0].get("function") or {}
-        try:
-            args = json.loads(call.get("arguments", "null"))
-        except (TypeError, ValueError):
-            args = None
-        if call.get("name") != "edit" or not isinstance(args, dict):
-            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
-        return {
-            "ok": True,
-            "route_id": contract.route_id,
-            "model_id": body.get("model", ""),
-            "content_type": "application/json",
-            "tool_name": "edit",
-            "arguments": args,
-        }
+        return read_tool_reply(contract, response)
 
 
 class _DirectPreflightMechanism:
@@ -2096,6 +2041,8 @@ class _DirectPreflightMechanism:
     async def probe(self, contract: Any) -> dict[str, Any]:
         import httpx
 
+        from verdict.orchestration.model_preflight import PROBE_MAX_TOKENS
+
         base = self.executor.base_url.rstrip("/")
         payload = {
             "model": contract.route_id,
@@ -2105,6 +2052,7 @@ class _DirectPreflightMechanism:
                     "content": "Reply with a short safe result in this exact text form: FILE: probe.txt followed by a fenced block. Do not edit files.",
                 }
             ],
+            "max_tokens": PROBE_MAX_TOKENS,
             "stream": False,
         }
         try:
@@ -2140,7 +2088,7 @@ class _DirectPreflightMechanism:
             return {
                 "ok": False,
                 "route_id": contract.route_id,
-                "model_id": body.get("model", ""),
+                "model_id": contract.model_id,
                 "content_type": "text/plain",
                 "text": text,
             }
@@ -2152,14 +2100,14 @@ class _DirectPreflightMechanism:
             return {
                 "ok": False,
                 "route_id": contract.route_id,
-                "model_id": body.get("model", ""),
+                "model_id": contract.model_id,
                 "content_type": "text/plain",
                 "text": text,
             }
         return {
             "ok": True,
             "route_id": contract.route_id,
-            "model_id": body.get("model", ""),
+            "model_id": contract.model_id,
             "content_type": "application/json"
             if isinstance(text, str) and text.strip()
             else "text/plain",

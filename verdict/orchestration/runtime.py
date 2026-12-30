@@ -1653,28 +1653,9 @@ class DagRuntime:
                 self.executor, route_id=choice.route_id, prompt="", tools=True, node_id=node_id
             )
             _preflight_token = use_qualified_contract(_preflight_contract, _qualified)
-            if _qualified is None or not _qualified.passed:
-                self.events.emit(
-                    "preflight",
-                    node_id,
-                    route_id=choice.route_id,
-                    passed=False,
-                    category=_qualified.category
-                    if _qualified is not None
-                    else "probe_contract_refused",
-                    evidence=list(_qualified.evidence) if _qualified is not None else [],
-                )
-                if _qualified is not None and _qualified.category == "probe_quota_refused":
-                    run.reason = "preflight_quota_refused"
-                    self._set(run, NodeState.BLOCKED, reason=run.reason)
-                    self.events.emit(
-                        "failure",
-                        node_id,
-                        category="preflight_quota_refused",
-                        action="FAIL_CLOSED",
-                        route_id=choice.route_id,
-                        evidence=run.reason,
-                    )
+            self._emit_preflight(node_id, choice.route_id, _qualified)
+            if not _qualified.passed:
+                if self._preflight_stops_node(run, choice.route_id, _qualified):
                     return
                 tried.add(choice.route_id)
                 revocations += 1
@@ -1691,17 +1672,6 @@ class DagRuntime:
                     )
                     return
                 continue
-            self.events.emit(
-                "preflight",
-                node_id,
-                route_id=choice.route_id,
-                passed=True,
-                category=_qualified.category,
-                evidence=list(_qualified.evidence),
-                contract_digest=_qualified.contract_digest,
-                observed_at=_qualified.observed_at,
-                expires_at=_qualified.expires_at,
-            )
             previous = run.route_id
             run.attempt += 1
             run.route_id = choice.route_id
@@ -1763,6 +1733,8 @@ class DagRuntime:
                 run.attempt -= 1
                 run.route_id = previous
                 self.inflight.pop(node_id, None)
+                if run.state is NodeState.BLOCKED:
+                    return  # the second probe stopped the node, not just this route
                 tried.add(choice.route_id)
                 revocations += 1
                 if revocations > self.policy.max_attempts_per_node:
@@ -2178,6 +2150,50 @@ class DagRuntime:
         )
         return True
 
+    def _emit_preflight(self, node_id: str, route_id: str, result: Any) -> None:
+        proof = (
+            {
+                "contract_digest": result.contract_digest,
+                "observed_at": result.observed_at,
+                "expires_at": result.expires_at,
+            }
+            if result.passed
+            else {}
+        )
+        self.events.emit(
+            "preflight",
+            node_id,
+            route_id=route_id,
+            passed=result.passed,
+            category=result.category,
+            evidence=list(result.evidence),
+            **proof,
+        )
+
+    def _preflight_stops_node(self, run: NodeRun, route_id: str, result: Any) -> bool:
+        """Block the node when trying another route would not help: a rate limit or a setup fault."""
+        from verdict.orchestration.model_preflight import SETUP_FAULT
+
+        if result.category == "probe_quota_refused":
+            category = run.reason = "preflight_quota_refused"
+            evidence = run.reason
+        elif result.category == SETUP_FAULT:
+            category = SETUP_FAULT
+            run.reason = f"non-recoverable: {SETUP_FAULT}"
+            evidence = "; ".join(result.evidence)
+        else:
+            return False
+        self._set(run, NodeState.BLOCKED, reason=run.reason)
+        self.events.emit(
+            "failure",
+            run.node.node_id,
+            category=category,
+            action="FAIL_CLOSED",
+            route_id=route_id,
+            evidence=evidence,
+        )
+        return True
+
     async def _attempt(self, run: NodeRun, failures: list[FailureClassification]) -> bool | None:
         """Run one attempt. ``None`` means revoked before dispatch (nothing ran)."""
         node = run.node
@@ -2189,6 +2205,8 @@ class DagRuntime:
                 from verdict.orchestration.model_preflight import (
                     contract_already_qualified,
                     contract_for_executor,
+                    qualify_before_dispatch,
+                    use_qualified_contract,
                 )
 
                 current = contract_for_executor(
@@ -2208,7 +2226,21 @@ class DagRuntime:
                         category="qualification_expired",
                         evidence=[],
                     )
-                    return None
+                    # Waiting for a slot outlived the proof. That is not the route's fault,
+                    # so ask the same route again while holding the slot. The caller resets
+                    # the context variable, whatever this sets.
+                    renewed = await qualify_before_dispatch(
+                        self.executor,
+                        route_id=run.route_id,
+                        prompt="",
+                        tools=True,
+                        node_id=node.node_id,
+                    )
+                    use_qualified_contract(current, renewed)
+                    self._emit_preflight(node.node_id, run.route_id, renewed)
+                    if not renewed.passed:
+                        self._preflight_stops_node(run, run.route_id, renewed)
+                        return None
             # BOD-223: the node may have waited for a slot while a sibling's
             # failure cooled this route/provider. Re-check launch-critical
             # evidence now, immediately before dispatch, not only at binding.

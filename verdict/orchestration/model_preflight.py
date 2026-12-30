@@ -21,6 +21,82 @@ from typing import Any
 PREFLIGHT_VERSION = 1
 PREFLIGHT_TTL = timedelta(minutes=5)
 _SYNC_PROBE_TIMEOUT_SECONDS = 30.0
+#: Same ceiling as ``discovery.toolprobe``: room for a reasoning model to answer, bounded spend.
+PROBE_MAX_TOKENS = 512
+#: This machine is not set up to run the executor. No route is at fault.
+SETUP_FAULT = "harness_configuration"
+
+
+def tool_probe_body(route_id: str) -> dict[str, Any]:
+    """The request the serve and Prime probes send: one declared tool, chosen by the model.
+
+    ``tool_choice`` is ``auto`` because workers never force a tool and some providers refuse it.
+    """
+    return {
+        "model": route_id,
+        "messages": [
+            {
+                "role": "user",
+                "content": "Call the edit tool once with path 'probe.txt' and content 'ok'.",
+            }
+        ],
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit",
+                    "description": "Write content to a file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                        "required": ["path", "content"],
+                    },
+                },
+            }
+        ],
+        "tool_choice": "auto",
+        "max_tokens": PROBE_MAX_TOKENS,
+        "stream": False,
+    }
+
+
+def read_tool_reply(contract: PreflightContract, response: Any) -> dict[str, Any]:
+    """Reduce an HTTP reply to the fields the gate checks.
+
+    The gateway's served-identity headers name the model that ran, as they do for a worker's
+    reply. The body's ``model`` is a provider's display name and is not compared.
+    """
+    from verdict.served_identity import check_served, served_identity_from_headers
+
+    status = getattr(response, "status_code", 0)
+    headers = getattr(response, "headers", {})
+    if status != 200:
+        retry = headers.get("retry-after")
+        return {
+            "status": status,
+            "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
+        }
+    refused = {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
+    if check_served(contract.route_id, served_identity_from_headers(headers)).status != "verified":
+        return refused
+    if not str(headers.get("content-type", "")).startswith("application/json"):
+        return refused
+    try:
+        message = response.json()["choices"][0]["message"]
+        call = message["tool_calls"][0]["function"]
+        arguments = json.loads(call["arguments"])
+    except (ValueError, TypeError, KeyError, IndexError):
+        return refused
+    if call.get("name") != "edit" or not isinstance(arguments, dict):
+        return refused
+    return {
+        "ok": True,
+        "route_id": contract.route_id,
+        "model_id": contract.model_id,
+        "content_type": "application/json",
+        "tool_name": "edit",
+        "arguments": arguments,
+    }
 
 
 def _call_sync_probe(probe: Callable[[PreflightContract], Any], contract: PreflightContract) -> Any:
@@ -51,6 +127,7 @@ _qualified_contract: contextvars.ContextVar[tuple[str, str, float] | None] = con
 # Keyed by contract and executor instance: two executors of one type may use
 # different gateways or credentials, so one's proof says nothing about the other.
 _preflight_inflight: dict[tuple[str, int], asyncio.Future[PreflightResult]] = {}
+_ABANDONED = ("cancelled",)
 
 
 def _expiry_epoch(value: str) -> float:
@@ -319,6 +396,9 @@ def probe_route(
         return _fail(contract, "probe_exception", at, [type(exc).__name__])
     if not isinstance(answer, Mapping):
         return _fail(contract, "probe_response_invalid", at, ["response_not_a_mapping"])
+    fault = answer.get("setup_fault")
+    if isinstance(fault, str) and fault:
+        return _fail(contract, SETUP_FAULT, at, [fault])
     if answer.get("status") in (401, 403):
         return _fail(contract, "probe_auth_refused", at, ["auth_refused"])
     if answer.get("status") == 429:
@@ -444,7 +524,9 @@ async def qualify_before_dispatch(
     contract = contract_for_executor(
         executor, route_id=route_id, phase="worker", prompt=prompt, tools=tools, node_id=node_id
     )
-    if _is_test_double(executor):
+    effective = _effective_executor(executor, node_id)
+    # A stand-in elsewhere in a map must not exempt the real executor this node uses.
+    if getattr(executor, "preflight_test_double", None) is True or _is_test_double(effective):
         return PreflightResult(
             "qualified",
             True,
@@ -454,11 +536,12 @@ async def qualify_before_dispatch(
             _iso(_clock_now(None) + PREFLIGHT_TTL),
             contract_digest=contract.digest,
         )
-    effective = _effective_executor(executor, node_id)
     flight = (contract.digest, id(effective))
-    existing = _preflight_inflight.get(flight)
-    if existing is not None:
-        return await asyncio.shield(existing)
+    while (existing := _preflight_inflight.get(flight)) is not None:
+        shared = await asyncio.shield(existing)
+        if shared.evidence != _ABANDONED:
+            return shared
+        # The node that owned the probe was cancelled. That says nothing about the route.
     loop = asyncio.get_running_loop()
     pending: asyncio.Future[PreflightResult] = loop.create_future()
     _preflight_inflight[flight] = pending
@@ -495,7 +578,9 @@ async def qualify_before_dispatch(
         return result
     except BaseException:
         if not pending.done():
-            pending.set_result(_fail(contract, "probe_exception", _clock_now(None), ["cancelled"]))
+            pending.set_result(
+                _fail(contract, "probe_exception", _clock_now(None), list(_ABANDONED))
+            )
         raise
     finally:
         _preflight_inflight.pop(flight, None)

@@ -435,8 +435,13 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
     pending_probe_fields: dict[str, str] = {}
     pending_route = ""
     pending_effort: dict[str, Any] | None = None
+    preflight_refused = any(
+        event.type == "preflight" and event.data.get("passed") is False for event in events
+    )
     for event in events:
         data = event.data
+        if event.type == "failure" and preflight_refused and not attempts:
+            continue  # the node stopped before any dispatch: there is no attempt to record
         if event.type == "dispatch":
             current = _attempt_of(event, current + 1)
         elif event.type in {"terminal", "failure"}:
@@ -677,9 +682,6 @@ def _node_record(node_id: str, kind: str, events: list[RunEvent]) -> dict[str, A
         )
     else:
         final_state = NodeState.PLANNED.value
-    preflight_refused = any(
-        event.type == "preflight" and event.data.get("passed") is False for event in events
-    )
     preflight_only = preflight_refused and not attempts
     if final_state == NodeState.PLANNED.value and preflight_only:
         final_state = NodeState.BLOCKED.value
@@ -1469,7 +1471,7 @@ def completion_verdict(receipt: Mapping[str, Any]) -> tuple[str, str]:
         and any(node.get("preflight_refused") for node in work)
         and not any(
             node.get("attempts") or node.get("final_state") == NodeState.VALIDATED.value
-            for node in work
+            for node in receipt.get("nodes") or []
         )
     ):
         return blocked, "preflight_refused"

@@ -1249,6 +1249,68 @@ def _cleanup_attempt_dir(attempt_tmp: tempfile.TemporaryDirectory[str]) -> None:
         shutil.rmtree(attempt_tmp.name, ignore_errors=True)
 
 
+#: The run and node a preflight assignment names. It belongs to no attempt, so serve's receipts
+#: can never count it as worker evidence.
+_PREFLIGHT_ID = "verdict-preflight"
+_PREFLIGHT_ASSIGNMENT_SECONDS = 60
+
+
+async def probe_through_serve(
+    contract: Any,
+    *,
+    origin: str,
+    key_provider: Callable[[], bytes] | None,
+    clock: Callable[[], datetime] | None,
+) -> dict[str, Any]:
+    """One bounded tool-call request to serve, pinned to the contract's route.
+
+    Serve picks its own route for a caller without an assignment, so the probe carries a
+    short-lived signed one, exactly as a worker does. Nothing is launched or written.
+    ``setup_fault`` in the answer means this machine is not set up, not that the route failed.
+    """
+    import httpx
+
+    from verdict.orchestration.model_preflight import read_tool_reply, tool_probe_body
+
+    try:
+        key = await _to_thread_joined(key_provider or load_assignment_key)
+        token = mint_assignment(
+            key,
+            route_id=contract.route_id,
+            run_id=_PREFLIGHT_ID,
+            node_id=_PREFLIGHT_ID,
+            lifetime_seconds=_PREFLIGHT_ASSIGNMENT_SECONDS,
+            now=(clock or (lambda: datetime.now(timezone.utc)))(),
+        )
+    except AssignmentError as exc:
+        return _setup_fault(f"the worker assignment signing key is unavailable ({exc.reason})")
+    except Exception as exc:  # a custom provider; never let its message through
+        return _setup_fault(f"the preflight assignment cannot be signed ({type(exc).__name__})")
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(
+                f"{origin.rstrip('/')}/v1/chat/completions",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json=tool_probe_body(contract.route_id),
+            )
+    except httpx.ConnectError:
+        return _setup_fault("verdict serve does not answer at its configured address")
+    if response.status_code in {403, 503}:
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if body in (_SERVE_REFUSAL_BODY, _SERVE_NOT_CONFIGURED_BODY):
+            return _setup_fault(
+                f"verdict serve refused the worker assignment (HTTP {response.status_code})"
+            )
+    return read_tool_reply(contract, response)
+
+
+def _setup_fault(reason: str) -> dict[str, Any]:
+    return {"setup_fault": f"harness_configuration: {reason}; {_CREDENTIAL_HELP}"}
+
+
 class _UnsignableError(Exception):
     """No worker assignment can be signed for this attempt; the message is safe to record."""
 
@@ -1366,85 +1428,13 @@ class OpenCodeExecutor:
         return _OpenCodePreflight(self)
 
     async def preflight_probe(self, contract: Any) -> dict[str, Any]:
-        """Use the configured serve route to verify a tool-bearing JSON exchange.
-
-        This only reads the probe response; it never runs the worker binary,
-        creates an assignment, writes a source file, or touches the worktree.
-        """
-        token: str | None = None
-        if self._serve_token_provider:
-            raw_token = self._serve_token_provider()
-            if isinstance(raw_token, tuple):
-                raw_token = raw_token[0] if raw_token else None
-            token = raw_token if isinstance(raw_token, str) else None
-        if not token:
-            from verdict.serve_service import resolve_serve_token
-
-            resolved = resolve_serve_token()
-            resolved_token = resolved[0] if isinstance(resolved, tuple) and resolved else resolved
-            token = resolved_token if isinstance(resolved_token, str) else None
-        if not token:
-            return {"status": 401, "retry_after": None}
-        import httpx
-
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.post(
-                f"{self._serve_base_url.rstrip('/')}/v1/chat/completions",
-                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-                json={
-                    "model": contract.route_id,
-                    "messages": [{"role": "user", "content": "Call the declared tool."}],
-                    "tools": [
-                        {
-                            "type": "function",
-                            "function": {
-                                "name": "edit",
-                                "parameters": {
-                                    "type": "object",
-                                    "properties": {
-                                        "path": {"type": "string"},
-                                        "content": {"type": "string"},
-                                    },
-                                    "required": ["path", "content"],
-                                },
-                            },
-                        }
-                    ],
-                    "tool_choice": "required",
-                    "stream": False,
-                },
-            )
-        status = resp.status_code
-        headers = getattr(resp, "headers", {})
-        retry = headers.get("retry-after")
-        retry_after = int(retry) if isinstance(retry, str) and retry.isdigit() else None
-        if status != 200:
-            return {"status": status, "retry_after": retry_after}
-        from verdict.served_identity import check_served, served_identity_from_headers
-
-        check = check_served(contract.route_id, served_identity_from_headers(headers))
-        if check.status != "verified":
-            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
-        if not str(headers.get("content-type", "")).startswith("application/json"):
-            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
-        try:
-            body = resp.json()
-            choice = (body.get("choices") or [{}])[0]
-            msg = choice.get("message") or {}
-            call = (msg.get("tool_calls") or [{}])[0].get("function") or {}
-            args = json.loads(call.get("arguments", "null"))
-            if call.get("name") != "edit" or not isinstance(args, dict):
-                raise ValueError("edit tool call required")
-        except (ValueError, TypeError, AttributeError, IndexError):
-            return {"ok": False, "route_id": contract.route_id, "model_id": "", "status": status}
-        return {
-            "ok": True,
-            "route_id": contract.route_id,
-            "model_id": body.get("model", ""),
-            "content_type": "application/json",
-            "tool_name": call.get("name", ""),
-            "arguments": args,
-        }
+        """Ask serve for one tool call on the contract's route, under a signed assignment."""
+        return await probe_through_serve(
+            contract,
+            origin=self._serve_base_url,
+            key_provider=self._key_provider,
+            clock=self._clock,
+        )
 
     async def run(
         self,

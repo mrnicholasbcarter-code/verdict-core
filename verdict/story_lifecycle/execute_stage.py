@@ -124,9 +124,9 @@ def make_execute_port(
             return StageResult(StoryEvent.CANCEL, {"reason": result.reason or "cancelled"})
         if result.outcome != "COMPLETE":
             reason = result.reason or "execute_blocked"
-            # A runtime preflight refusal happened before any worker dispatch
-            # or worktree mutation. It is not a charged EXECUTE unit.
-            pre_dispatch = "preflight_refused" in reason or "no preflight-qualified" in reason
+            # completion_verdict gives this exact reason only when no node of any kind
+            # was dispatched, so nothing was spent on a worker.
+            pre_dispatch = reason == "preflight_refused"
             return StageResult(StoryEvent.BLOCK, {"reason": reason}, charge_budget=not pre_dispatch)
         return _completed(
             ctx, result.run_dir, graph, _read_receipt(result.receipt_path), reused=False

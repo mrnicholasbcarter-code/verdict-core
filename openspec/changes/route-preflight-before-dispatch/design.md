@@ -11,14 +11,20 @@ The full reasoning is in [the design note](../../../docs/superpowers/specs/2026-
 ## Decisions
 
 - **Probe the effective executor.** Wrappers are followed to the executor that sends, so the probe uses the same transport, credentials and response shape.
+- **Sign the serve probe.** `verdict serve` picks its own route for a caller without an assignment, so the OpenCode and ACP probes carry a 60-second signed assignment. It names `verdict-preflight` as run and node, so serve's receipts never count it as worker evidence.
+- **Be no stricter than the worker.** Served-identity headers name the model that ran; the body's display name is not compared. Tools are offered with `tool_choice: auto`, and the reply is capped at 512 tokens.
+- **Separate setup faults from route failures.** A missing signing key, an unreachable serve or a refused assignment blocks the node with `harness_configuration`. Trying another route cannot help.
 - **Bind to a digest.** Executor, mode, route and response shape are hashed. A changed contract needs a new probe. Proof lasts five minutes.
 - **One probe per contract and executor at a time.** Concurrent nodes share a probe in flight only when they use the same executor instance.
 - **Fail closed at the send boundary.** The send never probes again; without fresh proof it refuses.
+- **Renew in place.** When proof expires while a node waits for a slot, the same route is probed again. It is not excluded.
 - **Stop on rate limits.** The selector already orders by policy; moving through many routes after a quota refusal spends shared quota without evidence.
 
 ## Risks / Trade-offs
 
 - A gateway that omits served-identity headers makes every probe refuse. That is intended, but it stops all dispatch, so the first live run must check it.
+- The serve and Prime probes declare a small `edit` tool, not the worker's own tool schema. A pass proves that the route returns valid tool calls, not that it can use every worker tool.
+- Prime's probe uses the gateway key Verdict resolves. If Prime's own agent directory holds a different key, the probe can refuse a route Prime could use. Check this in the first live Prime run.
 - One extra request per dispatch. It is bounded to 30 seconds and carries no repository content.
 
 ## Security / trust implications

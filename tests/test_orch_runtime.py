@@ -2951,3 +2951,92 @@ async def test_a_passing_preflight_records_its_proof_before_dispatch(repo: Path)
     assert proof["route_id"] == "cc/s"
     assert proof["contract_digest"] and proof["expires_at"] > proof["observed_at"]
     assert ev.of("dispatch")
+
+
+@pytest.mark.asyncio
+async def test_proof_that_expires_in_the_slot_queue_is_renewed_on_the_same_route(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import verdict.orchestration.model_preflight as preflight
+
+    monkeypatch.setattr(preflight, "PREFLIGHT_TTL", timedelta(seconds=1))
+    graph = WorkGraph("g", (node("a"), node("b")))
+    ex = Executor({}, delay=2.5)
+    rt, ev, _ = make(repo, graph, ex, ["cc/s", "cx/g"], max_parallel=1)
+    result = await rt.run()
+    assert result.outcome is RunOutcome.COMPLETE, result.reason
+    waited = [row for row in ev.of("preflight") if row["category"] == "qualification_expired"]
+    assert waited, "the second node must have outwaited its proof"
+    late = waited[0]
+    assert [route for name, route in ex.calls if name == late["node_id"]] == [late["route_id"]]
+
+
+def _records(events: Any, graph: WorkGraph) -> list[dict[str, Any]]:
+    from types import SimpleNamespace
+
+    from verdict.orchestration.receipt import _node_record
+
+    return [
+        _node_record(
+            item.node_id,
+            item.kind.value,
+            [
+                SimpleNamespace(
+                    type=row["type"],
+                    node_id=item.node_id,
+                    seq=seq,
+                    ts="",
+                    data={k: v for k, v in row.items() if k not in ("type", "node_id")},
+                )
+                for seq, row in enumerate(events.rows)
+                if row["node_id"] == item.node_id
+            ],
+        )
+        for item in graph.nodes
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("research_first", [False, True])
+@pytest.mark.parametrize(
+    ("category", "routes"),
+    [
+        ("probe_quota_refused", 1),
+        ("harness_configuration", 1),
+        ("probe_contract_refused", 1),
+        ("probe_contract_refused", 8),
+    ],
+)
+async def test_receipt_says_preflight_refused_only_when_no_worker_ran(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, category: str, routes: int, research_first: bool
+) -> None:
+    """The story controller voids the EXECUTE debit on that reason, so it must be true."""
+    import verdict.orchestration.model_preflight as preflight
+    from verdict.orchestration.receipt import RECEIPT_SCHEMA, completion_verdict
+
+    nodes = (
+        (node("r", kind=NodeKind.RESEARCH), node("a", ("r",))) if research_first else (node("a"),)
+    )
+    graph = WorkGraph("g", nodes)
+    ex = Executor({}, delay=0.01)
+    rt, ev, _ = make(repo, graph, ex, [f"cc/s{i}" for i in range(routes)])
+    qualify = preflight.qualify_before_dispatch
+
+    async def refuse_a(executor: Any, **kwargs: Any) -> Any:
+        if kwargs["node_id"] != "a":
+            return await qualify(executor, **kwargs)
+        contract = preflight.contract_for_executor(
+            executor, route_id=kwargs["route_id"], phase="worker", prompt="", tools=True
+        )
+        return preflight._fail(contract, category, preflight._clock_now(None))
+
+    monkeypatch.setattr(preflight, "qualify_before_dispatch", refuse_a)
+    await rt.run()
+    records = _records(ev, graph)
+    _, reason = completion_verdict(
+        {"schema": RECEIPT_SCHEMA, "claimed_outcome": "BLOCKED", "nodes": records}
+    )
+    assert records[-1]["attempts"] == []
+    assert records[-1]["final_state"] == "BLOCKED"
+    assert len(ex.calls) == int(research_first)
+    assert (reason == "preflight_refused") is not research_first

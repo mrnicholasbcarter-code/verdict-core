@@ -10,10 +10,13 @@
 - [x] 2.1 Qualify before charging an attempt, exclude refused routes, stop on a rate limit and record both outcomes. Verify: `tests/test_orch_runtime.py`.
 - [x] 2.2 Recheck after the slot wait and at the send boundary. Verify: `tests/test_orchestration_model_preflight_dispatch.py`.
 - [x] 2.3 Share a probe in flight only within one executor instance. Verify: `test_concurrent_qualification_never_shares_proof_between_executors`.
+- [x] 2.4 Sign the serve probes and report setup faults separately. Verify: `test_the_probe_reaches_the_selected_route_through_the_real_serve_app`, `test_a_missing_signing_key_is_a_setup_fault_not_a_route_failure`.
+- [x] 2.5 Renew expired proof on the same route. Verify: `test_proof_that_expires_in_the_slot_queue_is_renewed_on_the_same_route`.
 
 ## 3. Story budget
 
 - [x] 3.1 Void the EXECUTE charge when every route was refused before dispatch. Verify: `tests/test_story_model_preflight_boundary.py`.
+- [x] 3.2 Keep the charge when any worker ran. Verify: `test_receipt_says_preflight_refused_only_when_no_worker_ran`.
 
 ## 4. Live check
 

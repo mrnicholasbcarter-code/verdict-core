@@ -347,9 +347,14 @@ class ACPExecutor:
         return _OpenCodePreflight(self)
 
     async def preflight_probe(self, contract: Any) -> dict[str, Any]:
-        from verdict.orchestration.executor_opencode import OpenCodeExecutor
+        from verdict.orchestration.executor_opencode import probe_through_serve
 
-        return await OpenCodeExecutor.preflight_probe(self, contract)  # type: ignore[arg-type]
+        return await probe_through_serve(
+            contract,
+            origin=self._serve_base_url,
+            key_provider=self._key_provider,
+            clock=self._clock,
+        )
 
     def _base_env(self) -> dict[str, str]:
         return dict(self._env) if self._env is not None else dict(os.environ)

@@ -429,6 +429,11 @@ class OpenCodeWorkerExecutor(OpenCodeExecutor):
     recovery maps it to BLOCK, so the node is not retried and nothing else is dispatched.
     """
 
+    async def preflight_probe(self, contract: Any) -> dict[str, Any]:
+        answer = await super().preflight_probe(contract)
+        fault = answer.get("setup_fault")
+        return {"setup_fault": f"{fault}; {OPENCODE_DEFAULT_NOTE}"} if fault else answer
+
     async def run(
         self,
         prompt: str,
