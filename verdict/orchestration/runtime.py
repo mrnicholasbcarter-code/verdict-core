@@ -1283,6 +1283,7 @@ class DagRuntime:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending.values(), return_exceptions=True)
+            self.inflight.clear()  # every driver has ended, however the run stopped
         return await self._conclude()
 
     def _ready(self) -> list[str]:

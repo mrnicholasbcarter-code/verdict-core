@@ -510,3 +510,21 @@ def test_contradicted_item_ids_ignores_negated_statement(tmp_path: Path) -> None
     item = pack.items[0]
     text = f"{item.source} claim {item.claim} does not contradict the contract"
     assert contradicted_item_ids(pack, text) == ()
+
+
+@pytest.mark.parametrize("name", ["global", "slice"])
+def test_pack_reads_never_follow_a_symlink_out_of_the_run(tmp_path: Path, name: str) -> None:
+    from verdict.orchestration.global_pack import load_global_pack, load_slice_sidecar, store_path
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (run_dir / "context_artifacts").symlink_to(outside, target_is_directory=True)
+    (outside / store_path(run_dir).name).write_text("{}")
+    (outside / "a.slice.json").write_text("{}")
+    with pytest.raises((GlobalPackError, OSError), match=r"unreadable|outside"):
+        if name == "global":
+            load_global_pack(run_dir)
+        else:
+            load_slice_sidecar(run_dir, "a", None)  # type: ignore[arg-type]

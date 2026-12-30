@@ -512,6 +512,7 @@ def load_global_pack(run_dir: Path) -> GlobalPack:
     if not path.is_file():
         raise GlobalPackError("global pack is missing")
     try:
+        path = context_artifact_path(run_dir, path.name)
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise GlobalPackError("global pack is unreadable") from exc
@@ -880,7 +881,10 @@ def record_slice_sidecar(run_dir: Path, node_slice: NodeSlice) -> Path:
 
 
 def load_slice_sidecar(run_dir: Path, node_id: str, pack: GlobalPack) -> NodeSlice:
-    path = run_dir / "context_artifacts" / f"{node_id}.slice.json"
+    try:
+        path = context_artifact_path(run_dir, f"{node_id}.slice.json")
+    except OSError as exc:
+        raise GlobalPackError("node slice is outside the run directory") from exc
     if not path.is_file():
         raise GlobalPackError("node slice is missing")
     data = json.loads(path.read_text(encoding="utf-8"))
