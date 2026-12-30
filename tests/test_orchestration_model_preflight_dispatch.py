@@ -1097,8 +1097,12 @@ def test_the_probe_reaches_the_selected_route_through_the_real_serve_app(
                     serve.post, "/v1/chat/completions", headers=headers, json=json
                 )
 
-        # Only the probe looks this name up; the relay already holds its own client.
-        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: Client())
+        real_client = httpx.AsyncClient
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",  # the relay's own client is the one built with a transport
+            lambda **kwargs: real_client(**kwargs) if "transport" in kwargs else Client(),
+        )
         result = asyncio.run(
             model_preflight.qualify_before_dispatch(
                 executor, route_id="cx/wanted", prompt="", tools=True
