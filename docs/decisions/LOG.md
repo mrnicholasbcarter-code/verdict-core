@@ -542,10 +542,10 @@ The accepted #1502 design implements the first `build-issue` intake slice: the o
 
 * **Automatic merges:** the operator wants merges to be automatic for agent-handled pull requests and for Verdict's own. For Verdict's own, [ADR-052 Amendment 2](../adr/ADR-052-github-issue-to-ready-pr.md#amendment-2-automatic-merge-from-the-first-delivery) removes the wait for three deliveries. Every other Amendment 1 condition stays and automatic merge remains off.
 * **Review waiver:** for pull requests the Claude cloud session handles while the VPS is offline, a fresh Claude reviewer with no shared context may stand in for the cross-family review in AGENTS.md. No other model family is reachable from that session.
-  * The review comment must say it is a same-family review under this waiver, with the exact head SHA. It must not be worded as an independent review.
+  * The review must approve that exact head. The first line of its comment must be `Same-family review (<model>) head=<40-char sha> verdict=APPROVE (operator waiver 2026-12-30)`. It must not be worded as an independent review.
   * It needs every check on that head to have finished and passed.
   * It never applies to pull requests Verdict produces, and it cannot satisfy ADR-052 A1 condition 4.
   * It ends when the VPS is back.
-* **vgate:** `~/bin/vgate` exists only on the VPS. These pull requests run the repository's own gates instead and say so.
+* **vgate:** `~/bin/vgate` exists only on the VPS. The operator approved skipping it for these pull requests on 2026-12-30 (session plan, item 3). They run the repository's own gates and must say that vgate did not run. This is not equivalent to vgate and it ends when the VPS is back.
 * **Risk accepted:** a same-family reviewer can share the author's blind spots. Search for "operator waiver 2026-12-30" in pull request comments to find changes to re-review later.
-* **Amends:** the 2026-12-26 decision on #1432; D40.
+* **Amends:** the merge half of the 2026-12-26 decision on #1432; D40. Operator design approval and the three-delivery threshold for delegating it are unchanged.

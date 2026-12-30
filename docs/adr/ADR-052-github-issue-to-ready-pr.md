@@ -187,7 +187,7 @@ Measure: operator interventions per merged story; READY stops by failed conditio
 ## Amendment 2: automatic merge from the first delivery
 
 **Status:** Accepted by the operator on 2026-12-30 (session instruction: automatic merges, not human merges; scope confirmed as both agent-handled pull requests and Verdict's own). This acceptance does not enable automatic merge.
-**Amends:** the last bullet of Amendment 1, A5. It also replaces the 2026-12-26 operator decision on [#1432](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1432#issuecomment-8101862713) to keep operator merges for the first three Verdict deliveries.
+**Amends:** the last bullet of Amendment 1, A5. It also replaces the merge half of the 2026-12-26 operator decision on [#1432](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1432#issuecomment-8101862713), which kept operator merges for the first three Verdict deliveries. The rest of that decision stands: operator design approval, and three verified deliveries before delegated design approval is considered. Whether an automatically merged delivery counts toward those three is not decided here; until the operator decides, it does not count.
 
 1. **No waiting count.** A story that meets every condition of A1 may merge automatically once A5 and A6 are satisfied, including the first story Verdict delivers. Three consecutive ready runs are not a prerequisite.
 2. **Release proof.** #1602 and #1603 may use an automatic merge when A1, A5 and A6 all hold. Otherwise the operator merges and the proof records it as a manual step.
@@ -196,4 +196,4 @@ Measure: operator interventions per merged story; READY stops by failed conditio
 
 **Risk accepted:** automatic merge can start with less delivery history. The compensating controls are A1 to A6, and A6 still limits the first merge to one story under a single-use signed grant.
 
-**Follow-up:** `_merge_binding_guard` in `verdict/orchestration/merge_guard.py` still refuses with fewer than three ready runs. The merge path work in #1436 removes that check. Until then the code is stricter than this text.
+**Follow-up:** `_merge_binding_guard` in `verdict/orchestration/merge_guard.py` still refuses with fewer than three ready runs. The merge path work in #1436 must remove that check (task 2.9 of its OpenSpec change). Until then the code is stricter than this text.

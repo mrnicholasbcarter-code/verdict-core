@@ -132,7 +132,9 @@ tasks), so a branch can pass it and still fail `lint`. Fix what
 `scripts/check_lint_gates.py` reports before you push; a red `lint` on a
 pull request means this step was skipped. On a PR with the `wip` label the
 hook needs `VGATE_LINT_WIP=1`.
-Run the operator-owned `~/bin/vgate` on a clean tree before review. Never edit
+Run the operator-owned `~/bin/vgate` on a clean tree before review. The only
+exception is [D42](docs/decisions/LOG.md): cloud-session pull requests while the
+VPS is offline, which must say it did not run. Never edit
 or bypass the hook. Passing one gate does not establish the others.
 
 ## Workflow: release train
@@ -146,7 +148,8 @@ How stories are sliced, reviewed and measured is in the
    invariant) the OpenSpec change or ADR is approved before the build. A
    fast-lane behaviour change carries its OpenSpec delta in the same PR.
 2. Commit small. Run the focused tests, ruff and mypy before each push.
-3. Independent review from a different model family than the author. The
+3. Independent review from a different model family than the author (the one
+   temporary waiver is [D42](docs/decisions/LOG.md)). The
    reviewer reads the diff, not the author's summary.
 4. Open one PR per reviewed story branch to `main`. A story's PR merges to `main`
    on green (steps 6 and 7); stories are not batched first.
@@ -184,13 +187,15 @@ of these hold on the current head SHA, without asking the operator:
   first line is `Independent review (<model>) head=<40-char sha> verdict=APPROVE`.
   A review kept only in a handoff folder does not count until it is posted.
   While the VPS is offline, pull requests the Claude cloud session handles may
-  use the labelled same-family review in [D42](docs/decisions/LOG.md) instead.
+  use the passing, labelled same-family review in
+  [D42](docs/decisions/LOG.md) instead.
 
 This does not apply to the issue-to-ready-PR workflow
 ([ADR-052](docs/adr/ADR-052-github-issue-to-ready-pr.md)): for PRs that Verdict
 produces through it, readiness is not merge permission. The operator merges
-them until ADR-052 merge authority is enabled (Amendments 1 and 2); then only
-Verdict's own merge component may merge them automatically.
+them. The only exception is a `merge:auto` story that meets every ADR-052
+Amendment 1 condition once merge authority is enabled; Verdict's own merge
+component merges that one. Do not extend this section to them.
 
 Merge each ready PR on its own. Do not combine PRs into one integration PR
 unless step 5 applies. Never use `--admin` or `--no-verify`. A PR that fails any
