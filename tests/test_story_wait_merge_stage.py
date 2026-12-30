@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -250,6 +251,9 @@ def _start_merge_wait(ctx: Any) -> StageResult:
     )
 
 
+_start_merge_wait_now = _start_merge_wait
+
+
 def _drive(
     repo: Path,
     home: Path,
@@ -293,7 +297,7 @@ def _drive(
         if ctx.state is StoryState.WAIT_CHECKS:
             return wait_port(ctx)
         if ctx.state is StoryState.READY:
-            return _start_merge_wait(ctx)
+            return _start_merge_wait_now(ctx)
         if ctx.state is StoryState.WAIT_MERGE:
             return merge_port(ctx)
         return None
@@ -383,6 +387,37 @@ def test_wait_merge_records_external_merge_of_recorded_head(tmp_path: Path) -> N
     assert observed.fields["merge_commit"] == MERGE
     assert observed.fields["merge_commit_on_base"] is True
     assert observed.fields["base_branch"] == "main"
+
+
+def test_wait_merge_follows_the_head_that_ci_repair_made_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delivery record keeps the first commit; READY hands over the repaired head."""
+
+    def repaired(ctx: Any) -> StageResult:
+        started = _start_merge_wait(ctx)
+        return replace(
+            started, evidence={**started.evidence, "head": OTHER, "consumed_head": OTHER}
+        )
+
+    monkeypatch.setattr(f"{__name__}._start_merge_wait_now", repaired)
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    snapshot = {
+        "head_sha": OTHER,
+        "url": PR_URL,
+        "base_branch": "main",
+        "repository": "acme/widgets",
+        "merge_commit": MERGE,
+    }
+    states = iter(["OPEN", "MERGED"])
+    result, _ledger = _drive(
+        repo,
+        tmp_path / "home",
+        merge_overrides={"merge_reader": lambda _pr_url: {**snapshot, "state": next(states)}},
+        stop_at=StoryState.CLOSEOUT,
+    )
+    assert result.state is StoryState.CLOSEOUT
 
 
 def test_wait_merge_rejects_merge_of_another_head(tmp_path: Path) -> None:

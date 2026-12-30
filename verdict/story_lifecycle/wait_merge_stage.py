@@ -33,7 +33,8 @@ def make_wait_merge_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        expected_head = (record.integration_commit or "").lower()
+        # CI repair moves the head after delivery, so the delivery record can be behind it.
+        expected_head = _ready_head(ctx)
         if len(expected_head) != 40:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         snapshot = _observe(record.pr_url, ctx=ctx, root=root, deps=injected)
@@ -78,6 +79,15 @@ def make_wait_merge_port(
         return StageResult(StoryEvent.MERGE_OBSERVED, evidence)
 
     return _port
+
+
+def _ready_head(ctx: StageContext) -> str:
+    """The head READY verified: the one this wait is about."""
+    latest = next((e for e in reversed(ctx.ledger.fold()) if e.kind == "transition"), None)
+    if latest is None or latest.fields.get("event") != StoryEvent.MERGE_WAIT_STARTED.value:
+        return ""
+    evidence = latest.fields.get("evidence")
+    return str(evidence.get("head") or "").lower() if isinstance(evidence, Mapping) else ""
 
 
 def _observe(
