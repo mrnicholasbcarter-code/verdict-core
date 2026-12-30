@@ -116,6 +116,9 @@ class FakeReviewer:
         self.requests.append(request)
         if isinstance(self.result, Exception):
             raise self.result
+        if self.result.status == "PASS" and not self.result.attempts:
+            heads = {"head_at_start": request.head_sha, "head_at_end": request.head_sha}
+            return replace(self.result, attempts=({"status": "PASS", **heads},))
         return self.result
 
 
@@ -229,6 +232,24 @@ def test_passing_review_without_a_reviewer_route_stops_with_review_failed(route_
     gh = FakeGh()
     outcome = _gate(_plan_at("route"), gh, FakeReviewer(ReviewResult("PASS", "ocr", route_id)))
     assert not outcome.ready
+    assert outcome.reason is PrReadyReason.REVIEW_FAILED
+    assert outcome.review_ran
+    assert gh.calls_with("gh", "pr", "ready") == []
+
+
+@pytest.mark.parametrize(
+    "heads",
+    [
+        {},
+        {"head_at_start": HEAD},
+        {"head_at_start": HEAD, "head_at_end": "f" * 40},
+        {"head_at_start": "f" * 40, "head_at_end": "f" * 40},
+    ],
+)
+def test_passing_review_without_proof_of_the_exact_head_stops(heads: dict[str, str]) -> None:
+    gh = FakeGh()
+    result = ReviewResult("PASS", "ocr", "gm/gemini-3", attempts=({"status": "PASS", **heads},))
+    outcome = _gate(_plan_at("route"), gh, FakeReviewer(result))
     assert outcome.reason is PrReadyReason.REVIEW_FAILED
     assert outcome.review_ran
     assert gh.calls_with("gh", "pr", "ready") == []

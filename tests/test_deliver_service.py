@@ -1168,6 +1168,9 @@ class _RecordingReviewer:
 
     def __call__(self, request: Any) -> Any:
         self.requests.append(request)
+        if self.result.status == "PASS" and not self.result.attempts:
+            heads = {"head_at_start": request.head_sha, "head_at_end": request.head_sha}
+            return replace(self.result, attempts=({"status": "PASS", **heads},))
         return self.result
 
 
