@@ -24,7 +24,7 @@ Model admission, bounded recovery, a separate review route and receipts you can 
 
 ---
 
-> **Project status.** Version 1.0.0 is published on PyPI but is not certified. This README describes `main`. Our [next release goal](#roadmap) is for Verdict to take a GitHub issue to an independently reviewed, CI-green pull request on its own codebase. A human merges it. See [what is proven today](#limits) and [open release requirements](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness).
+> **Project status.** Version 1.0.0 is published on PyPI but is not certified. This README describes `main`. Our [next release goal](#roadmap) is for Verdict to take a GitHub issue to an independently reviewed, CI-green pull request on its own codebase. The operator merges it unless the guarded [automatic merge](docs/adr/ADR-052-github-issue-to-ready-pr.md#amendment-2-automatic-merge-from-the-first-delivery) is enabled; it is off today. See [what is proven today](#limits) and [open release requirements](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness).
 
 ## What is Verdict?
 
@@ -336,7 +336,7 @@ Component map and data flow: [`docs/architecture.md`](docs/architecture.md). The
 The [release-readiness queue](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness) tracks what remains. The release test is a real feature, followed by one that needs several workers:
 
 1. **Start from an eligible issue.** On a [verified installation](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1597), Verdict must plan the work, select eligible routes and implement the change without a hand-written task graph or model list.
-2. **Stop at a reviewed PR.** [Both examples](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1602) must pass independent review and required CI checks on the exact commit. A human decides whether to merge. Then [verify the installed result](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1603) against the issue and record the evidence.
+2. **Stop at a reviewed PR.** [Both examples](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1602) must pass independent review and required CI checks on the exact commit. The operator merges unless guarded automatic merge is enabled; it is off today. Then [verify the installed result](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1603) against the issue and record the evidence.
 3. **Rehearse the release.** The [failed certification rehearsal](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1411) blocks release. [Test the same candidate](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1605) through clean installation, current demos, certification and rollback. Passing CI alone does not certify a release.
 
 [Unattended merge](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1436) is separate work. Other longer-term improvements include:

@@ -67,7 +67,7 @@ Note: Running `pytest` directly from the system will fail collection due to miss
 
 Pick an [open release requirement](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness) with no unresolved blockers. Maintainers track these issues in the existing [Verdict project](https://github.com/users/mrnicholasbcarter-code/projects/8) with the filter `label:release-readiness`. The public issue is the place to record dependencies, progress and evidence. Reuse an existing issue rather than duplicating it.
 
-Link the PR and record the tested commit, checks and next action on the issue. For Verdict's self-development runs, independent review and green CI make the PR ready for a human merge decision. They do not verify the installed result. After merge, follow the [closeout guide](docs/guides/dod-closeout.md) and attach redacted evidence. Keep the release requirement open if a check fails.
+Link the PR and record the tested commit, checks and next action on the issue. For Verdict's self-development runs, independent review and green CI make the PR ready to merge. The operator merges, except a `merge:auto` story that meets every ADR-052 Amendment 1 condition once merge authority is enabled. These checks do not verify the installed result. After merge, follow the [closeout guide](docs/guides/dod-closeout.md) and attach redacted evidence. Keep the release requirement open if a check fails.
 
 ## Pull Requests
 
