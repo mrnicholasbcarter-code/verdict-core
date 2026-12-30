@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -382,3 +384,113 @@ def test_the_specify_stage_uses_the_revisions_bound_for_the_size(
     advance(harness.repo, 42, ports=ports)
     assert advance(harness.repo, 42, ports=ports).state is StoryState.BLOCKED
     assert len(prompts) == drafts
+
+
+def test_a_slow_reply_is_stopped_at_the_time_left_even_while_it_is_still_sending(
+    tmp_path: Path,
+) -> None:
+    from verdict.orchestration.contracts import WorkerTerminal
+
+    class Trickle:
+        """A reply that never stalls long enough to trip a per-read timeout."""
+
+        answer_only_supported = True
+
+        async def run(self, prompt: str, **kwargs: Any) -> WorkerTerminal:
+            for _ in range(600):
+                await asyncio.sleep(0.05)
+            return WorkerTerminal(ok=True, output="{}")
+
+    began = time.monotonic()
+    bundle, problem = sd._run_drafter_call(
+        executor=Trickle(), selection="a/b", prompt="p", cwd=tmp_path, timeout_seconds=0.2
+    )
+    assert bundle is None and problem is not None
+    assert (problem.detail, problem.recovery) == ("drafter timeout", "infrastructure")
+    assert time.monotonic() - began < 10
+
+
+def test_a_crash_between_the_two_state_files_keeps_the_draft_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def state(calls: int) -> sd._DraftState:
+        return sd._DraftState(
+            repository=REPO,
+            issue_number=42,
+            content_digest=DIGEST,
+            calls=tuple({"attempt": 1, "elapsed": float(i)} for i in range(calls)),
+        )
+
+    sd._write_draft_state(tmp_path, state(1))
+    write = sd._atomic_write_bytes
+    for stop_after in (1, 2):
+        done = []
+
+        def stop(path: Path, data: bytes, done: list[Path] = done, n: int = stop_after) -> None:
+            if len(done) == n:
+                raise KeyboardInterrupt
+            write(path, data)
+            done.append(path)
+
+        monkeypatch.setattr(sd, "_atomic_write_bytes", stop)
+        with pytest.raises(KeyboardInterrupt):
+            sd._write_draft_state(tmp_path, state(2))
+        monkeypatch.setattr(sd, "_atomic_write_bytes", write)
+        kept = sd._read_draft_state(tmp_path)
+        assert kept is not None and len(kept.calls) == stop_after
+    # Stopped again and again before the file is replaced: the kept version stays readable.
+    for calls in (4, 5, 6):
+
+        def before_file(path: Path, data: bytes) -> None:
+            if path.name == "spec-draft.json":
+                raise OSError("disk full")
+            write(path, data)
+
+        monkeypatch.setattr(sd, "_atomic_write_bytes", before_file)
+        with pytest.raises(OSError, match="disk full"):
+            sd._write_draft_state(tmp_path, state(calls))
+        monkeypatch.setattr(sd, "_atomic_write_bytes", write)
+        kept = sd._read_draft_state(tmp_path)
+        assert kept is not None and len(kept.calls) == 2
+    sd._write_draft_state(tmp_path, state(3))
+    assert len((tmp_path / "spec-draft.sha256").read_text().split()) == 1
+    (tmp_path / "spec-draft.json").write_text("{}")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        sd._read_draft_state(tmp_path)
+    monkeypatch.setattr(sd, "_atomic_write_bytes", before_file)
+    with pytest.raises(OSError, match="disk full"):  # a stopped write does not accept it either
+        sd._write_draft_state(tmp_path, state(4))
+    with pytest.raises(ValueError, match="digest mismatch"):
+        sd._read_draft_state(tmp_path)
+
+
+def test_nothing_is_published_once_the_drafting_time_is_used(tmp_path: Path) -> None:
+    from tests.test_spec_draft_orchestration import (
+        _base_kwargs,
+        _bundle,
+        _entry,
+        _pass_review,
+        _repo,
+    )
+
+    now = [0.0]
+    published: list[int] = []
+
+    def slow_review(route: str, bundle: Any) -> Any:
+        now[0] += LIMITS.wall_seconds
+        return _pass_review(route, bundle)
+
+    out = sd._draft_spec(
+        root=_repo(tmp_path),
+        home=tmp_path / "home",
+        issue=42,
+        limits=LIMITS,
+        clock=lambda: now[0],
+        draft_call=lambda _p, _b: (_bundle(), None),
+        builder_call=lambda _b: '{"blocking": []}',
+        reviewer_call=slow_review,
+        publish=True,
+        publisher=lambda **_kw: published.append(1),
+        **_base_kwargs(_entry()),
+    )
+    assert (out.detail, published) == ("time limit before publication", [])

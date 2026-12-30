@@ -21,10 +21,13 @@ from verdict.story_lifecycle.binding import (
 )
 from verdict.story_lifecycle.budget import (
     DEFAULT_BUDGET_CEILINGS,
+    RECOVERY_COUNTERS,
     BudgetExhaustedError,
     BudgetState,
     debit,
+    exhausted_recovery,
     failed_story,
+    move_debit,
     restore_budget,
     void_debit,
 )
@@ -54,6 +57,8 @@ from verdict.story_lifecycle.size_policy import StoryPolicy
 class StoryResult:
     state: StoryState
     story_id: str
+    #: Seconds to wait before advancing again, after a provider failure that may be retried.
+    retry_after: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +117,8 @@ class StageResult:
     event: StoryEvent
     evidence: Mapping[str, Any] = field(default_factory=dict)
     charge_budget: bool = True
+    #: A ``RECOVERY_COUNTERS`` class when a typed provider failure stopped SPECIFY.
+    recovery: str = ""
 
 
 StagePort = Callable[[StageContext], StageResult | None]
@@ -299,9 +306,17 @@ def advance(repository: Path, issue: int, *, ports: Ports) -> StoryResult:
             revision("execution_base"),
             node_checkpoint=NodeCheckpoint(lease),
         )
-        return StoryResult(
-            _dispatch(context, ports, entries, intake=intake, expected=accepted), story_id
+        state = _dispatch(context, ports, entries, intake=intake, expected=accepted)
+        moves = [e for e in ledger.fold() if e.kind == "debit_move"]
+        infrastructure = RECOVERY_COUNTERS["infrastructure"][0]
+        outages = sum(e.fields["counter"] == infrastructure for e in moves)
+        retrying = (
+            state is StoryState.SPECIFY
+            and bool(moves)
+            and moves[-1].seq > entries[-1].seq
+            and moves[-1].fields["counter"] == infrastructure
         )
+        return StoryResult(state, story_id, min(15.0 * outages, 60.0) if retrying else 0.0)
 
 
 def clear_block(
@@ -406,6 +421,11 @@ def _dispatch(
     except ValueError:
         return apply(StoryEvent.FAIL, {"reason": CheckpointUnrestorableError.code})
 
+    spent_counter = exhausted_recovery(entries, budget_state)
+    if state is StoryState.SPECIFY and spent_counter:
+        # The last run stopped after charging the failure and before blocking.
+        return block(f"recovery_exhausted:{spent_counter}")
+
     # Budgets always come from the persisted story_bound ceilings (budget_state.remaining),
     # never from invocation-time ports.budget_ceilings which may differ on resume.
     budget_name = "repair_attempts" if state is StoryState.CI_REPAIR else state.value.lower()
@@ -464,6 +484,19 @@ def _dispatch(
     if replay is None and isinstance(result, StageResult) and not result.charge_budget:
         reason = str(result.evidence.get("reason") or "pre_model_failure")
         void_debit(lease, dispatch_id=dispatch_id, reason=reason)
+    recovery_left = 0
+    if (
+        state is StoryState.SPECIFY
+        and isinstance(result, StageResult)
+        and result.event is StoryEvent.BLOCK
+        and result.charge_budget
+        and result.recovery in RECOVERY_COUNTERS
+    ):
+        counter = RECOVERY_COUNTERS[result.recovery][0]
+        # A story bound without counters, or with none left, keeps its original debit.
+        if after_debit.remaining.get(counter, 0) > 0:
+            move_debit(lease, dispatch_id=dispatch_id, counter=counter)
+            recovery_left = after_debit.remaining[counter] - 1
 
     # Record that this dispatch returned so its debit is not an unmatched crash debit.
     if replay is None or not replay[1]:
@@ -471,7 +504,7 @@ def _dispatch(
             "outcome", {"dispatch_id": dispatch_id, "status": "returned", "stage": state.value}
         )
 
-    if result is None:
+    if result is None or recovery_left:
         return state
     event, evidence = result.event, result.evidence
     if event is StoryEvent.BLOCK and evidence.get("reason") == "stage_not_installed":

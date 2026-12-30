@@ -128,6 +128,8 @@ class _DraftOutcome:
     pr_url: str = ""
     approval: _DraftApproval | None = None
     charge_budget: bool = True
+    #: "infrastructure" or "malformed" when a provider, not the design, caused this outcome.
+    recovery: str = ""
     #: Full gate findings for the next draft. Never stored: records keep ``detail``.
     feedback: str = ""
 
@@ -351,10 +353,17 @@ def _write_draft_state(state_dir: Path, state: _DraftState) -> Path:
         json.dumps(state.to_dict(), ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     ).encode("utf-8")
     path = state_dir / "spec-draft.json"
+    sidecar = state_dir / "spec-draft.sha256"
+    digest = hashlib.sha256(data).hexdigest() + "\n"
+    if path.exists() and sidecar.exists():
+        # Name both versions while the file is replaced, so a crash here leaves a readable one.
+        # Keep the digest that matches the file now: an earlier write may have stopped here too.
+        current = hashlib.sha256(path.read_bytes()).hexdigest()
+        # A file that matches neither is never named, so tampered state cannot become valid.
+        if current in sidecar.read_text(encoding="ascii").lower().split():
+            _atomic_write_bytes(sidecar, f"{digest}{current}\n".encode("ascii"))
     _atomic_write_bytes(path, data)
-    _atomic_write_bytes(
-        state_dir / "spec-draft.sha256", (hashlib.sha256(data).hexdigest() + "\n").encode("ascii")
-    )
+    _atomic_write_bytes(sidecar, digest.encode("ascii"))
     return path
 
 
@@ -368,9 +377,13 @@ def _read_draft_state(state_dir: Path) -> _DraftState | None:
     if not sha_path.exists():
         raise ValueError("missing draft digest sidecar")
     raw = path.read_bytes()
-    expected = sha_path.read_text(encoding="ascii").strip().lower()
+    expected = sha_path.read_text(encoding="ascii").lower().split()
     actual = hashlib.sha256(raw).hexdigest()
-    if not _HEX64_RE.fullmatch(expected) or not hmac.compare_digest(expected, actual):
+    if not (
+        1 <= len(expected) <= 2
+        and all(_HEX64_RE.fullmatch(digest) for digest in expected)
+        and any(hmac.compare_digest(digest, actual) for digest in expected)
+    ):
         raise ValueError("draft state digest mismatch")
     try:
         parsed = json.loads(raw.decode("utf-8"))
@@ -509,7 +522,7 @@ def _reserve_draft_attempt(
         if any(call.get("attempt") == number for call in state.calls):
             # Returning the attempt never returns the calls and time it used.
             started["seconds"] = elapsed()
-            if not outcome.charge_budget:
+            if not outcome.charge_budget or (outcome.recovery and limits.per_story):
                 started["refunded"] = True
             state = replace(state, attempts=(*previous_state.attempts, started))
         elif outcome.charge_budget:
@@ -1572,7 +1585,9 @@ def _parse_draft_output(raw: str | bytes) -> tuple[_DraftBundle | None, _DraftOu
     try:
         parsed = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return None, _DraftOutcome(_DraftStatus.DRAFT_UNPARSEABLE, "invalid_json")
+        return None, _DraftOutcome(
+            _DraftStatus.DRAFT_UNPARSEABLE, "invalid_json", recovery="malformed"
+        )
     if not isinstance(parsed, dict) or set(parsed) != {"proposal", "design", "tasks", "specs"}:
         return None, _DraftOutcome(
             _DraftStatus.SHAPE_INVALID,
@@ -1744,13 +1759,48 @@ def _failed_drafter_terminal(terminal: Any) -> WorkerTerminal:
         status_code=_http_status_code(getattr(terminal, "status_code", None)),
         stop_reason=str(getattr(terminal, "stop_reason", "") or ""),
         retry_after_seconds=float(retry_after) if isinstance(retry_after, (int, float)) else None,
+        served_check=getattr(terminal, "served_check", None),
     )
+
+
+_OUTAGE_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 529})
+_FAILURE_TOKENS = {
+    "timeout": "infrastructure",
+    "transport": "infrastructure",
+    "malformed": "malformed",
+    "empty_output": "malformed",
+}
+
+
+def _recovery_class(terminal: Any) -> str:
+    """Class a failed call from its status, stop reason and executor token, never its text."""
+    if getattr(terminal, "ok", False):
+        return ""
+    error = str(getattr(terminal, "error", "") or "").partition(":")[0]
+    served = getattr(terminal, "served_check", None) or {}
+    if error == "model_mismatch" or served.get("status") == "mismatch":
+        return ""  # another model answered: never spend on it again, however the reply ended
+    status = _http_status_code(getattr(terminal, "status_code", None))
+    if status is not None:  # the error is then the provider's own text
+        return "infrastructure" if status in _OUTAGE_STATUSES else ""
+    if getattr(terminal, "stop_reason", "") == "length":
+        return "malformed"
+    return _FAILURE_TOKENS.get(error, "")
+
+
+class _GateCallError(Exception):
+    """A gate's model call failed on every route it may use."""
+
+    def __init__(self, detail: str, recovery: str) -> None:
+        super().__init__(detail)
+        self.recovery = recovery
 
 
 def _classify_failed_drafter_call(terminal: Any) -> _DraftOutcome:
     """Name a failed drafter call with a bounded class; never emit prompt, body or credentials."""
     observed = _failed_drafter_terminal(terminal)
     classified = _DRAFTER_FAILURES.classify(observed, now=datetime.now(timezone.utc))
+    recovery = _recovery_class(observed)
     category = (
         classified.category if _DRAFTER_CATEGORY_RE.fullmatch(classified.category) else "unknown"
     )
@@ -1761,11 +1811,25 @@ def _classify_failed_drafter_call(terminal: Any) -> _DraftOutcome:
     ):
         category = "empty_output"
     if category == "timeout" or observed.error == "timeout":
-        return _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "drafter_timeout")
+        return _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "drafter_timeout", recovery=recovery)
     detail = f"drafter_{category}"
     if observed.status_code is not None:
         detail = f"{detail} status={observed.status_code}"
-    return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, detail)
+    return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, detail, recovery=recovery)
+
+
+def _answer_within(executor: Any, prompt: str, *, route: str, cwd: Path, seconds: float) -> Any:
+    """Run one call and stop it after ``seconds`` in total, even if it is still sending."""
+
+    async def _call() -> Any:
+        return await asyncio.wait_for(
+            executor.run(prompt, route_id=route, cwd=cwd, timeout_seconds=seconds), seconds
+        )
+
+    try:
+        return asyncio.run(_call())
+    except asyncio.TimeoutError as exc:  # not the built-in TimeoutError on Python 3.10
+        raise TimeoutError("call time limit reached") from exc
 
 
 def _run_drafter_call(
@@ -1783,11 +1847,13 @@ def _run_drafter_call(
             _DraftStatus.ROUTE_UNAVAILABLE, "answer-only executor required", charge_budget=False
         )
     try:
-        terminal = asyncio.run(
-            wrapped.run(prompt, route_id=selection, cwd=Path(cwd), timeout_seconds=timeout_seconds)
+        terminal = _answer_within(
+            wrapped, prompt, route=selection, cwd=Path(cwd), seconds=timeout_seconds
         )
     except TimeoutError:
-        return None, _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "drafter timeout")
+        return None, _DraftOutcome(
+            _DraftStatus.BUDGET_EXHAUSTED, "drafter timeout", recovery="infrastructure"
+        )
     except OrchestrationError:
         return None, _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "drafter refused")
     if not getattr(terminal, "ok", False):
@@ -1978,8 +2044,11 @@ class _RevisionBudget:
     def __post_init__(self) -> None:
         self.started = self.clock()
 
+    def remaining(self) -> float:
+        return self.wall_seconds - (self.clock() - self.started)
+
     def expired(self) -> bool:
-        return (self.clock() - self.started) >= self.wall_seconds
+        return self.remaining() <= 0
 
     def charge_call(self) -> bool:
         if self.expired() or self.calls >= self.max_calls:
@@ -2002,12 +2071,18 @@ def _evaluate_builder_payload(raw: str) -> _DraftOutcome | None:
     try:
         parsed = _load_gate_json(raw)
     except (TypeError, json.JSONDecodeError):
-        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "builder JSON malformed")
+        return _DraftOutcome(
+            _DraftStatus.SHAPE_INVALID, "builder JSON malformed", recovery="malformed"
+        )
     if not isinstance(parsed, dict) or set(parsed) != {"blocking"}:
-        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "builder keys must be blocking only")
+        return _DraftOutcome(
+            _DraftStatus.SHAPE_INVALID, "builder keys must be blocking only", recovery="malformed"
+        )
     items = parsed["blocking"]
     if not isinstance(items, list) or any(not isinstance(x, str) for x in items):
-        return _DraftOutcome(_DraftStatus.SHAPE_INVALID, "blocking must be string list")
+        return _DraftOutcome(
+            _DraftStatus.SHAPE_INVALID, "blocking must be string list", recovery="malformed"
+        )
     if items:
         return _DraftOutcome(
             _DraftStatus.BUILDER_BLOCKED, "; ".join(items), feedback=_bounded_feedback(items)
@@ -2066,7 +2141,12 @@ def _evaluate_review_result(result: Any) -> _DraftOutcome | None:
                     available -= len(items[index])
             detail = f"{'; '.join(items)}. {detail}"
         detail = prefix + detail
-    return _DraftOutcome(_DraftStatus.REVIEW_FAILED, detail, feedback=feedback)
+    return _DraftOutcome(
+        _DraftStatus.REVIEW_FAILED,
+        detail,
+        recovery=str(getattr(result, "recovery", "") or ""),
+        feedback=feedback,
+    )
 
 
 def _fence_feedback(text: str, *, nonce_factory: Callable[[], str] | None = None) -> str:
@@ -2104,6 +2184,11 @@ def _run_revision_loop(
     )
     prompt = initial_prompt
     feedback: list[str] = []
+    defects = False  # an attempt that met a real defect is never refunded as an outage
+
+    def stop(outcome: _DraftOutcome) -> tuple[None, _DraftOutcome]:
+        return None, replace(outcome, recovery="") if defects else outcome
+
     while True:
         if budget.expired() or not budget.charge_call():
             return None, _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "call or wall ceiling")
@@ -2112,7 +2197,7 @@ def _run_revision_loop(
         if problem is not None or bundle is None:
             failure = problem or _DraftOutcome(_DraftStatus.SHAPE_INVALID, "missing draft")
             if _DraftStatus(failure.status) in _NON_RETRYABLE_LOOP:
-                return None, failure
+                return stop(failure)
         else:
             for gate in gates:
                 if budget.expired():
@@ -2125,8 +2210,9 @@ def _run_revision_loop(
                     break
         if failure is None:
             return bundle, None
+        defects = defects or not failure.recovery
         if len(feedback) >= max_revisions:
-            return None, failure
+            return stop(failure)
         findings = f"\n{failure.feedback}" if failure.feedback else f" {failure.detail}"
         feedback.append(f"{_DraftStatus(failure.status).value}:{findings}")
         prompt = initial_prompt + _fence_feedback("\n".join(feedback))
@@ -2865,6 +2951,7 @@ def _draft_spec(
         set_repo_context: Callable[[str], None] | None = None,
         set_attempt_seconds: Callable[[float], None] | None = None,
     ) -> _DraftOutcome:
+        spent = _steady(clock)
         if set_attempt_seconds is not None:
             set_attempt_seconds(allowance.wall_seconds)
         repo_context = _collect_repo_grounding(Path(root), base_sha, data)
@@ -2874,10 +2961,14 @@ def _draft_spec(
         if effective_draft is None:
 
             def effective_draft(
-                prompt: str, _budget: _RevisionBudget
+                prompt: str, budget: _RevisionBudget
             ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
                 return _run_drafter_call(
-                    executor=executor, selection=selection, prompt=prompt, cwd=Path(root)
+                    executor=executor,
+                    selection=selection,
+                    prompt=prompt,
+                    cwd=Path(root),
+                    timeout_seconds=max(1.0, min(_DRAFT_CALL_SECONDS, budget.remaining())),
                 )
 
         families = frozenset(route_family(r) for r in (selection or "", builder_route) if r)
@@ -2917,7 +3008,10 @@ def _draft_spec(
             if builder_call is None:
                 return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, "no builder callable")
             allowance.record_step(_BUILDER_STEP_SECONDS)
-            return _evaluate_builder_payload(builder_call(bundle))
+            try:
+                return _evaluate_builder_payload(builder_call(bundle))
+            except _GateCallError as exc:
+                return _DraftOutcome(_DraftStatus.BUILDER_BLOCKED, str(exc), recovery=exc.recovery)
 
         def _review_gate(bundle: _DraftBundle, _budget: _RevisionBudget) -> _DraftOutcome | None:
             if rev_route is None or reviewer_call is None:
@@ -2959,6 +3053,9 @@ def _draft_spec(
                 _DraftStatus.AWAITING_APPROVAL,
                 f"draft_verified change={change_id} files={len(files)} digest={content_digest[:12]}",
             )
+
+        if spent() >= allowance.wall_seconds:
+            return _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "time limit before publication")
 
         from verdict.orchestration.spec_publish import _spec_branch_for
 
@@ -3215,6 +3312,7 @@ def _make_specify_draft_port(*, home: Path, deps: Mapping[str, Any]) -> StagePor
             StoryEvent.BLOCK,
             {"reason": reason, "draft_status": status.value},
             charge_budget=outcome.charge_budget,
+            recovery=outcome.recovery,
         )
 
     return _port
@@ -3510,6 +3608,8 @@ def _build_live_specify_draft_deps(
     def _set_repo_context(ctx: str) -> None:
         repo_context_holder[0] = ctx
 
+    gone: set[str] = set()  # why every route the builder lost was removed
+
     def _builder_call(bundle: _DraftBundle) -> str:
         serialized = json.dumps(
             {name: data.decode("utf-8") for name, data in bundle.files().items()},
@@ -3530,6 +3630,7 @@ def _build_live_specify_draft_deps(
             + serialized
         )
         failures: list[str] = []
+        classes: set[str] = set()
         route_attempts = 0
         while builder_routes:
             remaining = attempt_deadline - _monotonic()
@@ -3540,24 +3641,35 @@ def _build_live_specify_draft_deps(
             route_attempts += 1
             route = builder_routes[0]
             try:
-                terminal = asyncio.run(
-                    answer_only.run(
-                        prompt, route_id=route, cwd=call_cwd, timeout_seconds=min(600.0, remaining)
-                    )
+                terminal = _answer_within(
+                    answer_only,
+                    prompt,
+                    route=route,
+                    cwd=call_cwd,
+                    seconds=min(_DRAFT_CALL_SECONDS, remaining),
                 )
             except Exception as exc:
                 failures.append(f"{route} ({type(exc).__name__})")
+                classes.add("infrastructure" if isinstance(exc, TimeoutError) else "")
                 builder_routes.remove(route)
                 continue
             output = getattr(terminal, "output", None)
             if getattr(terminal, "ok", False) and isinstance(output, str):
+                gone.update(classes)
                 return output
+            classes.add(_recovery_class(terminal))
             # Only the leading category: the rest of an error is provider text.
             category = re.match(r"[a-z_]{1,40}(?=:|$)", str(getattr(terminal, "error", "") or ""))
             failures.append(f"{route} ({category.group() if category else 'no_answer'})")
             builder_routes.remove(route)
         reason = ", ".join(failures) or "no route left"
-        return json.dumps({"blocking": [f"builder call failed: {reason}"]})
+        # Every failure must be a provider's, and any malformed reply uses the smaller counter.
+        # Earlier revisions count too, because the routes they lost stay removed.
+        gone.update(classes)
+        recovery = "malformed" if "malformed" in gone else "infrastructure"
+        if "" in gone or not gone:
+            recovery = ""
+        raise _GateCallError(f"builder call failed: {reason}", recovery)
 
     truncated_routes: set[str] = set()
 
@@ -3586,12 +3698,27 @@ def _build_live_specify_draft_deps(
             + "\n\n"
             + serialized
         )
+        recovery = ""
         try:
-            terminal = asyncio.run(
-                answer_only.run(prompt, route_id=route, cwd=call_cwd, timeout_seconds=600.0)
+            left = max(1.0, attempt_deadline - _monotonic())
+            terminal = _answer_within(
+                answer_only,
+                prompt,
+                route=route,
+                cwd=call_cwd,
+                seconds=min(_DRAFT_CALL_SECONDS, left),
+            )
+            recovery = _recovery_class(terminal) or (
+                "malformed" if getattr(terminal, "ok", False) else ""
             )
             if getattr(terminal, "ok", False):
                 parsed = _load_gate_json(str(getattr(terminal, "output", "")))
+                if (
+                    isinstance(parsed, dict)
+                    and parsed.get("status") == "FAIL"
+                    and parsed.get("findings")
+                ):
+                    recovery = ""  # a negative review, even if its findings are misshapen
                 if (
                     isinstance(parsed, dict)
                     and isinstance(parsed.get("status"), str)
@@ -3613,8 +3740,11 @@ def _build_live_specify_draft_deps(
             else:
                 detail = "terminal_not_ok_or_bad_payload"
         except Exception as exc:
+            if isinstance(exc, TimeoutError):
+                recovery = "infrastructure"
             detail = f"{type(exc).__name__}: {exc}"
         return SimpleNamespace(
+            recovery=recovery,
             status="FAIL",
             findings=["review_unparseable_or_failed"],
             findings_lost=1,

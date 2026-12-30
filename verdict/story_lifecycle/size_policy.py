@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from .budget import RECOVERY_COUNTERS
 from .ledger import StageEntry
 
 #: size label (None when unlabelled) -> (draft revisions, execution attempts).
@@ -66,7 +67,7 @@ def story_policy(accepted: Mapping[str, Any]) -> StoryPolicy:
     revisions, execute = _RUNWAY[story_size(labels)]
     return StoryPolicy(
         DraftLimits(attempts=10, revisions=revisions, calls=24, wall_seconds=7200.0),
-        {"specify": 10, "execute": execute},
+        {"specify": 10, "execute": execute, **dict(RECOVERY_COUNTERS.values())},
     )
 
 

@@ -38,6 +38,13 @@ DEFAULT_BUDGET_CEILINGS: dict[str, int] = {s.value.lower(): 3 for s in StoryStat
 }
 
 
+#: failure class -> (the counter it is charged to, how many a new story gets).
+RECOVERY_COUNTERS: dict[str, tuple[str, int]] = {
+    "infrastructure": ("specify_infrastructure", 5),
+    "malformed": ("specify_malformed", 3),
+}
+
+
 def _name(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -97,6 +104,12 @@ def _validate_void(fields: dict[str, Any]) -> None:
         raise ValueError("invalid_debit_void")
 
 
+def _validate_move(fields: dict[str, Any]) -> None:
+    counters = {counter for counter, _ in RECOVERY_COUNTERS.values()}
+    if not _name(fields.get("dispatch_id")) or fields.get("counter") not in counters:
+        raise ValueError("invalid_debit_move")
+
+
 def restore_budget(ledger: StageLedger) -> BudgetState:
     return fold_budget(ledger.fold())
 
@@ -128,13 +141,20 @@ def fold_budget(entries: list[StageEntry]) -> BudgetState:
     debits_by_dispatch: dict[str, StageEntry] = {}
     voided: set[int] = set()
     for entry in entries:
-        if entry.kind == "debit_void":
+        if entry.kind in ("debit_void", "debit_move"):
             fields = entry.fields
-            _validate_void(fields)
+            moved = entry.kind == "debit_move"
+            _validate_move(fields) if moved else _validate_void(fields)
             dispatch_id = fields["dispatch_id"]
             target = debits_by_dispatch.get(dispatch_id)
             if entry.seq < bound.seq or target is None or target.seq in voided:
-                raise ValueError("invalid_debit_void")
+                raise ValueError(f"invalid_{entry.kind}")
+            if moved:
+                counter = fields["counter"]
+                if target.fields["budget"] != "specify" or remaining.get(counter, 0) < 1:
+                    raise ValueError("invalid_debit_move")
+                spent[counter] += 1
+                remaining[counter] -= 1
             voided.add(target.seq)
             budget, amount = target.fields["budget"], target.fields["amount"]
             spent[budget] -= amount
@@ -193,6 +213,27 @@ def void_debit(lease: StoryLease, *, dispatch_id: str, reason: str) -> None:
     fields = {"dispatch_id": dispatch_id, "reason": reason}
     _validate_void(fields)
     lease.append("debit_void", fields)
+
+
+def move_debit(lease: StoryLease, *, dispatch_id: str, counter: str) -> None:
+    """Refund a SPECIFY debit and charge a recovery counter, in one ledger entry.
+
+    One entry cannot be half written, so a crash leaves either the original debit or
+    the finished move. The fold refuses a second refund of the same dispatch.
+    """
+    fields = {"dispatch_id": dispatch_id, "counter": counter}
+    _validate_move(fields)
+    lease.append("debit_move", fields)
+
+
+def exhausted_recovery(entries: list[StageEntry], budget: BudgetState) -> str | None:
+    """Name a recovery counter the last failure used up, until the story has been blocked."""
+    for entry in reversed(entries):
+        if entry.kind == "transition" and entry.fields.get("to") == StoryState.BLOCKED.value:
+            return None
+        if entry.kind == "debit_move" and budget.remaining[entry.fields["counter"]] < 1:
+            return str(entry.fields["counter"])
+    return None
 
 
 def debit(

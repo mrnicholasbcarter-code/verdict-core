@@ -188,8 +188,8 @@ def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Pa
     assert sd._evaluate_builder_payload(deps["builder_call"](bundle)) is None
     assert executor.calls[0]["tools"] is False
     assert executor.calls[0]["route_id"] == deps["builder_route"]
-    failed_builder = sd._evaluate_builder_payload(deps["builder_call"](bundle))
-    assert failed_builder is not None
+    with pytest.raises(sd._GateCallError):
+        deps["builder_call"](bundle)
 
     review = deps["reviewer_call"]("pc/gemini-gamma:free", bundle)
     assert sd._evaluate_review_result(review) is None
@@ -202,6 +202,67 @@ def test_builder_and_reviewer_calls_parse_strictly_and_use_no_tools(tmp_path: Pa
         assert bad.status == "FAIL"
         assert bad.findings
         assert bad.findings_lost != 0
+
+
+def test_every_call_stops_at_the_drafting_time_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = [0.0]
+    monkeypatch.setattr(sd, "_monotonic", lambda: now[0])
+    clean = SimpleNamespace(ok=True, output='{"status":"PASS","findings":[],"detail":"ok"}')
+    built = SimpleNamespace(ok=True, output='{"blocking": []}')
+    executor = _FakeExecutor([built, clean, built, clean])
+    deps = _deps(tmp_path, executor)
+    bundle = sd._DraftBundle(proposal="p", design="d", tasks="t", specs={})
+    deps["set_attempt_seconds"](1000.0)
+    for _ in range(2):
+        deps["builder_call"](bundle)
+        deps["reviewer_call"]("pc/gemini-gamma:free", bundle)
+        now[0] = 930.0
+    assert [c["timeout_seconds"] for c in executor.calls] == [600.0, 600.0, 70.0, 70.0]
+
+
+def test_the_drafter_gets_only_the_time_left(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_spec_draft_orchestration import _base_kwargs, _bundle, _entry, _repo
+
+    now = [0.0]
+    given: list[float] = []
+
+    def call(**kwargs: Any) -> Any:
+        given.append(kwargs["timeout_seconds"])
+        now[0] += 6900
+        return _bundle(), None
+
+    monkeypatch.setattr(sd, "_run_drafter_call", call)
+    kwargs = {k: v for k, v in _base_kwargs(_entry()).items() if k != "draft_call"}
+    sd._draft_spec(
+        root=_repo(tmp_path),
+        home=tmp_path / "home",
+        issue=42,
+        limits=sd.DraftLimits(attempts=10, calls=24, wall_seconds=7200, revisions=5),
+        clock=lambda: now[0],
+        executor=object(),
+        builder_call=lambda _b: '{"blocking": ["again"]}',
+        reviewer_call=lambda *_a: None,
+        **kwargs,
+    )
+    assert given == [600.0, pytest.approx(300.0, abs=5)]
+
+
+def test_a_misshapen_negative_review_is_not_a_provider_failure(tmp_path: Path) -> None:
+    replies = [
+        '{"status":"FAIL","findings":[{"issue":"real defect"}]}',
+        '{"status":"FAIL","findings":"real defect"}',
+        '{"status":"FAIL"}',
+        "looks fine to me",
+    ]
+    executor = _FakeExecutor([SimpleNamespace(ok=True, output=text) for text in replies])
+    deps = _deps(tmp_path, executor)
+    bundle = sd._DraftBundle(proposal="p", design="d", tasks="t", specs={})
+    classes = [deps["reviewer_call"]("pc/gemini-gamma:free", bundle).recovery for _ in replies]
+    assert classes == ["", "", "malformed", "malformed"]
 
 
 def test_review_accepts_one_json_fence_without_losing_findings(tmp_path: Path) -> None:
