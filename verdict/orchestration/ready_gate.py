@@ -26,6 +26,7 @@ from verdict.orchestration.contracts import ReviewResult, route_family
 from verdict.orchestration.deliver import DeliverPlan
 from verdict.orchestration.deliver_publish import CommandResult, CommandRunner, run_command
 from verdict.orchestration.merge_guard import evaluate as evaluate_merge_guard
+from verdict.orchestration.merge_readiness import evaluate_merge_readiness
 from verdict.security import redact_text
 
 
@@ -438,8 +439,9 @@ def _poll_checks_detail(
             details.append(
                 {
                     "name": str(item.get("name") or ""),
-                    "status": str(item.get("status") or "completed"),
+                    "status": str(item.get("status") or ""),
                     "conclusion": str(item.get("conclusion") or ""),
+                    "head_sha": str(item.get("head_sha") or ""),
                 }
             )
     status_items = statuses.get("statuses") if isinstance(statuses, Mapping) else None
@@ -449,8 +451,13 @@ def _poll_checks_detail(
                 details.append(
                     {
                         "name": str(item.get("context") or ""),
-                        "status": "completed",
+                        "status": "completed" if item.get("state") else "",
                         "conclusion": str(item.get("state") or ""),
+                        "head_sha": str(
+                            item.get("sha")
+                            or (statuses.get("sha") if isinstance(statuses, Mapping) else "")
+                            or ""
+                        ),
                     }
                 )
     return state, None, tuple(details)
@@ -719,6 +726,38 @@ def collect_pr_ready_evidence(
     if moved is not None:
         return _evidence_from_stop(
             replace(moved, extra_review=summary),
+            plan=plan,
+            summary=summary,
+            head_sha=sha,
+            review_status=review_status,
+            review_route=review_route,
+            review_blocking=review_blocking,
+            review_digest=review_digest,
+        )
+    reviewed_head = sha if review_ran else str(plan.review.head_sha or "").strip().lower()
+    readiness = evaluate_merge_readiness(
+        {
+            "head_sha": sha,
+            "evidenced_head_sha": sha,
+            "base_branch": plan.base_branch,
+            "checks": check_details,
+            "review": {"head_sha": reviewed_head, "status": review_status},
+        }
+    )
+    if not readiness.ready:
+        stop = _stop(
+            PrReadyReason.REVIEW_FAILED
+            if readiness.reason.startswith("review")
+            else PrReadyReason.HEAD_MOVED
+            if "head" in readiness.reason
+            else PrReadyReason.CI_RED,
+            f"exact-head merge readiness refused: {readiness.reason}",
+            review_ran=review_ran,
+            polls=polls,
+            extra_review=summary,
+        )
+        return _evidence_from_stop(
+            stop,
             plan=plan,
             summary=summary,
             head_sha=sha,

@@ -80,6 +80,7 @@ from verdict.orchestration.contracts import AttemptUsage, WorkerServeOrigin, Wor
 from verdict.orchestration.executors import idle_output_seconds_from_env
 from verdict.orchestration.opencode_denial import DenialWatch
 from verdict.orchestration.serve_evidence import EvidenceMark, SeenDatabases, take_mark
+from verdict.orchestration.worker_isolation import isolate_worker_env
 from verdict.orchestration.worker_sandbox import SandboxUnavailableError, sandbox_mode, wrap_argv
 from verdict.worker_assignment import (
     MAX_LIFETIME_SECONDS,
@@ -922,7 +923,8 @@ def _build_child_env(
     env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
     if attempt_marker is not None:
         env[ATTEMPT_MARKER_ENV] = attempt_marker
-    return env
+    # The allowlist keeps HOME, which alone is enough for gh and git to find a login.
+    return isolate_worker_env("worker", env)
 
 
 def _parse_ndjson_output(stdout: str, secrets: Iterable[str] = ()) -> dict[str, Any]:

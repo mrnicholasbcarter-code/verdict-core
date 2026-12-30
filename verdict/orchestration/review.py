@@ -58,6 +58,12 @@ from verdict.orchestration.deliver_publish import run_command
 from verdict.orchestration.eligibility import _OPAQUE_PREFIXES
 from verdict.orchestration.health_cache import default_cache_path
 from verdict.orchestration.provider_catalog import aliased_pools_for
+from verdict.orchestration.worker_isolation import (
+    IsolationError,
+    authorize_write,
+    isolate_worker_env,
+    write_isolated,
+)
 from verdict.story_lifecycle.review_coverage import _is_sha40, _read_confined_bounded
 
 __all__ = [
@@ -234,7 +240,7 @@ def _run_with_watchdog(
 ) -> OcrRun:
     import signal
 
-    environment = {**os.environ, **env}
+    environment = isolate_worker_env("reviewer", {**os.environ, **dict(env)})
     try:
         argv = owned_worker_command(list(argv), environment)
     except OwnershipError as exc:
@@ -566,7 +572,11 @@ def _write_ocr_changed_test_include_rule(directory: Path, include_paths: Sequenc
     excludes itself; we only add the needed includes.
     """
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "verdict-ocr-changed-test-include.json"
+    path = authorize_write(
+        "reviewer",
+        directory / "verdict-ocr-changed-test-include.json",
+        output_dir=directory.resolve(),
+    )
     payload: dict[str, object] = {"include": list(include_paths)}
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path
@@ -857,8 +867,15 @@ class OpenCodeReviewer:
     ) -> ReviewResult:
 
         self._out_dir.mkdir(parents=True, exist_ok=True)
-        raw_path = self._out_dir / "ocr-raw.json"
-        home_dir = self._out_dir / f".ocr-home-{uuid.uuid4().hex}"
+        try:
+            raw_path = authorize_write(
+                "reviewer", "ocr-raw.json", output_dir=self._out_dir.resolve()
+            )
+            home_dir = authorize_write(
+                "reviewer", f".ocr-home-{uuid.uuid4().hex}", output_dir=self._out_dir.resolve()
+            )
+        except IsolationError as exc:
+            return self._error(route_id, str(self._out_dir), f"review isolation refused: {exc}")
         try:
             api_key = self._read_api_key()
         except KeyError as exc:
@@ -884,7 +901,13 @@ class OpenCodeReviewer:
                     # Constant detail: provider recovery matches on error text,
                     # and the offending name is never logged.
                     return self._error(route_id, str(raw_path), "unrepresentable diff name")
-            rule_path = _write_ocr_changed_test_include_rule(self._out_dir, include_paths)
+            try:
+                written_rule = _write_ocr_changed_test_include_rule(self._out_dir, include_paths)
+                rule_path = authorize_write(
+                    "reviewer", written_rule, output_dir=self._out_dir.resolve()
+                )
+            except IsolationError as exc:
+                return self._error(route_id, str(raw_path), f"review isolation refused: {exc}")
             argv = [
                 self._ocr_bin,
                 "review",
@@ -952,7 +975,7 @@ class OpenCodeReviewer:
             },
             "llm": {},
         }
-        (cfg_dir / "config.json").write_text(json.dumps(config, indent=2))
+        write_isolated("reviewer", home_dir, cfg_dir / "config.json", json.dumps(config, indent=2))
 
     def _interpret(
         self,

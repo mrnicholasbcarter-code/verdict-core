@@ -165,13 +165,15 @@ class ReadyGhRunner(FakeRunner):
             if "/check-runs" in call[2]:
                 status = "completed" if self.checks in ("success", "failure") else "in_progress"
                 conc = self.checks if status == "completed" else None
-                run = {"name": "ci", "status": status, "conclusion": conc}
+                run = {"name": "ci", "status": status, "conclusion": conc, "head_sha": self.head}
                 return CommandResult(0, json.dumps({"total_count": 1, "check_runs": [run]}))
             if call[2].endswith("/status"):
                 st = "success" if self.checks == "success" else "pending"
                 self.calls.append(call)
                 self.timeouts.append(timeout)
-                return CommandResult(0, json.dumps({"state": st, "total_count": 0, "statuses": []}))
+                return CommandResult(
+                    0, json.dumps({"state": st, "total_count": 0, "sha": self.head, "statuses": []})
+                )
         if call == ["git", "rev-parse", "HEAD"]:
             self.calls.append(call)
             self.timeouts.append(timeout)

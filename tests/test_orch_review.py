@@ -31,7 +31,10 @@ from verdict.orchestration.review import (
     OpenCodeReviewer,
     _changed_ocr_include_paths,
     _git_diff_names,
+    _run_with_watchdog,
+    _write_ocr_changed_test_include_rule,
 )
+from verdict.orchestration.worker_isolation import IsolationError
 
 FIXTURES = Path(__file__).parent / "fixtures" / "ocr"
 
@@ -1492,3 +1495,90 @@ def test_dropped_comments_beside_parsed_blocking_finding_stay_fail(
     result = _run(_reviewer(tmp_path, FakeSelector(_verdict()), runner))
     assert result.status == "FAIL" and result.findings_lost == 1
     assert runner.reviews == 1
+
+
+def test_default_runner_strips_github_tokens_from_merged_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    class _Stream:
+        def read1(self, _size: int) -> bytes:
+            return b""
+
+    class _Proc:
+        def __init__(self, argv: object, **kwargs: object) -> None:
+            captured["env"] = kwargs.get("env")
+            self.returncode = 0
+            self.stdout = _Stream()
+            self.stderr = _Stream()
+            self.pid = 1
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def kill(self) -> None:
+            return None
+
+    monkeypatch.setenv("GH_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_TOKEN", "tok2")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "tok3")
+    monkeypatch.setenv("GITHUB_ENTERPRISE_TOKEN", "tok4")
+    monkeypatch.setattr("verdict.orchestration.review.subprocess.Popen", _Proc)
+    monkeypatch.setattr(
+        "verdict.orchestration.review.owned_worker_command", lambda argv, env: list(argv)
+    )
+    _run_with_watchdog(
+        ["ocr", "review", "--output", "out.json"],
+        env={"HOME": "/tmp/review-home"},
+        timeout=1.0,
+        idle_seconds=None,
+    )
+    env = captured["env"]
+    assert isinstance(env, dict)
+    for key in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        assert key not in env
+    assert env["HOME"] == "/tmp/review-home"
+
+
+def test_rule_file_symlink_outside_out_dir_is_blocked_before_write(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep-me", encoding="utf-8")
+    (out / "verdict-ocr-changed-test-include.json").symlink_to(outside)
+    with pytest.raises(IsolationError, match="escapes"):
+        _write_ocr_changed_test_include_rule(out, ["tests/test_widget.py"])
+    assert outside.read_text(encoding="utf-8") == "keep-me"
+
+
+def test_review_returns_error_when_rule_file_symlink_escapes_out_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_OCR_KEY", "sk-secret-value")
+    out = tmp_path / "out"
+    out.mkdir()
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep-me", encoding="utf-8")
+    (out / "verdict-ocr-changed-test-include.json").symlink_to(outside)
+    runner = FakeRunner(OcrRun(exit_code=0, stdout="{}"))
+    result = _run(_reviewer(tmp_path, FakeSelector(_verdict()), runner))
+    assert result.status == "ERROR"
+    assert "review isolation refused" in result.detail
+    assert outside.read_text(encoding="utf-8") == "keep-me"
+    assert runner.calls == []
+
+
+def test_a_goal_that_starts_with_a_github_url_can_be_reviewed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The goal is passed to ocr as free text. It is not a command to police."""
+    monkeypatch.setenv("TEST_OCR_KEY", "sk-secret-value")
+    runner = FakeRunner(OcrRun(exit_code=0, stdout="{}"))
+    goal = "https://github.com/acme/widgets/issues/12 merge the parser fix"
+    result = _run(_reviewer(tmp_path, FakeSelector(_verdict()), runner), background=goal)
+    assert "refused" not in result.detail
+    assert len(runner.calls) == 1
