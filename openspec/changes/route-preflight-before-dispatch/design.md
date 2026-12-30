@@ -10,7 +10,7 @@ The full reasoning is in [the design note](../../../docs/superpowers/specs/2026-
 
 ## Decisions
 
-- **Probe the effective executor.** Wrappers are followed to the executor that sends, so the probe uses the same transport, credentials and response shape.
+- **Probe the effective executor.** Wrappers are followed to the executor that sends, so the probe uses the same address, transport and response shape.
 - **Sign the serve probe.** `verdict serve` picks its own route for a caller without an assignment, so the OpenCode and ACP probes carry a 60-second signed assignment. It names `verdict-preflight` as run and node, so serve's receipts never count it as worker evidence.
 - **Trust the headers, not the body.** Served-identity headers name the model that ran; the body's display name is not compared. Tools are offered with `tool_choice: auto`, and the reply is capped at 512 tokens. This is stricter than the direct worker in one case: the worker accepts a reply whose served identity cannot be determined, and the probe does not.
 - **Separate setup faults from route failures.** A missing signing key, an unreachable serve or a refused assignment blocks the node with `harness_configuration`. Trying another route cannot help.
@@ -30,7 +30,7 @@ The full reasoning is in [the design note](../../../docs/superpowers/specs/2026-
 
 ## Security / trust implications
 
-Probe replies are untrusted data. They are checked for shape and never applied, and no prompt, reply text or credential is recorded. The probe uses the executor's own credentials and transport.
+Probe replies are untrusted data. They are checked for shape and never applied, and no prompt, reply text or credential is recorded. A probe carries a credential, so it obeys the same rule as a send: when a run is bound to a gateway, an executor on another or unknown address blocks the node with `dispatch_denied` before anything is sent.
 
 ## Routing / context / memory implications
 

@@ -2960,9 +2960,10 @@ async def test_proof_that_expires_in_the_slot_queue_is_renewed_on_the_same_route
 ) -> None:
     import verdict.orchestration.model_preflight as preflight
 
-    monkeypatch.setattr(preflight, "PREFLIGHT_TTL", timedelta(seconds=1))
+    # A minute of margin plus 3 seconds: enough to start, gone after waiting for the slot.
+    monkeypatch.setattr(preflight, "PREFLIGHT_TTL", timedelta(seconds=63))
     graph = WorkGraph("g", (node("a"), node("b")))
-    ex = Executor({}, delay=2.5)
+    ex = Executor({}, delay=4)
     rt, ev, _ = make(repo, graph, ex, ["cc/s", "cx/g"], max_parallel=1)
     result = await rt.run()
     assert result.outcome is RunOutcome.COMPLETE, result.reason

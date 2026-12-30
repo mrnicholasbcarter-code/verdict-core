@@ -12,6 +12,7 @@
 - [x] 2.3 Share a probe in flight only within one executor instance. Verify: `test_concurrent_qualification_never_shares_proof_between_executors`.
 - [x] 2.4 Sign the serve probes and report setup faults separately. Verify: `test_the_probe_reaches_the_selected_route_through_the_real_serve_app`, `test_a_missing_signing_key_is_a_setup_fault_not_a_route_failure`.
 - [x] 2.5 Renew expired proof on the same route. Verify: `test_proof_that_expires_in_the_slot_queue_is_renewed_on_the_same_route`.
+- [x] 2.6 Hold every probe to the gateway the run is bound to. Verify: `test_a_route_probe_never_reaches_a_gateway_the_run_is_not_bound_to`, `test_prime_never_probes_an_address_the_dispatch_check_did_not_approve`.
 
 ## 3. Story budget
 

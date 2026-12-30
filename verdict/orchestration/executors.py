@@ -2003,17 +2003,21 @@ class _PrimePreflight:
         from verdict.credentials_store import resolve_api_key
         from verdict.orchestration.model_preflight import read_tool_reply, tool_probe_body
 
-        launch = None
-        base = ""
         try:
             launch = self.executor._prepare_launch()
-            base = self.executor._launch_origin(Path(launch.name)) or ""
-        except Exception:
-            base = ""
+        except OSError as exc:
+            return {"setup_fault": f"Prime agent directory unreadable: {type(exc).__name__}"}
+        try:
+            base = self.executor._launch_origin(Path(launch.name))
+            # The key goes only to the address the dispatch check approved.
+            changed = self.executor._origin_problem(
+                Path(launch.name), self.executor._checked_origins
+            )
         finally:
-            if launch is not None:
-                launch.cleanup()
-        base = (base or os.environ.get("VERDICT_GATEWAY", "http://127.0.0.1:20128")).rstrip("/")
+            launch.cleanup()
+        if base is None or changed is not None:
+            return {"setup_fault": "Prime's gateway address is missing or changed"}
+        base = base.rstrip("/")
         if base.endswith("/v1"):
             base = base[:-3]
         key = resolve_api_key() or os.environ.get("OPENAI_API_KEY", "").strip()

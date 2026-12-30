@@ -25,6 +25,10 @@ The runtime SHALL qualify the selected route with a bounded, no-write probe of t
 - **WHEN** an OpenCode or ACP route is probed
 - **THEN** the probe carries a signed assignment for exactly that route
 
+#### Scenario: The executor is not on the bound gateway
+- **WHEN** a run is bound to a gateway and the executor's address differs or is unknown
+- **THEN** the node stops as BLOCKED with `dispatch_denied` and neither a probe nor a credential is sent
+
 ### Requirement: Qualification is bound and expires
 A qualification SHALL apply only to the contract digest and route it was issued for, only until its expiry, and only to the executor instance that was probed.
 

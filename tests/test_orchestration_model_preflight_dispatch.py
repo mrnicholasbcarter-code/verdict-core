@@ -1221,7 +1221,9 @@ def test_a_refused_http_status_is_recorded() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", [503, 429])
 @pytest.mark.parametrize("kind", ["direct", "prime"])
-async def test_a_probe_shed_by_the_gateway_is_reported_as_busy(monkeypatch, kind, status) -> None:
+async def test_a_probe_shed_by_the_gateway_is_reported_as_busy(
+    monkeypatch, tmp_path, kind, status
+) -> None:
     from types import SimpleNamespace
 
     import httpx
@@ -1236,10 +1238,69 @@ async def test_a_probe_shed_by_the_gateway_is_reported_as_busy(monkeypatch, kind
     real = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
     executor = DirectGatewayExecutor("http://gateway.invalid", "test-key")
-    mechanism = executor.preflight_mechanism() if kind == "direct" else _PrimePreflight(object())
+    prime = _prime(tmp_path, "http://gateway.invalid/v1")
+    mechanism = executor.preflight_mechanism() if kind == "direct" else _PrimePreflight(prime)
     contract = preflight.contract_for_executor(
         executor, route_id="cc/s0", phase="worker", prompt="", tools=True
     )
     answer = await mechanism.probe(contract)
     result = preflight.probe_route(contract, SimpleNamespace(probe=lambda _: answer))
     assert (result.category, result.retry_after) == ("probe_gateway_busy", 4)
+
+
+def _prime(tmp_path: Path, base_url: str) -> Any:
+    """A real Prime executor over a private agent directory that names ``base_url``."""
+    import json
+
+    from verdict.orchestration.executors import PRIME_AGENT_DIR_ENV, PrimeHeadlessExecutor
+
+    agent_dir = tmp_path / "prime-agent"
+    agent_dir.mkdir(exist_ok=True)
+    models = {"providers": {"omniroute": {"baseUrl": base_url, "api": "openai"}}}
+    (agent_dir / "models.json").write_text(json.dumps(models))
+    return PrimeHeadlessExecutor(env={PRIME_AGENT_DIR_ENV: str(agent_dir)})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["other", "gone"])
+async def test_prime_never_probes_an_address_the_dispatch_check_did_not_approve(
+    monkeypatch: Any, tmp_path: Path, change: str
+) -> None:
+    import httpx
+
+    from verdict.orchestration import model_preflight as preflight
+
+    sent: list[str] = []
+    transport = httpx.MockTransport(lambda r: sent.append(str(r.url)) or httpx.Response(500))
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
+    executor = _prime(tmp_path, "http://bound.test/v1")
+    where = {"route_id": "cc/s0", "cwd": tmp_path}
+    assert executor.gateway_origin_for("a", **where) == "http://bound.test/v1"
+    executor.release_origin_pin("a", **where)
+    if change == "other":
+        _prime(tmp_path, "http://other.test/v1")
+    else:
+        (tmp_path / "prime-agent" / "models.json").unlink()
+    result = await preflight.qualify_before_dispatch(
+        executor, route_id="cc/s0", prompt="", tools=True
+    )
+    assert (result.category, sent) == (preflight.SETUP_FAULT, [])
+
+
+@pytest.mark.parametrize("value", ["9" * 400, "²", "-1", "soon"])
+def test_an_unusable_retry_after_never_breaks_the_wait(value: str) -> None:
+    from types import SimpleNamespace
+
+    from verdict.orchestration import model_preflight as preflight
+
+    reply = SimpleNamespace(
+        status_code=503, headers={"retry-after": value}, text="chat_admission_busy"
+    )
+    contract = preflight.contract_for_executor(
+        object(), route_id="cc/s0", phase="worker", prompt="", tools=True
+    )
+    answer = preflight.read_error_reply(reply)
+    result = preflight.probe_route(contract, SimpleNamespace(probe=lambda _: answer))
+    assert result.category == preflight.GATEWAY_BUSY
+    assert preflight.busy_wait_seconds(result) in (15.0, 60.0)

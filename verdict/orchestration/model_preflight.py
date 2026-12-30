@@ -72,7 +72,9 @@ def read_error_reply(response: Any) -> dict[str, Any]:
     return {
         "status": getattr(response, "status_code", 0),
         "gateway_busy": is_gateway_busy(str(getattr(response, "text", ""))),
-        "retry_after": int(retry) if isinstance(retry, str) and retry.isdigit() else None,
+        "retry_after": min(int(retry[:9]), 86400)
+        if isinstance(retry, str) and retry.isascii() and retry.isdigit()
+        else None,
     }
 
 

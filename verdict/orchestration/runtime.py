@@ -1653,12 +1653,21 @@ class DagRuntime:
                 tools=True,
                 node_id=node_id,
             )
+            # The probe carries the gateway key, so it obeys the same origin rule as a send.
+            _origin_problem = self._origin_problem(
+                node_id, choice.route_id, self._worktrees / f"{node_id}-probe", release=True
+            )
+            if _origin_problem is not None:
+                self._deny_probe(run, choice.route_id, _origin_problem)
+                return
+            self.inflight[node_id] = choice.route_id  # siblings see it while this one probes
             _qualified = await qualify_before_dispatch(
                 self.executor, route_id=choice.route_id, prompt="", tools=True, node_id=node_id
             )
             _preflight_token = use_qualified_contract(_preflight_contract, _qualified)
             self._emit_preflight(node_id, choice.route_id, _qualified)
             if not _qualified.passed:
+                self.inflight.pop(node_id, None)
                 if self._preflight_stops_node(run, choice.route_id, _qualified):
                     return
                 busy = _qualified.category == GATEWAY_BUSY
@@ -2206,6 +2215,34 @@ class DagRuntime:
         )
         return True
 
+    def _origin_problem(
+        self, node_id: str, route_id: str, cwd: Path, *, release: bool = False
+    ) -> str | None:
+        """Why nothing may be sent for this node: its executor is not on the bound gateway."""
+        if self.dispatch_authority is None:
+            return None
+        origin = executor_gateway_origin(self.executor, node_id, route_id=route_id, cwd=cwd)
+        if release:
+            release_executor_origin_pin(self.executor, node_id, route_id=route_id, cwd=cwd)
+        return dispatch_origin_problem(
+            origin,
+            gateway_origin=self.dispatch_authority.gateway_origin,
+            worker_serve_origin=self.dispatch_authority.worker_serve_origin,
+        )
+
+    def _deny_probe(self, run: NodeRun, route_id: str, problem: str) -> None:
+        """Block the node before its probe: no route change fixes the executor's address."""
+        run.reason = f"dispatch_denied: {problem}"
+        self._set(run, NodeState.BLOCKED, reason=run.reason)
+        self.events.emit(
+            "failure",
+            run.node.node_id,
+            category="dispatch_denied",
+            action="BLOCK",
+            route_id=route_id,
+            evidence=run.reason,
+        )
+
     async def _attempt(self, run: NodeRun, failures: list[FailureClassification]) -> bool | None:
         """Run one attempt. ``None`` means revoked before dispatch (nothing ran)."""
         node = run.node
@@ -2233,6 +2270,12 @@ class DagRuntime:
                     node_id=node.node_id,
                 )
                 if not contract_already_qualified(current, DISPATCH_MARGIN_SECONDS):
+                    problem = self._origin_problem(
+                        node.node_id, run.route_id, worktree, release=True
+                    )
+                    if problem is not None:
+                        self._deny_probe(run, run.route_id, problem)
+                        return None  # nothing ran; the caller sees the blocked node
                     self.events.emit(
                         "preflight",
                         node.node_id,
@@ -2492,20 +2535,9 @@ class DagRuntime:
                     self._set(run, NodeState.BLOCKED, reason=reason)
                     await self.git.remove_worktree(worktree)
                     return True  # attempt settled locally; do not reselect
-                origin = executor_gateway_origin(
-                    self.executor, node.node_id, route_id=run.route_id, cwd=worktree
-                )
                 # Until the send starts, a denial must free what the check pinned.
                 origin_pinned = True
-                origin_problem = (
-                    None
-                    if self.dispatch_authority is None
-                    else dispatch_origin_problem(
-                        origin,
-                        gateway_origin=self.dispatch_authority.gateway_origin,
-                        worker_serve_origin=self.dispatch_authority.worker_serve_origin,
-                    )
-                )
+                origin_problem = self._origin_problem(node.node_id, run.route_id, worktree)
                 if origin_problem is not None:
                     # An unknown origin, or another one than the run binds:
                     # no route change fixes it.

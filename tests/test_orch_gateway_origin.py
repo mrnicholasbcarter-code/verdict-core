@@ -388,3 +388,41 @@ async def test_permit_denial_releases_the_pinned_launch_dir(repo: Path, tmp_root
     assert ex.sends == []
     assert ev.of("failure", "a")[0]["category"] == "permit_denied"
     assert _launch_dirs(tmp_root) == []
+
+
+@pytest.mark.parametrize("kind", ["prime", "direct"])
+@pytest.mark.parametrize("bound", [False, True])
+async def test_a_route_probe_never_reaches_a_gateway_the_run_is_not_bound_to(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, kind: str, bound: bool
+) -> None:
+    """The probe carries the gateway key, so it follows the same origin rule as the worker."""
+    import httpx
+
+    class LivePrime(PrimeSpy):
+        preflight_test_double = False  # probe as the production class does
+
+    sent: list[tuple[str, str]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        sent.append((request.url.host, request.headers.get("authorization", "")))
+        return httpx.Response(500)
+
+    real = httpx.AsyncClient
+    transport = httpx.MockTransport(answer)
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: real(transport=transport, **kw))
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "synthetic-key")
+    url = ORIGIN if bound else "http://other.test"
+    ex = (
+        LivePrime(_agent_dir(repo.parent, _models(url + "/v1")))
+        if kind == "prime"
+        else DirectGatewayExecutor(url, api_key="synthetic-key")
+    )
+    rt, ev = _make(repo, ex, ["cc/s"], _authority({"cc/s": _passport("cc/s")}))
+    result = await rt.run()
+    assert not rt.inflight
+    if bound:
+        assert [key for _host, key in sent] == ["Bearer synthetic-key"]
+        return
+    assert sent == []
+    assert "executor origin mismatch" in result.nodes["a"].reason
+    assert [f["category"] for f in ev.of("failure", "a")] == ["dispatch_denied"]
