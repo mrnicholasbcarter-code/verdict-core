@@ -96,6 +96,7 @@ from verdict.orchestration.receipt import (
     write_run_receipt,
 )
 from verdict.orchestration.runtime import DagRuntime, DispatchAuthority, RuntimePolicy
+from verdict.orchestration.worker_isolation import context_artifact_path
 
 
 def _clean_repo_revision(repo: Path) -> str | None:
@@ -1568,7 +1569,7 @@ async def run_golden_path(
                     ),
                 )
                 control = pad_to_budget(core_slice, node_slice, global_pack.items)
-                control_path = run_dir / "context_artifacts" / f"{node.node_id}.control.json"
+                control_path = context_artifact_path(run_dir, f"{node.node_id}.control.json")
                 control_path.write_text(
                     json.dumps(
                         {

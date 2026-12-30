@@ -27,6 +27,7 @@ from verdict.context_pack import (
 )
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.worker_context import WorkerContext, _symbols, build_worker_context
+from verdict.orchestration.worker_isolation import context_artifact_path
 from verdict.security import redact_text
 
 SCHEMA_VERSION = 1
@@ -500,7 +501,7 @@ def store_path(run_dir: Path) -> Path:
 
 
 def save_global_pack(run_dir: Path, pack: GlobalPack) -> Path:
-    path = store_path(run_dir)
+    path = context_artifact_path(run_dir, store_path(run_dir).name)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(pack.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return path
@@ -866,7 +867,7 @@ def pad_to_budget(
 
 
 def record_slice_sidecar(run_dir: Path, node_slice: NodeSlice) -> Path:
-    path = run_dir / "context_artifacts" / f"{node_slice.node_id}.slice.json"
+    path = context_artifact_path(run_dir, f"{node_slice.node_id}.slice.json")
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "node_id": node_slice.node_id,

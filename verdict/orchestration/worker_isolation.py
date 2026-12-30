@@ -1,9 +1,10 @@
 """Keep worker files inside their directory and the operator's GitHub login out of workers.
 
 ``isolate_worker_env`` removes the logins a process finds without looking for them:
-token variables, the ``gh`` login, git credential helpers and the SSH agent. It is
-not a sandbox. A worker that runs as the operator's user can still read a credential
-file by its path, so merge authority also needs the separate identity that ADR-052
+token variables, the ``gh`` login, git credential helpers and prompts, and the SSH
+agent. It is not a sandbox. ``~/.netrc`` and ``http.extraHeader`` in git's config still
+work, and a worker that runs as the operator's user can read a credential file by its
+path, so merge authority also needs the separate identity that ADR-052
 A5 requires. Commands are not inspected: no worker command passes through Verdict.
 """
 
@@ -16,12 +17,14 @@ from pathlib import Path
 READ_ONLY_ROLES = frozenset({"scout", "researcher", "research", "reviewer", "review"})
 BUILDER_ROLES = frozenset({"worker", "implement", "builder"})
 KNOWN_ROLES = READ_ONLY_ROLES | BUILDER_ROLES
-_GITHUB_TOKEN = re.compile(r"(^|_)(GH|GITHUB)(_[A-Z0-9]+)*_(TOKEN|PAT)$")
-_CREDENTIAL_KEYS = frozenset({"GIT_ASKPASS", "SSH_ASKPASS", "SSH_AUTH_SOCK"})
+_GITHUB_TOKEN = re.compile(r"(^|_)(GH|GITHUB|GIT)(_[A-Z0-9]+)*_?(TOKEN|TOKEN_FILE|PAT|OAUTH|AUTH)$")
+#: ``git -c`` passes its settings on in GIT_CONFIG_PARAMETERS, which git reads last.
+_CREDENTIAL_KEYS = frozenset({"SSH_ASKPASS", "SSH_AUTH_SOCK", "GIT_CONFIG_PARAMETERS"})
 #: ``gh`` falls back to the operator's login when GH_CONFIG_DIR is only unset. An empty
 #: ``credential.helper`` resets git's helper list, including helpers scoped to one URL.
 _NO_GITHUB_LOGIN = {
     "GH_CONFIG_DIR": "/nonexistent/verdict-worker",
+    "GIT_ASKPASS": "",  # empty, not unset: unset lets ``core.askPass`` answer
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_SSH_COMMAND": "false",
 }
@@ -63,6 +66,12 @@ def contained_path(output_dir: Path | str, candidate: Path | str) -> Path:
     if not resolved.is_relative_to(root_real):
         raise IsolationError(f"path escapes output directory: {candidate}")
     return resolved
+
+
+def context_artifact_path(run_dir: Path, name: str) -> Path:
+    """Where a run's context artifact goes. Refuse a name or symlink that leaves the run."""
+    run = Path(run_dir).resolve()
+    return contained_path(run, contained_path(run / "context_artifacts", name))
 
 
 def authorize_write(role: object, path: Path | str, *, output_dir: Path | str) -> Path:
