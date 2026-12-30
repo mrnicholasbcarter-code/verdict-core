@@ -1427,7 +1427,12 @@ def test_a_probe_that_gets_no_answer_in_time_is_unproven_and_the_attempt_goes_on
     probe = executor_module._probe_assignment(serve.origin, an_assignment(), 0.3)
     assert probe.outcome == "unproven" and probe.reason is None
     assert time.monotonic() - started < 1.5, "the probe waited for the slow answer"
-    monkeypatch.setattr(executor_module, "_SERVE_CHECK_TIMEOUT_SECONDS", 0.3)
+    # Only the slow answer is cut short: the readiness check before it is a real request too,
+    # and 0.3 s is not always enough for one on a busy machine.
+    ask = executor_module._probe_assignment
+    monkeypatch.setattr(
+        executor_module, "_probe_assignment", lambda origin, token, _limit: ask(origin, token, 0.3)
+    )
     binary, seen = recording_worker(tmp_path)
     terminal = go(executor(binary, serve_base_url=serve.origin), workdir(tmp_path))
     assert terminal.ok, terminal
