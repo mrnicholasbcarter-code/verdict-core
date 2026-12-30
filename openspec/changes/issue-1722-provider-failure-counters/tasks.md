@@ -9,6 +9,7 @@
 
 - [x] 2.1 Class drafter, builder and reviewer failures from typed fields. Verify: `test_failures_are_classed_from_typed_fields_never_from_model_text`, `tests/test_spec_draft_builder_failover.py`.
 - [x] 2.2 Keep an attempt charged when it met a real defect. Verify: `test_an_attempt_that_met_a_real_defect_is_not_refunded_as_an_outage`.
+- [x] 2.3 Stop each model call at the drafting time left, and keep draft state readable after a crash between its two files. Verify: `tests/test_story_size_policy.py`.
 
 ## 3. Live check
 

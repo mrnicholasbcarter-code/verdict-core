@@ -353,10 +353,14 @@ def _write_draft_state(state_dir: Path, state: _DraftState) -> Path:
         json.dumps(state.to_dict(), ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     ).encode("utf-8")
     path = state_dir / "spec-draft.json"
+    sidecar = state_dir / "spec-draft.sha256"
+    digest = hashlib.sha256(data).hexdigest() + "\n"
+    if path.exists() and sidecar.exists():
+        # Name both versions while the file is replaced, so a crash here leaves a readable one.
+        old = sidecar.read_text(encoding="ascii").split()[0:1]
+        _atomic_write_bytes(sidecar, (digest + "".join(f"{d}\n" for d in old)).encode("ascii"))
     _atomic_write_bytes(path, data)
-    _atomic_write_bytes(
-        state_dir / "spec-draft.sha256", (hashlib.sha256(data).hexdigest() + "\n").encode("ascii")
-    )
+    _atomic_write_bytes(sidecar, digest.encode("ascii"))
     return path
 
 
@@ -370,9 +374,13 @@ def _read_draft_state(state_dir: Path) -> _DraftState | None:
     if not sha_path.exists():
         raise ValueError("missing draft digest sidecar")
     raw = path.read_bytes()
-    expected = sha_path.read_text(encoding="ascii").strip().lower()
+    expected = sha_path.read_text(encoding="ascii").lower().split()
     actual = hashlib.sha256(raw).hexdigest()
-    if not _HEX64_RE.fullmatch(expected) or not hmac.compare_digest(expected, actual):
+    if not (
+        1 <= len(expected) <= 2
+        and all(_HEX64_RE.fullmatch(digest) for digest in expected)
+        and any(hmac.compare_digest(digest, actual) for digest in expected)
+    ):
         raise ValueError("draft state digest mismatch")
     try:
         parsed = json.loads(raw.decode("utf-8"))
@@ -1802,6 +1810,20 @@ def _classify_failed_drafter_call(terminal: Any) -> _DraftOutcome:
     return _DraftOutcome(_DraftStatus.ROUTE_UNAVAILABLE, detail, recovery=recovery)
 
 
+def _answer_within(executor: Any, prompt: str, *, route: str, cwd: Path, seconds: float) -> Any:
+    """Run one call and stop it after ``seconds`` in total, even if it is still sending."""
+
+    async def _call() -> Any:
+        return await asyncio.wait_for(
+            executor.run(prompt, route_id=route, cwd=cwd, timeout_seconds=seconds), seconds
+        )
+
+    try:
+        return asyncio.run(_call())
+    except asyncio.TimeoutError as exc:  # not the built-in TimeoutError on Python 3.10
+        raise TimeoutError("call time limit reached") from exc
+
+
 def _run_drafter_call(
     *, executor: Any, selection: str | None, prompt: str, cwd: Path, timeout_seconds: float = 600.0
 ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
@@ -1817,8 +1839,8 @@ def _run_drafter_call(
             _DraftStatus.ROUTE_UNAVAILABLE, "answer-only executor required", charge_budget=False
         )
     try:
-        terminal = asyncio.run(
-            wrapped.run(prompt, route_id=selection, cwd=Path(cwd), timeout_seconds=timeout_seconds)
+        terminal = _answer_within(
+            wrapped, prompt, route=selection, cwd=Path(cwd), seconds=timeout_seconds
         )
     except TimeoutError:
         return None, _DraftOutcome(
@@ -2014,8 +2036,11 @@ class _RevisionBudget:
     def __post_init__(self) -> None:
         self.started = self.clock()
 
+    def remaining(self) -> float:
+        return self.wall_seconds - (self.clock() - self.started)
+
     def expired(self) -> bool:
-        return (self.clock() - self.started) >= self.wall_seconds
+        return self.remaining() <= 0
 
     def charge_call(self) -> bool:
         if self.expired() or self.calls >= self.max_calls:
@@ -2918,6 +2943,7 @@ def _draft_spec(
         set_repo_context: Callable[[str], None] | None = None,
         set_attempt_seconds: Callable[[float], None] | None = None,
     ) -> _DraftOutcome:
+        spent = _steady(clock)
         if set_attempt_seconds is not None:
             set_attempt_seconds(allowance.wall_seconds)
         repo_context = _collect_repo_grounding(Path(root), base_sha, data)
@@ -2927,10 +2953,14 @@ def _draft_spec(
         if effective_draft is None:
 
             def effective_draft(
-                prompt: str, _budget: _RevisionBudget
+                prompt: str, budget: _RevisionBudget
             ) -> tuple[_DraftBundle | None, _DraftOutcome | None]:
                 return _run_drafter_call(
-                    executor=executor, selection=selection, prompt=prompt, cwd=Path(root)
+                    executor=executor,
+                    selection=selection,
+                    prompt=prompt,
+                    cwd=Path(root),
+                    timeout_seconds=max(1.0, min(_DRAFT_CALL_SECONDS, budget.remaining())),
                 )
 
         families = frozenset(route_family(r) for r in (selection or "", builder_route) if r)
@@ -3015,6 +3045,9 @@ def _draft_spec(
                 _DraftStatus.AWAITING_APPROVAL,
                 f"draft_verified change={change_id} files={len(files)} digest={content_digest[:12]}",
             )
+
+        if spent() >= allowance.wall_seconds:
+            return _DraftOutcome(_DraftStatus.BUDGET_EXHAUSTED, "time limit before publication")
 
         from verdict.orchestration.spec_publish import _spec_branch_for
 
@@ -3600,10 +3633,12 @@ def _build_live_specify_draft_deps(
             route_attempts += 1
             route = builder_routes[0]
             try:
-                terminal = asyncio.run(
-                    answer_only.run(
-                        prompt, route_id=route, cwd=call_cwd, timeout_seconds=min(600.0, remaining)
-                    )
+                terminal = _answer_within(
+                    answer_only,
+                    prompt,
+                    route=route,
+                    cwd=call_cwd,
+                    seconds=min(_DRAFT_CALL_SECONDS, remaining),
                 )
             except Exception as exc:
                 failures.append(f"{route} ({type(exc).__name__})")
@@ -3656,8 +3691,13 @@ def _build_live_specify_draft_deps(
         )
         recovery = ""
         try:
-            terminal = asyncio.run(
-                answer_only.run(prompt, route_id=route, cwd=call_cwd, timeout_seconds=600.0)
+            left = max(1.0, attempt_deadline - _monotonic())
+            terminal = _answer_within(
+                answer_only,
+                prompt,
+                route=route,
+                cwd=call_cwd,
+                seconds=min(_DRAFT_CALL_SECONDS, left),
             )
             recovery = _recovery_class(terminal) or (
                 "malformed" if getattr(terminal, "ok", False) else ""

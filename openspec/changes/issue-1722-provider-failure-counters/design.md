@@ -15,6 +15,8 @@ Non-goals: retries in PLAN or EXECUTE, new routes, any change to spend caps.
 - **One real defect decides the attempt.** If any draft in the attempt met a real finding or an unknown failure, the attempt stays charged.
 - **All routes must agree.** The builder may try several routes. Its failure is recoverable only if every one was a provider failure; any malformed reply uses the smaller counter.
 - **Stop when the counter is used up.** The last charge also blocks the story. If a crash prevents the block, the next run blocks before doing any work. After an operator resumes the story, further failures use ordinary design attempts.
+- **A model call stops at the time left.** Drafter, builder and reviewer calls stop after 600 seconds or the drafting time left, whichever is shorter, counted over the whole call. Nothing is published once the drafting time is used.
+- **A crash between the two draft-state files stays readable.** The checksum file names both versions while the state is replaced.
 - **Wait between outages.** 15 seconds more after each infrastructure failure, up to 60.
 
 ## Risks / Trade-offs
