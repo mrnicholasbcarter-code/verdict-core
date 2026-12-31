@@ -187,18 +187,20 @@ class EventLog:
             if self._write_in_doubt:
                 raise OrchestrationError(f"{self.path.name} has an uncertain prior append")
             at = self._clock().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-            event = RunEvent(seq=self._seq + 1, at=at, type=type, node_id=node_id, data=clean)
-            line = json.dumps(event.to_dict(), sort_keys=True, separators=(",", ":"))
             with self.path.open("a+b") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
                 stream.seek(0, os.SEEK_END)
                 size = stream.tell()
                 if size:
                     stream.seek(-1, os.SEEK_END)
                     if stream.read(1) != b"\n":
                         raise OrchestrationError(f"torn tail in {self.path.name}; refusing append")
+                events = self.read_complete()
+                last_seq = events[-1].seq if events else 0
                 if type == EXPOSURE_EVENT:
-                    fcntl.flock(stream, fcntl.LOCK_EX)  # held until the append is on disk
-                    self._require_unexposed(node_id, clean.get("attempt"))
+                    self._require_unexposed(node_id, clean.get("attempt"), events)
+                event = RunEvent(seq=last_seq + 1, at=at, type=type, node_id=node_id, data=clean)
+                line = json.dumps(event.to_dict(), sort_keys=True, separators=(",", ":"))
                 stream.seek(0, os.SEEK_END)
                 self._write_in_doubt = True
                 payload = (line + "\n").encode("utf-8")
@@ -210,13 +212,10 @@ class EventLog:
             self._write_in_doubt = False
         return event
 
-    def _require_unexposed(self, node_id: str, attempt: Any) -> None:
+    def _require_unexposed(self, node_id: str, attempt: Any, events: list[RunEvent]) -> None:
         """At most one exposure per node and attempt, across threads and processes (#1591)."""
         if not node_id or type(attempt) is not int:
             raise ExposureRefusedError("exposure needs a node and an attempt number")
-        events = self.read_complete()
-        if (events[-1].seq if events else 0) != self._seq:
-            raise ExposureRefusedError(f"{self.path.name} has another writer")
         for event in events:
             if (
                 event.type == EXPOSURE_EVENT

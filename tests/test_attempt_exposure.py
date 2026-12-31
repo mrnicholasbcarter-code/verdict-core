@@ -77,6 +77,44 @@ def _logged(rt: Any, tmp: Path) -> Events:
     return events
 
 
+def test_event_log_instances_serialize_all_appends(tmp_path: Path) -> None:
+    import threading
+
+    path = tmp_path / "events.jsonl"
+    left = EventLog(path)
+    right = EventLog(path)
+    barrier = threading.Barrier(3)
+    errors: list[BaseException] = []
+
+    def append(log: EventLog, event_type: str) -> None:
+        try:
+            barrier.wait(timeout=10)
+            for index in range(20):
+                log.emit(
+                    event_type,
+                    f"n-{index}" if event_type == "dispatch" else f"x-{index}",
+                    attempt=index + 1,
+                )
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=append, args=(left, "dispatch")),
+        threading.Thread(target=append, args=(right, "exposure")),
+    ]
+    for thread in threads:
+        thread.start()
+    barrier.wait(timeout=10)
+    for thread in threads:
+        thread.join(timeout=10)
+    assert all(not thread.is_alive() for thread in threads)
+
+    assert errors == []
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(rows) == 40
+    assert [row["seq"] for row in rows] == list(range(1, 41))
+
+
 # ---------------------------------------------------------------- the dispatch boundary
 
 
@@ -187,6 +225,28 @@ async def test_the_running_revision_is_read_once_per_run(
     await rt.run()
     assert reads == [0]
     assert [e["verdict_version"] for e in events.of("exposure")] == [SHA, SHA]
+
+
+async def test_final_preflight_refusal_never_exposes_or_sends(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration import model_preflight
+
+    ex = Executor({}, delay=0)
+    rt, events, _ = make(repo, WorkGraph("g", (node("a"),)), ex, ["cc/s"])
+    released: list[str] = []
+    monkeypatch.setattr(
+        ex, "release_origin_pin", lambda node_id, **kw: released.append(node_id), raising=False
+    )
+    monkeypatch.setattr(model_preflight, "contract_already_qualified", lambda *args: False)
+    result = await rt.run()
+    assert ex.calls == []
+    assert events.of("exposure") == []
+    assert result.nodes["a"].state is NodeState.BLOCKED
+    assert "exposure_refused:" in result.nodes["a"].reason
+    assert released == ["a"]
+    assert rt.nodes["a"].dispatched_attempt == 0
+    assert sum(row.get("category") == "exposure_refused" for row in events.of("failure")) == 1
 
 
 async def test_an_unsafe_setting_stops_the_attempt_without_repeating_it(repo: Path) -> None:

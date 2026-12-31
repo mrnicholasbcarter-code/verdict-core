@@ -80,6 +80,7 @@ from verdict.orchestration.contracts import (
     route_provider,
 )
 from verdict.orchestration.controller_operations import (
+    ExposureCheckError,
     OwnershipError,
     bounded_executor_call,
     operation_scope,
@@ -2628,24 +2629,15 @@ class DagRuntime:
                     self._set(run, NodeState.BLOCKED, reason=reason)
                     await self.git.remove_worktree(worktree)
                     return True  # nothing was sent; do not reselect or retry
-                refused = self._expose(run, plan, budget, hydrated, worktree)
-                if refused is not None:
-                    # Nothing was recorded, so nothing may be sent (#1591).
-                    reason = f"exposure_refused: {refused}"
-                    self._record_failure(
-                        run,
-                        WorkerTerminal(ok=False, error=reason),
-                        failures,
-                        failure=FailureClassification(
-                            "exposure_refused", "BLOCK", 0, "none", reason
-                        ),
-                    )
-                    run.reason = reason
-                    self._set(run, NodeState.BLOCKED, reason=reason)
-                    await self.git.remove_worktree(worktree)
-                    return True  # nothing was sent; do not reselect or retry
-                origin_pinned = False  # the executor's run() takes over the pin
-                run.dispatched_attempt = run.attempt
+
+                def before_send() -> str | None:
+                    nonlocal origin_pinned
+                    reason = self._expose(run, plan, budget, hydrated, worktree)
+                    if reason is None:
+                        origin_pinned = False  # executor.run now owns the pin
+                        run.dispatched_attempt = run.attempt
+                    return reason
+
                 terminal = await self._execute(
                     prompt,
                     run.route_id,
@@ -2655,7 +2647,30 @@ class DagRuntime:
                     effort=run.chosen_effort
                     if run.effort_route_id == run.route_id and run.effort_attempt == run.attempt
                     else EFFORT_OMITTED,
+                    before_send=before_send,
                 )
+                if origin_pinned and terminal.error == "preflight_refused":
+                    terminal = replace(
+                        terminal, error="exposure_refused: final worker contract was not qualified"
+                    )
+                if (
+                    origin_pinned
+                    and terminal.error
+                    and terminal.error.startswith("exposure_refused:")
+                ):
+                    reason = terminal.error
+                    self._record_failure(
+                        run,
+                        terminal,
+                        failures,
+                        failure=FailureClassification(
+                            "exposure_refused", "BLOCK", 0, "none", reason
+                        ),
+                    )
+                    run.reason = reason
+                    self._set(run, NodeState.BLOCKED, reason=reason)
+                    await self.git.remove_worktree(worktree)
+                    return True
             finally:
                 if origin_pinned:
                     release_executor_origin_pin(
@@ -3203,6 +3218,7 @@ class DagRuntime:
         node_id: str,
         attempt: int,
         effort: Any = EFFORT_OMITTED,
+        before_send: Callable[[], str | None] | None = None,
     ) -> WorkerTerminal:
         timeout_seconds = min(float(self.policy.attempt_timeout_seconds), 900.0)
         try:
@@ -3220,7 +3236,10 @@ class DagRuntime:
                 # and ``graph.json`` carry it); an executor that signs a credential binds it.
                 run_id=self.run_dir.name,
                 node_id=node_id,
+                before_send=before_send,
             )
+        except ExposureCheckError:
+            raise
         except OwnershipError as exc:
             return WorkerTerminal(
                 ok=False, model=route_id, error=f"ownership_refused: {exc}", status_code=125
