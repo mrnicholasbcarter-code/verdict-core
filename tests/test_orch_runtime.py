@@ -294,11 +294,33 @@ async def test_independent_nodes_run_concurrently_and_complete(repo: Path) -> No
     graph = WorkGraph(
         "g", (node("a"), node("b"), node("c"), node("d", ("a", "b", "c"))), max_parallel=3
     )
-    ex = Executor({}, delay=0.3)
+    met = asyncio.Event()
+
+    class MeetingExecutor(Executor):
+        """a, b and c each wait until all three are running, however slow the machine is."""
+
+        waiting = 0
+
+        async def run(
+            self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
+        ) -> WorkerTerminal:
+            if not prompt.startswith("d"):
+                self.waiting += 1
+                if self.waiting == 3:
+                    met.set()
+                try:
+                    await asyncio.wait_for(met.wait(), 10)
+                finally:
+                    self.waiting -= 1
+            return await super().run(
+                prompt, route_id=route_id, cwd=cwd, timeout_seconds=timeout_seconds
+            )
+
+    ex = MeetingExecutor({}, delay=0)
     rt, ev, _ = make(repo, graph, ex, ["cc/s", "cx/g"])
     result = await rt.run()
+    assert met.is_set(), "a, b and c never ran at the same time"
     assert result.outcome is RunOutcome.COMPLETE, result.reason
-    assert ex.max_active == 3
     assert all(r.state is NodeState.VALIDATED for r in result.nodes.values())
     # d was built on top of a, b and c
     out = subprocess.run(

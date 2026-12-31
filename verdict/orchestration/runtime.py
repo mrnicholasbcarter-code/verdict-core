@@ -798,6 +798,7 @@ class DagRuntime:
         executor_label: Callable[[object], str] = lambda executor: type(executor).__name__,
     ) -> None:
         self.executor_label = executor_label
+        self._verdict_revision: str | None = None  # read once when the run starts
         self.repo, self.run_dir, self.graph = repo, run_dir, graph
         self.dispatch_authority = dispatch_authority
         self.selector, self.executor, self.classifier = selector, executor, classifier
@@ -1238,6 +1239,7 @@ class DagRuntime:
         started = time.monotonic()
         self._run_started_monotonic = started
         self._base_sha = await self.git.head() if self.base_ref == "HEAD" else self.base_ref
+        self._verdict_revision = await asyncio.to_thread(_running_revision)
         self.events.emit(
             "topology",
             topology=self.graph.topology.value,
@@ -2626,7 +2628,7 @@ class DagRuntime:
                     self._set(run, NodeState.BLOCKED, reason=reason)
                     await self.git.remove_worktree(worktree)
                     return True  # nothing was sent; do not reselect or retry
-                refused = await self._expose(run, plan, budget, hydrated, worktree)
+                refused = self._expose(run, plan, budget, hydrated, worktree)
                 if refused is not None:
                     # Nothing was recorded, so nothing may be sent (#1591).
                     reason = f"exposure_refused: {refused}"
@@ -3144,7 +3146,7 @@ class DagRuntime:
             # Research persistence is advisory; a run must never fail because of it.
             pass
 
-    async def _expose(
+    def _expose(
         self,
         run: NodeRun,
         plan: ContextPlan,
@@ -3184,7 +3186,7 @@ class DagRuntime:
             exposure = build_exposure(
                 settings,
                 attempt=run.attempt,
-                verdict_revision=await asyncio.to_thread(_running_revision),
+                verdict_revision=self._verdict_revision,
                 work_base=run.worktree_base,
             )
             self.events.emit(EXPOSURE_EVENT, run.node.node_id, **exposure)

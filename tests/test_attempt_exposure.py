@@ -168,6 +168,27 @@ async def test_a_resumed_run_exposes_its_next_attempt(repo: Path, tmp_path: Path
     assert ex.seen == [[("a", 1), ("a", 2)]]
 
 
+async def test_the_running_revision_is_read_once_per_run(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Never between a permit and its send, where slow git calls would delay the worker."""
+    from verdict.orchestration import runtime
+
+    reads: list[int] = []
+    rt, events, _ = make(
+        repo, WorkGraph("g", (node("a"), node("b"))), Executor({}, delay=0), ["cc/s"]
+    )
+
+    def revision() -> str:
+        reads.append(len(events.of("dispatch")))
+        return SHA
+
+    monkeypatch.setattr(runtime, "_running_revision", revision)
+    await rt.run()
+    assert reads == [0]
+    assert [e["verdict_version"] for e in events.of("exposure")] == [SHA, SHA]
+
+
 async def test_an_unsafe_setting_stops_the_attempt_without_repeating_it(repo: Path) -> None:
     ex = Executor({}, delay=0)
     ex.pinned_version = f"{SENTINEL} with spaces"  # type: ignore[attr-defined]
