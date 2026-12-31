@@ -58,7 +58,12 @@ def test_transition_table_accepts_only_registered_pairs_and_refusals_write_nothi
                     transition(
                         StoryState.READY,
                         StoryEvent.MERGE_WAIT_STARTED,
-                        {"repository": "acme/repo", "base_branch": "main", "head": "h"},
+                        {
+                            "repository": "acme/repo",
+                            "base_branch": "main",
+                            "head": "h",
+                            "pr_url": "https://github.com/acme/repo/pull/10",
+                        },
                         ledger=ledger,
                         fence=1,
                     )
@@ -72,6 +77,7 @@ def test_transition_table_accepts_only_registered_pairs_and_refusals_write_nothi
                         "head": "h",
                         "expected_head": "h",
                         "consumed_head": "h",
+                        "pr_url": "https://github.com/acme/repo/pull/10",
                         "merge_commit": "m",
                         "merge_commit_on_base": True,
                     }

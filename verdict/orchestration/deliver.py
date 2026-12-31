@@ -159,12 +159,14 @@ def integration_commit(events: list[RunEvent]) -> str:
     """
     starts = [i for i, e in enumerate(events) if e.type == "run_started"]
     attempt = events[starts[-1] :] if starts else events
-    finished = next((e for e in reversed(attempt) if e.type == "run_finished"), None)
+    finishes = [i for i, e in enumerate(attempt) if e.type == "run_finished"]
+    finished = attempt[finishes[-1]] if finishes else None
     if finished is None or finished.data.get("outcome") != RunOutcome.COMPLETE.value:
         return ""
     ref = finished.data.get("integration_ref")
     if not (isinstance(ref, str) and ref.strip()):
-        integrated = (e.data.get("commit") for e in reversed(attempt) if e.type == "integrate")
+        before = reversed(attempt[: finishes[-1]])
+        integrated = (e.data.get("commit") for e in before if e.type == "integrate")
         ref = next((c for c in integrated if isinstance(c, str) and c.strip()), "")
     return ref.strip() if _COMMIT_ID.fullmatch(ref.strip()) else ""
 

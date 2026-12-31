@@ -24,12 +24,7 @@ from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
 from verdict.story_lifecycle.controller import Ports, StageResult, advance
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.machine import (
-    InvalidTransitionError,
-    NotInstalled,
-    StoryEvent,
-    StoryState,
-)
+from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
 from verdict.story_run import (
     build_ports,
     make_deliver_port,
@@ -486,8 +481,10 @@ def test_takeover_refuses_a_recorded_merge_that_ready_did_not_verify(
         "merge_commit_on_base": True,
     }
     _crash_holding_the_lease(ledger, **{**recorded, **identity})
-    with pytest.raises(InvalidTransitionError, match="merged_head_mismatch"):
-        _drive(repo, home, stop_at=StoryState.CLOSEOUT)
+    result, ledger = _drive(repo, home, stop_at=StoryState.CLOSEOUT)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "merged_head_mismatch"
     assert not any(entry.fields.get("to") == "CLOSEOUT" for entry in ledger.fold())
 
 

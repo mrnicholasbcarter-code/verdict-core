@@ -271,10 +271,13 @@ def test_dry_run_runs_no_command_and_never_reaches_the_worktree_check(
     assert runner.calls == []
 
 
-def test_successful_deliver_returns_url_and_writes_record(tmp_path: Path) -> None:
+@pytest.mark.parametrize("sealed", [False, True])
+def test_successful_deliver_returns_url_and_writes_record(tmp_path: Path, sealed: bool) -> None:
     run_dir = _make_run(tmp_path)
     runner = FakeRunner()
-    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    seal = (INTEGRATION, digests[0], digests[1]) if sealed else None
+    outcome = deliver_run(_request(run_dir, sealed_run=seal), runner=runner, clock=_clock)
     assert outcome.status is DeliverStatus.DELIVERED
     assert outcome.pr_url == PR_URL
     assert outcome.branch == BRANCH
