@@ -172,26 +172,24 @@ def test_installed_service_rows_reports_metadata_timer_never_completed(
     assert "never completed" in metadata_row["detail"]
 
 
-def test_installed_service_rows_fails_when_prime_sync_timer_is_failed(
+def test_installed_service_rows_omits_prime_sync_timer_when_it_failed(
     _isolated_health_cache: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / ".verdict"))
     _record_one_route(_isolated_health_cache, checked_at=NOW)
 
+    queried: list[str] = []
+
     def fake_timer_state(unit: str) -> dict[str, object]:
+        queried.append(unit)
         if unit == "verdict-prime-sync.timer":
             return {"installed": True, "failed": True, "active": False, "state": "failed"}
         return {"installed": True, "failed": False, "active": True, "state": "active"}
 
-    import verdict.prove_at_rest_service as pars
+    rows = dd.installed_service_rows(now=NOW, timer_state=fake_timer_state)
 
-    monkeypatch.setattr(pars, "timer_state", fake_timer_state)
-
-    rows = dd.installed_service_rows(now=NOW)
-
-    sync_row = next(r for r in rows if r["label"] == "Prime-sync timer")
-    assert sync_row["status"] == "failed"
-    assert "verdict-prime-sync.timer" in sync_row["detail"]
+    assert "verdict-prime-sync.timer" not in queried
+    assert all(row["label"] != "Prime-sync timer" for row in rows)
 
 
 def test_installed_service_rows_all_ok_when_timers_active_and_cache_fresh(
@@ -334,6 +332,10 @@ def test_installed_service_rows_all_ok_when_timers_active_and_cache_fresh(
     )
     rows = dd.installed_service_rows(now=NOW, timer_state=fake_timer)
 
+    by_label = {row["label"]: row for row in rows}
+    assert by_label["Admit-snapshot keeper timer"]["status"] == "ok"
+    assert by_label["Admit-last-good freshness"]["status"] == "ok"
+    assert all(row["label"] != "Prime-sync timer" for row in rows)
     assert all(r["status"] == "ok" for r in rows)
 
 
@@ -587,7 +589,7 @@ def test_installed_runtime_provenance_and_shared_coordinator_cutover(tmp_path: P
     reviewed_commit = "4f642962894da7ac4c84615eac3bcc4b35f6d1f3"
     reviewed = _fake_site_packages(tmp_path / "uv-tool", reviewed_commit)
     tool_python = str(tmp_path / "uv-tool" / "bin" / "python")
-    # Copy 1: the operator's source checkout (prime-sync cwd + its .venv), at another commit.
+    # Copy 1: the operator's source checkout (serve cwd + its .venv), at another commit.
     source = _fake_checkout(
         tmp_path / "dev" / "verdict-core", "31873e6045ce04a47f98000927c28c82270da96a"
     )
@@ -603,9 +605,7 @@ def test_installed_runtime_provenance_and_shared_coordinator_cutover(tmp_path: P
     (runtime / "verdict" / "__init__.py").write_text('__version__ = "0.5.0"\n')
 
     units = {
-        "verdict-prime-sync.service": _unit(
-            source.parent, source_python, "-m verdict harness prime sync-models"
-        ),
+        "verdict-serve.service": _unit(source.parent, source_python, "-m verdict serve"),
         "verdict-acceptance.service": _unit(
             stale.parent, stale_python, "-m verdict acceptance run --notify dry-run"
         ),
@@ -640,9 +640,9 @@ def test_installed_runtime_provenance_and_shared_coordinator_cutover(tmp_path: P
     by_unit = {row["unit"]: row for row in rows if "unit" in row}
 
     # All three source-copy mismatches are named with the package they import.
-    prime = by_unit["verdict-prime-sync.service"]
-    assert prime["status"] == "failed"
-    assert str(source) in prime["detail"] and "31873e6045ce" in prime["detail"]
+    serve = by_unit["verdict-serve.service"]
+    assert serve["status"] == "failed"
+    assert str(source) in serve["detail"] and "31873e6045ce" in serve["detail"]
     acceptance_row = by_unit["verdict-acceptance.service"]
     assert acceptance_row["status"] == "failed"
     assert str(stale) in acceptance_row["detail"] and "5a941b68aaaa" in acceptance_row["detail"]
@@ -746,10 +746,10 @@ def test_installed_runtime_unrecorded_build_is_never_ok_and_gateway_is_redacted(
     (package / "__init__.py").write_text('__version__ = "0.5.0"\n')
     python = str(checkout / ".venv" / "bin" / "python")
     units = {
-        "verdict-prime-sync.service": _unit(
+        "verdict-serve.service": _unit(
             checkout,
             python,
-            "-m verdict harness prime sync-models",
+            "-m verdict serve",
             environment="OMNIROUTE_BASE_URL=http://user:secret@gw:20128/tok-secret/v1?key=secret#frag",
         )
     }
@@ -764,7 +764,7 @@ def test_installed_runtime_unrecorded_build_is_never_ok_and_gateway_is_redacted(
         )
 
     # Same path as the reviewed package, but no recorded build: unknown, not OK.
-    row = next(r for r in rows() if r.get("unit") == "verdict-prime-sync.service")
+    row = next(r for r in rows() if r.get("unit") == "verdict-serve.service")
     assert row["status"] == "failed", row
     assert "unrecorded" in row["detail"]
     assert "secret" not in row["detail"] and "user" not in row["detail"]
@@ -773,7 +773,7 @@ def test_installed_runtime_unrecorded_build_is_never_ok_and_gateway_is_redacted(
     # With a recorded build the same unit is OK, and the URL stays redacted.
     (checkout / ".git").mkdir()
     (checkout / ".git" / "HEAD").write_text("4f642962894da7ac4c84615eac3bcc4b35f6d1f3\n")
-    row = next(r for r in rows() if r.get("unit") == "verdict-prime-sync.service")
+    row = next(r for r in rows() if r.get("unit") == "verdict-serve.service")
     assert row["status"] == "ok", row
     assert "git 4f642962894d" in row["detail"]
     assert "secret" not in row["detail"]
