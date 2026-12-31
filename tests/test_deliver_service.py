@@ -394,15 +394,18 @@ def _digest_body(receipt: str, events: str, *, damage: str = "") -> str:
     around |= {"fence-in-comment": ("<!--\r\n```\r\n-->\r\n```", "```")}
     around |= {"comment-in-fence": ("```\r\n-->\r\n```\r\n<!--", "-->")}
     around |= {"no-fence": ("```a`\r\n```", "```"), "empty-comment": ("<!-->\r\n```\r\n-->", "```")}
+    around |= {"text-after-mark": ("```\r\n``` text", "```")}
     if damage in around:
         section = [around[damage][0], *section, around[damage][1]]
-    return "\r\n".join(["<!-- note -->", "<!-->", "```", "<!--", "```", *section])
+    return "\r\n".join(
+        ["<!-- note -->", "<!-->", "<!--", "```", "-->", "```", "<!--", "```", *section]
+    )
 
 
 DAMAGED_BODIES = ["receipt", "events", "elsewhere", "conflicting", "indented", "bullet"]
 DAMAGED_BODIES += ["ordered", "comment", "backticks", "tildes", "unclosed", "mixed"]
 DAMAGED_BODIES += ["spaces", "tab", "nbsp", "fence-in-comment", "comment-in-fence", "no-fence"]
-DAMAGED_BODIES += ["empty-comment"]
+DAMAGED_BODIES += ["empty-comment", "text-after-mark"]
 
 
 @pytest.mark.parametrize("changed", [{"body": "replaced"}, {"head": "b" * 40}])
