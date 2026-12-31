@@ -21,7 +21,11 @@ from verdict.orchestration.contracts import WorkerTerminal, WorkGraph, WorkNode
 from verdict.orchestration.deliver import DeliverPlan, plan_delivery
 from verdict.orchestration.deliver_publish import CommandResult, run_command
 from verdict.orchestration.deliver_service import deliver_run
-from verdict.orchestration.receipt import _read_bytes_nofollow, write_run_receipt
+from verdict.orchestration.receipt import (
+    _read_bytes_nofollow,
+    verify_run_receipt_from_bytes,
+    write_run_receipt,
+)
 from verdict.orchestration.run import GoldenRunResult, run_golden_path
 from verdict.orchestration.runtime import RuntimePolicy
 from verdict.repository_identity import resolve_repository
@@ -402,14 +406,14 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     other = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     assert other != sealed["integration_commit"]
 
+    planned: list[Any] = []
+
     def plan_then_resume(request: Any) -> Any:
         plan = plan_delivery(request)
         (run_dir / "events.jsonl").write_bytes(snapshots[0] + _finished(10**6, other))
         write_run_receipt(run_dir)
         changed = plan_delivery(request)
-        assert isinstance(plan, DeliverPlan) and isinstance(changed, DeliverPlan)
-        assert sealed["integration_commit"] == plan.integration_commit
-        assert changed.integration_commit == other
+        planned.extend([plan, changed])
         return plan
 
     if resumed:
@@ -431,6 +435,10 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     assert advance(repo, 42, ports=ports).state is StoryState.BLOCKED
     block = next(e for e in reversed(ledger.fold()) if e.kind == "transition")
     if resumed:
+        # DELIVER swallows errors from its first plan, so check the race setup out here.
+        assert all(isinstance(plan, DeliverPlan) for plan in planned)
+        commits = [plan.integration_commit for plan in planned]
+        assert commits == [sealed["integration_commit"], other]
         assert block.fields["reason"] == "receipt_mismatch"
         assert pushes == []
         return
@@ -508,6 +516,10 @@ _INTEGRATED = (
         pytest.param(
             _finished(1, "f" * 40).replace(b'"seq": 1', b'"seq": 1e999'), id="infinite-seq"
         ),
+        pytest.param(
+            _finished(1, "f" * 40)[:-3] + b', "deep": ' + b"[" * 10**5 + b"]" * 10**5 + b"}}\n",
+            id="deep-event",
+        ),
     ],
 )
 def test_verify_blocks_a_run_without_a_completed_commit(
@@ -535,6 +547,21 @@ def test_verify_blocks_a_run_without_a_completed_commit(
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "verification_incomplete"
     assert not any(entry.kind == "run_sealed" for entry in ledger.fold())
+
+
+def test_verify_blocks_a_receipt_nested_too_deep_to_parse(tmp_path: Path) -> None:
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    first, _ledger = _drive(repo, home)
+    run_dir = home / "repos" / resolve_repository(repo).key / "runs" / first.story_id
+    deep = b'{"nodes": ' + b"[" * 10**5 + b"]" * 10**5 + b"}"
+    (run_dir / "receipt.json").write_bytes(deep)
+    assert verify_run_receipt_from_bytes(deep, b"", run_dir)
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=_verify_deps())
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "verification_incomplete"
 
 
 def test_verify_hands_an_override_the_bytes_it_seals(tmp_path: Path) -> None:

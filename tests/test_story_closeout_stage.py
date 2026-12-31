@@ -59,19 +59,26 @@ OLD_MERGE = {"repository": "Acme/widgets", "pr_number": 1437}
 
 
 def _ctx(
-    root: Path, *, waited_for: str = PR_URL, merged: dict[str, Any] | None = None, late: bool = True
+    root: Path,
+    *,
+    waited_for: str = PR_URL,
+    merged: dict[str, Any] | None = None,
+    late: bool = True,
+    accepted: bool = True,
 ) -> Any:
     ledger = StageLedger(root / "lifecycle", "story-id")
     waited = {"event": "merge_wait_started", "evidence": {"pr_url": waited_for}}
     rows = [("transition", waited), ("merge_observed", merged or {"pr_url": PR_URL})]
     for kind, fields in rows if late else reversed(rows):
         ledger.append(kind, fields, fence=1)
+    if accepted:
+        ledger.append("transition", {"event": "merge_observed"}, fence=1)
     repository = SimpleNamespace(repository="acme/widgets")
     return SimpleNamespace(story_id="story-id", ledger=ledger, identity=repository)
 
 
 @pytest.mark.parametrize(
-    "accepted",
+    "history",
     [
         {"waited_for": PR_URL + "0"},
         {"merged": {"pr_url": PR_URL + "0"}},
@@ -79,16 +86,17 @@ def _ctx(
         {"merged": OLD_MERGE | {"repository": "acme/other"}},
         {"merged": {"repository": "acme/widgets"}},
         {"late": False},
+        {"accepted": False},
     ],
 )
 def test_closeout_refuses_evidence_for_another_pull_request(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, accepted: dict[str, Any]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: dict[str, Any]
 ) -> None:
     """The accepted merge was of another pull request, or its identity cannot be shown."""
     root = tmp_path / "repo"
     root.mkdir()
     calls = _setup_observer(monkeypatch, root)
-    result = _port(monkeypatch, root)(_ctx(root, **accepted))
+    result = _port(monkeypatch, root)(_ctx(root, **history))
     assert result is not None and result.event is StoryEvent.BLOCK
     assert result.evidence["reason"] == "evidence_missing"
     assert calls == []

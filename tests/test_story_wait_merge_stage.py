@@ -676,7 +676,32 @@ def test_takeover_never_closes_out_a_replaced_pull_request(tmp_path: Path) -> No
     assert reads == []
 
 
-def test_takeover_does_not_replay_a_merge_from_an_ended_wait(tmp_path: Path) -> None:
+@pytest.mark.parametrize("state", ["OPEN", "CLOSED"])
+def test_wait_merge_ignores_an_answer_github_does_not_identify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    """The URL and head match, but the number belongs to another pull request."""
+    answer = {"number": 98, "url": PR_URL, "state": state, "headRefOid": HEAD}
+
+    def gh(_argv: Any, _cwd: Any = None, **_kwargs: Any) -> CommandResult:
+        return CommandResult(0, json.dumps(answer))
+
+    monkeypatch.setattr("verdict.story_lifecycle.wait_merge_stage.run_command", gh)
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    overrides = {"pr_reader": None, "runner": gh}
+    result, ledger = _drive(
+        repo, tmp_path / "home", merge_overrides=overrides, stop_at=StoryState.BLOCKED
+    )
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "merge_unreadable"
+
+
+@pytest.mark.parametrize("merged_again", [False, True])
+def test_takeover_does_not_replay_a_merge_from_an_ended_wait(
+    tmp_path: Path, merged_again: bool
+) -> None:
     """A newer wait for the same head reads the pull request again."""
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
@@ -700,19 +725,22 @@ def test_takeover_does_not_replay_a_merge_from_an_ended_wait(tmp_path: Path) -> 
     _crash_holding_the_lease(ledger)
     reads: list[str] = []
 
-    def still_open(pr_url: str) -> dict[str, Any]:
+    def read(pr_url: str) -> dict[str, Any]:
         reads.append(pr_url)
         return {
-            "state": "OPEN",
+            "state": "MERGED" if merged_again else "OPEN",
+            "merge_commit": "9" * 40,
             "head_sha": HEAD,
             "url": PR_URL,
             "base_branch": "main",
             "repository": "acme/widgets",
         }
 
-    result, _ledger = _drive(repo, home, merge_overrides={"merge_reader": still_open})
-    assert result.state is StoryState.WAIT_MERGE
+    result, ledger = _drive(repo, home, merge_overrides={"merge_reader": read})
+    assert result.state is (StoryState.CLOSEOUT if merged_again else StoryState.WAIT_MERGE)
     assert reads
+    commits = [e.fields["merge_commit"] for e in ledger.fold() if e.kind == "merge_observed"]
+    assert commits == [MERGE] + ["9" * 40] * merged_again
 
 
 @pytest.mark.parametrize(

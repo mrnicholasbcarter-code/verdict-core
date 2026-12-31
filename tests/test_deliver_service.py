@@ -301,6 +301,35 @@ def test_a_sealed_run_needs_a_pull_request_that_carries_it(
     assert not (run_dir / PENDING_FILE).exists()
 
 
+def test_a_repair_head_is_not_the_sealed_run_that_was_just_published(tmp_path: Path) -> None:
+    from verdict.orchestration import deliver_service
+
+    run_dir = _make_run(tmp_path)
+    repaired = "b" * 40
+    record: dict[str, Any] = {
+        "head": repaired,
+        "parent": INTEGRATION,
+        "origin": "loop_fix",
+        "state": "pushed",
+    }
+    record |= {"attempt": 1, "tree_digest": "tree"}
+    raw = json.dumps({"schema": "verdict.ci-repair/v1", "records": [record]}).encode()
+    (run_dir / "ci_repair.json").write_bytes(raw)
+    (run_dir / deliver_service._REPAIR_SHA_FILE).write_text(deliver_service._digest(raw) + "\n")
+    lineage = deliver_service._read_repair_lineage(run_dir, INTEGRATION)
+    assert lineage is not None and lineage.current_head == repaired
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    runner = ReadyGhRunner()
+    runner.snapshot_overrides = {"headRefOid": repaired}
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), run_ready_gate=False
+    )
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "head_moved")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
 @pytest.mark.parametrize("sealed", [False, True])
 def test_successful_deliver_returns_url_and_writes_record(tmp_path: Path, sealed: bool) -> None:
     run_dir = _make_run(tmp_path)

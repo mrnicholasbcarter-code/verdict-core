@@ -134,6 +134,10 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+# What decoding one event line can raise, for example on an infinite seq or very deep nesting.
+_BAD_EVENT = (ValueError, KeyError, TypeError, OverflowError, RecursionError)
+
+
 class EventLog:
     """Append-only JSONL event log with strictly increasing ``seq`` (resume-safe)."""
 
@@ -241,7 +245,7 @@ class EventLog:
                 continue
             try:
                 event = RunEvent.from_dict(json.loads(line))
-            except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            except _BAD_EVENT as exc:
                 raise OrchestrationError(f"{self.path}:{number}: corrupt event: {exc}") from exc
             if event.seq <= last:
                 raise OrchestrationError(
@@ -307,7 +311,7 @@ def _parse_events_bytes(raw: bytes, path_hint: Path) -> list[RunEvent]:
             continue
         try:
             event = RunEvent.from_dict(json.loads(line))
-        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+        except _BAD_EVENT as exc:
             if not has_trailing_newline and (number - 1) == last_nonempty_idx:
                 raise OrchestrationError(f"torn tail at line {number}") from exc
             raise OrchestrationError(f"{path_hint}:{number}: corrupt event: {exc}") from exc
@@ -1398,7 +1402,7 @@ def verify_run_receipt_from_bytes(
     run_dir = Path(run_dir)
     try:
         stored_val: Any = json.loads(receipt_bytes)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return [f"cannot read {RECEIPT_FILE}: {exc}"]
     if not isinstance(stored_val, dict):
         return [f"{RECEIPT_FILE} must contain a JSON object"]

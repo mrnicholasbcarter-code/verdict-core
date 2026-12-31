@@ -81,6 +81,9 @@ def make_deliver_port(
             observed = _observed_delivery(run_dir, ctx.story_id, issue, sealed_run)
             if observed is None:
                 return None
+            if observed["ready_reason"] == PrReadyReason.CI_RED.value:
+                # A finished delivery with red checks goes on to CI repair, so an adopted one does.
+                observed["ready"] = True
             return {"identity": identity, "state": "published", **observed}
 
         request = DeliverRunRequest(

@@ -57,18 +57,17 @@ def make_closeout_port(
 
 def _merge_accepted_for(pr_url: str, ctx: StageContext) -> bool:
     """True when both the last merge wait and the merge that ended it name this pull request."""
-    entries = ctx.ledger.fold()
-    wait = next(
-        (
-            entry
-            for entry in reversed(entries)
-            if entry.kind == "transition"
-            and entry.fields.get("event") == StoryEvent.MERGE_WAIT_STARTED.value
-        ),
-        None,
-    )
-    merge = next((entry for entry in reversed(entries) if entry.kind == "merge_observed"), None)
-    if wait is None or merge is None or merge.seq <= wait.seq:
+    wait = merge = None
+    accepted = False
+    for entry in ctx.ledger.fold():
+        event = entry.fields.get("event") if entry.kind == "transition" else None
+        if event == StoryEvent.MERGE_WAIT_STARTED.value:
+            wait, merge, accepted = entry, None, False
+        elif event == StoryEvent.MERGE_OBSERVED.value:
+            accepted = True
+        elif entry.kind == "merge_observed" and not accepted:
+            merge = entry
+    if wait is None or merge is None or not accepted:
         return False
     waited = wait.fields.get("evidence")
     if not isinstance(waited, Mapping) or waited.get("pr_url") != pr_url:

@@ -564,14 +564,24 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
     return shared
 
 
-def _repair_deps(shared: dict[str, Any], run_dir: Path, repository: str) -> dict[str, Any]:
+def _repair_deps(
+    shared: dict[str, Any], run_dir: Path, repository: str, *, died: bool, published: list[str]
+) -> dict[str, Any]:
     """CI is red on the delivered head; a repair moves the pull request to a green one."""
     live = {"head": HEAD}
 
     def repair_flow(**_kwargs: Any) -> dict[str, str]:
-        live["head"] = REPAIRED
-        _write_ready_evidence(run_dir, repository, REPAIRED)
         return {"head": REPAIRED, "fixer_family": "fixer"}
+
+    def command(argv: Any, _cwd: Any) -> tuple[int, str]:
+        """Only a fenced push of the repair to the delivered branch moves the pull request."""
+        if list(argv[:2]) == ["git", "push"]:
+            lease = f"--force-with-lease=refs/heads/{BRANCH}:{live['head']}"
+            if list(argv[2:]) != [lease, "origin", f"{REPAIRED}:refs/heads/{BRANCH}"]:
+                return 1, "stale info"
+            live["head"] = REPAIRED
+            _write_ready_evidence(run_dir, repository, REPAIRED)
+        return 0, "passed"
 
     def checks(head: str) -> dict[str, Any]:
         green = head == REPAIRED
@@ -586,6 +596,9 @@ def _repair_deps(shared: dict[str, Any], run_dir: Path, repository: str) -> dict
         """What the delivery service returns and records when its gate finds red checks."""
         outcome = shared["deliverer"](request, **kwargs)
         _write_delivery(run_dir, story_id=run_dir.name, ready_reason="ci_red")
+        published.append(run_dir.name)
+        if died:
+            raise SimulatedCrash
         return replace(outcome, ready=False, ready_reason="ci_red")
 
     return shared | {
@@ -595,7 +608,7 @@ def _repair_deps(shared: dict[str, Any], run_dir: Path, repository: str) -> dict
         "check_reader": checks,
         "repair_policy": RepairPolicy(ci=CiAdmission(repair=True)),
         "repair_command": ["pytest", "-q"],
-        "repair_command_exec": lambda _argv, _cwd: (0, "passed"),
+        "repair_command_exec": command,
         "repair_worktree_create": lambda _head, path: path.mkdir(parents=True) or path,
         "repair_flow": repair_flow,
         "repair_check_reader": lambda _worktree: checks(REPAIRED)["checks"],
@@ -617,8 +630,11 @@ def test_production_wiring_reaches_done(
     shared = _production_deps(repo, home, evidence)
     identity = resolve_repository(repo)
     run_dir = home / "repos" / identity.key / "runs" / f"story-42-{DIGEST[:12]}"
+    published: list[str] = []
     if repaired:
-        shared = _repair_deps(shared, run_dir, identity.repository)
+        shared = _repair_deps(
+            shared, run_dir, identity.repository, died=takeover, published=published
+        )
     ports = build_ports(
         42,
         home=home,
@@ -681,7 +697,10 @@ def test_production_wiring_reaches_done(
     )
     result = None
     for _ in range(24):
-        result = advance(repo, 42, ports=wired)
+        try:
+            result = advance(repo, 42, ports=wired)
+        except SimulatedCrash:
+            continue  # The owner died after the red delivery was recorded; the next one adopts it.
         if takeover and result.state is StoryState.WAIT_MERGE:
             # The owner died holding the lease, so the next advance recovers first.
             held = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
@@ -707,6 +726,7 @@ def test_production_wiring_reaches_done(
     record = read_delivery_record(run_dir)
     assert record is not None and record.integration_commit == HEAD
     assert record.ready is not repaired
+    assert len(published) == int(repaired)
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process signals")

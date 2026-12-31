@@ -1950,6 +1950,11 @@ def _run_fresh_delivery(
             correlation_ok=live is not None and live.url == pub.pr_url,
             run_dir=run_dir,
         )
+        # A repair head is fine when a delivery resumes, but it is not what was just published.
+        if not identity_reason and (
+            live is None or live.head_sha.lower() != plan.integration_commit.lower()
+        ):
+            identity_reason = DeliverServiceReason.HEAD_MOVED.value
         if identity_reason:
             return _attach_retained(
                 _outcome(

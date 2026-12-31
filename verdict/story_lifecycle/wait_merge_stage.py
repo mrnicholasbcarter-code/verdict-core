@@ -106,8 +106,10 @@ def _observe(
         run_command, pr_url, repository=ctx.identity.repository, cwd=Path(root)
     )
     if snapshot is None or not snapshot.base_repo:
-        fallback = read_pr(pr_url, ctx=ctx, root=root, deps=deps)
-        return fallback
+        # GitHub did not show which pull request answered, so nothing it says can be used.
+        if not callable(deps.get("pr_reader")):
+            return None
+        return read_pr(pr_url, ctx=ctx, root=root, deps=deps)
     return {
         "state": snapshot.state,
         "head_sha": snapshot.head_sha,
