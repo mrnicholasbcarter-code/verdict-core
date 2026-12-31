@@ -431,7 +431,7 @@ class HandoffBook:
                     record = self._new_child(node, graph, digest, record)
                 record["blockers"], record["budget"] = [], budget
                 try:
-                    self._reconcile(record, resumed.get(name), entries)
+                    self._reconcile(record, resumed.get(name))
                 except HandoffBlockedError as exc:
                     record["blockers"] = [_blocker(exc.code, exc.detail)]
                     problems.append(record["blockers"][0])
@@ -462,12 +462,7 @@ class HandoffBook:
             return str(exc)
         return f"handoff_blocked: {problems[0]['code']}" if problems else ""
 
-    def _reconcile(
-        self,
-        record: dict[str, Any],
-        validated: tuple[str, str] | None,
-        entries: Sequence[StageEntry],
-    ) -> None:
+    def _reconcile(self, record: dict[str, Any], validated: tuple[str, str] | None) -> None:
         """Decide what the last known attempt did, from evidence and never from silence."""
         name = record["key"]["node_id"]
         started = [a for a in record["attempts"] if a["status"] == "started"]
@@ -481,30 +476,12 @@ class HandoffBook:
             # The effect finished before it was acknowledged: adopt it, do not repeat it.
             self._accept(record, validated[0], validated[1], base=f"{validated[0]}^")
             return
-        if started and not self._workers_are_gone(entries, record):
-            raise HandoffBlockedError("outcome_ambiguous", f"{name}: worker may still run")
-        for attempt in started:
-            attempt["status"] = "interrupted"
+        if started:
+            # A takeover stops the worker, but cannot undo an effect it already performed.
+            raise HandoffBlockedError("outcome_ambiguous", f"{name}: dispatch not reconciled")
         if record["owner"]:
             self._own(record, "")
         record["phase"] = "ready"
-
-    def _workers_are_gone(self, entries: Sequence[StageEntry], record: Mapping[str, Any]) -> bool:
-        """A takeover proved the old workers dead; a release means the old run unwound."""
-        written = max(
-            (
-                e.seq
-                for e in entries
-                if e.kind == KIND and record["key"]["node_id"] in e.fields["children"]
-            ),
-            default=0,
-        )
-        return any(
-            e.kind == "lease"
-            and e.fields.get("action") in ("takeover", "release")
-            and e.seq > written
-            for e in entries
-        )
 
     # -------------------------------------------------------------- workers
 

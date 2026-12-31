@@ -42,11 +42,11 @@ The records never grant budget. The ledger's debits decide, and a restart return
 | What the evidence shows | What happens |
 |---|---|
 | The run recorded the node as validated, with its commit and result | The result is adopted. The worker does not run again. |
-| The attempt started, and the lease shows the old run ended | It is marked interrupted and may run again within its limits. |
-| The attempt started, and nothing proves the old worker stopped | `outcome_ambiguous`. Nothing is retried. |
+| Work was assigned but dispatch was never authorized | The new coordinator may reassign it within its limits. |
+| Dispatch was authorized but no result was validated | `outcome_ambiguous`. Ending the lease does not prove the worker had no effect. |
 | A result was accepted, but the run's events or files disagree | `outcome_ambiguous` or `missing_evidence`. Nothing is retried. |
 
-A worker that finished but whose result was not yet recorded as validated counts as interrupted: its commit is on its own branch and is not used.
+Reconcile an ambiguous attempt before retrying. A commit on a worker's branch alone is not a validated result.
 
 ## Review
 

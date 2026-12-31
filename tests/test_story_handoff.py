@@ -371,7 +371,7 @@ def test_a_replaced_coordinator_cannot_accept_or_integrate_any_node(bench: Bench
     old.assign(_run("one"), {})
     old.authorize(_run("one"), {})
     new = bench.book(bench.takeover())
-    assert new.open(GRAPH, {}) == ""
+    assert "outcome_ambiguous" in new.open(GRAPH, {})
     count = len(bench.ledger.fold())
     run = _run("one")
     run.commit = bench.commit("one")
@@ -390,7 +390,7 @@ def test_a_replaced_coordinator_cannot_accept_or_integrate_any_node(bench: Bench
 # ------------------------------------------------------------------ recovery
 
 
-def test_a_finished_effect_is_adopted_and_an_unfinished_one_is_retried(bench: Bench) -> None:
+def test_a_finished_effect_is_adopted_but_an_unconfirmed_send_blocks(bench: Bench) -> None:
     book = bench.book()
     book.open(GRAPH, {})
     run = _run("one")
@@ -408,11 +408,19 @@ def test_a_finished_effect_is_adopted_and_an_unfinished_one_is_retried(bench: Be
     new.assign(_run("two"), {"one": done})
     new.authorize(_run("two"), {"one": done})
     last = bench.book(bench.takeover())
-    assert last.open(GRAPH, {"one": (done, "cc/worker")}) == ""
-    two = bench.child("two")
-    assert (two["phase"], two["owner"]) == ("ready", "")
-    assert [a["status"] for a in two["attempts"]] == ["interrupted"]
-    assert "attempt 1 on cc/worker: interrupted" in last.brief("two")
+    assert "outcome_ambiguous" in last.open(GRAPH, {"one": (done, "cc/worker")})
+    assert bench.child("two")["blockers"][0]["code"] == "outcome_ambiguous"
+    assert last.assign(_run("two"), {"one": done})
+    assert len(bench.child("two")["attempts"]) == 1
+
+
+def test_takeover_can_reassign_before_dispatch_intent(bench: Bench) -> None:
+    book = bench.book()
+    assert book.open(GRAPH, {}) == ""
+    assert book.assign(_run("one"), {}) == ""
+    new = bench.book(bench.takeover())
+    assert new.open(GRAPH, {}) == ""
+    assert new.assign(_run("one"), {}) == ""
 
 
 def test_an_unknown_outcome_is_never_retried(bench: Bench) -> None:
@@ -652,14 +660,19 @@ def live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Live:
     return Live(repo, ports, ledger, log, knobs)
 
 
+def test_a_crash_after_dispatch_cannot_repeat_an_unconfirmed_effect(live: Live) -> None:
+    live.die(die_on="two")
+    assert live.go().state is StoryState.BLOCKED
+    assert live.lines() == ["one earlier=False", "two earlier=False"]
+    children, parent = fold_handoffs(live.ledger.fold())
+    assert children["one"]["phase"] == "accepted"
+    assert children["two"]["blockers"][0]["code"] == "outcome_ambiguous"
+    assert parent is not None and parent["phase"] == "blocked"
+
+
 @pytest.mark.parametrize(
     ("kill", "calls"),
     [
-        # Killed while a worker ran: only that node runs again, and it is told why.
-        (
-            {"die_on": "two"},
-            ["one earlier=False", "two earlier=False", "two earlier=True", "review"],
-        ),
         # Killed after the result was saved but before it was acknowledged: adopted.
         ({"die_before_ack": True}, ["one earlier=False", "two earlier=False", "review"]),
         # Killed after both results were recorded: only the review runs again.
