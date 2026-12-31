@@ -182,6 +182,32 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
 
 
 @pytest.mark.parametrize(
+    ("author", "reviewer"),
+    [
+        ("ß", "reviewer-1"),
+        ("ﬁ", "reviewer-1"),
+        ("a" * 39 + "[bot]", "reviewer-1"),
+        ("author-1", "ß"),
+        ("author-1", "ﬁ"),
+        ("author-1", "a" * 39 + "[bot]"),
+    ],
+)
+def test_review_guard_rejects_invalid_login_identity(author: str, reviewer: str) -> None:
+    evidence = _review()
+    evidence["author_identities"] = [author]
+    evidence["reviewer_identity"] = reviewer
+    assert merge_guard._merge_review_guard(evidence) is not None
+
+
+@pytest.mark.parametrize("login", ["a" * 39, "a" * 34 + "[bot]"])
+def test_review_guard_allows_maximum_login_length(login: str) -> None:
+    evidence = _review()
+    evidence["author_identities"] = [login]
+    evidence["reviewer_identity"] = "reviewer-1"
+    assert merge_guard._merge_review_guard(evidence) is None
+
+
+@pytest.mark.parametrize(
     ("guard_name", "evidence_factory", "field", "value", "reason"),
     [
         ("_merge_trust_guard", _trust, "account_id", "43", "account"),

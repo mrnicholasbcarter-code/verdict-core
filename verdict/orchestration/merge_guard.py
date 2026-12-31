@@ -68,9 +68,10 @@ _IDENTITY = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*(?:\[bot\])?")
 
 def _identity(value: Any) -> str:
     """A well-formed login, or ``""``: a malformed spelling is not a different person."""
+    if not isinstance(value, str) or not value.isascii():
+        return ""
     name = _known(value)
-    login = name.removesuffix("[bot]")
-    return name if len(login) <= 39 and _IDENTITY.fullmatch(name) else ""
+    return name if len(name) <= 39 and _IDENTITY.fullmatch(name) else ""
 
 
 def _family(value: Any) -> str:
