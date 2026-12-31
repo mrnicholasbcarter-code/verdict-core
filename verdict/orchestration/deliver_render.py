@@ -267,7 +267,7 @@ def render_pull_request(
         "",
         "## Goal",
         "",
-        _inline(plan.goal, _GOAL_LIMIT) or "(none)",
+        f"**Goal:** {_inline(plan.goal, _GOAL_LIMIT) or '(none)'}",
         "",
         "## Run",
         "",
