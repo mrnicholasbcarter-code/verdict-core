@@ -117,8 +117,8 @@ def _review() -> dict[str, Any]:
         "status": "PASS",
         "author_identities": ["author-1"],
         "reviewer_identity": "reviewer-1",
-        "author_families": ["family-a"],
-        "reviewer_family": "family-b",
+        "author_families": ["claude"],
+        "reviewer_family": "gpt",
         "full_diff_covered": True,
         "impact_covered": True,
     }
@@ -253,13 +253,32 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
         ),
         *(
             ("_merge_review_guard", _review, "author_families", value, "author family")
-            for value in ([""], [None], [1], ["unknown"], ["family-a", " "])
+            for value in (
+                [""],
+                [None],
+                [1],
+                ["unknown"],
+                ["claude", " "],
+                ["banana"],
+                ["tbd"],
+                ["(unknown)"],
+                ["anthropic"],
+                ["claude\u200b"],
+            )
         ),
         ("_merge_review_guard", _review, "reviewer_family", "Unknown", "reviewer family"),
-        ("_merge_review_guard", _review, "reviewer_family", "FAMILY-A", "independent"),
+        ("_merge_review_guard", _review, "reviewer_family", "undetermined", "reviewer family"),
+        ("_merge_review_guard", _review, "reviewer_family", "openai", "reviewer family"),
+        ("_merge_review_guard", _review, "reviewer_family", "CLAUDE", "independent"),
         *(
             ("_merge_review_guard", _review, "author_identities", value, "authorship")
-            for value in (["  "], ["unknown"], ["author-1", None])
+            for value in (
+                ["  "],
+                ["unknown"],
+                ["author-1", None],
+                ["author-1\u200b"],
+                ["@author-1"],
+            )
         ),
         *(
             ("_merge_review_guard", _review, "reviewer_identity", value, "unknown")
@@ -301,7 +320,7 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
             "another head",
         ),
         ("_merge_review_guard", _review, "reviewer_identity", "author-1", "independent"),
-        ("_merge_review_guard", _review, "reviewer_family", "family-a", "family"),
+        ("_merge_review_guard", _review, "reviewer_family", "claude", "family"),
         ("_merge_review_guard", _review, "reviewed_head_sha", "c" * 40, "head"),
         ("_merge_review_guard", _review, "full_diff_covered", False, "diff"),
         ("_merge_review_guard", _review, "impact_covered", False, "impact"),

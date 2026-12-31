@@ -20,6 +20,10 @@ The system SHALL refuse a merge when any author, reviewer, runtime or worker ide
 - **WHEN** the reviewer and an author differ only in case or surrounding spaces
 - **THEN** the merge is refused
 
+#### Scenario: Unrecognised family or malformed identity
+- **WHEN** a family is not one of the canonical model families, or an identity is not a well-formed login
+- **THEN** the merge is refused
+
 ### Requirement: Server-side enforcement is demonstrated
 The system SHALL refuse a merge without recorded proof that the server blocks it when the base, label or switch changes before the merge commits.
 

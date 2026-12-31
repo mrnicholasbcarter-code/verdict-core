@@ -11,6 +11,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from verdict.orchestration import merge_origin
+from verdict.orchestration.contracts import MODEL_FAMILIES
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,21 @@ def _known(value: Any) -> str:
     """The name in one spelling, or ``""`` when it names nobody: unknown is never independent."""
     name = value.strip().casefold() if isinstance(value, str) else ""
     return "" if name in _UNKNOWN_WORDS or name.startswith("unknown") else name
+
+
+_IDENTITY = re.compile(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*(?:\[bot\])?")
+
+
+def _identity(value: Any) -> str:
+    """A well-formed login, or ``""``: a malformed spelling is not a different person."""
+    name = _known(value)
+    return name if _IDENTITY.fullmatch(name) else ""
+
+
+def _family(value: Any) -> str:
+    """A canonical model family, or ``""``: an unrecognised name is not independence."""
+    name = _known(value)
+    return name if name in MODEL_FAMILIES else ""
 
 
 def _canonical_json(value: Any) -> bytes:
@@ -293,20 +309,20 @@ def _merge_review_guard(evidence: dict[str, Any]) -> str | None:
         return f"{guard}: review is not for exact head"
     if evidence["status"] != "PASS":
         return f"{guard}: review did not PASS"
-    authors, reviewer = evidence["author_identities"], _known(evidence["reviewer_identity"])
+    authors, reviewer = evidence["author_identities"], _identity(evidence["reviewer_identity"])
     if not isinstance(authors, (list, tuple, set)) or not authors or not reviewer:
         return f"{guard}: reviewer or authorship unknown"
-    identities = {_known(author) for author in authors}
+    identities = {_identity(author) for author in authors}
     if "" in identities or len(identities) != len(authors):
         return f"{guard}: authorship unknown"
     if reviewer in identities:
         return f"{guard}: reviewer is not independent of author"
     author_families = evidence["author_families"]
-    reviewer_family = _known(evidence["reviewer_family"])
+    reviewer_family = _family(evidence["reviewer_family"])
     if isinstance(author_families, dict):
         if (
             len(author_families) != len(identities)
-            or {_known(a) for a in author_families} != identities
+            or {_identity(a) for a in author_families} != identities
         ):
             return f"{guard}: author family unknown"
         author_families = author_families.values()
@@ -317,11 +333,11 @@ def _merge_review_guard(evidence: dict[str, Any]) -> str | None:
     ):
         # A flat list cannot identify which families cover multiple authors.
         return f"{guard}: author family unknown"
-    if not all(_known(family) for family in author_families):
+    if not all(_family(family) for family in author_families):
         return f"{guard}: author family unknown"
     if not reviewer_family:
         return f"{guard}: reviewer family unknown"
-    if reviewer_family in {_known(family) for family in author_families}:
+    if reviewer_family in {_family(family) for family in author_families}:
         return f"{guard}: reviewer family is not independent"
     if evidence["full_diff_covered"] is not True:
         return f"{guard}: full diff coverage incomplete"
@@ -435,8 +451,8 @@ def _merge_isolation_guard(evidence: dict[str, Any]) -> str | None:
         return refusal
     if evidence["runtime_trusted"] is not True:
         return f"{guard}: runtime is not trusted"
-    runtime = _known(evidence["runtime_identity"])
-    candidate = _known(evidence["candidate_identity"])
+    runtime = _identity(evidence["runtime_identity"])
+    candidate = _identity(evidence["candidate_identity"])
     if not runtime or not candidate:
         return f"{guard}: runtime or candidate identity unknown"
     if runtime == candidate:

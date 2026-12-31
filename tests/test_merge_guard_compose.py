@@ -192,11 +192,11 @@ def test_empty_or_high_risk_evidence_refuses(
 def test_each_author_needs_an_identifiable_family(evidence: dict[str, Any]) -> None:
     both = {**evidence, "author_identities": ["author-1", "author-2"]}
     assert not evaluate(both, POLICY).allowed
-    both["author_families"] = {"author-1": "family-a", "other": "family-c"}
+    both["author_families"] = {"author-1": "claude", "other": "gemini"}
     assert not evaluate(both, POLICY).allowed
-    both["author_families"] = {"author-1": "family-a", "author-2": "family-b"}
-    assert not evaluate(both, POLICY).allowed  # reviewer belongs to family-b
-    both["author_families"] = {"author-1": "family-a", "author-2": "family-a"}
+    both["author_families"] = {"author-1": "claude", "author-2": "gpt"}
+    assert not evaluate(both, POLICY).allowed  # reviewer belongs to gpt
+    both["author_families"] = {"author-1": "claude", "author-2": "claude"}
     assert evaluate(both, POLICY).allowed
 
 
