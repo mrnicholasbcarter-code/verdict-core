@@ -37,6 +37,87 @@ Missing `issue_created_at` or intervention counts fail closed. Missing timestamp
 
 Injected faults are labeled `fault_injected: true` and `fault_type`, and they are excluded from the real failure rate.
 
+## Restart checklist for the live proof
+
+Run this on the machine that has the gateway, the original `~/.verdict` and the installed
+services. Fixture runs and cloud sessions cannot replace it. Stop at the first step that fails
+and record it on the issue named there. Do not reset a ledger, edit a run directory or start a
+second copy of a run to get past a failure.
+
+### 1. Install one revision (#1597)
+
+1. Check that `main` contains the fixes the proof needs. Without #1790 every real story blocks
+   at VERIFY with `verification_incomplete`.
+2. Write down the `main` commit, the installed commit and the commit to roll back to.
+3. Install with your usual procedure, outside the scheduled acceptance runs, and restart the
+   services.
+4. In the installed checkout, `git rev-parse HEAD` must print the commit from step 2 and
+   `git status --porcelain` must print nothing. Closeout refuses any other install.
+
+### 2. Get the baseline green (#1530)
+
+Record each result separately. A documentation failure does not mean the service is down, and a
+healthy service does not mean acceptance is green.
+
+```bash
+verdict doctor --json
+verdict acceptance run
+verdict acceptance status --json
+verdict closeout status --json
+verdict story watch <issue>        # reads a story, never advances it
+```
+
+`acceptance status` exits 1 when the newest result is red or stale.
+
+### 3. Choose two fresh stories (#1602)
+
+- One small single-node story, then one with several independent nodes.
+- Do not use the stories from earlier pilots. Their attempts are spent, and their ledgers stay as
+  evidence.
+- `verdict build-issue <issue> --json` shows whether a story is accepted, and why not. It builds
+  nothing.
+
+### 4. Run each story
+
+```bash
+verdict story run <issue> --json
+```
+
+Repeat the command to continue: it resumes from the recorded state. You approve the design pull
+request. Give Verdict no task graph, model list, code or CI fix. Any of those is a manual
+intervention, and the story then no longer counts as autonomous.
+
+When a story is BLOCKED, read the reason first. `verdict story clear-block <issue> --reason "..."`
+is an operator decision and counts as an intervention.
+
+Keep for each story: the run receipt (`verdict run-receipt <run> --json`), the pull request, the
+reviewer and its model family, the CI links for the exact head, and every intervention.
+
+### 5. Merge
+
+Automatic merge is off, so you merge, pinned to the reviewed head, and the proof records a human
+merge. Turning automatic merge on is a separate job. It needs all of the following
+([ADR-052](../adr/ADR-052-github-issue-to-ready-pr.md), A1, A5 and A6):
+
+- the merge step itself, built and installed;
+- a merge identity that is not your login or the workers' login;
+- your public key and that identity pinned outside every checkout;
+- workers that run as another OS user and cannot read the merge credential;
+- a demonstration that GitHub refuses the merge when the head or base moves at the last moment;
+- your signed, single-use grant for one story.
+
+If GitHub cannot be shown to refuse, automatic merge stays off.
+
+### 6. Verify and close (#1603, #1438)
+
+1. Install the merge commit as in step 1, and check the feature against its acceptance criteria.
+2. Run `verdict closeout run --story <story>`. The [closeout guide](dod-closeout.md) explains the
+   waiting states and the confirmation by someone other than the author.
+3. Record the metrics with `verdict self-build-proof`, using honest intervention counts.
+4. Interrupt one run and resume it, and run one labeled fault drill.
+5. Repeat until three consecutive stories are verified. A merged pull request is not yet a
+   verified story.
+
 ## Limitations
 
 Live consecutive real-story proof requires installed main, GitHub, and admitted routes. Fixture tests are not that proof. Assisted runs do not count as autonomous.
