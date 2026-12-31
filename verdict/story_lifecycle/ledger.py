@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -33,6 +34,15 @@ class SchemaVersionUnsupportedError(ValueError):
 
 class LedgerEntryError(ValueError):
     """An entry cannot be represented as a valid ledger record."""
+
+
+class StoryFencedOutError(RuntimeError):
+    """The ledger no longer contains the lease's current fence."""
+
+    code = "fenced_out"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +104,13 @@ class StageLedger:
         return entries
 
     def append(
-        self, kind: str, fields: dict[str, Any], *, fence: int, output: bytes | None = None
+        self,
+        kind: str,
+        fields: dict[str, Any],
+        *,
+        fence: int,
+        output: bytes | None = None,
+        expected_prev: str | None = None,
     ) -> StageEntry:
         """Write cited output first, then append the fenced entry as commit point."""
         if not isinstance(kind, str) or not _NAME.fullmatch(kind):
@@ -107,24 +123,39 @@ class StageLedger:
             _canonical(fields)
         except (TypeError, ValueError) as exc:
             raise LedgerEntryError("entry fields must be finite JSON data") from exc
-        entries = self.fold()
-        seq = len(entries) + 1
-        body: dict[str, Any] = {
-            "schema_version": _SCHEMA_VERSION,
-            "seq": seq,
-            "prev": entries[-1].sha256 if entries else GENESIS,
-            "fence": fence,
-            "kind": kind,
-            **fields,
-        }
-        if output is not None:
-            rel = f"outputs/{seq}-{kind}.txt"
-            self._write_output(rel, output)
-            body["output"] = rel
-            body["output_sha256"] = hashlib.sha256(output).hexdigest()
-        digest = _digest(body)
-        self._append_entry_bytes((_canonical({**body, "sha256": digest}) + "\n").encode("utf-8"))
-        return StageEntry(seq, body["prev"], fence, kind, dict(fields), digest)
+        # Serialize the read/sequence/write transaction across processes. A stale writer
+        # may have passed its lease check before a takeover; it must not append afterward.
+        self._private_mkdirs(self.directory)
+        lock_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            entries = self.fold()
+            previous = entries[-1].sha256 if entries else GENESIS
+            if (expected_prev is not None and previous != expected_prev) or any(
+                entry.fence > fence for entry in entries
+            ):
+                raise StoryFencedOutError()
+            seq = len(entries) + 1
+            body: dict[str, Any] = {
+                "schema_version": _SCHEMA_VERSION,
+                "seq": seq,
+                "prev": previous,
+                "fence": fence,
+                "kind": kind,
+                **fields,
+            }
+            if output is not None:
+                rel = f"outputs/{seq}-{kind}.txt"
+                self._write_output(rel, output)
+                body["output"] = rel
+                body["output_sha256"] = hashlib.sha256(output).hexdigest()
+            digest = _digest(body)
+            self._append_entry_bytes(
+                (_canonical({**body, "sha256": digest}) + "\n").encode("utf-8")
+            )
+            return StageEntry(seq, body["prev"], fence, kind, dict(fields), digest)
+        finally:
+            os.close(lock_fd)
 
     def _verify_line(self, seq: int, chunk: bytes, previous: str) -> StageEntry:
         try:

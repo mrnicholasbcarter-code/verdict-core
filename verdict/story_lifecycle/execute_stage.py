@@ -28,6 +28,7 @@ from verdict.story_lifecycle.controller import (
     StagePort,
     StageResult,
 )
+from verdict.story_lifecycle.handoff import HandoffBook
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import (
     _bound_digest,
@@ -80,13 +81,30 @@ def make_execute_port(
             return StageResult(
                 StoryEvent.BLOCK, {"reason": "plan_identity_mismatch"}, charge_budget=False
             )
+        if not ctx.execution_base:
+            return StageResult(
+                StoryEvent.BLOCK, {"reason": "execution_base_missing"}, charge_budget=False
+            )
+        book = HandoffBook(
+            ctx.lease,
+            repository=ctx.identity.repository,
+            issue=ctx.issue,
+            story_digest=_bound_digest(ctx) or "",
+            design_digest=approval.design_digest,
+            target_sha=ctx.execution_base,
+            root=Path(root),
+            run_dir=run_dir,
+            clock=ctx.clock,
+        )
         completed = _completed_receipt(run_dir, injected)
-        if completed is not None:
+        # A run that refused its review can leave a receipt that reads complete. It claims
+        # BLOCKED, and it stays on disk until the next run seals a new one.
+        if completed is not None and completed.get("claimed_outcome") == "COMPLETE":
             if generation and verify_run_receipt(run_dir, repair=False):
                 return StageResult(
                     StoryEvent.BLOCK, {"reason": "receipt_mismatch"}, charge_budget=False
                 )
-            return _completed(ctx, run_dir, graph, completed, reused=True)
+            return _completed(ctx, run_dir, graph, completed, book, reused=True)
         if generation:
             head = run_command(["git", "rev-parse", "HEAD"], root)
             if head.returncode != 0 or head.stdout.strip() != generation.execution_base:
@@ -102,6 +120,7 @@ def make_execute_port(
                 graph=graph,
                 deps=injected,
                 capacity=capacity,
+                book=book,
             )
         except CheckpointUnrestorableError:
             return StageResult(StoryEvent.BLOCK, {"reason": "checkpoint_unrestorable"})
@@ -129,7 +148,7 @@ def make_execute_port(
             pre_dispatch = reason == "preflight_refused"
             return StageResult(StoryEvent.BLOCK, {"reason": reason}, charge_budget=not pre_dispatch)
         return _completed(
-            ctx, result.run_dir, graph, _read_receipt(result.receipt_path), reused=False
+            ctx, result.run_dir, graph, _read_receipt(result.receipt_path), book, reused=False
         )
 
     return _port
@@ -172,6 +191,7 @@ def _invoke_run(
     run_dir: Path,
     graph: WorkGraph,
     deps: Mapping[str, Any],
+    book: HandoffBook,
     capacity: tuple[str, ...] = (),
 ) -> GoldenRunResult:
     restore = _restore_callback(ctx)
@@ -186,6 +206,7 @@ def _invoke_run(
         "checkpoint_restore": restore,
         "checkpoint_save": save,
         "execution_base": ctx.execution_base,
+        "handoffs": book,
     }
     if callable(runner):
         result = runner(**kwargs)
@@ -247,6 +268,7 @@ def _live_run(
     checkpoint_restore: Any,
     checkpoint_save: Any,
     execution_base: str | None,
+    handoffs: HandoffBook,
     capacity: tuple[str, ...] = (),
 ) -> GoldenRunResult:
     del home, execution_base
@@ -296,17 +318,27 @@ def _live_run(
             policy=RuntimePolicy(require_review=True, run_deadline_seconds=remaining),
             checkpoint_restore=checkpoint_restore,
             checkpoint_save=checkpoint_save,
+            handoffs=handoffs,
         )
     )
 
 
 def _completed(
-    ctx: StageContext, run_dir: Path, graph: WorkGraph, receipt: Mapping[str, Any], *, reused: bool
+    ctx: StageContext,
+    run_dir: Path,
+    graph: WorkGraph,
+    receipt: Mapping[str, Any],
+    book: HandoffBook,
+    *,
+    reused: bool,
 ) -> StageResult:
     events_path = run_dir / "events.jsonl"
     receipt_path = run_dir / "receipt.json"
     receipt_digest = _file_digest(receipt_path) if receipt_path.is_file() else ""
     events_digest = _file_digest(events_path) if events_path.is_file() else ""
+    problem = book.finish(graph, {"receipt": receipt_digest, "events": events_digest})
+    if problem:
+        return StageResult(StoryEvent.BLOCK, {"reason": problem}, charge_budget=not reused)
     already = any(
         entry.kind == "run_completed" and entry.fields.get("status") == "COMPLETE"
         for entry in ctx.ledger.fold()

@@ -303,11 +303,14 @@ def _history(
                     "execution_base",
                     "debit_void",
                     "debit_move",
+                    "handoff",
                     "plan_recorded",
                     "checkpoint",
                     "design_approved",
                 }
             )
+            if entry.kind == "handoff":  # a plan any worker started on was used
+                _require(all(not child["attempts"] for child in f["children"].values()))
     _require(
         owner
         and owner == lease.owner

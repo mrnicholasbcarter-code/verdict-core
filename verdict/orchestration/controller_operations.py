@@ -47,6 +47,10 @@ class OwnershipError(RuntimeError):
     """Ownership cannot be established or cleanup cannot be verified."""
 
 
+class DispatchCheckError(RuntimeError):
+    """A final durable dispatch check refused to start the worker."""
+
+
 class ExposureCheckError(RuntimeError):
     """Exposure persistence failed at the final executor send boundary."""
 
@@ -409,9 +413,11 @@ async def bounded_executor_call(
             )
 
     async def invoke() -> WorkerTerminal:
-        if phase == "worker" and before_send is not None:
+        if before_send is not None:
             try:
                 reason = before_send()
+            except DispatchCheckError:
+                raise
             except Exception as exc:
                 raise ExposureCheckError(str(exc)) from exc
             if reason is not None:
@@ -432,12 +438,13 @@ async def bounded_executor_call(
             node_id=node_id,
         )
 
-    started = time.monotonic()
     with operation_scope(
         run_dir, phase=phase, attempt_id=attempt_id, timeout_seconds=timeout_seconds
     ):
         try:
             return await asyncio.wait_for(invoke(), timeout_seconds)
+        except DispatchCheckError:
+            raise
         except asyncio.TimeoutError:
             return WorkerTerminal(
                 ok=False,

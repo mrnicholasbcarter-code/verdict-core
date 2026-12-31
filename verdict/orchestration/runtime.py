@@ -80,6 +80,7 @@ from verdict.orchestration.contracts import (
     route_provider,
 )
 from verdict.orchestration.controller_operations import (
+    DispatchCheckError,
     ExposureCheckError,
     OwnershipError,
     bounded_executor_call,
@@ -774,6 +775,32 @@ def _effort_rows(
     }
 
 
+class WorkerHandoffs(Protocol):
+    """Durable ownership of each node's work (#1724). A reason means "do not proceed"."""
+
+    def open(self, graph: WorkGraph, resumed: Mapping[str, tuple[str, str]]) -> str: ...
+
+    def assign(self, run: NodeRun, commits: Mapping[str, str]) -> str: ...
+
+    def authorize(self, run: NodeRun, commits: Mapping[str, str]) -> str: ...
+
+    def check_dispatch(self, run: NodeRun, commits: Mapping[str, str]) -> str: ...
+
+    def brief(self, node_id: str) -> str: ...
+
+    def release(self, node_id: str, reason: str) -> None: ...
+
+    def blocked(self, node_id: str, reason: str) -> None: ...
+
+    def guard(self, node_id: str) -> None: ...
+
+    def accept(self, run: NodeRun) -> None: ...
+
+    def producers(self) -> frozenset[str]: ...
+
+    def reviewed(self, commit: str, review: ReviewResult) -> str: ...
+
+
 class DagRuntime:
     """Execute a validated ``WorkGraph`` to an explicit COMPLETE or BLOCKED result."""
 
@@ -796,11 +823,13 @@ class DagRuntime:
         inflight: dict[str, str] | None = None,
         dispatch_authority: DispatchAuthority | None = None,
         model_rows: Mapping[str, Mapping[str, Any]] | None = None,
+        handoffs: WorkerHandoffs | None = None,
         executor_label: Callable[[object], str] = lambda executor: type(executor).__name__,
     ) -> None:
         self.executor_label = executor_label
         self._verdict_revision: str | None = None  # read once when the run starts
         self.repo, self.run_dir, self.graph = repo, run_dir, graph
+        self.handoffs = handoffs
         self.dispatch_authority = dispatch_authority
         self.selector, self.executor, self.classifier = selector, executor, classifier
         self.events, self.prompt_for, self.reviewer = events, prompt_for, reviewer
@@ -1276,7 +1305,7 @@ class DagRuntime:
                 self._propagate_blocks()
                 for node_id in self._ready():
                     if node_id not in pending:
-                        pending[node_id] = asyncio.create_task(self._drive(node_id))
+                        pending[node_id] = asyncio.create_task(self._drive_owned(node_id))
                 if not pending:
                     break
                 # Wake often enough to notice a cancel while workers are running.
@@ -1347,9 +1376,26 @@ class DagRuntime:
                     self.events.emit(
                         "node_state", run.node.node_id, state="BLOCKED", reason=run.reason
                     )
+                    if self.handoffs is not None:
+                        self.handoffs.blocked(run.node.node_id, run.reason)
                     changed = True
 
     # ------------------------------------------------------------------ node
+
+    def _dependency_commits(self, node: WorkNode) -> dict[str, str]:
+        return {name: self.nodes[name].commit for name in node.depends_on}
+
+    async def _drive_owned(self, node_id: str) -> None:
+        """Drive one node and record why it stopped, whichever way it stops."""
+        run = self.nodes[node_id]
+        try:
+            await self._drive(node_id)
+        except (Exception, asyncio.CancelledError) as exc:
+            if self.handoffs is not None and run.state is not NodeState.VALIDATED:
+                self.handoffs.blocked(node_id, f"{type(exc).__name__}: {exc}")
+            raise
+        if self.handoffs is not None and run.state is NodeState.BLOCKED:
+            self.handoffs.blocked(node_id, run.reason)
 
     async def _drive(self, node_id: str) -> None:
         run = self.nodes[node_id]
@@ -1811,6 +1857,8 @@ class DagRuntime:
             if ok:
                 run.verification_feedback = ""
                 return
+            if self.handoffs is not None:
+                self.handoffs.release(node_id, failures[-1].category if failures else "failed")
             run.failure_feedback = ""
             if failures:
                 last = failures[-1]
@@ -2028,6 +2076,20 @@ class DagRuntime:
         node = run.node
         run.attempt += 1
         run.route_id = ""
+        if self.handoffs is not None:
+            # The coordinator does this work itself, under the same ownership checks.
+            commits = self._dependency_commits(node)
+            problem = self.handoffs.assign(run, commits) or self.handoffs.authorize(run, commits)
+            if problem:
+                run.reason = problem
+                self._set(run, NodeState.BLOCKED, reason=problem)
+                return
+        if self.handoffs is not None:
+            problem = self.handoffs.check_dispatch(run, self._dependency_commits(node))
+            if problem:
+                run.reason = problem
+                self._set(run, NodeState.BLOCKED, reason=problem)
+                return
         self._set(run, NodeState.ADMITTED)
         self._set(run, NodeState.DISPATCHED)
         self._set(run, NodeState.RUNNING)
@@ -2122,6 +2184,8 @@ class DagRuntime:
             run.history[-1]["evidence"] = run.failure_feedback
             self._set(run, NodeState.BLOCKED, reason=run.reason)
             return
+        if self.handoffs is not None:
+            self.handoffs.guard(node.node_id)
         run.commit = base
         run.history.append(
             {"attempt": run.attempt, "route_id": "", "outcome": "validated", "commit": base}
@@ -2130,6 +2194,8 @@ class DagRuntime:
             self.run_dir, node, output="", git_head=base, repo=self.repo, base=base
         )
         self._set(run, NodeState.VALIDATED, commit=base)
+        if self.handoffs is not None:
+            self.handoffs.accept(run)
 
     def _hydrator_takes_budget(self) -> bool:
         try:
@@ -2358,6 +2424,13 @@ class DagRuntime:
                     reason=f"pre-dispatch recheck: {blocker} cooling",
                 )
                 return None
+            if self.handoffs is not None:
+                problem = self.handoffs.assign(run, self._dependency_commits(node))
+                if problem:
+                    run.reason = problem
+                    self._set(run, NodeState.BLOCKED, reason=problem)
+                    self.inflight.pop(node.node_id, None)
+                    return True  # nothing was sent, and no other route can fix it
             self._set(run, NodeState.ADMITTED)
             base = await self._node_base(node)
             await self.git.add_worktree(worktree, branch, base)
@@ -2490,6 +2563,8 @@ class DagRuntime:
                             f"({', '.join(restored_paths)}): continue from them and fix what "
                             "failed; do not start again from nothing.\n"
                         )
+                if self.handoffs is not None:
+                    suffix += self.handoffs.brief(node.node_id)
                 hydrated = self._prompt(node, worktree, budget, plan, suffix)
                 prompt = hydrated.text if isinstance(hydrated, WorkerPrompt) else hydrated
                 evidence: dict[str, Any] = (
@@ -2629,6 +2704,23 @@ class DagRuntime:
                     self._set(run, NodeState.BLOCKED, reason=reason)
                     await self.git.remove_worktree(worktree)
                     return True  # nothing was sent; do not reselect or retry
+                if self.handoffs is not None:
+                    # Last step before the executor boundary is checked again inside its task.
+                    problem = self.handoffs.authorize(run, self._dependency_commits(node))
+                    if problem:
+                        terminal = WorkerTerminal(ok=False, error=problem)
+                        self._record_failure(
+                            run,
+                            terminal,
+                            failures,
+                            failure=FailureClassification(
+                                "dispatch_denied", "BLOCK", 0, "none", problem
+                            ),
+                        )
+                        run.reason = problem
+                        self._set(run, NodeState.BLOCKED, reason=problem)
+                        await self.git.remove_worktree(worktree)
+                        return True  # nothing was sent; do not reselect or retry
 
                 def before_send() -> str | None:
                     nonlocal origin_pinned
@@ -2638,17 +2730,24 @@ class DagRuntime:
                         run.dispatched_attempt = run.attempt
                     return reason
 
-                terminal = await self._execute(
-                    prompt,
-                    run.route_id,
-                    worktree,
-                    node_id=node.node_id,
-                    attempt=run.attempt,
-                    effort=run.chosen_effort
-                    if run.effort_route_id == run.route_id and run.effort_attempt == run.attempt
-                    else EFFORT_OMITTED,
-                    before_send=before_send,
-                )
+                try:
+                    terminal = await self._execute(
+                        prompt,
+                        run.route_id,
+                        worktree,
+                        node_id=node.node_id,
+                        attempt=run.attempt,
+                        effort=run.chosen_effort
+                        if run.effort_route_id == run.route_id and run.effort_attempt == run.attempt
+                        else EFFORT_OMITTED,
+                        before_send=before_send,
+                    )
+                except DispatchCheckError as exc:
+                    reason = str(exc)
+                    run.reason = reason
+                    self._set(run, NodeState.BLOCKED, reason=reason)
+                    await self.git.remove_worktree(worktree)
+                    return True
                 if origin_pinned and terminal.error == "preflight_refused":
                     terminal = replace(
                         terminal, error="exposure_refused: final worker contract was not qualified"
@@ -2878,6 +2977,8 @@ class DagRuntime:
                         _sanitize_verification_feedback(verdict), _VERIFICATION_FEEDBACK_LIMIT
                     )
                     return await self._fail(run, failed, failures, worktree, validated=True)
+                if self.handoffs is not None:
+                    self.handoffs.guard(node.node_id)
                 run.commit = await self.git.commit_all(
                     worktree, f"verdict({node.node_id}): {node.objective[:60]} [{run.route_id}]"
                 )
@@ -2910,6 +3011,8 @@ class DagRuntime:
                     )
                 else:
                     self._set(run, NodeState.VALIDATED, commit=run.commit)
+                if self.handoffs is not None:
+                    self.handoffs.accept(run)
                 self._record_session_outcome(run, terminal, outcome="pass")
                 return True
             finally:
@@ -3221,6 +3324,23 @@ class DagRuntime:
         before_send: Callable[[], str | None] | None = None,
     ) -> WorkerTerminal:
         timeout_seconds = min(float(self.policy.attempt_timeout_seconds), 900.0)
+
+        def check_dispatch() -> None:
+            handoffs = getattr(self, "handoffs", None)
+            if handoffs is None:
+                return
+            current = self.nodes[node_id]
+            try:
+                problem = handoffs.check_dispatch(current, self._dependency_commits(current.node))
+            except Exception as exc:
+                raise DispatchCheckError(f"{type(exc).__name__}: {exc}") from exc
+            if problem:
+                raise DispatchCheckError(problem)
+
+        def final_check() -> str | None:
+            check_dispatch()  # ownership first: a refused dispatch records no exposure
+            return before_send() if before_send is not None else None
+
         try:
             return await bounded_executor_call(
                 self.executor,
@@ -3236,9 +3356,9 @@ class DagRuntime:
                 # and ``graph.json`` carry it); an executor that signs a credential binds it.
                 run_id=self.run_dir.name,
                 node_id=node_id,
-                before_send=before_send,
+                before_send=final_check,
             )
-        except ExposureCheckError:
+        except (DispatchCheckError, ExposureCheckError):
             raise
         except OwnershipError as exc:
             return WorkerTerminal(
@@ -4250,6 +4370,8 @@ class DagRuntime:
                 for route in (r.route_id, *(h.get("route_id", "") for h in r.history))
                 if route
             )
+            if self.handoffs is not None:
+                implementers |= self.handoffs.producers()  # earlier runs worked on it too
             families = frozenset(route_family(r) for r in implementers)
             review = None
             for level, excluded_families in (("family", families), ("route", frozenset())):
@@ -4332,6 +4454,12 @@ class DagRuntime:
                 **lost_extra,
                 **budget_extra,
             )
+            # Recorded for every verdict, so a rejection survives a restart too.
+            problem = "" if self.handoffs is None else self.handoffs.reviewed(integration, review)
+            if review.passed and problem:
+                return await self._finish(
+                    RunOutcome.BLOCKED, problem, integration=integration, review=review
+                )
             if not review.passed:
                 return await self._finish(
                     RunOutcome.BLOCKED,

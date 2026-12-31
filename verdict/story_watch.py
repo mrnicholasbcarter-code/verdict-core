@@ -369,6 +369,14 @@ def _row_text(entry: StageEntry) -> str:
             f"debit {safe_label(fields.get('budget'), 32)} +{_scalar(fields.get('amount'))} "
             f"#{_scalar(fields.get('ordinal'))}"
         )
+    if kind == "handoff":
+        parent = fields.get("parent")
+        records = [*(fields.get("children") or {}).values(), *([parent] if parent else [])]
+        if not records:
+            return "handoff"
+        last = records[-1]
+        name = safe_label(last["key"].get("node_id", "story"), 64)
+        return f"handoff {name} {last['phase']}: next {safe_label(last['next_action'], 120)}"
     if kind == "transition":
         event = safe_label(fields.get("event"), 32)
         text = f"{safe_label(fields.get('from'), 32)} -> {safe_label(fields.get('to'), 32)} {event}"

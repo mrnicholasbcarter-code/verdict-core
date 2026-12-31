@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -16,7 +17,7 @@ from verdict.story_lifecycle.lease import (
     StoryFencedOutError,
     StoryLease,
 )
-from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.ledger import StageEntry, StageLedger
 
 
 def test_second_invocation_returns_story_busy_without_ledger_writes(tmp_path: Path) -> None:
@@ -32,6 +33,27 @@ def test_second_invocation_returns_story_busy_without_ledger_writes(tmp_path: Pa
         assert ledger.path.read_bytes() == before
     finally:
         holder.release()
+
+
+def test_interleaved_same_fence_append_blocks_lease_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger = StageLedger(tmp_path, "story-acquire-race")
+    append = ledger.append
+    interleaved = False
+
+    def interleave(kind: str, fields: dict[str, Any], **kwargs: Any) -> StageEntry:
+        nonlocal interleaved
+        if kind == "lease" and not interleaved:
+            interleaved = True
+            append("transition", {"state": "INTAKE"}, fence=kwargs["fence"])
+        return append(kind, fields, **kwargs)
+
+    monkeypatch.setattr(ledger, "append", interleave)
+    with pytest.raises(StoryFencedOutError):
+        StoryLease.acquire(ledger, ttl_seconds=30)
+    assert interleaved
+    assert [(entry.kind, entry.fence) for entry in ledger.fold()] == [("transition", 1)]
 
 
 def test_restored_ledger_fences_current_writer_without_writes(tmp_path: Path) -> None:

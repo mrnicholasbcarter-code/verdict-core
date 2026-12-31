@@ -737,23 +737,26 @@ def route_provider(route_id: str) -> str:
     return route_id.split("/", 1)[0].strip().lower()
 
 
+MODEL_FAMILIES = (
+    "claude",
+    "gpt",
+    "gemini",
+    "grok",
+    "qwen",
+    "deepseek",
+    "glm",
+    "kimi",
+    "llama",
+    "mistral",
+    "nemotron",
+    "minimax",
+)
+
+
 def route_family(route_id: str) -> str:
     """Coarse model family used for reviewer independence (claude, gpt, gemini, ...)."""
     tail = route_id.lower().split("/")[-1]
-    for family in (
-        "claude",
-        "gpt",
-        "gemini",
-        "grok",
-        "qwen",
-        "deepseek",
-        "glm",
-        "kimi",
-        "llama",
-        "mistral",
-        "nemotron",
-        "minimax",
-    ):
+    for family in MODEL_FAMILIES:
         if family in tail:
             return family
     return tail.split("-")[0]

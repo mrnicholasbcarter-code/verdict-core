@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,6 +11,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from verdict.orchestration import merge_origin
+from verdict.orchestration.contracts import MODEL_FAMILIES
 
 
 @dataclass(frozen=True)
@@ -52,35 +54,64 @@ def _valid_sha(value: Any) -> bool:
     )
 
 
+_UNKNOWN_WORDS = frozenset({"", "?", "-", "unknown", "none", "null", "n/a", "na", "unresolved"})
+
+
+def _known(value: Any) -> str:
+    """The name in one spelling, or ``""`` when it names nobody: unknown is never independent."""
+    name = value.strip().casefold() if isinstance(value, str) else ""
+    return "" if name in _UNKNOWN_WORDS or name.startswith("unknown") else name
+
+
+_IDENTITY = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*(?:\[bot\])?")
+
+
+def _identity(value: Any) -> str:
+    """A well-formed login, or ``""``: a malformed spelling is not a different person."""
+    if not isinstance(value, str) or not value.isascii():
+        return ""
+    name = _known(value)
+    return name if len(name) <= 39 and _IDENTITY.fullmatch(name) else ""
+
+
+def _family(value: Any) -> str:
+    """A canonical model family, or ``""``: an unrecognised name is not independence."""
+    name = _known(value)
+    return name if name in MODEL_FAMILIES else ""
+
+
 def _canonical_json(value: Any) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
 
 
+_TRUST_FIELDS = (
+    "account_id",
+    "pinned_account_id",
+    "shared_login",
+    "operator_proof_valid",
+    "pinned_public_key",
+    "anchor_fingerprint",
+    "pinned_anchor_fingerprint",
+    "revoked_anchors",
+    "signature",
+    "policy",
+    "policy_sha256",
+    "nonce",
+    "used_nonces",
+    "binding",
+    "live_binding",
+    "signed_payload",
+)
+
+
 def _merge_trust_guard(evidence: dict[str, Any]) -> str | None:
     guard = "merge_trust"
-    required = (
-        "account_id",
-        "pinned_account_id",
-        "shared_login",
-        "operator_proof_valid",
-        "pinned_public_key",
-        "anchor_fingerprint",
-        "pinned_anchor_fingerprint",
-        "revoked_anchors",
-        "signature",
-        "policy",
-        "policy_sha256",
-        "nonce",
-        "used_nonces",
-        "binding",
-        "live_binding",
-        "signed_payload",
-    )
-    if refusal := _missing(evidence, required, guard):
+    if refusal := _missing(evidence, _TRUST_FIELDS, guard):
         return refusal
     if evidence["account_id"] != evidence["pinned_account_id"]:
         return f"{guard}: account does not match pinned trust"
-    if evidence["shared_login"] is True and evidence["operator_proof_valid"] is not True:
+    # Only a login known to be separate needs no operator proof: "unknown" is not separate.
+    if evidence["shared_login"] is not False and evidence["operator_proof_valid"] is not True:
         return f"{guard}: shared login lacks operator proof"
     key_text, anchor = evidence["pinned_public_key"], evidence["anchor_fingerprint"]
     if not isinstance(key_text, str) or not key_text or not isinstance(anchor, str) or not anchor:
@@ -152,26 +183,27 @@ def _merge_trust_guard(evidence: dict[str, Any]) -> str | None:
     return None
 
 
+_BINDING_FIELDS = (
+    "ledger_available",
+    "event_history_complete",
+    "repository",
+    "ledger_repository",
+    "pr",
+    "ledger_pr",
+    "run_id",
+    "ledger_run_id",
+    "revision",
+    "ledger_revision",
+    "head_sha",
+    "bound_head_sha",
+    "base_sha",
+    "bound_base_sha",
+)
+
+
 def _merge_binding_guard(evidence: dict[str, Any]) -> str | None:
     guard = "merge_binding"
-    required = (
-        "ledger_available",
-        "event_history_complete",
-        "repository",
-        "ledger_repository",
-        "pr",
-        "ledger_pr",
-        "run_id",
-        "ledger_run_id",
-        "revision",
-        "ledger_revision",
-        "head_sha",
-        "bound_head_sha",
-        "base_sha",
-        "bound_base_sha",
-        "consecutive_unscoped_ready_runs",
-    )
-    if refusal := _missing(evidence, required, guard):
+    if refusal := _missing(evidence, _BINDING_FIELDS, guard):
         return refusal
     if evidence["ledger_available"] is not True:
         return f"{guard}: trusted ledger unavailable"
@@ -186,24 +218,23 @@ def _merge_binding_guard(evidence: dict[str, Any]) -> str | None:
             return f"{guard}: malformed {live_field}"
         if live != bound:
             return f"{guard}: {live_field} changed"
-    ready_runs = evidence["consecutive_unscoped_ready_runs"]
-    if type(ready_runs) is not int or ready_runs < 3:
-        return f"{guard}: fewer than three consecutive unscoped READY runs"
     return None
+
+
+_CHECKS_FIELDS = (
+    "head_sha",
+    "expected_head_sha",
+    "base_sha",
+    "expected_base_sha",
+    "ruleset_readable",
+    "required_checks",
+    "checks",
+)
 
 
 def _merge_checks_guard(evidence: dict[str, Any]) -> str | None:
     guard = "merge_checks"
-    required_fields = (
-        "head_sha",
-        "expected_head_sha",
-        "base_sha",
-        "expected_base_sha",
-        "ruleset_readable",
-        "required_checks",
-        "checks",
-    )
-    if refusal := _missing(evidence, required_fields, guard):
+    if refusal := _missing(evidence, _CHECKS_FIELDS, guard):
         return refusal
     head, expected_head = evidence["head_sha"], evidence["expected_head_sha"]
     base, expected_base = evidence["base_sha"], evidence["expected_base_sha"]
@@ -251,31 +282,27 @@ def _merge_checks_guard(evidence: dict[str, Any]) -> str | None:
             return f"{guard}: check {name} is not on exact head"
         if item.get("status") != "completed":
             return f"{guard}: check {name} is not complete"
-        conclusion = item.get("conclusion")
-        if not isinstance(conclusion, str) or conclusion not in {
-            "success",
-            "skipped",
-            "neutral",
-            "cleared",
-        }:
+        if item.get("conclusion") != "success":  # ADR-052 A1.5: a skipped check is not green
             return f"{guard}: check {name} is not green"
     return None
 
 
+_REVIEW_FIELDS = (
+    "head_sha",
+    "reviewed_head_sha",
+    "status",
+    "author_identities",
+    "reviewer_identity",
+    "author_families",
+    "reviewer_family",
+    "full_diff_covered",
+    "impact_covered",
+)
+
+
 def _merge_review_guard(evidence: dict[str, Any]) -> str | None:
     guard = "merge_review"
-    required = (
-        "head_sha",
-        "reviewed_head_sha",
-        "status",
-        "author_identities",
-        "reviewer_identity",
-        "author_families",
-        "reviewer_family",
-        "full_diff_covered",
-        "impact_covered",
-    )
-    if refusal := _missing(evidence, required, guard):
+    if refusal := _missing(evidence, _REVIEW_FIELDS, guard):
         return refusal
     if (
         not _valid_sha(evidence["head_sha"])
@@ -284,24 +311,35 @@ def _merge_review_guard(evidence: dict[str, Any]) -> str | None:
         return f"{guard}: review is not for exact head"
     if evidence["status"] != "PASS":
         return f"{guard}: review did not PASS"
-    authors, reviewer = evidence["author_identities"], evidence["reviewer_identity"]
-    if (
-        not isinstance(authors, (list, tuple, set))
-        or not authors
-        or not isinstance(reviewer, str)
-        or not reviewer
-    ):
+    authors, reviewer = evidence["author_identities"], _identity(evidence["reviewer_identity"])
+    if not isinstance(authors, (list, tuple, set)) or not authors or not reviewer:
         return f"{guard}: reviewer or authorship unknown"
-    if any(not isinstance(author, str) or not author for author in authors):
+    identities = {_identity(author) for author in authors}
+    if "" in identities or len(identities) != len(authors):
         return f"{guard}: authorship unknown"
-    if reviewer in authors:
+    if reviewer in identities:
         return f"{guard}: reviewer is not independent of author"
-    author_families, reviewer_family = evidence["author_families"], evidence["reviewer_family"]
-    if not isinstance(author_families, (list, tuple, set)) or not author_families:
+    author_families = evidence["author_families"]
+    reviewer_family = _family(evidence["reviewer_family"])
+    if isinstance(author_families, dict):
+        if (
+            len(author_families) != len(identities)
+            or {_identity(a) for a in author_families} != identities
+        ):
+            return f"{guard}: author family unknown"
+        author_families = author_families.values()
+    elif (
+        len(identities) != 1
+        or not isinstance(author_families, (list, tuple, set))
+        or not author_families
+    ):
+        # A flat list cannot identify which families cover multiple authors.
         return f"{guard}: author family unknown"
-    if not isinstance(reviewer_family, str) or not reviewer_family:
+    if not all(_family(family) for family in author_families):
+        return f"{guard}: author family unknown"
+    if not reviewer_family:
         return f"{guard}: reviewer family unknown"
-    if reviewer_family in author_families:
+    if reviewer_family in {_family(family) for family in author_families}:
         return f"{guard}: reviewer family is not independent"
     if evidence["full_diff_covered"] is not True:
         return f"{guard}: full diff coverage incomplete"
@@ -310,19 +348,21 @@ def _merge_review_guard(evidence: dict[str, Any]) -> str | None:
     return None
 
 
+_SCOPE_FIELDS = (
+    "risk_tier",
+    "approved_risk_tier",
+    "raised_risk",
+    "changed_paths",
+    "allowed_paths",
+    "train_membership",
+    "train_membership_known",
+    "ready_story_count",
+)
+
+
 def _merge_scope_guard(evidence: dict[str, Any]) -> str | None:
     guard = "merge_scope"
-    required = (
-        "risk_tier",
-        "approved_risk_tier",
-        "raised_risk",
-        "changed_paths",
-        "allowed_paths",
-        "train_membership",
-        "train_membership_known",
-        "ready_story_count",
-    )
-    if refusal := _missing(evidence, required, guard):
+    if refusal := _missing(evidence, _SCOPE_FIELDS, guard):
         return refusal
     tier = evidence["risk_tier"]
     if (
@@ -349,20 +389,42 @@ def _merge_scope_guard(evidence: dict[str, Any]) -> str | None:
     return None
 
 
+_SUBMIT_FIELDS = (
+    "repository",
+    "pr",
+    "head_sha",
+    "submission_ledger",
+    "server_enforcement_verified",
+)
+
+
 def _merge_submit_guard(evidence: dict[str, Any]) -> str | None:
     guard = "merge_submit"
-    required = ("repository", "pr", "head_sha", "submission_ledger")
-    if refusal := _missing(evidence, required, guard):
+    if refusal := _missing(evidence, _SUBMIT_FIELDS, guard):
         return refusal
     repository, pr, head = evidence["repository"], evidence["pr"], evidence["head_sha"]
     if not isinstance(repository, str) or not repository or type(pr) is not int or pr <= 0:
         return f"{guard}: malformed submission key"
     if not _valid_sha(head):
         return f"{guard}: malformed submission head"
+    if evidence["server_enforcement_verified"] is not True:
+        return f"{guard}: server-side enforcement not demonstrated"
     ledger = evidence["submission_ledger"]
     if not isinstance(ledger, dict):
         return f"{guard}: submission ledger unread"
     key = (repository, pr, head)
+    for other in ledger:
+        if not (
+            isinstance(other, tuple)
+            and len(other) == 3
+            and isinstance(other[0], str)
+            and type(other[1]) is int
+            and _valid_sha(other[2])
+        ):
+            return f"{guard}: submission ledger key unread"
+        same_pr = (other[0].casefold(), other[1]) == (repository.casefold(), pr)
+        if same_pr and other != key:
+            return f"{guard}: pull request already submitted at another head"
     if key not in ledger:
         return f"{guard}: submission ledger claim missing"
     entry = ledger[key]
@@ -375,27 +437,25 @@ def _merge_submit_guard(evidence: dict[str, Any]) -> str | None:
     return None
 
 
+_ISOLATION_FIELDS = (
+    "runtime_trusted",
+    "runtime_identity",
+    "candidate_identity",
+    "candidate_can_read_merge_identity",
+    "candidate_controls_runtime",
+    "repository_binding_verified",
+)
+
+
 def _merge_isolation_guard(evidence: dict[str, Any]) -> str | None:
     guard = "merge_isolation"
-    required = (
-        "runtime_trusted",
-        "runtime_identity",
-        "candidate_identity",
-        "candidate_can_read_merge_identity",
-        "candidate_controls_runtime",
-        "repository_binding_verified",
-    )
-    if refusal := _missing(evidence, required, guard):
+    if refusal := _missing(evidence, _ISOLATION_FIELDS, guard):
         return refusal
     if evidence["runtime_trusted"] is not True:
         return f"{guard}: runtime is not trusted"
-    runtime, candidate = evidence["runtime_identity"], evidence["candidate_identity"]
-    if (
-        not isinstance(runtime, str)
-        or not runtime
-        or not isinstance(candidate, str)
-        or not candidate
-    ):
+    runtime = _identity(evidence["runtime_identity"])
+    candidate = _identity(evidence["candidate_identity"])
+    if not runtime or not candidate:
         return f"{guard}: runtime or candidate identity unknown"
     if runtime == candidate:
         return f"{guard}: runtime identity shared with candidate"
@@ -427,7 +487,29 @@ GUARDS: tuple[Any, ...] = (
 # ---------------------------------------------------------------------------
 
 _REQUIRED_FIELDS: frozenset[str] = frozenset({"head_sha", "base_sha"})
-_KNOWN_FIELDS = _REQUIRED_FIELDS | {"repo_root", "bound_repository"}
+_KNOWN_FIELDS: frozenset[str] = _REQUIRED_FIELDS.union(
+    {"repo_root", "bound_repository"},
+    _TRUST_FIELDS,
+    _BINDING_FIELDS,
+    _CHECKS_FIELDS,
+    _REVIEW_FIELDS,
+    _SCOPE_FIELDS,
+    _SUBMIT_FIELDS,
+    _ISOLATION_FIELDS,
+)
+#: What the operator signed, and the evidence field every other guard reads for it.
+_SIGNED_FIELDS = {
+    "repo": "repository",
+    "target_repository": "repository",
+    "head_repository": "repository",
+    "pr": "pr",
+    "run": "run_id",
+    "revision": "revision",
+    "head_sha": "head_sha",
+    "base_sha": "base_sha",
+}
+_TARGET_BRANCH = "main"
+_DELIVERY_BRANCH = re.compile(r"verdict/issue-[1-9][0-9]*(?:-[a-z0-9-]+)?")
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +562,41 @@ def _validate_evidence(evidence: dict[str, Any]) -> str | None:
     return None
 
 
+def _consistency_refusal(evidence: dict[str, Any], policy: dict[str, Any] | None) -> str | None:
+    """Refuse guards that were each satisfied by evidence about different merges.
+
+    Every guard checks only its own fields, so a signature for one pull request could
+    otherwise stand beside the checks and review of another.
+    """
+    guard = "merge_guard"
+    signed_policy = evidence.get("policy")
+    if signed_policy != policy or not _is_enable_switch_on(signed_policy):
+        return f"{guard}: signed policy is not the policy in force"
+    binding = evidence.get("binding")
+    if not isinstance(binding, dict):
+        return f"{guard}: signed binding missing"
+    for signed, field in _SIGNED_FIELDS.items():
+        value = evidence.get(field)
+        if value in (None, "") or type(value) is bool:
+            return f"{guard}: {field} unread"
+        if type(binding.get(signed)) is not type(value):
+            return f"{guard}: signed {signed} unread"
+        if binding[signed] != value:
+            return f"{guard}: signed {signed} is not the {field} under evaluation"
+    if evidence.get("bound_repository") != evidence["repository"]:
+        return f"{guard}: bound repository is not the repository under evaluation"
+    if not _known(evidence["run_id"]):
+        return f"{guard}: run_id unread"
+    if type(evidence["revision"]) is not int or evidence["revision"] < 0:
+        return f"{guard}: revision is not a revision number"
+    head_branch = binding.get("head_branch")
+    if not isinstance(head_branch, str) or not _DELIVERY_BRANCH.fullmatch(head_branch):
+        return f"{guard}: head branch is not a Verdict delivery branch"
+    if binding.get("target_branch") != _TARGET_BRANCH:
+        return f"{guard}: target branch is not {_TARGET_BRANCH}"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -524,5 +641,10 @@ def evaluate(evidence: dict[str, Any], policy: dict[str, Any] | None = None) -> 
         return Decision(
             allowed=False, refusals=all_refusals or ("merge_guard: no guards registered",)
         )
+
+    # 4.  Every guard passed on its own; now require that they judged the same merge
+    inconsistent = _consistency_refusal(evidence, policy)
+    if inconsistent is not None:
+        return Decision(allowed=False, refusals=(inconsistent,))
 
     return Decision(allowed=True, refusals=())
