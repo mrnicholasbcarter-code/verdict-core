@@ -296,13 +296,26 @@ def _merge_review_guard(evidence: dict[str, Any]) -> str | None:
     authors, reviewer = evidence["author_identities"], _known(evidence["reviewer_identity"])
     if not isinstance(authors, (list, tuple, set)) or not authors or not reviewer:
         return f"{guard}: reviewer or authorship unknown"
-    if not all(_known(author) for author in authors):
+    identities = {_known(author) for author in authors}
+    if "" in identities or len(identities) != len(authors):
         return f"{guard}: authorship unknown"
-    if reviewer in {_known(author) for author in authors}:
+    if reviewer in identities:
         return f"{guard}: reviewer is not independent of author"
     author_families = evidence["author_families"]
     reviewer_family = _known(evidence["reviewer_family"])
-    if not isinstance(author_families, (list, tuple, set)) or not author_families:
+    if isinstance(author_families, dict):
+        if (
+            len(author_families) != len(identities)
+            or {_known(a) for a in author_families} != identities
+        ):
+            return f"{guard}: author family unknown"
+        author_families = author_families.values()
+    elif (
+        len(identities) != 1
+        or not isinstance(author_families, (list, tuple, set))
+        or not author_families
+    ):
+        # A flat list cannot identify which families cover multiple authors.
         return f"{guard}: author family unknown"
     if not all(_known(family) for family in author_families):
         return f"{guard}: author family unknown"

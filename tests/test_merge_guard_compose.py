@@ -189,6 +189,17 @@ def test_empty_or_high_risk_evidence_refuses(
     assert not evaluate({**evidence, **change}, POLICY).allowed
 
 
+def test_each_author_needs_an_identifiable_family(evidence: dict[str, Any]) -> None:
+    both = {**evidence, "author_identities": ["author-1", "author-2"]}
+    assert not evaluate(both, POLICY).allowed
+    both["author_families"] = {"author-1": "family-a", "other": "family-c"}
+    assert not evaluate(both, POLICY).allowed
+    both["author_families"] = {"author-1": "family-a", "author-2": "family-b"}
+    assert not evaluate(both, POLICY).allowed  # reviewer belongs to family-b
+    both["author_families"] = {"author-1": "family-a", "author-2": "family-a"}
+    assert evaluate(both, POLICY).allowed
+
+
 def test_a_repeated_check_refuses(evidence: dict[str, Any]) -> None:
     twice = {**evidence, "checks": evidence["checks"] * 2}
     (refusal,) = evaluate(twice, POLICY).refusals
