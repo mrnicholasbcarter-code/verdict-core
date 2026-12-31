@@ -32,7 +32,7 @@ from verdict.story_lifecycle.budget import DEFAULT_BUDGET_CEILINGS, restore_budg
 from verdict.story_lifecycle.controller import Ports, StageResult, advance, clear_block
 from verdict.story_lifecycle.handoff import HandoffBlockedError, HandoffBook, fold_handoffs
 from verdict.story_lifecycle.lease import StoryFencedOutError, StoryLease
-from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.ledger import StageEntry, StageLedger
 from verdict.story_lifecycle.machine import StoryEvent, StoryState
 from verdict.story_run import build_ports, make_execute_port, make_plan_port
 from verdict.story_watch import _row_text
@@ -363,6 +363,36 @@ def test_an_exhausted_generation_blocks(bench: Bench, monkeypatch: pytest.Monkey
     monkeypatch.setattr(handoff, "MAX_GENERATION", 0)
     assert "generation_exhausted" in book.assign(_run("one"), {})
     assert bench.child("one")["generation"] == 0
+
+
+def test_stale_append_inside_authorize_does_not_invalidate_current_lease(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old_book = bench.book()
+    old_book.open(GRAPH, {})
+    old_book.assign(_run("one"), {})
+    old_lease = bench.lease
+    append = old_lease.ledger.append
+    taken_over = False
+
+    def pause_old_append(kind: str, fields: dict[str, Any], **kwargs: Any) -> StageEntry:
+        nonlocal taken_over
+        if kind == "handoff" and not taken_over and kwargs.get("fence") == old_lease.fence:
+            taken_over = True
+            new_lease = bench.takeover()
+            new_book = bench.book(new_lease)
+            assert new_book.open(GRAPH, {}) == ""
+            assert new_book.assign(_run("one"), {}) == ""
+            assert new_book.authorize(_run("one"), {}) == ""
+        return append(kind, fields, **kwargs)
+
+    monkeypatch.setattr(old_lease.ledger, "append", pause_old_append)
+
+    with pytest.raises(StoryFencedOutError):
+        old_book.authorize(_run("one"), {})
+    assert taken_over
+    assert bench.lease is not old_lease
+    bench.lease.release()
 
 
 def test_a_replaced_coordinator_cannot_accept_or_integrate_any_node(bench: Bench) -> None:

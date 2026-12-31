@@ -14,15 +14,7 @@ from typing import Any, BinaryIO
 
 from verdict.orchestration import controller_operations as operations
 from verdict.story_lifecycle.ledger import StageEntry, StageLedger
-
-
-class StoryFencedOutError(RuntimeError):
-    """The ledger no longer contains the lease's current fence."""
-
-    code = "fenced_out"
-
-    def __init__(self) -> None:
-        super().__init__(self.code)
+from verdict.story_lifecycle.ledger import StoryFencedOutError as StoryFencedOutError
 
 
 class LockLostError(RuntimeError):
