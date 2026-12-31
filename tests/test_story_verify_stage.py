@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
 import os
@@ -18,8 +19,8 @@ from test_orch_runtime import Classifier, Executor, Reviewer, Selector
 
 from verdict.orchestration.contracts import WorkerTerminal, WorkGraph, WorkNode
 from verdict.orchestration.deliver import DeliverPlan, plan_delivery
-from verdict.orchestration.deliver_service import DeliverRunRequest
-from verdict.orchestration.receipt import write_run_receipt
+from verdict.orchestration.deliver_service import DeliverRunRequest, deliver_run
+from verdict.orchestration.receipt import _read_bytes_nofollow, write_run_receipt
 from verdict.orchestration.run import GoldenRunResult, run_golden_path
 from verdict.orchestration.runtime import RuntimePolicy
 from verdict.repository_identity import resolve_repository
@@ -384,15 +385,27 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     run_dir = home / "repos" / resolve_repository(repo).key / "runs" / result.story_id
     assert len(snapshots) == 1
     assert sealed["events_digest"] == "sha256:" + hashlib.sha256(snapshots[0]).hexdigest()
+    (run_dir / "events.jsonl").write_bytes(snapshots[0])
     if resumed:
-        # The new log verifies on its own, but it is not the run VERIFY sealed.
-        write_run_receipt(run_dir)
-        published: list[Any] = []
+        commands: list[Any] = []
+
+        def plan_then_resume(request: Any) -> Any:
+            plan = plan_delivery(request)
+            (run_dir / "events.jsonl").write_bytes(snapshots[0] + _finished(10**6, "a" * 40))
+            write_run_receipt(run_dir)
+            changed = plan_delivery(request)
+            assert isinstance(plan, DeliverPlan) and isinstance(changed, DeliverPlan)
+            assert sealed["integration_commit"] == plan.integration_commit
+            assert changed.integration_commit == "a" * 40
+            return plan
+
+        monkeypatch.setattr("verdict.story_lifecycle.deliver_stage.plan_delivery", plan_then_resume)
+        deliverer = functools.partial(deliver_run, runner=lambda *a, **_kw: commands.append(a))
         deliver_port = make_deliver_port(
             root=repo,
             home=home,
             issue=42,
-            deps=approved | {"deliverer": lambda *a, **_kw: published.append(a)},
+            deps=approved | {"deliverer": deliverer, "reviewer": object()},
         )
         ports = Ports(
             FakeIntake(resolve_repository(repo).repository),
@@ -401,13 +414,10 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
             resolver=resolve_repository,
             stages={StoryState.DELIVER: deliver_port},
         )
-        plan = plan_delivery(DeliverRunRequest(run_dir=run_dir, issue_number=42, repo_root=repo))
-        assert isinstance(plan, DeliverPlan), plan
-        assert plan.integration_commit == "a" * 40
         assert advance(repo, 42, ports=ports).state is StoryState.BLOCKED
-        assert not published
         block = next(e for e in reversed(ledger.fold()) if e.kind == "transition")
         assert block.fields["reason"] == "receipt_mismatch"
+        assert commands == []
         return
     plan = plan_delivery(DeliverRunRequest(run_dir=run_dir, issue_number=42, repo_root=repo))
     assert isinstance(plan, DeliverPlan), plan
@@ -436,6 +446,7 @@ _INTEGRATED = (
     "events",
     [
         pytest.param(_finished(1, None), id="only-in-receipt"),
+        pytest.param(_finished(1, "not-a-commit"), id="not-a-commit"),
         pytest.param(_INTEGRATED, id="never-finished"),
         pytest.param(_INTEGRATED + _finished(2, "f" * 40, "BLOCKED"), id="finished-blocked"),
         pytest.param(
@@ -496,13 +507,21 @@ def test_verify_hands_an_override_the_bytes_it_seals(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("name", ["receipt.json", "events.jsonl"])
-def test_verify_does_not_hang_on_a_fifo(tmp_path: Path, name: str) -> None:
+def test_verify_does_not_hang_on_a_fifo_swapped_in_before_the_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
     first, _ledger = _drive(repo, home)
     artifact = home / "repos" / resolve_repository(repo).key / "runs" / first.story_id / name
-    artifact.unlink()
-    os.mkfifo(artifact)
+
+    def swap_then_read(path: Path) -> bytes:
+        if path == artifact:
+            artifact.unlink()
+            os.mkfifo(artifact)
+        return _read_bytes_nofollow(path)
+
+    monkeypatch.setattr("verdict.story_lifecycle.verify_stage._read_bytes_nofollow", swap_then_read)
 
     def hung(*_args: Any) -> None:
         raise AssertionError("VERIFY hung on a FIFO")

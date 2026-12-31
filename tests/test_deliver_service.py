@@ -210,6 +210,26 @@ def test_ineligible_run_is_refused_without_commands(tmp_path: Path) -> None:
     assert not (run_dir / DELIVERY_FILE).exists()
 
 
+@pytest.mark.parametrize("changed", [None, 0, 1, 2])
+def test_only_the_sealed_run_is_delivered(tmp_path: Path, changed: int | None) -> None:
+    run_dir = _make_run(tmp_path)
+    sealed = [
+        INTEGRATION,
+        "sha256:" + _sha(run_dir / "receipt.json"),
+        "sha256:" + _sha(run_dir / "events.jsonl"),
+    ]
+    if changed is not None:
+        sealed[changed] = "0" * 40
+    runner = FakeRunner()
+    request = _request(run_dir, sealed_run=(sealed[0], sealed[1], sealed[2]), dry_run=True)
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    if changed is None:
+        assert outcome.status is DeliverStatus.DRY_RUN
+    else:
+        assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "receipt_mismatch")
+    assert runner.calls == []
+
+
 def test_failed_review_is_refused_with_gate_reason(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path, review=None)
     runner = FakeRunner()

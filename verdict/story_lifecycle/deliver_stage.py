@@ -47,6 +47,11 @@ def make_deliver_port(
         )
         if sealed is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "run_binding_missing"})
+        sealed_run = (
+            str(sealed.fields.get("integration_commit") or ""),
+            str(sealed.fields.get("receipt_digest") or ""),
+            str(sealed.fields.get("events_digest") or ""),
+        )
         state_home = repository_state_dir(Path(root), home=Path(home))
         reader = (
             injected.get("binding_reader")
@@ -73,7 +78,7 @@ def make_deliver_port(
         )
 
         def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
-            observed = _observed_delivery(run_dir, ctx.story_id, issue)
+            observed = _observed_delivery(run_dir, ctx.story_id, issue, sealed_run)
             if observed is None:
                 return None
             return {"identity": identity, "state": "published", **observed}
@@ -84,6 +89,7 @@ def make_deliver_port(
             repository=ctx.identity.repository,
             repo_root=Path(root),
             content_digest=str(binding.get("content_digest") or bound or ""),
+            sealed_run=sealed_run,
             run_ready_gate=True,
             manual_unbound=False,
         )
@@ -94,12 +100,6 @@ def make_deliver_port(
                 plan = decision
         except Exception:
             plan = None
-        if plan is not None and any(
-            str(getattr(plan, name)) != str(sealed.fields.get(name) or "")
-            for name in ("integration_commit", "receipt_digest", "events_digest")
-        ):
-            # The run changed after VERIFY sealed it.
-            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
         needs_reviewer = plan is not None and plan.review.level != "family"
         reviewer: Any = None
         if "reviewer" in injected:
@@ -151,7 +151,7 @@ def make_deliver_port(
             )
         pr_url = str(published.get("pr_url") or "")
         if not pr_url:
-            observed = _observed_delivery(run_dir, ctx.story_id, issue)
+            observed = _observed_delivery(run_dir, ctx.story_id, issue, sealed_run)
             if observed is None:
                 return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
             published = {**dict(published), **observed}
@@ -177,7 +177,9 @@ def make_deliver_port(
     return _port
 
 
-def _observed_delivery(run_dir: Path, story_id: str, issue: int) -> dict[str, Any] | None:
+def _observed_delivery(
+    run_dir: Path, story_id: str, issue: int, sealed_run: tuple[str, str, str]
+) -> dict[str, Any] | None:
     try:
         record = read_delivery_record(run_dir)
     except ValueError:
@@ -185,6 +187,8 @@ def _observed_delivery(run_dir: Path, story_id: str, issue: int) -> dict[str, An
     if record is None:
         return None
     if record.run_id != story_id or record.issue_number != issue or not record.pr_url:
+        return None
+    if (record.integration_commit, record.receipt_digest, record.events_digest) != sealed_run:
         return None
     return {
         "status": "published",

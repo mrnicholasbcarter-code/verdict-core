@@ -214,6 +214,7 @@ def transition(
             or evidence.get("base_branch") != expected.get("base_branch")
             or evidence.get("head") != expected.get("head")
             or evidence.get("consumed_head") != expected.get("head")
+            or ("pr_url" in expected and evidence.get("pr_url") != expected["pr_url"])
             or ("pr_number" in expected and evidence.get("pr_number") != expected["pr_number"])
             or not isinstance(evidence.get("merge_commit"), str)
             or not evidence["merge_commit"].strip()

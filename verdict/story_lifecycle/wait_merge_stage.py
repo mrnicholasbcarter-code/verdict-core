@@ -70,6 +70,7 @@ def make_wait_merge_port(
             "state": "MERGED",
             "repository": ctx.identity.repository,
             "base_branch": base_branch,
+            "pr_url": record.pr_url,
             "head": expected_head,
             "consumed_head": live_head,
             "merge_commit": merge_commit,

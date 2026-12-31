@@ -445,6 +445,7 @@ def test_takeover_replays_a_recorded_merge_without_reading_the_pull_request(tmp_
         state="MERGED",
         repository="acme/widgets",
         base_branch="main",
+        pr_url=PR_URL,
         head=HEAD,
         consumed_head=HEAD,
         merge_commit=MERGE,
@@ -459,24 +460,32 @@ def test_takeover_replays_a_recorded_merge_without_reading_the_pull_request(tmp_
     assert len([entry for entry in ledger.fold() if entry.kind == "merge_observed"]) == 1
 
 
-def test_takeover_refuses_a_recorded_merge_of_the_delivered_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "identity",
+    [
+        pytest.param({"head": HEAD, "consumed_head": HEAD, "pr_url": PR_URL}, id="delivered-head"),
+        pytest.param({"pr_url": PR_URL + "0"}, id="other-pull-request"),
+        pytest.param({"pr_number": 99}, id="recorded-without-url"),
+    ],
+)
+def test_takeover_refuses_a_recorded_merge_that_ready_did_not_verify(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, identity: dict[str, Any]
 ) -> None:
     """Replay skips the WAIT_MERGE stage, so the transition guard has to refuse it."""
     monkeypatch.setattr(f"{__name__}._start_merge_wait_now", _repaired)
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
     _result, ledger = _drive(repo, home, merge_port=lambda _ctx: None)
-    _crash_holding_the_lease(
-        ledger,
-        state="MERGED",
-        repository="acme/widgets",
-        base_branch="main",
-        head=HEAD,
-        consumed_head=HEAD,
-        merge_commit=MERGE,
-        merge_commit_on_base=True,
-    )
+    recorded = {
+        "state": "MERGED",
+        "repository": "acme/widgets",
+        "base_branch": "main",
+        "head": OTHER,
+        "consumed_head": OTHER,
+        "merge_commit": MERGE,
+        "merge_commit_on_base": True,
+    }
+    _crash_holding_the_lease(ledger, **{**recorded, **identity})
     with pytest.raises(InvalidTransitionError, match="merged_head_mismatch"):
         _drive(repo, home, stop_at=StoryState.CLOSEOUT)
     assert not any(entry.fields.get("to") == "CLOSEOUT" for entry in ledger.fold())
@@ -518,6 +527,7 @@ def test_takeover_does_not_replay_a_merge_from_an_ended_wait(tmp_path: Path) -> 
         "state": "MERGED",
         "repository": "acme/widgets",
         "base_branch": "main",
+        "pr_url": PR_URL,
         "head": HEAD,
         "consumed_head": HEAD,
         "merge_commit": MERGE,

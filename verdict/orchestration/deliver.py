@@ -42,6 +42,7 @@ MAX_SLUG_LENGTH = 40
 _REVIEW_PASS = "PASS"
 _REVIEW_INDEPENDENCE_STATE = "REVIEW_INDEPENDENCE"
 _SLUG_RUN = re.compile(r"[^a-z0-9]+")
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 class DeliverReason(str, Enum):
@@ -153,7 +154,8 @@ def integration_commit(events: list[RunEvent]) -> str:
     """The commit the latest attempt integrated, or "" unless it finished COMPLETE.
 
     A resume appends a new ``run_started`` to the same log, so a finish before it
-    belongs to an earlier attempt. The receipt does not carry the commit.
+    belongs to an earlier attempt. The receipt does not carry the commit. A value
+    that is not a full commit ID yields "" too.
     """
     starts = [i for i, e in enumerate(events) if e.type == "run_started"]
     attempt = events[starts[-1] :] if starts else events
@@ -161,14 +163,10 @@ def integration_commit(events: list[RunEvent]) -> str:
     if finished is None or finished.data.get("outcome") != RunOutcome.COMPLETE.value:
         return ""
     ref = finished.data.get("integration_ref")
-    if isinstance(ref, str) and ref.strip():
-        return ref.strip()
-    for event in reversed(attempt):
-        if event.type == "integrate":
-            commit = event.data.get("commit")
-            if isinstance(commit, str) and commit.strip():
-                return commit.strip()
-    return ""
+    if not (isinstance(ref, str) and ref.strip()):
+        integrated = (e.data.get("commit") for e in reversed(attempt) if e.type == "integrate")
+        ref = next((c for c in integrated if isinstance(c, str) and c.strip()), "")
+    return ref.strip() if _COMMIT_ID.fullmatch(ref.strip()) else ""
 
 
 def _review_level(receipt: Mapping[str, Any]) -> str:

@@ -137,6 +137,8 @@ class DeliverRunRequest(DeliverRequest):
     repo_root: Path | None = None
     #: Expected intake content digest when known (checked against binding when present).
     content_digest: str | None = None
+    #: The commit, receipt digest and events digest VERIFY sealed. Only that run is published.
+    sealed_run: tuple[str, str, str] | None = None
     ci_deadline_s: float = DEFAULT_CI_DEADLINE_S
     ci_repair_attempts: int = 2
     run_ready_gate: bool = True
@@ -2198,6 +2200,15 @@ def deliver_run(
     if isinstance(decision, DeliverRefusal):
         return _refused(decision)
     plan = decision
+    sealed = getattr(request, "sealed_run", None)
+    planned = (plan.integration_commit, plan.receipt_digest, plan.events_digest)
+    if sealed is not None and planned != sealed:
+        return _outcome(
+            plan,
+            DeliverStatus.REFUSED,
+            reason="receipt_mismatch",
+            message="the run changed after it was sealed",
+        )
     run_dir = Path(request.run_dir)
     dry_run = bool(getattr(request, "dry_run", False))
     repo_root = getattr(request, "repo_root", None)
