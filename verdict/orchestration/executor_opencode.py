@@ -1350,6 +1350,9 @@ class OpenCodeExecutor:
     exist so tests need no real home, key or database.
     """
 
+    #: The binary version this executor accepts; recorded per attempt (#1591).
+    pinned_version = PINNED_VERSION
+
     @property
     def gateway_origin(self) -> WorkerServeOrigin:
         """The serve origin this executor's workers call, reported to the dispatch check."""

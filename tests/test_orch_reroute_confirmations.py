@@ -957,10 +957,16 @@ def test_corrupt_complete_record_still_blocks_reservation(
     log = EventLog(path)
     batch = _batch(tmp_path, emit=log.emit)
     log.emit("node_state", "earlier", state="VALIDATED")
-    with path.open("a", encoding="utf-8") as stream:
-        stream.write("not json\n")
+    offset = path.stat().st_size
     if position == "middle":
         log.emit("node_state", "later", state="VALIDATED")
+    # Damage the persisted log, not the writer: emit itself rejects corrupt records.
+    data = path.read_bytes()
+    path.write_bytes(data[:offset] + b"not json\n" + data[offset:])
+    damaged = path.read_bytes()
+    with pytest.raises(OrchestrationError, match="corrupt event"):
+        log.emit("node_state", "blocked", state="VALIDATED")
+    assert path.read_bytes() == damaged
     if partial_tail:
         with path.open("a", encoding="utf-8") as stream:
             stream.write('{"at":"2026-12-12T00:00:00Z","data":{"state":"RUN')

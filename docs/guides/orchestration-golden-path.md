@@ -239,3 +239,37 @@ they do not establish live provider or self-hosting COMPLETE evidence.
 
 See ADR-036 "Known limits". Merge to `main`, Linear status changes and PR updates are separate
 operator decisions.
+
+## What each attempt ran with
+
+Just before a worker is called, the run writes an `exposure` event for that node and
+attempt. It names the variation about to be used, so later outcomes can be compared by
+route, policy or prompt version (#1591).
+
+| Field | Meaning |
+|---|---|
+| `variant_set` | Route, capability tier, context byte budget, executor and its version as recorded values; policy, context strategy, prompt builder, repository gates and verification command as `sha256:` digests |
+| `variant_digest` | Digest of `variant_set`: equal digests mean the same variation |
+| `verdict_version` | Commit of the running Verdict |
+| `work_base` | Commit the worker started from |
+| `experiment_id`, `arm` | Always null: nothing assigns experiments yet |
+
+A setting Verdict cannot name is `unknown`. Tool names are always `unknown` today, because
+no executor declares them. Prompts, code, command text and gate output are never recorded.
+
+**An exposure is not proof that anything was sent.** It is written first, so a crash or a
+failed send can leave one without a result. A request denied before that point has none.
+
+- **The write fails or its result is uncertain:** the worker is not called and the write is
+  not repeated.
+- **The attempt already has an exposure, or a setting is unsafe to record:** the node stops
+  with `exposure_refused`.
+
+When the run ends, the fields are copied to that attempt's rows in
+`<VERDICT_HOME>/outcome-attempts.jsonl`, matched by run, node and attempt. Rows without an
+exposure, including all older ones, do not have the fields. Nothing in Verdict chooses a
+route or changes a policy from them.
+
+To roll back, revert the change. Existing events and rows stay valid history; an older
+Verdict refuses to read a run that contains an `exposure` event, so finish or archive such
+runs first.

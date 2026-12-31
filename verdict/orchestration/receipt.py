@@ -68,6 +68,7 @@ from verdict.outcome_records import (
     write_outcome_records,
 )
 from verdict.security import redact_text
+from verdict.variants import EXPOSURE_EVENT, LINEAGE_FIELDS
 
 RECEIPT_SCHEMA = "verdict.run-receipt/v1"
 EVENTS_FILE = "events.jsonl"
@@ -134,6 +135,10 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+class ExposureRefusedError(OrchestrationError):
+    """Nothing was written: this attempt is already exposed, or the log has another writer."""
+
+
 # What decoding one event line can raise, for example on an infinite seq or very deep nesting.
 _BAD_EVENT = (ValueError, KeyError, TypeError, OverflowError, RecursionError)
 
@@ -182,15 +187,20 @@ class EventLog:
             if self._write_in_doubt:
                 raise OrchestrationError(f"{self.path.name} has an uncertain prior append")
             at = self._clock().astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-            event = RunEvent(seq=self._seq + 1, at=at, type=type, node_id=node_id, data=clean)
-            line = json.dumps(event.to_dict(), sort_keys=True, separators=(",", ":"))
             with self.path.open("a+b") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
                 stream.seek(0, os.SEEK_END)
                 size = stream.tell()
                 if size:
                     stream.seek(-1, os.SEEK_END)
                     if stream.read(1) != b"\n":
                         raise OrchestrationError(f"torn tail in {self.path.name}; refusing append")
+                events = self.read_complete()
+                last_seq = events[-1].seq if events else 0
+                if type == EXPOSURE_EVENT:
+                    self._require_unexposed(node_id, clean.get("attempt"), events)
+                event = RunEvent(seq=last_seq + 1, at=at, type=type, node_id=node_id, data=clean)
+                line = json.dumps(event.to_dict(), sort_keys=True, separators=(",", ":"))
                 stream.seek(0, os.SEEK_END)
                 self._write_in_doubt = True
                 payload = (line + "\n").encode("utf-8")
@@ -201,6 +211,18 @@ class EventLog:
             self._seq = event.seq
             self._write_in_doubt = False
         return event
+
+    def _require_unexposed(self, node_id: str, attempt: Any, events: list[RunEvent]) -> None:
+        """At most one exposure per node and attempt, across threads and processes (#1591)."""
+        if not node_id or type(attempt) is not int:
+            raise ExposureRefusedError("exposure needs a node and an attempt number")
+        for event in events:
+            if (
+                event.type == EXPOSURE_EVENT
+                and event.node_id == node_id
+                and event.data.get("attempt") == attempt
+            ):
+                raise ExposureRefusedError(f"attempt {attempt} already has an exposure")
 
     def read_complete(self) -> list[RunEvent]:
         """Parse only the newline-terminated events, ignoring a line still being appended.
@@ -1165,6 +1187,28 @@ def _is_model_attempt(attempt: Mapping[str, Any]) -> bool:
     )
 
 
+def _profile_digests(run_dir: Path) -> dict[str, str]:
+    """Each planned node's profile identity; empty when the run kept no readable plan."""
+    from verdict.orchestration.runtime import node_profile_digest
+
+    try:
+        raw = _load_json(run_dir / GRAPH_FILE)
+        graph = WorkGraph.from_dict(
+            {k: v for k, v in raw.items() if k != "run_id"}, allow_merge_only_owned_files=True
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    return {node.node_id: node_profile_digest(node) for node in graph.nodes}
+
+
+def _lineage(node_events: list[RunEvent], attempt: int) -> dict[str, Any]:
+    """The exposure of exactly this attempt, or nothing. A neighbour is never used."""
+    for event in node_events:
+        if event.type == EXPOSURE_EVENT and event.data.get("attempt") == attempt:
+            return {name: event.data.get(name) for name in LINEAGE_FIELDS}
+    return {}
+
+
 def run_attempt_records(run_dir: Path, receipt: Mapping[str, Any]) -> list[AttemptRecord]:
     """Ledger rows for one run: a terminal row per model attempt, plus a checker row.
 
@@ -1182,6 +1226,7 @@ def run_attempt_records(run_dir: Path, receipt: Mapping[str, Any]) -> list[Attem
     goal = str(receipt.get("goal") or "")
     family = fingerprint_task(goal).task_family if goal.strip() else None
     events = EventLog(Path(run_dir) / EVENTS_FILE).read()
+    profiles = _profile_digests(Path(run_dir))
     records: list[AttemptRecord] = []
     for node in receipt.get("nodes") or []:
         node_id = str(node.get("node_id") or "")
@@ -1214,6 +1259,8 @@ def run_attempt_records(run_dir: Path, receipt: Mapping[str, Any]) -> list[Attem
                 "attempt_id": str(number),
                 "task_family": family,
                 "evidence_level": attempt.get("evidence_level"),
+                "profile_digest": profiles.get(node_id),
+                **_lineage(node_events, number),
             }
             records.append(
                 build_attempt_record(

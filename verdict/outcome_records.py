@@ -21,6 +21,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from verdict.variants import LINEAGE_FIELDS
+
 OUTCOME_RECORDS_FILE = "outcome-records.jsonl"
 
 
@@ -298,11 +300,21 @@ class AttemptRecord:
     quality_credit: float | None = None  # 0/.5/1 only on a checker_result with evidence
     effective_parameters: dict[str, Any] | None = None
     evidence_level: str | None = None
+    # #1591: what the attempt was about to run with. Absent on a row without an exposure.
+    variant_set: dict[str, Any] | None = None
+    variant_digest: str | None = None
+    verdict_version: str | None = None
+    work_base: str | None = None
+    experiment_id: str | None = None
+    arm: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         if self.evidence_level is None:
             payload.pop("evidence_level")
+        if self.variant_digest is None:
+            for name in LINEAGE_FIELDS:
+                payload.pop(name)
         return payload
 
     def key(self) -> tuple[str | None, ...]:
@@ -385,6 +397,12 @@ def build_attempt_record(
     quality_credit: float | None = None,
     effective_parameters: Mapping[str, Any] | None = None,
     evidence_level: str | None = None,
+    variant_set: Mapping[str, Any] | None = None,
+    variant_digest: str | None = None,
+    verdict_version: str | None = None,
+    work_base: str | None = None,
+    experiment_id: str | None = None,
+    arm: str | None = None,
 ) -> AttemptRecord:
     """Validate and canonicalize one attempt into an :class:`AttemptRecord`.
 
@@ -453,6 +471,12 @@ def build_attempt_record(
         quality_credit=None if quality_credit is None else float(quality_credit),
         effective_parameters=dict(effective_parameters) if effective_parameters else None,
         evidence_level=_optional_text(evidence_level),
+        variant_set=dict(variant_set) if variant_set else None,
+        variant_digest=_optional_text(variant_digest),
+        verdict_version=_optional_text(verdict_version),
+        work_base=_optional_text(work_base),
+        experiment_id=_optional_text(experiment_id),
+        arm=_optional_text(arm),
     )
 
 

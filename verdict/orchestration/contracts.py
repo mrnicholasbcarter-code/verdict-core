@@ -640,6 +640,7 @@ EVENT_TYPES = frozenset(
         "node_state",
         "selection",
         "dispatch",
+        "exposure",  # #1591: the variation about to be sent, committed before the worker call
         "heartbeat",
         "terminal",
         "failure",
