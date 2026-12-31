@@ -72,12 +72,14 @@ def _merge_accepted_for(pr_url: str, ctx: StageContext) -> bool:
         return False
     # The transition repeats the merge it accepted; both rows must describe the same one.
     named = accepted.fields.get("merge")
-    if not isinstance(named, Mapping) or not named.get("merge_commit"):
+    if not isinstance(named, Mapping) or not named.get("merge_commit") or not named.get("head"):
         return False
     if any(merge.fields.get(key) != value for key, value in named.items()):
         return False
     waited = wait.fields.get("evidence")
     if not isinstance(waited, Mapping) or waited.get("pr_url") != pr_url:
+        return False
+    if waited.get("head") != named["head"]:
         return False
     if merge.fields.get("pr_url"):
         return bool(merge.fields["pr_url"] == pr_url)
