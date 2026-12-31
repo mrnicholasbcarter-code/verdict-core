@@ -81,8 +81,8 @@ verdict story watch <issue>        # reads a story, never advances it
 - For an autonomous claim the issue also needs the `merge:auto` label. The proof runner reads that
   label as your recorded approval, and without it reports `assisted` even with no manual
   intervention. The label does not turn automatic merge on.
-- `verdict build-issue <issue> --json` shows whether a story is accepted, and why not. It builds
-  nothing, and it does not check the size, `horizon:next` or `merge:auto` labels.
+- `verdict build-issue <issue> --json` checks intake without building anything. Intake refuses
+  `size:XL`, but passing intake does not establish proof eligibility or approval.
 
 ### 4. Run each story
 
@@ -138,8 +138,13 @@ If GitHub cannot be shown to refuse, automatic merge stays off.
    Give each story its own `--output` directory. The default is one shared directory, and each run
    overwrites the files of the run before it.
 
-   Without `--issue`, the runner selects eligible open stories. Do not use it to recover
-   missing metrics for a closed story.
+   Without `--issue`, the runner selects eligible open stories. Even with `--issue`, it advances
+   the story. Do not rerun a closed story to recover missing metrics.
+
+   For any null metric, read `metric_reasons`. The live runner may lack `merged_at`, and closeout
+   status does not supply `done_at`. Keep the pull request's merge time and the actual closeout
+   confirmation separately. A waiting deadline is not a completion time. Do not count a report
+   with missing timings as complete evidence.
 4. Interrupt one run and resume it, and run one labeled fault drill.
 5. Repeat until three consecutive stories are verified. A merged pull request is not yet a
    verified story.
