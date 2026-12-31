@@ -46,7 +46,12 @@ def make_verify_port(
         if not receipt:
             return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
         verifier = injected.get("receipt_verifier") or verify_run_receipt_from_bytes
-        problems = verifier(receipt_raw, events_raw, run_dir)
+        try:
+            problems = verifier(receipt_raw, events_raw, run_dir)
+        except Exception:
+            # Rebuilding the receipt reads every payload in the log, and replan files from disk.
+            # Evidence it cannot even read is not verified; a crash here would only be retried.
+            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
         if problems:
             return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
         checker = injected.get("completion_checker") or completion_verdict

@@ -436,6 +436,7 @@ def test_wait_merge_reads_the_merge_from_github(
 
     def gh(argv: Any, _cwd: Any = None, **_kwargs: Any) -> CommandResult:
         assert list(argv[:3]) == ["gh", "pr", "view"]
+        assert argv[argv.index("--repo") + 1] == "acme/widgets" and PR_URL in argv
         asked = argv[argv.index("--json") + 1].split(",")
         return CommandResult(0, json.dumps({key: answer.get(key) for key in asked}))
 

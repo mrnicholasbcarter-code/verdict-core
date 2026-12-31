@@ -283,6 +283,7 @@ def test_dry_run_runs_no_command_and_never_reaches_the_worktree_check(
         ),
         pytest.param({"baseRefName": "release"}, "pr_not_draft", id="other-base"),
         pytest.param({"url": PR_URL + "0", "number": 770}, "pr_not_draft", id="other-pr"),
+        pytest.param({"isDraft": False}, "pr_not_draft", id="already-ready"),
     ],
 )
 def test_a_sealed_run_needs_a_pull_request_that_carries_it(

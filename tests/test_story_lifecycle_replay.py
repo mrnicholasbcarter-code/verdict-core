@@ -700,11 +700,14 @@ def test_production_wiring_reaches_done(
         try:
             result = advance(repo, 42, ports=wired)
         except SimulatedCrash:
-            continue  # The owner died after the red delivery was recorded; the next one adopts it.
-        if takeover and result.state is StoryState.WAIT_MERGE:
+            died = True  # After the red delivery was recorded; the next owner adopts it.
+        else:
+            died = takeover and result.state is StoryState.WAIT_MERGE
+        if died:
             # The owner died holding the lease, so the next advance recovers first.
-            held = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+            held = StageLedger(home / "repos" / identity.key / "lifecycle", run_dir.name)
             held.append("lease", {"action": "acquire"}, fence=held.fold()[-1].fence + 1)
+            continue
         if result.state in {StoryState.DONE, StoryState.BLOCKED, StoryState.FAILED}:
             break
     assert result is not None
@@ -722,7 +725,7 @@ def test_production_wiring_reaches_done(
         for e in entries
         if e.fields.get("event") == "recovery_completed"
     ]
-    assert resumed == (["WAIT_MERGE"] if takeover else [])
+    assert resumed == (["DELIVER"] * repaired + ["WAIT_MERGE"]) * takeover
     record = read_delivery_record(run_dir)
     assert record is not None and record.integration_commit == HEAD
     assert record.ready is not repaired

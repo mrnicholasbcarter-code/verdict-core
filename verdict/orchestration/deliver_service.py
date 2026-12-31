@@ -1955,6 +1955,9 @@ def _run_fresh_delivery(
             live is None or live.head_sha.lower() != plan.integration_commit.lower()
         ):
             identity_reason = DeliverServiceReason.HEAD_MOVED.value
+        # Only the ready gate may take the pull request out of draft, and it has not run yet.
+        if not identity_reason and (live is None or live.is_draft is not True):
+            identity_reason = DeliverServiceReason.PR_NOT_DRAFT.value
         if identity_reason:
             return _attach_retained(
                 _outcome(

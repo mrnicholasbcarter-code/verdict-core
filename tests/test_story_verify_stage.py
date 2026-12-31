@@ -549,6 +549,27 @@ def test_verify_blocks_a_run_without_a_completed_commit(
     assert not any(entry.kind == "run_sealed" for entry in ledger.fold())
 
 
+def test_verify_blocks_an_event_payload_the_receipt_cannot_be_rebuilt_from(tmp_path: Path) -> None:
+    """With the real verifier: the line parses, but rebuilding the receipt from it raises."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    first, _ledger = _drive(repo, home)
+    run_dir = home / "repos" / resolve_repository(repo).key / "runs" / first.story_id
+    withdrawn = {"seq": 1, "at": "t", "type": "pack_withdraw", "data": {"item_ids": 7}}
+    events = json.dumps(withdrawn).encode() + b"\n" + _finished(2, "f" * 40)
+    (run_dir / "events.jsonl").write_bytes(events)
+    with pytest.raises(TypeError):
+        verify_run_receipt_from_bytes((run_dir / "receipt.json").read_bytes(), events, run_dir)
+    deps = _verify_deps()
+    del deps["receipt_verifier"]
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=deps)
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "receipt_mismatch"
+    assert not any(entry.kind == "run_sealed" for entry in ledger.fold())
+
+
 def test_verify_blocks_a_receipt_nested_too_deep_to_parse(tmp_path: Path) -> None:
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
