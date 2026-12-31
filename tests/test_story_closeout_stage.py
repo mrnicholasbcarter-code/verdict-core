@@ -8,6 +8,7 @@ import pytest
 
 from verdict.closeout import declaration, execute, identity
 from verdict.story_lifecycle import closeout_stage
+from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import StoryEvent
 
 STORY = "issue-1437-observer"
@@ -54,6 +55,70 @@ def _port(monkeypatch: pytest.MonkeyPatch, root: Path) -> Any:
     return closeout_stage.make_closeout_port(root=root, home=root / "home", issue=1437)
 
 
+MERGE = {"head": "a" * 40, "merge_commit": "b" * 40}
+OLD_MERGE = MERGE | {"repository": "Acme/widgets", "pr_number": 1437}
+
+
+def _ctx(
+    root: Path,
+    *,
+    waited_for: str = PR_URL,
+    merged: dict[str, Any] | None = None,
+    late: bool = True,
+    accepted: bool = True,
+    named: dict[str, Any] | None = None,
+    ready_head: str = "a" * 40,
+    superseded: dict[str, Any] | None = None,
+    repository: str = "acme/widgets",
+) -> Any:
+    ledger = StageLedger(root / "lifecycle", "story-id")
+    waited = {"event": "merge_wait_started", "evidence": {"pr_url": waited_for, "head": ready_head}}
+    rows = [("transition", waited), ("merge_observed", merged or MERGE | {"pr_url": PR_URL})]
+    if superseded:
+        rows.insert(1, ("merge_observed", superseded))
+    for kind, fields in rows if late else reversed(rows):
+        ledger.append(kind, fields, fence=1)
+    if accepted:
+        merge = {key: value for key, value in rows[-1][1].items() if key != "pr_url"}
+        merge = merge if named is None else named
+        ledger.append("transition", {"event": "merge_observed", "merge": merge}, fence=1)
+    story = SimpleNamespace(repository=repository)
+    return SimpleNamespace(story_id="story-id", ledger=ledger, identity=story)
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        {"waited_for": PR_URL + "0"},
+        {"merged": MERGE | {"pr_url": PR_URL + "0"}},
+        {"merged": OLD_MERGE | {"pr_number": 14370}},
+        {"merged": OLD_MERGE | {"repository": "acme/other"}},
+        {"merged": MERGE | {"repository": "acme/widgets"}},
+        {"merged": OLD_MERGE, "repository": "acme/other"},
+        {"merged": OLD_MERGE | {"repository": "acme/other"}, "repository": "acme/other"},
+        {"late": False},
+        {"accepted": False},
+        {"named": {}},
+        {"named": {"merge_commit": MERGE["merge_commit"]}},
+        {"ready_head": "c" * 40},
+        {"named": MERGE | {"head": "c" * 40}},
+        {"named": MERGE | {"merge_commit": "c" * 40}},
+        {"merged": OLD_MERGE, "named": OLD_MERGE | {"pr_number": 14370}},
+    ],
+)
+def test_closeout_refuses_evidence_for_another_pull_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: dict[str, Any]
+) -> None:
+    """The accepted merge was of another pull request, or its identity cannot be shown."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    calls = _setup_observer(monkeypatch, root)
+    result = _port(monkeypatch, root)(_ctx(root, **history))
+    assert result is not None and result.event is StoryEvent.BLOCK
+    assert result.evidence["reason"] == "evidence_missing"
+    assert calls == []
+
+
 def test_closeout_passed_emits_checked_evidence_and_does_not_mutate_closeout_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -67,7 +132,7 @@ def test_closeout_passed_emits_checked_evidence_and_does_not_mutate_closeout_led
     original_ledger = ledger_file.read_bytes()
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
 
-    result = _port(monkeypatch, root)(SimpleNamespace(story_id="story-id"))
+    result = _port(monkeypatch, root)(_ctx(root))
 
     assert result is not None and result.event is StoryEvent.CLOSEOUT_PASSED
     assert result.evidence["status"] == "passed"
@@ -76,6 +141,24 @@ def test_closeout_passed_emits_checked_evidence_and_does_not_mutate_closeout_led
     assert calls[0][0:2] == ("check_dod", [f"docs/proof/dod/{STORY}.json"])
     assert calls[0][2]["timeout"] == 120
     assert ledger_file.read_bytes() == original_ledger
+
+
+@pytest.mark.parametrize(
+    "history",
+    [
+        pytest.param({"merged": OLD_MERGE}, id="only-row"),
+        # A takeover observed the merge again, and the transition accepted that row.
+        pytest.param({"superseded": OLD_MERGE | {"merge_commit": "c" * 40}}, id="superseded"),
+    ],
+)
+def test_closeout_accepts_a_merge_after_an_older_release_recorded_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: dict[str, Any]
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _setup_observer(monkeypatch, root)
+    result = _port(monkeypatch, root)(_ctx(root, **history))
+    assert result is not None and result.event is StoryEvent.CLOSEOUT_PASSED
 
 
 def test_nonzero_check_dod_stays_in_closeout(

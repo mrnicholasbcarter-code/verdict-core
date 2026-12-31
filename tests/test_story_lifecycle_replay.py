@@ -8,12 +8,15 @@ import signal
 import socket
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from story_run_helpers import completed_events
 
+from verdict.orchestration.ci_repair_repro import CiAdmission, RepairPolicy
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_service import (
     DELIVERY_DIGEST_FILE,
@@ -21,6 +24,7 @@ from verdict.orchestration.deliver_service import (
     DELIVERY_SCHEMA,
     DeliverOutcome,
     DeliverStatus,
+    read_delivery_record,
 )
 from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
@@ -29,19 +33,11 @@ from verdict.story_lifecycle.effects import Effect, EffectGate
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
-from verdict.story_run import (
-    build_ports,
-    make_deliver_port,
-    make_execute_port,
-    make_plan_port,
-    make_ready_port,
-    make_verify_port,
-    make_wait_checks_port,
-    make_wait_merge_port,
-)
+from verdict.story_run import build_ports
 
 DIGEST = "b" * 64
 HEAD = "f" * 40
+REPAIRED = "1" * 40
 PR_URL = "https://github.com/acme/widgets/pull/99"
 BRANCH = "verdict/issue-42"
 EFFECTS = ("design_pr", "run_start", "deliver_publish", "ready_mark", "repair_push")
@@ -142,7 +138,7 @@ def _graph() -> WorkGraph:
     )
 
 
-def _write_delivery(run_dir: Path, *, story_id: str) -> None:
+def _write_delivery(run_dir: Path, *, story_id: str, ready_reason: str = "") -> None:
     payload = {
         "schema": DELIVERY_SCHEMA,
         "run_id": story_id,
@@ -161,7 +157,8 @@ def _write_delivery(run_dir: Path, *, story_id: str) -> None:
         else "sha256:" + ("d" * 64),
         "delivered_at": "2026-12-25T00:00:00Z",
         "created": True,
-        "ready": True,
+        "ready": not ready_reason,
+        "ready_reason": ready_reason,
         "binding": "bound",
         "repository": "acme/widgets",
     }
@@ -172,9 +169,9 @@ def _write_delivery(run_dir: Path, *, story_id: str) -> None:
     )
 
 
-def _write_ready_evidence(run_dir: Path, repository: str) -> None:
+def _write_ready_evidence(run_dir: Path, repository: str, head: str = HEAD) -> None:
     raw_payload = {
-        "head": HEAD,
+        "head": head,
         "manifest": {"coverage": {"selected": ["pkg/widget.py"], "completed": ["pkg/widget.py"]}},
     }
     raw = (json.dumps(raw_payload, sort_keys=True) + "\n").encode()
@@ -184,14 +181,14 @@ def _write_ready_evidence(run_dir: Path, repository: str) -> None:
         "schema": "verdict.delivery-ready-evidence/v1",
         "repository": repository,
         "pr_url": PR_URL,
-        "head_sha": HEAD,
+        "head_sha": head,
         "reviewer_route": "review/other-family",
         "reviewer_family": "other",
         "review_status": "PASS",
         "review_digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
         "raw_ref": str(raw_path),
-        "head_at_start": HEAD,
-        "head_at_end": HEAD,
+        "head_at_start": head,
+        "head_at_end": head,
         "diff_digest": "sha256:" + ("d" * 64),
         "findings_lost": 0,
         "unresolved_findings": 0,
@@ -317,6 +314,7 @@ def _seed_to(repo: Path, home: Path, target: StoryState) -> None:
                     "base_branch": "main",
                     "head": HEAD,
                     "consumed_head": HEAD,
+                    "pr_url": PR_URL,
                 },
             )
         return StageResult(event, {"ok": True})
@@ -480,9 +478,7 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
     def execute_runner(**kwargs: Any) -> GoldenRunResult:
         run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "events.jsonl").write_text(
-            '{"type":"run_finished","data":{"outcome":"COMPLETE"}}\n'
-        )
+        (run_dir / "events.jsonl").write_text(completed_events(HEAD))
         receipt = run_dir / "receipt.json"
         receipt.write_text(
             json.dumps(
@@ -490,7 +486,7 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
                     "schema": "verdict.receipt.v1",
                     "run_id": kwargs["run_id"],
                     "claimed_outcome": "COMPLETE",
-                    "integration": {"ok": True, "commit": HEAD},
+                    "integration": {"ok": True},
                     "review": {"status": "PASS"},
                 }
             )
@@ -525,7 +521,8 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
             if receipt.get("claimed_outcome") == "COMPLETE"
             else ("BLOCKED", "incomplete")
         ),
-        "receipt_verifier": lambda _run_dir: [],
+        "receipt_verifier": lambda *_args: [],
+        "live_check": lambda request: read_delivery_record(request.run_dir),
         "deliverer": deliverer,
         "pr_reader": lambda _pr_url: {
             "state": "OPEN",
@@ -543,6 +540,7 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
         "merge_reader": lambda _pr_url: {
             "state": "MERGED",
             "head_sha": HEAD,
+            "url": PR_URL,
             "base_branch": "main",
             "repository": identity.repository,
             "pr_number": 99,
@@ -558,7 +556,66 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
     return shared
 
 
-def test_production_wiring_reaches_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _repair_deps(
+    shared: dict[str, Any], run_dir: Path, repository: str, *, died: bool, published: list[str]
+) -> dict[str, Any]:
+    """CI is red on the delivered head; a repair moves the pull request to a green one.
+
+    `verdict story run` supplies no repair ports or repaired review evidence yet (#1436), so this
+    covers how the stages hand over, not a repair that works in production.
+    """
+    live = {"head": HEAD}
+
+    def repair_flow(**_kwargs: Any) -> dict[str, str]:
+        return {"head": REPAIRED, "fixer_family": "fixer"}
+
+    def command(argv: Any, _cwd: Any) -> tuple[int, str]:
+        """Only a fenced push of the repair to the delivered branch moves the pull request."""
+        if list(argv[:2]) == ["git", "push"]:
+            lease = f"--force-with-lease=refs/heads/{BRANCH}:{live['head']}"
+            if list(argv[2:]) != [lease, "origin", f"{REPAIRED}:refs/heads/{BRANCH}"]:
+                return 1, "stale info"
+            live["head"] = REPAIRED
+            _write_ready_evidence(run_dir, repository, REPAIRED)
+        return 0, "passed"
+
+    def checks(head: str) -> dict[str, Any]:
+        green = head == REPAIRED
+        conclusion = "success" if green else "failure"
+        return {
+            "state": "green" if green else "red",
+            "head_sha": head,
+            "checks": [{"name": "lint", "status": "completed", "conclusion": conclusion}],
+        }
+
+    def deliverer(request: Any, **kwargs: Any) -> DeliverOutcome:
+        """What the delivery service returns and records when its gate finds red checks."""
+        outcome = shared["deliverer"](request, **kwargs)
+        _write_delivery(run_dir, story_id=run_dir.name, ready_reason="ci_red")
+        published.append(run_dir.name)
+        if died:
+            raise SimulatedCrash
+        return replace(outcome, ready=False, ready_reason="ci_red")
+
+    return shared | {
+        "deliverer": deliverer,
+        "pr_reader": lambda url: {**shared["pr_reader"](url), "head_sha": live["head"]},
+        "merge_reader": lambda url: {**shared["merge_reader"](url), "head_sha": live["head"]},
+        "check_reader": checks,
+        "repair_policy": RepairPolicy(ci=CiAdmission(repair=True)),
+        "repair_command": ["pytest", "-q"],
+        "repair_command_exec": command,
+        "repair_worktree_create": lambda _head, path: path.mkdir(parents=True) or path,
+        "repair_flow": repair_flow,
+        "repair_check_reader": lambda _worktree: checks(REPAIRED)["checks"],
+    }
+
+
+@pytest.mark.parametrize("repaired", [False, True])
+@pytest.mark.parametrize("takeover", [False, True])
+def test_production_wiring_reaches_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, takeover: bool, repaired: bool
+) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
     repo = tmp_path / "repo"
@@ -567,6 +624,13 @@ def test_production_wiring_reaches_done(tmp_path: Path, monkeypatch: pytest.Monk
     evidence = tmp_path / "closeout.md"
     evidence.write_text("accepted\n", encoding="utf-8")
     shared = _production_deps(repo, home, evidence)
+    identity = resolve_repository(repo)
+    run_dir = home / "repos" / identity.key / "runs" / f"story-42-{DIGEST[:12]}"
+    published: list[str] = []
+    if repaired:
+        shared = _repair_deps(
+            shared, run_dir, identity.repository, died=takeover, published=published
+        )
     ports = build_ports(
         42,
         home=home,
@@ -578,6 +642,7 @@ def test_production_wiring_reaches_done(tmp_path: Path, monkeypatch: pytest.Monk
         verify_deps_override=shared,
         deliver_deps_override=shared,
         wait_checks_deps_override=shared,
+        ci_repair_deps_override=shared,
         ready_deps_override=shared,
         wait_merge_deps_override=shared,
         closeout_deps_override=shared,
@@ -590,14 +655,13 @@ def test_production_wiring_reaches_done(tmp_path: Path, monkeypatch: pytest.Monk
         StoryState.VERIFY,
         StoryState.DELIVER,
         StoryState.WAIT_CHECKS,
+        StoryState.CI_REPAIR,
         StoryState.READY,
         StoryState.WAIT_MERGE,
         StoryState.CLOSEOUT,
     )
     for state in path:
         assert not isinstance(ports.stage(state), NotInstalled), state
-
-    identity = resolve_repository(repo)
 
     def specify(ctx: Any) -> StageResult:
         if ctx.state is StoryState.SPECIFY:
@@ -618,19 +682,9 @@ def test_production_wiring_reaches_done(tmp_path: Path, monkeypatch: pytest.Monk
         resolver=resolve_repository,
         specify=specify,
         stages={
+            # Every stage after the design is the one that production builds.
+            **{state: ports.stage(state) for state in path[2:]},
             StoryState.WAIT_APPROVAL: specify,
-            StoryState.PLAN: make_plan_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.EXECUTE: make_execute_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.VERIFY: make_verify_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.DELIVER: make_deliver_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.WAIT_CHECKS: make_wait_checks_port(
-                root=repo, home=home, issue=42, deps=shared
-            ),
-            StoryState.READY: make_ready_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.WAIT_MERGE: make_wait_merge_port(
-                root=repo, home=home, issue=42, deps=shared
-            ),
-            StoryState.CLOSEOUT: ports.stage(StoryState.CLOSEOUT),
         },
         reconcile_run=ports.reconcile_run,
         runner=lambda argv, **kwargs: subprocess.run(
@@ -639,15 +693,39 @@ def test_production_wiring_reaches_done(tmp_path: Path, monkeypatch: pytest.Monk
     )
     result = None
     for _ in range(24):
-        result = advance(repo, 42, ports=wired)
+        try:
+            result = advance(repo, 42, ports=wired)
+        except SimulatedCrash:
+            died = True  # After the red delivery was recorded; the next owner adopts it.
+        else:
+            died = takeover and result.state is StoryState.WAIT_MERGE
+        if died:
+            # The owner died holding the lease, so the next advance recovers first.
+            held = StageLedger(home / "repos" / identity.key / "lifecycle", run_dir.name)
+            held.append("lease", {"action": "acquire"}, fence=held.fold()[-1].fence + 1)
+            continue
         if result.state in {StoryState.DONE, StoryState.BLOCKED, StoryState.FAILED}:
             break
     assert result is not None
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
     if result.state is not StoryState.DONE:
-        ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
         reasons = [entry.fields for entry in ledger.fold() if entry.kind == "transition"]
         raise AssertionError(f"{result.state}: {reasons[-3:]}")
-    assert result.state is StoryState.DONE
+    head = REPAIRED if repaired else HEAD
+    entries = ledger.fold()
+    waits = [e.fields for e in entries if e.fields.get("event") == "merge_wait_started"]
+    assert [wait["evidence"]["head"] for wait in waits] == [head]
+    assert [e.fields["head"] for e in entries if e.kind == "merge_observed"] == [head]
+    resumed = [
+        e.fields["evidence"]["resume_state"]
+        for e in entries
+        if e.fields.get("event") == "recovery_completed"
+    ]
+    assert resumed == (["DELIVER"] * repaired + ["WAIT_MERGE"]) * takeover
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.integration_commit == HEAD
+    assert record.ready is not repaired
+    assert len(published) == int(repaired)
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process signals")

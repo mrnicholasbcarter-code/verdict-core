@@ -13,7 +13,12 @@ import pytest
 from test_story_execute_stage import APPROVAL, FakeIntake, _graph, _init_repo, _plan_deps
 
 from verdict.orchestration.contracts import EligibilityStage, RouteVerdict, WorkGraph
-from verdict.orchestration.receipt import EventLog, verify_run_receipt, write_run_receipt
+from verdict.orchestration.receipt import (
+    EventLog,
+    verify_run_receipt,
+    verify_run_receipt_from_bytes,
+    write_run_receipt,
+)
 from verdict.orchestration.recovery import FailureIntelligence
 from verdict.orchestration.run import run_golden_path
 from verdict.orchestration.runtime import NodeRun
@@ -966,6 +971,26 @@ def test_replanned_checkpoint_and_receipt_isolation(
         restore_checkpoint(run.ledger, {"foreign": NodeRun(graph.nodes[0])}, set(), supervisor)
 
 
+def test_replanned_receipt_is_checked_against_the_bytes_already_read(
+    preflight_block: BlockedRun,
+) -> None:
+    """A resume that appends after the read changes neither the receipt nor the events checked."""
+    run = preflight_block
+    graph = _published(run)
+    log = EventLog(run.run_dir / "events.jsonl")
+    log.emit("run_started", run_id=run.run_dir.name, goal=graph.goal)
+    log.emit("run_finished", outcome="BLOCKED", reason="cancelled")
+    receipt = write_run_receipt(run.run_dir).read_bytes()
+    events = log.path.read_bytes()
+    with log.path.open("ab") as stream:
+        stream.write(b'{"seq": ')  # A second read would find a line that is still being written.
+    assert verify_run_receipt(run.run_dir, repair=False)
+    (run.run_dir / "receipt.json").write_bytes(b"{")
+    assert not verify_run_receipt_from_bytes(receipt, events, run.run_dir)
+    assert verify_run_receipt_from_bytes(receipt, log.path.read_bytes(), run.run_dir)
+    assert verify_run_receipt_from_bytes(b"{", events, run.run_dir)
+
+
 def test_replanned_receipt_does_not_inherit_reused_node_failure(
     preflight_block: BlockedRun,
 ) -> None:
@@ -1001,6 +1026,7 @@ def test_replanned_receipt_does_not_inherit_reused_node_failure(
         "foreign_node",
         "stale_fence",
         "orphan_request",
+        "deep_row",
     ],
 )
 def test_replanned_proof_tampering_blocks_execution_and_verification(
@@ -1036,6 +1062,9 @@ def test_replanned_proof_tampering_blocks_execution_and_verification(
         events.emit("run_started", run_id="other", goal=graph.goal)
     elif case == "foreign_node":
         events.emit("dispatch", "client", route_id="cc/unexpected", attempt=1)
+    elif case == "deep_row":
+        path = run.run_dir / "events.jsonl"
+        path.write_bytes(path.read_bytes() + b"[" * 200_000 + b"]" * 200_000 + b"\n")
     elif case == "missing_ledger":
         run.ledger.path.unlink()
     else:

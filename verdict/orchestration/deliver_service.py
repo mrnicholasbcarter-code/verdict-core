@@ -57,7 +57,7 @@ from verdict.orchestration.deliver_publish import (
 )
 from verdict.orchestration.deliver_publish import check_worktree_at_commit as _check_worktree
 from verdict.orchestration.deliver_publish import publish_branch_and_pr as _publish
-from verdict.orchestration.deliver_render import render_pull_request
+from verdict.orchestration.deliver_render import describes_run, render_pull_request
 from verdict.orchestration.deliver_worktree import (
     DeliveryBusyError,
     DeliveryWorktree,
@@ -137,6 +137,8 @@ class DeliverRunRequest(DeliverRequest):
     repo_root: Path | None = None
     #: Expected intake content digest when known (checked against binding when present).
     content_digest: str | None = None
+    #: The commit, receipt digest and events digest VERIFY sealed. Only that run is published.
+    sealed_run: tuple[str, str, str] | None = None
     ci_deadline_s: float = DEFAULT_CI_DEADLINE_S
     ci_repair_attempts: int = 2
     run_ready_gate: bool = True
@@ -1150,6 +1152,90 @@ def _row2_identity_reason(
     return "", lineage
 
 
+def _shows_sealed_run(
+    snap: PrSnapshot,
+    plan: DeliverPlan,
+    *,
+    pr_url: str,
+    head_sha: str,
+    origin_repo: str,
+    run_dir: Path,
+) -> bool:
+    """True for the open pull request of this run, on its sealed or current repair head."""
+    reason, _lineage = _row2_identity_reason(
+        snap,
+        plan=plan,
+        origin_repo=origin_repo,
+        pending=None,
+        correlation_ok=snap.url == pr_url,
+        run_dir=run_dir,
+    )
+    return (
+        not reason and snap.head_sha.lower() == head_sha.lower() and describes_run(snap.body, plan)
+    )
+
+
+def _ready_head_proven(run_dir: Path, record: DeliveryRecord, head: str, repository: str) -> bool:
+    """True when ``head`` is the one this ready record covers, not only the current repair head."""
+    if not record.ready_evidence_digest:
+        return head.lower() == record.integration_commit.lower()
+    try:
+        ev = _read_delivery_evidence(run_dir)
+    except (ValueError, OSError):
+        return False
+    return (
+        ev is not None
+        and _digest(json.dumps(ev.to_dict(), sort_keys=True).encode())
+        == record.ready_evidence_digest
+        and _evidence_valid_for(ev, repository=repository, pr_url=record.pr_url, head_sha=head)
+    )
+
+
+def _record_shown_live(
+    run_dir: Path, record: DeliveryRecord, plan: DeliverPlan, live: PrSnapshot | None, repo: str
+) -> bool:
+    """True when ``live`` is the recorded pull request, still showing the sealed run."""
+    # A record that is not ready describes the draft that failed its checks.
+    return (
+        live is not None
+        and live.is_draft is (not record.ready)
+        and _shows_sealed_run(
+            live,
+            plan,
+            pr_url=record.pr_url,
+            head_sha=live.head_sha,
+            origin_repo=repo,
+            run_dir=run_dir,
+        )
+        and (not record.ready or _ready_head_proven(run_dir, record, live.head_sha, repo))
+    )
+
+
+def delivery_shown_live(
+    request: DeliverRunRequest, *, runner: CommandRunner | None = None
+) -> DeliveryRecord | None:
+    """The delivery record, if GitHub shows its pull request as recorded. Changes nothing."""
+    run_dir = Path(request.run_dir)
+    plan = plan_delivery(request)
+    if (
+        not isinstance(plan, DeliverPlan)
+        or (plan.integration_commit, plan.receipt_digest, plan.events_digest) != request.sealed_run
+    ):
+        return None
+    identity = resolve_repository(Path(request.repo_root or Path.cwd()).expanduser())
+    record = read_delivery_record(run_dir)
+    if (
+        record is None
+        or not _same_repo_safe(request.repository or "", identity.repository)
+        or _record_mismatches(record, plan, identity.repository)
+    ):
+        return None
+    live = read_pr_snapshot(
+        runner or run_command, record.pr_url, repository=identity.repository, cwd=identity.root
+    )
+    return record if _record_shown_live(run_dir, record, plan, live, identity.repository) else None
+
+
 def _readback_confirms_ready(
     snap: PrSnapshot | None, *, plan: DeliverPlan, pr_url: str, head_sha: str, origin_repo: str
 ) -> bool:
@@ -1423,6 +1509,8 @@ def _gate_and_mark_draft(
             success_message="draft pull request recorded without ready gate",
         )
 
+    sealed = getattr(request, "sealed_run", None) is not None
+    not_sealed = False
     review_wt: ReviewWorktree | None = None
     gate: PrReadyOutcome
     extra: ReviewResult | None = None
@@ -1460,6 +1548,33 @@ def _gate_and_mark_draft(
                         polls=ev.polls,
                         extra_review=ev.extra_review,
                     )
+                # Review and CI took a while; the pull request was last read before them.
+                if sealed:
+                    nonlocal not_sealed
+                    live = read_pr_snapshot(
+                        active_runner, pr_url, repository=origin_repo, cwd=gate_cwd
+                    )
+                    if (
+                        live is None
+                        or live.is_draft is not True
+                        or not _shows_sealed_run(
+                            live,
+                            plan,
+                            pr_url=pr_url,
+                            head_sha=head_sha,
+                            origin_repo=origin_repo,
+                            run_dir=run_dir,
+                        )
+                    ):
+                        not_sealed = True
+                        return PrReadyOutcome(
+                            False,
+                            PrReadyReason.INVALID_REQUEST,
+                            "the pull request no longer shows the sealed run",
+                            review_ran=ev.review_ran,
+                            polls=ev.polls,
+                            extra_review=ev.extra_review,
+                        )
                 # Review worktree removed (or retained if holders exist) before gh pr ready.
                 review_stack.close()
                 evidence = _DeliveryEvidence(
@@ -1518,6 +1633,23 @@ def _gate_and_mark_draft(
         else ()
     )
 
+    if not_sealed:
+        # No finished record: the pending one lets a retry go on once the pull request is right.
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value,
+                message=gate.message,
+                pr_url=pr_url,
+                title=title,
+                body=body,
+                created=created_flag,
+                branch=branch,
+            ),
+            rev_retained,
+        )
+
     if gate.reason == PrReadyReason.RECORD_WRITE_FAILED:
         rf_err = _ready_fields_from_pr(
             plan, gate, ready=False, ready_reason=DeliverServiceReason.RECORD_WRITE_FAILED.value
@@ -1567,7 +1699,7 @@ def _gate_and_mark_draft(
     snap2 = read_pr_snapshot(active_runner, pr_url, repository=origin_repo, cwd=gate_cwd)
     if not _readback_confirms_ready(
         snap2, plan=plan, pr_url=pr_url, head_sha=head_sha, origin_repo=origin_repo
-    ):
+    ) or (sealed and not describes_run(snap2.body if snap2 is not None else None, plan)):
         rf_u = _ready_fields_from_pr(
             plan, gate, ready=False, ready_reason=DeliverServiceReason.READY_UNPROVEN.value
         )
@@ -1732,6 +1864,31 @@ def _adopt_ready_pr(
                 message=ev.message or reason_code,
                 pr_url=snapshot.url,
                 ready=False,
+                title=title,
+                body=body,
+                created=created_flag,
+                branch=plan.head_branch,
+            ),
+            rev_retained,
+        )
+
+    # The review and checks take minutes; record only what the pull request still shows.
+    current = read_pr_snapshot(active_runner, snapshot.url, repository=origin_repo, cwd=origin_root)
+    confirmed = _readback_confirms_ready(
+        current, plan=plan, pr_url=snapshot.url, head_sha=snapshot.head_sha, origin_repo=origin_repo
+    )
+    if confirmed and current is not None and getattr(request, "sealed_run", None) is not None:
+        confirmed = describes_run(current.body, plan)
+    if not confirmed:
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.READY_UNPROVEN.value,
+                message="the pull request changed while its head was revalidated",
+                pr_url=snapshot.url,
+                ready=False,
+                ready_reason=DeliverServiceReason.READY_UNPROVEN.value,
                 title=title,
                 body=body,
                 created=created_flag,
@@ -1934,6 +2091,48 @@ def _run_fresh_delivery(
             retained_push,
         )
 
+    if getattr(request, "sealed_run", None) is not None:
+        # GitHub cannot create a pull request for a head only if it is still that head, so the
+        # branch can move after the push, and the lookup can return a fork's pull request.
+        # Check what GitHub has now, and record nothing that is not the sealed run.
+        # A draft left on another head stays open: what to do with it is #1793.
+        live = read_pr_snapshot(active_runner, pub.pr_url, repository=origin_repo, cwd=origin_root)
+        identity_reason, _lineage = _row2_identity_reason(
+            live,
+            plan=plan,
+            origin_repo=origin_repo,
+            pending=None,
+            correlation_ok=live is not None and live.url == pub.pr_url,
+            run_dir=run_dir,
+        )
+        # A repair head is fine when a delivery resumes, but it is not what was just published.
+        if not identity_reason and (
+            live is None or live.head_sha.lower() != plan.integration_commit.lower()
+        ):
+            identity_reason = DeliverServiceReason.HEAD_MOVED.value
+        # Only the ready gate may take the pull request out of draft, and it has not run yet.
+        if not identity_reason and (live is None or live.is_draft is not True):
+            identity_reason = DeliverServiceReason.PR_NOT_DRAFT.value
+        # A draft found by its branch may describe an earlier run that ended on the same commit,
+        # and the description of a new one can be replaced before it is read back.
+        if not identity_reason and (live is None or not describes_run(live.body, plan)):
+            identity_reason = DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value
+        if identity_reason:
+            return _attach_retained(
+                _outcome(
+                    plan,
+                    DeliverStatus.REFUSED,
+                    reason=identity_reason,
+                    message="the published pull request does not carry the sealed run",
+                    pr_url=pub.pr_url,
+                    title=rendered.title,
+                    body=rendered.body,
+                    created=pub.created,
+                    branch=pub.branch,
+                ),
+                retained_push,
+            )
+
     stamp = _timestamp(clock or _utc_now)
     pending = _DeliveryPending(
         run_id=plan.run_id,
@@ -2056,6 +2255,20 @@ def _run_resume_delivery(
         correlation_ok=correlation_ok,
         run_dir=run_dir,
     )
+    # A repair head counts only after a finished delivery, and a ready pull request only after a
+    # pending one: that is the order in which they are written. An unsealed delivery writes the
+    # same records without reading the description, so a sealed one always checks it.
+    if (
+        not reason_code
+        and snapshot is not None
+        and getattr(request, "sealed_run", None) is not None
+    ):
+        if existing is None and snapshot.head_sha.lower() != plan.integration_commit.lower():
+            reason_code = DeliverServiceReason.HEAD_MOVED.value
+        elif existing is None and pending is None and snapshot.is_draft is not True:
+            reason_code = DeliverServiceReason.PR_NOT_DRAFT.value
+        elif not describes_run(snapshot.body, plan):
+            reason_code = DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value
     if reason_code:
         status = (
             DeliverStatus.FAILED
@@ -2198,6 +2411,15 @@ def deliver_run(
     if isinstance(decision, DeliverRefusal):
         return _refused(decision)
     plan = decision
+    sealed = getattr(request, "sealed_run", None)
+    planned = (plan.integration_commit, plan.receipt_digest, plan.events_digest)
+    if sealed is not None and planned != sealed:
+        return _outcome(
+            plan,
+            DeliverStatus.REFUSED,
+            reason="receipt_mismatch",
+            message="the run changed after it was sealed",
+        )
     run_dir = Path(request.run_dir)
     dry_run = bool(getattr(request, "dry_run", False))
     repo_root = getattr(request, "repo_root", None)
@@ -2280,6 +2502,20 @@ def deliver_run(
                         pr_url=existing.pr_url,
                     )
                 if existing.ready:
+                    # An unsealed delivery records a pull request without reading what it says.
+                    live = sealed and read_pr_snapshot(
+                        active_runner, existing.pr_url, repository=origin_repo, cwd=origin_root
+                    )
+                    if sealed and not _record_shown_live(
+                        run_dir, existing, plan, live or None, origin_repo
+                    ):
+                        return _outcome(
+                            plan,
+                            DeliverStatus.FAILED,
+                            reason=DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value,
+                            message="the delivered pull request does not show the sealed run",
+                            pr_url=existing.pr_url,
+                        )
                     _remove_transients(run_dir)
                     return _outcome(
                         plan,

@@ -192,6 +192,7 @@ def test_research_base_read_failure_is_blocked_and_persisted(tmp_path: Path) -> 
         ({"merge_commit_on_base": "yes"}, "merged_head_mismatch"),
         ({"repository": "other/repo"}, "merged_head_mismatch"),
         ({"pr_number": 11}, "merged_head_mismatch"),
+        ({"pr_url": "https://github.com/acme/project/pull/11"}, "merged_head_mismatch"),
     ],
 )
 def test_installed_stages_and_external_merge(
@@ -211,7 +212,13 @@ def test_installed_stages_and_external_merge(
         commands.append(argv)
         return subprocess.CompletedProcess(argv, 0, stdout=next(revisions))
 
-    target = {"repository": REPOSITORY, "base_branch": "main", "head": "h", "pr_number": 10}
+    target = {
+        "repository": REPOSITORY,
+        "base_branch": "main",
+        "head": "h",
+        "pr_number": 10,
+        "pr_url": "https://github.com/acme/project/pull/10",
+    }
     events = {
         StoryState.SPECIFY: (E.DESIGN_STARTED, {}),
         StoryState.WAIT_APPROVAL: (E.DESIGN_APPROVED, {"design_digest": "approved"}),
