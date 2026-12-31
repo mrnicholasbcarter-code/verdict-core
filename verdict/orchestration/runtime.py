@@ -1254,6 +1254,8 @@ class DagRuntime:
                     if task in done:
                         del pending[node_id]
                         if task.cancelled():
+                            # Cancelled during its probe, before the dispatch block frees it.
+                            self.inflight.pop(node_id, None)
                             continue
                         exc = task.exception()
                         if exc is not None:  # isolation: a crashed driver blocks only its node
@@ -1281,6 +1283,7 @@ class DagRuntime:
                 task.cancel()
             if pending:
                 await asyncio.gather(*pending.values(), return_exceptions=True)
+            self.inflight.clear()  # every driver has ended, however the run stopped
         return await self._conclude()
 
     def _ready(self) -> list[str]:
@@ -2225,11 +2228,18 @@ class DagRuntime:
         origin = executor_gateway_origin(self.executor, node_id, route_id=route_id, cwd=cwd)
         if release:
             release_executor_origin_pin(self.executor, node_id, route_id=route_id, cwd=cwd)
-        return dispatch_origin_problem(
+        problem = dispatch_origin_problem(
             origin,
             gateway_origin=self.dispatch_authority.gateway_origin,
             worker_serve_origin=self.dispatch_authority.worker_serve_origin,
         )
+        if problem is not None:
+            from verdict.orchestration.model_preflight import _effective_executor
+
+            # A refused address must not stay approved for a sibling's probe.
+            sender = _effective_executor(self.executor, node_id)
+            getattr(sender, "_checked_origins", set()).discard(origin)
+        return problem
 
     def _deny_probe(self, run: NodeRun, route_id: str, problem: str) -> None:
         """Block the node before its probe: no route change fixes the executor's address."""
@@ -2406,9 +2416,10 @@ class DagRuntime:
                             # Files were written into the worktree: invalidate the
                             # cached research pack so the next attempt re-reads the
                             # restored state rather than the base-revision snapshot.
-                            pack_path = self.run_dir / "context_artifacts" / f"{node.node_id}.json"
-                            with contextlib.suppress(OSError):
-                                pack_path.unlink(missing_ok=True)
+                            with contextlib.suppress(OSError):  # includes IsolationError
+                                context_artifact_path(self.run_dir, f"{node.node_id}.json").unlink(
+                                    missing_ok=True
+                                )
             self.inflight[node.node_id] = run.route_id
             origin_pinned = False
             try:
@@ -2980,7 +2991,10 @@ class DagRuntime:
         if not failed:
             updated = withdraw_contradicted(pack, verified_text, node_id=node.node_id)
             if updated.pack_id != pack.pack_id:
-                save_global_pack(self.run_dir, updated)
+                try:
+                    save_global_pack(self.run_dir, updated)
+                except (GlobalPackError, OSError, ValueError):
+                    return  # advisory: a failed save must not undo a validated node
                 withdrawn = [
                     item.item_id
                     for item in updated.items

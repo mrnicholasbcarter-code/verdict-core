@@ -376,6 +376,37 @@ async def test_cancel_node_no_replacement_dependents_blocked(repo: Path, tmp_pat
     assert any(e.get("kind") == "cancel_node" and e.get("accepted") is True for e in control_events)
 
 
+@pytest.mark.parametrize("action", ["cancel_node", "cancel_run"])
+@pytest.mark.asyncio
+async def test_cancel_during_the_route_probe_frees_the_route(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """A node cancelled while its route is probed must not keep that route counted as busy."""
+    import asyncio
+
+    graph = _graph(_node("a"))
+    run_dir = tmp_path / "run"
+    run_dir.mkdir(exist_ok=True)
+    busy_during_probe: list[dict[str, str]] = []
+
+    async def probe_until_cancelled(*args: object, **kwargs: object) -> None:
+        busy_during_probe.append(dict(rt.inflight))
+        request_control(
+            run_dir, action, node_id="a" if action == "cancel_node" else None, graph=graph
+        )
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(
+        "verdict.orchestration.model_preflight.qualify_before_dispatch", probe_until_cancelled
+    )
+    rt = _runtime(repo, tmp_path, graph, ScriptedExecutor({("a", "*"): "ok"}))
+    await asyncio.wait_for(rt.run(), 20)
+    assert "a" in busy_during_probe[0]
+    if action == "cancel_node":
+        assert rt.nodes["a"].state is NodeState.BLOCKED
+    assert rt.inflight == {}
+
+
 @pytest.mark.asyncio
 async def test_retry_node_accepted_within_budget(repo: Path, tmp_path: Path) -> None:
     """retry_node on a TERMINAL_FAILURE node within budget -> accepted, node replanned."""

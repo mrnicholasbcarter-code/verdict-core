@@ -119,6 +119,33 @@ def test_isolating_twice_keeps_the_callers_git_configuration() -> None:
     assert twice["GIT_CONFIG_COUNT"] == "3"
 
 
+def test_an_inherited_login_header_is_emptied() -> None:
+    env = isolate_worker_env(
+        "worker",
+        {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "http.https://github.com/.extraHeader",
+            "GIT_CONFIG_VALUE_0": "Authorization: basic fake-operator-login",
+        },
+    )
+    assert env["GIT_CONFIG_VALUE_0"] == ""
+
+
+@pytest.mark.parametrize("key", ["http.extraheader", "credential.helper"])
+@pytest.mark.parametrize("count", ["1", "not-a-number"])
+def test_git_config_past_the_count_is_dropped(count: str, key: str) -> None:
+    env = isolate_worker_env(
+        "worker",
+        {
+            "GIT_CONFIG_COUNT": count,
+            "GIT_CONFIG_KEY_7": key,
+            "GIT_CONFIG_VALUE_7": "fake-operator-login",
+        },
+    )
+    assert "GIT_CONFIG_KEY_7" not in env
+    assert "GIT_CONFIG_VALUE_7" not in env
+
+
 def test_missing_env_or_unknown_role_is_refused() -> None:
     with pytest.raises(IsolationError, match="environment missing"):
         isolate_worker_env("scout", None)

@@ -109,7 +109,8 @@ class FakeReviewer:
 
     def __call__(self, request: CrossFamilyReviewRequest) -> ReviewResult:
         self.requests.append(request)
-        return ReviewResult("PASS", "ocr", "gm/gemini-3")
+        heads = {"head_at_start": request.head_sha, "head_at_end": request.head_sha}
+        return ReviewResult("PASS", "ocr", "gm/gemini-3", attempts=({"status": "PASS", **heads},))
 
 
 def _spy_gate(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
