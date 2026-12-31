@@ -57,7 +57,7 @@ from verdict.orchestration.deliver_publish import (
 )
 from verdict.orchestration.deliver_publish import check_worktree_at_commit as _check_worktree
 from verdict.orchestration.deliver_publish import publish_branch_and_pr as _publish
-from verdict.orchestration.deliver_render import render_pull_request
+from verdict.orchestration.deliver_render import describes_run, render_pull_request
 from verdict.orchestration.deliver_worktree import (
     DeliveryBusyError,
     DeliveryWorktree,
@@ -1959,11 +1959,10 @@ def _run_fresh_delivery(
         if not identity_reason and (live is None or live.is_draft is not True):
             identity_reason = DeliverServiceReason.PR_NOT_DRAFT.value
         # A draft found by its branch may describe an earlier run that ended on the same commit.
-        described = (live.body if live is not None else None) or ""
         if (
             not identity_reason
             and not pub.created
-            and (plan.receipt_digest not in described or plan.events_digest not in described)
+            and (live is None or not describes_run(live.body, plan))
         ):
             identity_reason = DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value
         if identity_reason:
@@ -2117,6 +2116,8 @@ def _run_resume_delivery(
             reason_code = DeliverServiceReason.HEAD_MOVED.value
         elif snapshot.is_draft is not True:
             reason_code = DeliverServiceReason.PR_NOT_DRAFT.value
+        elif not describes_run(snapshot.body, plan):
+            reason_code = DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value
     if reason_code:
         status = (
             DeliverStatus.FAILED

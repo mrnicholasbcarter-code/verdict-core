@@ -358,7 +358,7 @@ def _real_run(**kwargs: Any) -> GoldenRunResult:
 def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resumed: bool
 ) -> None:
-    """With the real receipt verifier, even when the log grows after VERIFY read it."""
+    """With the real receipt verifier, even when both files change after VERIFY read them."""
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "t")
         monkeypatch.setenv(f"GIT_{role}_EMAIL", "t@example.org")
@@ -371,6 +371,7 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     monkeypatch.setattr(f"{__name__}._graph", lambda: replace(graph, nodes=(node,)))
     monkeypatch.setattr(f"{__name__}._execute_deps", lambda: approved | {"runner": _real_run})
     snapshots: list[bytes] = []
+    receipts: list[bytes] = []
 
     def read_then_resume(path: Path) -> bytes:
         raw = path.read_bytes()
@@ -378,6 +379,10 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
             snapshots.append(raw)
             if resumed:
                 path.write_bytes(raw + _finished(10**6, "a" * 40))
+        else:
+            receipts.append(raw)
+            if resumed:
+                path.write_bytes(b"{}")
         return raw
 
     monkeypatch.setattr(
@@ -388,7 +393,9 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     assert result.state is StoryState.DELIVER
     sealed = next(e.fields for e in ledger.fold() if e.kind == "run_sealed")
     run_dir = home / "repos" / resolve_repository(repo).key / "runs" / result.story_id
-    assert len(snapshots) == 1
+    assert (len(snapshots), len(receipts)) == (1, 1)
+    assert sealed["receipt_digest"] == "sha256:" + hashlib.sha256(receipts[0]).hexdigest()
+    (run_dir / "receipt.json").write_bytes(receipts[0])
     assert sealed["events_digest"] == "sha256:" + hashlib.sha256(snapshots[0]).hexdigest()
     (run_dir / "events.jsonl").write_bytes(snapshots[0])
     pushes: list[str] = []

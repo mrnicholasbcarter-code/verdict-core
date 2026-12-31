@@ -438,6 +438,7 @@ def prove_replan(
         IndexError,
         StopIteration,
         OverflowError,
+        RecursionError,
     ) as exc:
         raise ValueError("replan_not_proven") from exc
 
@@ -858,5 +859,6 @@ def current_generation(
         IndexError,
         StopIteration,
         OverflowError,
+        RecursionError,
     ) as exc:
         raise OrchestrationError("replan_generation_unverifiable") from exc

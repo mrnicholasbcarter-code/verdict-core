@@ -361,11 +361,51 @@ def test_a_ready_pull_request_known_only_by_its_marker_is_not_the_sealed_deliver
     assert not (run_dir / PENDING_FILE).exists()
 
 
-@pytest.mark.parametrize("missing", [None, 0, 1])
-def test_a_reused_draft_must_describe_the_sealed_run(tmp_path: Path, missing: int | None) -> None:
+def _digest_body(receipt: str, events: str, *, damage: str = "") -> str:
+    """The digest lines of a rendered body, damaged one way."""
+    if damage == "elsewhere":  # The right values, but not where the body states its run.
+        return f"Replaces {receipt} and {events}"
+    lines = {"receipt": f"- Receipt digest: `{receipt}`", "events": f"- Events digest: `{events}`"}
+    if damage in lines:
+        lines[damage] = lines[damage][:-65] + "0" * 64 + "`"
+    if damage == "conflicting":
+        lines["other"] = f"- Receipt digest: `sha256:{'0' * 64}`"
+    return "\r\n".join(["## Receipt", "", *lines.values(), ""])
+
+
+DAMAGED_BODIES = ["receipt", "events", "elsewhere", "conflicting"]
+
+
+@pytest.mark.parametrize("damage", ["", *DAMAGED_BODIES])
+def test_a_draft_known_only_by_its_marker_must_describe_the_sealed_run(
+    tmp_path: Path, damage: str
+) -> None:
+    run_dir = _make_run(tmp_path)
+    (run_dir / "pr-create.intent").write_text("ab" * 16, encoding="ascii")
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    marker = f"<!-- verdict-create:{'ab' * 16} -->"
+    body = _digest_body(*digests, damage=damage) + "\r\n" + marker
+    runner = ReadyGhRunner(body=body)
+    row = {"number": 77, "url": PR_URL, "state": "OPEN", "isDraft": True}
+    row |= {"headRefOid": INTEGRATION, "body": body}
+    runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), run_ready_gate=False
+    )
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    if not damage:
+        assert outcome.status is DeliverStatus.DELIVERED
+        return
+    assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, "delivery_record_mismatch")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
+@pytest.mark.parametrize("damage", ["", *DAMAGED_BODIES])
+def test_a_reused_draft_must_describe_the_sealed_run(tmp_path: Path, damage: str) -> None:
     run_dir = _make_run(tmp_path)
     digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
-    body = " ".join(digest for index, digest in enumerate(digests) if index != missing)
+    body = _digest_body(*digests, damage=damage)
     runner = ReadyGhRunner(body=body)
     row = {"number": 77, "url": PR_URL, "isDraft": True, "headRefOid": INTEGRATION}
     row |= {"headRepository": {"nameWithOwner": runner.repo_slug}, "baseRefName": "main"}
@@ -376,7 +416,7 @@ def test_a_reused_draft_must_describe_the_sealed_run(tmp_path: Path, missing: in
     )
     outcome = deliver_run(request, runner=runner, clock=_clock)
     assert not outcome.created
-    if missing is None:
+    if not damage:
         assert outcome.status is DeliverStatus.DELIVERED
         return
     assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "delivery_record_mismatch")

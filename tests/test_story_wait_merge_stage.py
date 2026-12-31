@@ -410,18 +410,22 @@ def _repaired(ctx: Any) -> StageResult:
     [({}, StoryState.CLOSEOUT)]
     + [
         ({field: value}, StoryState.BLOCKED)
-        for field, value in {
-            "baseRefName": None,
-            "headRefOid": OTHER,
-            "url": PR_URL + "0",
-            "mergeCommit": None,
-        }.items()
+        for field, value in [
+            ("baseRefName", None),
+            ("baseRefName", ...),
+            ("headRefOid", OTHER),
+            ("headRefOid", ...),
+            ("url", PR_URL + "0"),
+            ("url", ...),
+            ("mergeCommit", None),
+            ("mergeCommit", ...),
+        ]
     ],
 )
 def test_wait_merge_reads_the_merge_from_github(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: dict[str, Any], state: StoryState
 ) -> None:
-    """Through the production reader: a field GitHub leaves out is never filled in."""
+    """Through the production reader: a field that is null or absent (``...``) is not filled in."""
     answer = {
         "number": 99,
         "url": PR_URL,
@@ -438,7 +442,9 @@ def test_wait_merge_reads_the_merge_from_github(
         assert list(argv[:3]) == ["gh", "pr", "view"]
         assert argv[argv.index("--repo") + 1] == "acme/widgets" and PR_URL in argv
         asked = argv[argv.index("--json") + 1].split(",")
-        return CommandResult(0, json.dumps({key: answer.get(key) for key in asked}))
+        return CommandResult(
+            0, json.dumps({k: answer.get(k) for k in asked if answer.get(k) is not ...})
+        )
 
     repo = tmp_path / "repo"
     _init_repo(repo)
@@ -487,6 +493,44 @@ def test_wait_merge_keeps_the_ready_head_across_takeovers(
     assert result.state is StoryState.CLOSEOUT
     observed = next(entry for entry in ledger.fold() if entry.kind == "merge_observed")
     assert observed.fields["head"] == OTHER
+
+
+def test_a_crash_between_the_live_observation_and_its_transition_is_replayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The live port wrote the observation; the owner died on the very next append."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    merged = {"state": "MERGED", "head_sha": HEAD, "url": PR_URL, "base_branch": "main"}
+    merged |= {"repository": "acme/widgets", "merge_commit": MERGE}
+    live = {"merge_reader": lambda _url: merged}
+    append = StageLedger.append
+
+    def die(self: StageLedger, kind: str, fields: dict[str, Any], **kwargs: Any) -> Any:
+        if kind == "transition" and fields.get("event") == "merge_observed":
+            raise RuntimeError("died before the transition")
+        return append(self, kind, fields, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(StageLedger, "append", die)
+        with pytest.raises(RuntimeError, match="died before"):
+            _drive(repo, home, merge_overrides=live, stop_at=StoryState.CLOSEOUT)
+    identity = resolve_repository(repo)
+    (path,) = (home / "repos" / identity.key / "lifecycle").rglob("*.jsonl")
+
+    def rows() -> list[dict[str, Any]]:
+        entries = [json.loads(line) for line in path.read_text().splitlines()]
+        return [entry for entry in entries if entry["kind"] == "merge_observed"]
+
+    recorded = rows()
+    assert len(recorded) == 1
+
+    def unread(_ctx: Any) -> StageResult:
+        raise AssertionError("the merge was already observed")
+
+    result, _ledger = _drive(repo, home, merge_port=unread, stop_at=StoryState.CLOSEOUT)
+    assert result.state is StoryState.CLOSEOUT
+    assert rows() == recorded
 
 
 @pytest.mark.parametrize("deaths", [0, 2])

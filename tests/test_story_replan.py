@@ -998,6 +998,7 @@ def test_replanned_receipt_does_not_inherit_reused_node_failure(
         "foreign_node",
         "stale_fence",
         "orphan_request",
+        "deep_row",
     ],
 )
 def test_replanned_proof_tampering_blocks_execution_and_verification(
@@ -1033,6 +1034,9 @@ def test_replanned_proof_tampering_blocks_execution_and_verification(
         events.emit("run_started", run_id="other", goal=graph.goal)
     elif case == "foreign_node":
         events.emit("dispatch", "client", route_id="cc/unexpected", attempt=1)
+    elif case == "deep_row":
+        path = run.run_dir / "events.jsonl"
+        path.write_bytes(path.read_bytes() + b"[" * 200_000 + b"]" * 200_000 + b"\n")
     elif case == "missing_ledger":
         run.ledger.path.unlink()
     else:

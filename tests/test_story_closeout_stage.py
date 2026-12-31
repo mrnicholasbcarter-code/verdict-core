@@ -55,7 +55,8 @@ def _port(monkeypatch: pytest.MonkeyPatch, root: Path) -> Any:
     return closeout_stage.make_closeout_port(root=root, home=root / "home", issue=1437)
 
 
-OLD_MERGE = {"repository": "Acme/widgets", "pr_number": 1437}
+MERGE = {"head": "a" * 40, "merge_commit": "b" * 40}
+OLD_MERGE = MERGE | {"repository": "Acme/widgets", "pr_number": 1437}
 
 
 def _ctx(
@@ -65,15 +66,18 @@ def _ctx(
     merged: dict[str, Any] | None = None,
     late: bool = True,
     accepted: bool = True,
+    named: dict[str, Any] | None = None,
     repository: str = "acme/widgets",
 ) -> Any:
     ledger = StageLedger(root / "lifecycle", "story-id")
     waited = {"event": "merge_wait_started", "evidence": {"pr_url": waited_for}}
-    rows = [("transition", waited), ("merge_observed", merged or {"pr_url": PR_URL})]
+    rows = [("transition", waited), ("merge_observed", merged or MERGE | {"pr_url": PR_URL})]
     for kind, fields in rows if late else reversed(rows):
         ledger.append(kind, fields, fence=1)
     if accepted:
-        ledger.append("transition", {"event": "merge_observed"}, fence=1)
+        merge = {key: value for key, value in rows[1][1].items() if key != "pr_url"}
+        merge = merge if named is None else named
+        ledger.append("transition", {"event": "merge_observed", "merge": merge}, fence=1)
     story = SimpleNamespace(repository=repository)
     return SimpleNamespace(story_id="story-id", ledger=ledger, identity=story)
 
@@ -82,14 +86,18 @@ def _ctx(
     "history",
     [
         {"waited_for": PR_URL + "0"},
-        {"merged": {"pr_url": PR_URL + "0"}},
+        {"merged": MERGE | {"pr_url": PR_URL + "0"}},
         {"merged": OLD_MERGE | {"pr_number": 14370}},
         {"merged": OLD_MERGE | {"repository": "acme/other"}},
-        {"merged": {"repository": "acme/widgets"}},
+        {"merged": MERGE | {"repository": "acme/widgets"}},
         {"merged": OLD_MERGE, "repository": "acme/other"},
         {"merged": OLD_MERGE | {"repository": "acme/other"}, "repository": "acme/other"},
         {"late": False},
         {"accepted": False},
+        {"named": {}},
+        {"named": MERGE | {"head": "c" * 40}},
+        {"named": MERGE | {"merge_commit": "c" * 40}},
+        {"named": MERGE | {"pr_number": 14370}},
     ],
 )
 def test_closeout_refuses_evidence_for_another_pull_request(
