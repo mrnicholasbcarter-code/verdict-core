@@ -6,20 +6,27 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.deliver import DeliverPlan, plan_delivery
+from verdict.orchestration.deliver import (
+    DEFAULT_BASE_BRANCH,
+    DeliverPlan,
+    head_branch_name,
+    plan_delivery,
+)
 from verdict.orchestration.deliver_review import DEFAULT_GATEWAY, make_cross_family_reviewer
 from verdict.orchestration.deliver_service import (
     DeliverOutcome,
     DeliverRunRequest,
     DeliverStatus,
+    DeliveryRecord,
     deliver_run,
+    delivery_shown_live,
     read_delivery_record,
 )
 from verdict.orchestration.ready_gate import PrReadyReason
 from verdict.story_lifecycle.binding import ReadRunBindingPort
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.effects import Effect, EffectGate
-from verdict.story_lifecycle.machine import StoryEvent
+from verdict.story_lifecycle.machine import StoryEvent, is_pr_of
 from verdict.story_lifecycle.plan_stage import _bound_digest, _fresh_approval, _reserved_run_dir
 from verdict.story_lifecycle.repository import repository_state_dir
 
@@ -47,6 +54,11 @@ def make_deliver_port(
         )
         if sealed is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "run_binding_missing"})
+        sealed_run = (
+            str(sealed.fields.get("integration_commit") or ""),
+            str(sealed.fields.get("receipt_digest") or ""),
+            str(sealed.fields.get("events_digest") or ""),
+        )
         state_home = repository_state_dir(Path(root), home=Path(home))
         reader = (
             injected.get("binding_reader")
@@ -73,7 +85,12 @@ def make_deliver_port(
         )
 
         def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
-            observed = _observed_delivery(run_dir, ctx.story_id, issue)
+            # The record may predate the interrupted publish, so adopt only one GitHub shows.
+            try:
+                record = (injected.get("live_check") or delivery_shown_live)(request)
+            except Exception:
+                record = None
+            observed = _sealed_delivery(record, ctx, issue, sealed_run)
             if observed is None:
                 return None
             return {"identity": identity, "state": "published", **observed}
@@ -84,6 +101,7 @@ def make_deliver_port(
             repository=ctx.identity.repository,
             repo_root=Path(root),
             content_digest=str(binding.get("content_digest") or bound or ""),
+            sealed_run=sealed_run,
             run_ready_gate=True,
             manual_unbound=False,
         )
@@ -137,32 +155,35 @@ def make_deliver_port(
             "published",
         }:
             return StageResult(StoryEvent.BLOCK, {"reason": reason or status or "delivery_failed"})
-        ready = published.get("ready") is True
-        if not ready:
+        # A red draft can reach CI repair only when the sealed record agrees.
+        observed = _observed_delivery(run_dir, ctx, issue, sealed_run)
+        red = PrReadyReason.CI_RED.value
+        for_repair = (
+            published.get("ready_reason") == red
+            and observed is not None
+            and observed["ready_reason"] == red
+            and observed["ready"] is False
+        )
+        if published.get("ready") is not True and not for_repair:
             return StageResult(
                 StoryEvent.BLOCK,
                 {"reason": str(published.get("ready_reason") or "ready_gate_failed")},
             )
-        pr_url = str(published.get("pr_url") or "")
-        if not pr_url:
-            observed = _observed_delivery(run_dir, ctx.story_id, issue)
-            if observed is None:
-                return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
-            published = {**dict(published), **observed}
-            pr_url = str(published.get("pr_url") or "")
-        if not pr_url:
+        # The gate replays a completed publish without dispatching, so check the record here too.
+        if observed is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
+        pr_url = str(observed["pr_url"])
+        if any(published.get(k) not in {None, "", observed[k]} for k in ("pr_url", "branch")):
+            return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
+        if observed["ready"] is not True and not for_repair:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
         return StageResult(
             StoryEvent.DELIVERY_PUBLISHED,
             {
                 "run_id": ctx.story_id,
                 "pr_url": pr_url,
-                "branch": str(published.get("branch") or ""),
-                "integration_commit": str(
-                    published.get("integration_commit")
-                    or sealed.fields.get("integration_commit")
-                    or ""
-                ),
+                "branch": str(observed["branch"] or ""),
+                "integration_commit": sealed_run[0],
                 "content_digest": str(binding.get("content_digest") or bound or ""),
                 "ready": True,
             },
@@ -171,14 +192,33 @@ def make_deliver_port(
     return _port
 
 
-def _observed_delivery(run_dir: Path, story_id: str, issue: int) -> dict[str, Any] | None:
+def _observed_delivery(
+    run_dir: Path, ctx: StageContext, issue: int, sealed_run: tuple[str, str, str]
+) -> dict[str, Any] | None:
     try:
         record = read_delivery_record(run_dir)
     except ValueError:
         return None
+    return _sealed_delivery(record, ctx, issue, sealed_run)
+
+
+def _sealed_delivery(
+    record: DeliveryRecord | None, ctx: StageContext, issue: int, sealed_run: tuple[str, str, str]
+) -> dict[str, Any] | None:
     if record is None:
         return None
-    if record.run_id != story_id or record.issue_number != issue or not record.pr_url:
+    if record.run_id != ctx.story_id or record.issue_number != issue or not record.pr_url:
+        return None
+    if (record.integration_commit, record.receipt_digest, record.events_digest) != sealed_run:
+        return None
+    # READY and WAIT_MERGE take the base from this record, so it must be the one asked for.
+    if record.base_branch != DEFAULT_BASE_BRANCH:
+        return None
+    if record.branch != head_branch_name(issue):
+        return None
+    if not is_pr_of(record.pr_url, ctx.identity.repository):
+        return None
+    if record.repository and record.repository.casefold() != ctx.identity.repository.casefold():
         return None
     return {
         "status": "published",

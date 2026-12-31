@@ -44,6 +44,7 @@ from verdict.story_lifecycle.machine import (
     NotInstalled,
     StoryEvent,
     StoryState,
+    active_merge_wait,
     block_not_installed,
     transition,
 )
@@ -386,13 +387,24 @@ def _dispatch(
     def block(reason: str) -> StoryState:
         return apply(StoryEvent.BLOCK, {"reason": reason})
 
-    # A crash between recording the observation and advancing needs no second PR read.
-    if state is StoryState.WAIT_MERGE:
+    def settle(event: StoryEvent, evidence: Mapping[str, Any]) -> StoryState:
+        """Apply the event; a merge that does not match its wait blocks the story."""
+        try:
+            return apply(event, evidence)
+        except InvalidTransitionError as exc:
+            if str(exc) not in {"pr_closed_unmerged", "merged_head_mismatch"}:
+                raise
+            return block(str(exc))
+
+    # A crash between recording the observation and advancing needs no second PR read,
+    # unless an older release recorded the merge without naming its pull request.
+    wait = active_merge_wait(entries) if state is StoryState.WAIT_MERGE else None
+    if wait is not None:
         for entry in reversed(entries):
-            if entry.kind == "transition":
+            if entry.seq <= wait.seq:
                 break
-            if entry.kind == "merge_observed":
-                return apply(StoryEvent.MERGE_OBSERVED, entry.fields)
+            if entry.kind == "merge_observed" and entry.fields.get("pr_url"):
+                return settle(StoryEvent.MERGE_OBSERVED, entry.fields)
 
     # A pinned base means this story already reached PLAN. Recheck approval
     # after clear-block, without dispatching or charging another draft.
@@ -519,12 +531,7 @@ def _dispatch(
         return state
     if event is StoryEvent.MERGE_OBSERVED and evidence.get("state") == "CLOSED":
         return block("pr_closed_unmerged")
-    try:
-        return apply(event, evidence)
-    except InvalidTransitionError as exc:
-        if str(exc) not in {"pr_closed_unmerged", "merged_head_mismatch"}:
-            raise
-        return block(str(exc))
+    return settle(event, evidence)
 
 
 def _state(entries: list[StageEntry]) -> StoryState:

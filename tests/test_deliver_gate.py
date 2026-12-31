@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from verdict.orchestration import deliver
+from verdict.orchestration import receipt as receipt_module
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver import (
     DeliverPlan,
@@ -21,7 +22,12 @@ from verdict.orchestration.deliver import (
     plan_delivery,
     slugify_title,
 )
-from verdict.orchestration.receipt import EventLog, verify_run_receipt, write_run_receipt
+from verdict.orchestration.receipt import (
+    EventLog,
+    verify_run_receipt,
+    verify_run_receipt_from_bytes,
+    write_run_receipt,
+)
 
 VERIFY = ("pytest", "-q", "tests/test_a.py")
 INTEGRATION = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0"
@@ -64,6 +70,13 @@ def _make_run(
         log.emit("controller", state="REVIEW_INDEPENDENCE", level=level, reviewer_route="x")
     if review is not None:
         (run_dir / "review.json").write_text(json.dumps(review))
+        log.emit(
+            "review",
+            status=review["status"],
+            route_id=review.get("route_id", ""),
+            blocking=review.get("blocking", 0),
+            findings=len(review.get("findings", ())),
+        )
     if finished:
         log.emit("run_finished", outcome=outcome, reason="done", integration_ref=integration)
     if receipt:
@@ -114,6 +127,60 @@ def test_complete_verified_run_yields_plan(tmp_path: Path) -> None:
     assert len(plan.review.implementer_families) == 1
     assert plan.review.reviewer_family
     assert plan.review.reviewer_family not in plan.review.implementer_families
+
+
+def test_plan_describes_one_snapshot_when_the_run_resumes_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resume that finishes between two reads never mixes its receipt with the old commit."""
+    run_dir = _make_run(tmp_path)
+    before = plan_delivery(_request(run_dir))
+    read = receipt_module._read_bytes_nofollow
+    resumed: list[Path] = []
+
+    def resume_then_read(path: Path) -> bytes:
+        if path.name == "receipt.json" and not resumed:
+            resumed.append(path)
+            log = EventLog(run_dir / "events.jsonl")
+            log.emit("run_started", run_id="run-1", goal="add feature x")
+            log.emit("integrate", ok=True, commits=["b" * 40], ref="b" * 40, commit="b" * 40)
+            log.emit("barrier", name="integration", ok=True)
+            log.emit("review", status="PASS", route_id="cx/gpt-5.5", blocking=0)
+            log.emit("run_finished", outcome="COMPLETE", reason="done", integration_ref="b" * 40)
+            write_run_receipt(run_dir)
+        return read(path)
+
+    # Wherever the planner reads the receipt, the run resumes just before it.
+    monkeypatch.setattr(receipt_module, "_read_bytes_nofollow", resume_then_read)
+    monkeypatch.setattr(deliver, "_read_bytes_nofollow", resume_then_read, raising=False)
+    refusal = _refused(plan_delivery(_request(run_dir)))
+    assert resumed
+    assert refusal.code is DeliverReason.RECEIPT_INVALID
+    monkeypatch.undo()
+    after = plan_delivery(_request(run_dir))
+    assert isinstance(before, DeliverPlan) and isinstance(after, DeliverPlan)
+    assert (before.integration_commit, after.integration_commit) == (INTEGRATION, "b" * 40)
+
+
+def test_plan_uses_the_receipt_bytes_it_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A receipt replaced right after it verified does not reach the plan."""
+    run_dir = _make_run(tmp_path)
+    expected = plan_delivery(_request(run_dir))
+    assert isinstance(expected, DeliverPlan)
+    replaced: list[bytes] = []
+
+    def verify_then_replace(*args: Any, **kwargs: Any) -> list[str]:
+        problems = verify_run_receipt_from_bytes(*args, **kwargs)
+        path = run_dir / "receipt.json"
+        path.write_bytes(json.dumps(json.loads(path.read_bytes()) | {"nodes": {}}).encode())
+        replaced.append(path.read_bytes())
+        return problems
+
+    monkeypatch.setattr(deliver, "verify_run_receipt_from_bytes", verify_then_replace)
+    assert plan_delivery(_request(run_dir)) == expected
+    assert replaced
 
 
 def test_plan_is_deterministic_and_does_not_write(tmp_path: Path) -> None:

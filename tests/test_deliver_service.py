@@ -18,6 +18,7 @@ from verdict.orchestration.deliver_publish import DEFAULT_PUSH_TIMEOUT_S, Comman
 from verdict.orchestration.deliver_service import (
     DELIVERY_DIGEST_FILE,
     DELIVERY_FILE,
+    PENDING_FILE,
     DeliverOutcome,
     DeliverRunRequest,
     DeliverStatus,
@@ -56,6 +57,13 @@ def _make_run(
     log.emit("controller", state="REVIEW_INDEPENDENCE", level="family", reviewer_route="x")
     if review is not None:
         (run_dir / "review.json").write_text(json.dumps(review))
+        log.emit(
+            "review",
+            status=review["status"],
+            route_id=review.get("route_id", ""),
+            blocking=review.get("blocking", 0),
+            findings=len(review.get("findings", ())),
+        )
     log.emit("run_finished", outcome=outcome, reason="done", integration_ref=INTEGRATION)
     write_run_receipt(run_dir)
     return run_dir
@@ -144,6 +152,8 @@ class ReadyGhRunner(FakeRunner):
             self.timeouts.append(timeout)
             self.is_draft = False
             return CommandResult(0, "")
+        if call[:3] == ["gh", "pr", "create"] and not self.body:
+            self.body = Path(call[call.index("--body-file") + 1]).read_text(encoding="utf-8")
         if call[:3] == ["gh", "pr", "view"] and ("gh", "pr", "view") not in self.handlers:
             payload = {
                 "number": 77,
@@ -210,6 +220,28 @@ def test_ineligible_run_is_refused_without_commands(tmp_path: Path) -> None:
     assert not (run_dir / DELIVERY_FILE).exists()
 
 
+@pytest.mark.parametrize("changed", [None, 0, 1, 2])
+def test_only_the_sealed_run_is_delivered(tmp_path: Path, changed: int | None) -> None:
+    run_dir = _make_run(tmp_path)
+    sealed = [
+        INTEGRATION,
+        "sha256:" + _sha(run_dir / "receipt.json"),
+        "sha256:" + _sha(run_dir / "events.jsonl"),
+    ]
+    if changed is not None:
+        sealed[changed] = "0" * 40 if changed == 0 else "sha256:" + "0" * 64
+    runner = FakeRunner()
+    # A refusal has to hold for a real delivery too, so only the match is a dry run.
+    seal = (sealed[0], sealed[1], sealed[2])
+    request = _request(run_dir, sealed_run=seal, dry_run=changed is None)
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    if changed is None:
+        assert outcome.status is DeliverStatus.DRY_RUN
+    else:
+        assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "receipt_mismatch")
+    assert runner.calls == []
+
+
 def test_failed_review_is_refused_with_gate_reason(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path, review=None)
     runner = FakeRunner()
@@ -251,10 +283,436 @@ def test_dry_run_runs_no_command_and_never_reaches_the_worktree_check(
     assert runner.calls == []
 
 
-def test_successful_deliver_returns_url_and_writes_record(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("published", "reason"),
+    [
+        pytest.param({"headRefOid": "b" * 40}, "head_moved", id="branch-moved"),
+        pytest.param(
+            {"headRepository": {"nameWithOwner": "someone/fork"}}, "pr_not_draft", id="fork"
+        ),
+        pytest.param({"baseRefName": "release"}, "pr_not_draft", id="other-base"),
+        pytest.param({"url": PR_URL + "0", "number": 770}, "pr_not_draft", id="other-pr"),
+        pytest.param({"isDraft": False}, "pr_not_draft", id="already-ready"),
+        pytest.param({"body": "replaced"}, "delivery_record_mismatch", id="body-replaced"),
+    ],
+)
+def test_a_sealed_run_needs_a_pull_request_that_carries_it(
+    tmp_path: Path, published: dict[str, Any], reason: str
+) -> None:
     run_dir = _make_run(tmp_path)
-    runner = FakeRunner()
-    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    runner = ReadyGhRunner()
+    runner.snapshot_overrides = published
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), run_ready_gate=False
+    )
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, reason)
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
+@pytest.mark.parametrize("retried", [False, True])
+def test_a_repair_head_is_not_the_sealed_run_that_was_just_published(
+    tmp_path: Path, retried: bool
+) -> None:
+    """Also when only the creation marker shows that an earlier attempt published it."""
+    from verdict.orchestration import deliver_service
+
+    run_dir = _make_run(tmp_path)
+    repaired = "b" * 40
+    record: dict[str, Any] = {
+        "head": repaired,
+        "parent": INTEGRATION,
+        "origin": "loop_fix",
+        "state": "pushed",
+    }
+    record |= {"attempt": 1, "tree_digest": "tree"}
+    raw = json.dumps({"schema": "verdict.ci-repair/v1", "records": [record]}).encode()
+    (run_dir / "ci_repair.json").write_bytes(raw)
+    (run_dir / deliver_service._REPAIR_SHA_FILE).write_text(deliver_service._digest(raw) + "\n")
+    lineage = deliver_service._read_repair_lineage(run_dir, INTEGRATION)
+    assert lineage is not None and lineage.current_head == repaired
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    runner = ReadyGhRunner()
+    runner.snapshot_overrides = {"headRefOid": repaired}
+    if retried:
+        (run_dir / "pr-create.intent").write_text("ab" * 16, encoding="ascii")
+        body = f"<!-- verdict-create:{'ab' * 16} -->"
+        runner.snapshot_overrides["body"] = body
+        row = {"number": 77, "url": PR_URL, "state": "OPEN", "isDraft": True}
+        row |= {"headRefOid": repaired, "body": body}
+        runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), run_ready_gate=False
+    )
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "head_moved")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
+def test_a_ready_pull_request_known_only_by_its_marker_is_not_the_sealed_delivery(
+    tmp_path: Path,
+) -> None:
+    run_dir = _make_run(tmp_path)
+    (run_dir / "pr-create.intent").write_text("ab" * 16, encoding="ascii")
+    body = f"<!-- verdict-create:{'ab' * 16} -->"
+    runner = ReadyGhRunner(body=body)
+    runner.is_draft = False
+    row = {"number": 77, "url": PR_URL, "state": "OPEN", "isDraft": False}
+    row |= {"headRefOid": INTEGRATION, "body": body}
+    runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "pr_not_draft")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
+def _digest_body(receipt: str, events: str, *, damage: str = "") -> str:
+    """The receipt section of a rendered body, damaged one way."""
+    if damage == "elsewhere":  # The right values, but not where the body states its run.
+        return f"Replaces {receipt} and {events}"
+    lines = {"receipt": f"- Receipt digest: `{receipt}`", "events": f"- Events digest: `{events}`"}
+    if damage in lines:
+        lines[damage] = lines[damage][:-65] + "0" * 64 + "`"
+    if damage in ("conflicting", "indented"):
+        indent = " " if damage == "indented" else ""
+        lines["other"] = f"{indent}- Receipt digest: `sha256:{'0' * 64}`"
+    if damage in ("spaces", "tab", "nbsp"):
+        gap = {"spaces": "  ", "tab": "\t", "nbsp": "\u00a0"}[damage]
+        lines["other"] = f"- Receipt{gap}digest: `sha256:{'0' * 64}`"
+    if damage in ("bullet", "ordered"):
+        mark = "*" if damage == "bullet" else "1."
+        lines["other"] = f"{mark} Receipt digest: `sha256:{'0' * 64}`"
+    section = ["## Receipt", "", "- Receipt: `receipt.json` of run `run-1`", *lines.values(), ""]
+    around = {"comment": ("<!--", "-->"), "backticks": ("```", "```"), "tildes": ("~~~", "~~~")}
+    around |= {"unclosed": ("````\r\n```", "````"), "mixed": ("```\r\n~~~", "```")}
+    # Marks inside the other construct, or on a line that is no fence, do not count.
+    around |= {"fence-in-comment": ("<!--\r\n```\r\n-->\r\n```", "```")}
+    around |= {"comment-in-fence": ("```\r\n-->\r\n```\r\n<!--", "-->")}
+    around |= {"no-fence": ("```a`\r\n```", "```"), "empty-comment": ("<!-->\r\n```\r\n-->", "```")}
+    around |= {"text-after-mark": ("```\r\n``` text", "```")}
+    if damage in around:
+        section = [around[damage][0], *section, around[damage][1]]
+    return "\r\n".join(
+        ["<!-- note -->", "<!-->", "<!--", "```", "-->", "```", "<!--", "```", *section]
+    )
+
+
+DAMAGED_BODIES = ["receipt", "events", "elsewhere", "conflicting", "indented", "bullet"]
+DAMAGED_BODIES += ["ordered", "comment", "backticks", "tildes", "unclosed", "mixed"]
+DAMAGED_BODIES += ["spaces", "tab", "nbsp", "fence-in-comment", "comment-in-fence", "no-fence"]
+DAMAGED_BODIES += ["empty-comment", "text-after-mark"]
+
+
+@pytest.mark.parametrize("changed", [{"body": "replaced"}, {"head": "b" * 40}])
+@pytest.mark.parametrize(("good_reads", "readied"), [(1, False), (2, True)])
+def test_a_pull_request_changed_while_the_ready_gate_runs_is_not_delivered(
+    tmp_path: Path, good_reads: int, readied: bool, changed: dict[str, str]
+) -> None:
+    """Read at publication, again before the pull request leaves draft, and after it has."""
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+
+    class Replacing(ReadyGhRunner):
+        reads = 0
+
+        def __call__(
+            self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None
+        ) -> CommandResult:
+            if list(argv[:3]) == ["gh", "pr", "view"] and "body" in " ".join(argv):
+                self.reads += 1
+                if self.reads > good_reads:
+                    vars(self).update(changed)
+            return super().__call__(argv, cwd, timeout=timeout)
+
+    runner = Replacing()
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    reason = "ready_unproven" if readied else "delivery_record_mismatch"
+    assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, reason)
+    assert (["gh", "pr", "ready"] in [call[:3] for call in runner.calls]) == readied
+    assert not (run_dir / DELIVERY_FILE).exists()
+
+
+@pytest.mark.parametrize("changed", [{}, {"head": "b" * 40}, {"is_draft": True}])
+def test_a_sealed_ready_delivery_is_reported_only_while_github_shows_it(
+    tmp_path: Path, changed: dict[str, Any]
+) -> None:
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    runner = ReadyGhRunner()
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    first = deliver_run(request, runner=runner, clock=_clock)
+    assert (first.status, first.ready) == (DeliverStatus.DELIVERED, True)
+    vars(runner).update(changed)
+    again = deliver_run(request, runner=runner, clock=_clock)
+    if not changed:
+        assert again.status is DeliverStatus.ALREADY_DELIVERED
+        return
+    assert (again.status, again.reason) == (DeliverStatus.FAILED, "delivery_record_mismatch")
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [{}, {"body": "replaced"}, {"head": "b" * 40}, {"is_draft": True}, {"state": "CLOSED"}],
+)
+def test_a_ready_pull_request_changed_during_revalidation_is_not_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any]
+) -> None:
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    _seed_pending_record(run_dir)
+    runner = ReadyGhRunner(body=_digest_body(*digests))
+    runner.is_draft = False
+    original = _ds.revalidate_head
+
+    def change_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        result = original(*args, **kwargs)
+        assert result[0].passed
+        for name, value in changed.items():
+            if name == "state":
+                runner.snapshot_overrides[name] = value
+            else:
+                setattr(runner, name, value)
+        return result
+
+    monkeypatch.setattr(_ds, "revalidate_head", change_meanwhile)
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    outcome = deliver_run(request, runner=runner, reviewer=_RecordingReviewer(), clock=_clock)
+    if not changed:
+        assert (outcome.status, outcome.ready) == (DeliverStatus.ADOPTED_READY, True)
+        return
+    assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, "ready_unproven")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / _ds.EVIDENCE_FILE).exists()
+
+
+@pytest.mark.parametrize("ready", [True, False])
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "",
+        "body",
+        "head",
+        "draft",
+        "closed",
+        "unreadable",
+        "record_url",
+        "record_commit",
+        "missing",
+        "seal",
+        "repository",
+        "log",
+    ],
+)
+def test_a_recorded_delivery_is_shown_live_only_while_github_agrees(
+    tmp_path: Path, ready: bool, changed: str
+) -> None:
+    from verdict.orchestration.deliver_service import delivery_shown_live
+
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    seal = (INTEGRATION, digests[0], digests[1])
+    runner = ReadyGhRunner()
+    request = _request(run_dir, sealed_run=seal, repository=runner.repo_slug, run_ready_gate=ready)
+    first = deliver_run(request, runner=runner, clock=_clock)
+    assert (first.status, first.ready) == (DeliverStatus.DELIVERED, ready)
+    record = read_delivery_record(run_dir)
+    assert record is not None
+    if changed == "body":
+        runner.body = "replaced"
+    elif changed == "head":
+        runner.head = "b" * 40
+    elif changed == "draft":
+        runner.is_draft = not runner.is_draft
+    elif changed == "closed":
+        runner.snapshot_overrides["state"] = "CLOSED"
+    elif changed == "unreadable":
+        runner.handlers[("gh", "pr", "view")] = CommandResult(1, "", "no answer")
+    elif changed == "record_url":
+        write_delivery_record(run_dir, replace(record, pr_url=PR_URL + "0"))
+    elif changed == "record_commit":
+        write_delivery_record(run_dir, replace(record, integration_commit="b" * 40))
+    elif changed == "missing":
+        for name in (DELIVERY_FILE, DELIVERY_DIGEST_FILE):
+            (run_dir / name).unlink()
+    elif changed == "seal":
+        request = replace(request, sealed_run=("b" * 40, digests[0], digests[1]))
+    elif changed == "repository":
+        request = replace(request, repository="acme/other")
+    elif changed == "log":
+        EventLog(run_dir / "events.jsonl").emit("run_started", run_id="run-1")
+    runner.calls.clear()
+    before = {path.name: path.read_bytes() for path in run_dir.iterdir() if path.is_file()}
+    assert delivery_shown_live(request, runner=runner) == (None if changed else record)
+    assert all(call[:3] == ["gh", "pr", "view"] for call in runner.calls)
+    assert before == {p.name: p.read_bytes() for p in run_dir.iterdir() if p.is_file()}
+
+
+@pytest.mark.parametrize(
+    ("proof", "shown"),
+    [
+        ("current", True),
+        ("other-head", False),
+        ("changed", False),
+        ("missing", False),
+        ("damaged", False),
+        ("unbound", False),
+    ],
+)
+def test_a_ready_record_covers_only_the_head_its_evidence_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proof: str, shown: bool
+) -> None:
+    """The repair lineage and the pull request moved on together, but the evidence may not have."""
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    runner = ReadyGhRunner()
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), repository=runner.repo_slug
+    )
+    assert deliver_run(request, runner=runner, clock=_clock).ready is True
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.ready_evidence_digest == ""
+    assert _ds.delivery_shown_live(request, runner=runner) == record
+
+    repaired = "b" * 40
+    row = {"head": repaired, "parent": INTEGRATION, "origin": "loop_fix"}
+    row |= {"tree_digest": "t", "attempt": 1, "state": "observed"}
+    _write_ci_repair_file(run_dir, [row])
+    runner.head = repaired
+    if proof != "unbound":
+        path = _seed_ready_evidence(
+            run_dir, head_sha=INTEGRATION if proof == "other-head" else repaired
+        )
+        evidence = _ds.read_ready_evidence(run_dir)
+        digest = _ds._digest(json.dumps(evidence, sort_keys=True).encode())
+        write_delivery_record(run_dir, replace(record, ready_evidence_digest=digest))
+        if proof == "changed":
+            _seed_ready_evidence(run_dir, head_sha=repaired, ci_polls=7)
+        elif proof == "missing":
+            path.unlink()
+        elif proof == "damaged":
+            path.write_text("{")
+    live = _ds.delivery_shown_live(request, runner=runner)
+    assert (live is not None) == shown
+    again = deliver_run(request, runner=runner, clock=_clock)
+    if shown:
+        assert again.status is DeliverStatus.ALREADY_DELIVERED
+        return
+    assert (again.status, again.reason) == (DeliverStatus.FAILED, "delivery_record_mismatch")
+
+
+@pytest.mark.parametrize("finished", ["pending", "draft", "ready"])
+def test_a_sealed_retry_checks_the_draft_an_unsealed_delivery_adopted(
+    tmp_path: Path, finished: str
+) -> None:
+    """An unsealed delivery records the current digests without reading the description."""
+    from verdict.orchestration import deliver_service
+
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    body = _digest_body(*digests, damage="receipt")
+    runner = ReadyGhRunner(body=body)
+    row = {"number": 77, "url": PR_URL, "isDraft": True, "headRefOid": INTEGRATION}
+    row |= {"headRepository": {"nameWithOwner": runner.repo_slug}, "baseRefName": "main"}
+    row |= {"headRefName": BRANCH, "state": "OPEN", "body": body}
+    runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
+    pending: list[bytes] = []
+    original = deliver_service._write_delivery_pending
+
+    def keep(directory: Path, record: Any) -> Path:
+        path = original(directory, record)
+        pending.append(path.read_bytes())
+        return path
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(deliver_service, "_write_delivery_pending", keep)
+        unsealed = _request(run_dir, run_ready_gate=finished == "ready")
+        first = deliver_run(unsealed, runner=runner, clock=_clock)
+    assert (first.status, first.ready) == (DeliverStatus.DELIVERED, finished == "ready")
+    runner.calls.clear()
+    if finished == "pending":  # The owner died before the finished record was written.
+        for name in (DELIVERY_FILE, DELIVERY_DIGEST_FILE):
+            (run_dir / name).unlink()
+        (run_dir / PENDING_FILE).write_bytes(pending[-1])
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, "delivery_record_mismatch")
+    assert ["gh", "pr", "ready"] not in [call[:3] for call in runner.calls]
+
+
+def test_a_log_the_receipt_cannot_be_rebuilt_from_is_refused(tmp_path: Path) -> None:
+    run_dir = _make_run(tmp_path)
+    EventLog(run_dir / "events.jsonl").emit("pack_withdraw", item_ids=7)
+    outcome = deliver_run(_request(run_dir), runner=FakeRunner(), clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "receipt_invalid")
+
+
+@pytest.mark.parametrize("damage", ["", *DAMAGED_BODIES])
+def test_a_draft_known_only_by_its_marker_must_describe_the_sealed_run(
+    tmp_path: Path, damage: str
+) -> None:
+    run_dir = _make_run(tmp_path)
+    (run_dir / "pr-create.intent").write_text("ab" * 16, encoding="ascii")
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    marker = f"<!-- verdict-create:{'ab' * 16} -->"
+    body = _digest_body(*digests, damage=damage) + "\r\n" + marker
+    runner = ReadyGhRunner(body=body)
+    row = {"number": 77, "url": PR_URL, "state": "OPEN", "isDraft": True}
+    row |= {"headRefOid": INTEGRATION, "body": body}
+    runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), run_ready_gate=False
+    )
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    if not damage:
+        assert outcome.status is DeliverStatus.DELIVERED
+        return
+    assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, "delivery_record_mismatch")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
+@pytest.mark.parametrize("damage", ["", *DAMAGED_BODIES])
+def test_a_reused_draft_must_describe_the_sealed_run(tmp_path: Path, damage: str) -> None:
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    body = _digest_body(*digests, damage=damage)
+    runner = ReadyGhRunner(body=body)
+    row = {"number": 77, "url": PR_URL, "isDraft": True, "headRefOid": INTEGRATION}
+    row |= {"headRepository": {"nameWithOwner": runner.repo_slug}, "baseRefName": "main"}
+    row |= {"headRefName": BRANCH, "state": "OPEN", "body": body}
+    runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), run_ready_gate=False
+    )
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert not outcome.created
+    if not damage:
+        assert outcome.status is DeliverStatus.DELIVERED
+        return
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "delivery_record_mismatch")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_successful_deliver_returns_url_and_writes_record(tmp_path: Path, sealed: bool) -> None:
+    run_dir = _make_run(tmp_path)
+    runner = ReadyGhRunner() if sealed else FakeRunner()
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    seal = (INTEGRATION, digests[0], digests[1]) if sealed else None
+    outcome = deliver_run(_request(run_dir, sealed_run=seal), runner=runner, clock=_clock)
     assert outcome.status is DeliverStatus.DELIVERED
     assert outcome.pr_url == PR_URL
     assert outcome.branch == BRANCH

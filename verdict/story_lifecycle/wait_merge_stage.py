@@ -9,7 +9,7 @@ from typing import Any
 from verdict.orchestration.deliver_publish import read_pr_snapshot, run_command
 from verdict.orchestration.deliver_service import read_delivery_record
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
-from verdict.story_lifecycle.machine import StoryEvent
+from verdict.story_lifecycle.machine import StoryEvent, active_merge_wait
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
 from verdict.story_lifecycle.wait_checks_stage import read_pr
 
@@ -33,11 +33,17 @@ def make_wait_merge_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
-        expected_head = (record.integration_commit or "").lower()
-        if len(expected_head) != 40:
+        # CI repair moves the head after delivery, so the delivery record can be behind it.
+        ready = _ready_evidence(ctx)
+        expected_head = str(ready.get("head") or "").lower()
+        # Another pull request can carry the same head, so READY's URL must match too.
+        if len(expected_head) != 40 or ready.get("pr_url") != record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         snapshot = _observe(record.pr_url, ctx=ctx, root=root, deps=injected)
         if snapshot is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
+        # Never credit this pull request with an answer about another one.
+        if snapshot.get("url") != record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
         state = str(snapshot.get("state") or "").upper()
         live_head = str(snapshot.get("head_sha") or "").lower()
@@ -51,11 +57,12 @@ def make_wait_merge_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
         if live_head != expected_head:
             return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
-        base_branch = str(snapshot.get("base_branch") or record.base_branch or "")
-        if not base_branch or base_branch != (record.base_branch or base_branch):
+        # Only the live answer says where the pull request merged; never fill it in.
+        base_branch = str(snapshot.get("base_branch") or "")
+        if not base_branch or base_branch != ready.get("base_branch"):
             return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
         repository = str(snapshot.get("repository") or "")
-        if repository and repository.casefold() != ctx.identity.repository.casefold():
+        if repository.casefold() != ctx.identity.repository.casefold():
             return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
         merge_commit = str(snapshot.get("merge_commit") or "").lower()
         if len(merge_commit) != 40:
@@ -67,6 +74,7 @@ def make_wait_merge_port(
             "state": "MERGED",
             "repository": ctx.identity.repository,
             "base_branch": base_branch,
+            "pr_url": record.pr_url,
             "head": expected_head,
             "consumed_head": live_head,
             "merge_commit": merge_commit,
@@ -80,6 +88,13 @@ def make_wait_merge_port(
     return _port
 
 
+def _ready_evidence(ctx: StageContext) -> Mapping[str, Any]:
+    """The head and pull request READY verified: the ones this wait is about."""
+    wait = active_merge_wait(ctx.ledger.fold())
+    evidence = wait.fields.get("evidence") if wait is not None else None
+    return evidence if isinstance(evidence, Mapping) else {}
+
+
 def _observe(
     pr_url: str, *, ctx: StageContext, root: Path, deps: Mapping[str, Any]
 ) -> dict[str, Any] | None:
@@ -87,15 +102,17 @@ def _observe(
     if callable(reader):
         observed = reader(pr_url)
         return dict(observed) if isinstance(observed, Mapping) else None
-    snapshot = read_pr_snapshot(
-        run_command, pr_url, repository=ctx.identity.repository, cwd=Path(root)
-    )
+    runner = deps.get("runner", run_command)
+    snapshot = read_pr_snapshot(runner, pr_url, repository=ctx.identity.repository, cwd=Path(root))
     if snapshot is None or not snapshot.base_repo:
-        fallback = read_pr(pr_url, ctx=ctx, root=root, deps=deps)
-        return fallback
+        # GitHub did not show which pull request answered, so nothing it says can be used.
+        if not callable(deps.get("pr_reader")):
+            return None
+        return read_pr(pr_url, ctx=ctx, root=root, deps=deps)
     return {
         "state": snapshot.state,
         "head_sha": snapshot.head_sha,
+        "url": snapshot.url,
         "base_branch": snapshot.base_branch,
         "repository": snapshot.base_repo,
         "pr_number": snapshot.number,

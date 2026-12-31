@@ -120,6 +120,15 @@ def test_reopen_drops_torn_tail(tmp_path: Path) -> None:
     assert [e.seq for e in log.read()] == [1, 2]
 
 
+@pytest.mark.parametrize("repair", [False, True])
+def test_infinite_seq_is_a_corrupt_event(tmp_path: Path, repair: bool) -> None:
+    path = tmp_path / "events.jsonl"
+    log = EventLog(path, clock=_clock, repair=repair)
+    path.write_text('{"seq": 1e999, "at": "t", "type": "heartbeat"}\n', encoding="utf-8")
+    with pytest.raises(OrchestrationError, match="corrupt event"):
+        log.read()
+
+
 def test_concurrent_emit_is_strictly_monotonic(tmp_path: Path) -> None:
     log = EventLog(tmp_path / "events.jsonl", clock=_clock)
     threads = [
