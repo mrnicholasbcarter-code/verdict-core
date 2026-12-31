@@ -55,11 +55,7 @@ def test_refuses_old_signature_after_pr_replaced_or_rebound(
     assert expected_reason in refusal
 
 
-def test_refuses_without_three_consecutive_unscoped_ready_runs() -> None:
-    evidence = _binding()
-    evidence["consecutive_unscoped_ready_runs"] = 2
-
-    refusal = _merge_binding_guard(evidence)
-
-    assert refusal is not None
-    assert "fewer than three consecutive unscoped READY runs" in refusal
+def test_the_first_delivery_needs_no_earlier_ready_runs() -> None:
+    # ADR-052 Amendment 2 removed the three-ready-runs condition.
+    assert not any("ready_runs" in field for field in _binding())
+    assert _merge_binding_guard(_binding()) is None

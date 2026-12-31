@@ -34,7 +34,7 @@ def _trust() -> dict[str, Any]:
         "run": "run-1",
         "revision": 9,
         "head_repository": "org/repo",
-        "head_branch": "feature",
+        "head_branch": "verdict/issue-17-widget",
         "target_repository": "org/repo",
         "target_branch": "main",
         "head_sha": HEAD,
@@ -87,7 +87,6 @@ def _binding() -> dict[str, Any]:
         "bound_head_sha": HEAD,
         "base_sha": BASE,
         "bound_base_sha": BASE,
-        "consecutive_unscoped_ready_runs": 3,
     }
 
 
@@ -118,8 +117,8 @@ def _review() -> dict[str, Any]:
         "status": "PASS",
         "author_identities": ["author-1"],
         "reviewer_identity": "reviewer-1",
-        "author_families": ["family-a"],
-        "reviewer_family": "family-b",
+        "author_families": ["claude"],
+        "reviewer_family": "gpt",
         "full_diff_covered": True,
         "impact_covered": True,
     }
@@ -144,6 +143,7 @@ def _submit() -> dict[str, Any]:
         "pr": 17,
         "head_sha": HEAD,
         "submission_ledger": {("org/repo", 17, HEAD): {"state": "claimed", "submission_count": 0}},
+        "server_enforcement_verified": True,
     }
 
 
@@ -182,6 +182,32 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
 
 
 @pytest.mark.parametrize(
+    ("author", "reviewer"),
+    [
+        ("ß", "reviewer-1"),
+        ("ﬁ", "reviewer-1"),
+        ("a" * 39 + "[bot]", "reviewer-1"),
+        ("author-1", "ß"),
+        ("author-1", "ﬁ"),
+        ("author-1", "a" * 39 + "[bot]"),
+    ],
+)
+def test_review_guard_rejects_invalid_login_identity(author: str, reviewer: str) -> None:
+    evidence = _review()
+    evidence["author_identities"] = [author]
+    evidence["reviewer_identity"] = reviewer
+    assert merge_guard._merge_review_guard(evidence) is not None
+
+
+@pytest.mark.parametrize("login", ["a" * 39, "a" * 34 + "[bot]"])
+def test_review_guard_allows_maximum_login_length(login: str) -> None:
+    evidence = _review()
+    evidence["author_identities"] = [login]
+    evidence["reviewer_identity"] = "reviewer-1"
+    assert merge_guard._merge_review_guard(evidence) is None
+
+
+@pytest.mark.parametrize(
     ("guard_name", "evidence_factory", "field", "value", "reason"),
     [
         ("_merge_trust_guard", _trust, "account_id", "43", "account"),
@@ -201,7 +227,6 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
         ("_merge_binding_guard", _binding, "ledger_revision", 8, "revision"),
         ("_merge_binding_guard", _binding, "bound_head_sha", "c" * 40, "head"),
         ("_merge_binding_guard", _binding, "bound_base_sha", "c" * 40, "base"),
-        ("_merge_binding_guard", _binding, "consecutive_unscoped_ready_runs", 2, "ready"),
         ("_merge_checks_guard", _checks, "expected_head_sha", "c" * 40, "head"),
         ("_merge_checks_guard", _checks, "expected_base_sha", "c" * 40, "base"),
         ("_merge_checks_guard", _checks, "ruleset_readable", False, "ruleset"),
@@ -234,8 +259,97 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
             [{**_checks()["checks"][0], "conclusion": "failure"}],
             "green",
         ),
+        *(
+            (
+                "_merge_checks_guard",
+                _checks,
+                "checks",
+                [{**_checks()["checks"][0], "conclusion": conclusion}],
+                "green",
+            )
+            for conclusion in ("skipped", "neutral", "cleared", "cancelled", "SUCCESS", None)
+        ),
+        *(
+            ("_merge_submit_guard", _submit, "server_enforcement_verified", value, "enforcement")
+            for value in (False, 1, "true")
+        ),
+        *(
+            ("_merge_trust_guard", _trust, "shared_login", value, "operator")
+            for value in (1, "true", "unknown", [], 0)
+        ),
+        *(
+            ("_merge_review_guard", _review, "author_families", value, "author family")
+            for value in (
+                [""],
+                [None],
+                [1],
+                ["unknown"],
+                ["claude", " "],
+                ["banana"],
+                ["tbd"],
+                ["(unknown)"],
+                ["anthropic"],
+                ["claude\u200b"],
+            )
+        ),
+        ("_merge_review_guard", _review, "reviewer_family", "Unknown", "reviewer family"),
+        ("_merge_review_guard", _review, "reviewer_family", "undetermined", "reviewer family"),
+        ("_merge_review_guard", _review, "reviewer_family", "openai", "reviewer family"),
+        ("_merge_review_guard", _review, "reviewer_family", "CLAUDE", "independent"),
+        *(
+            ("_merge_review_guard", _review, "author_identities", value, "authorship")
+            for value in (
+                ["  "],
+                ["unknown"],
+                ["author-1", None],
+                ["author-1\u200b"],
+                ["@author-1"],
+                ["author.1"],
+                ["author_1"],
+                ["a" * 40],
+            )
+        ),
+        *(
+            ("_merge_review_guard", _review, "reviewer_identity", value, "unknown")
+            for value in (" ", "unknown", "None", "n/a", 1)
+        ),
+        *(
+            ("_merge_isolation_guard", _isolation, field, value, "identity unknown")
+            for field in ("runtime_identity", "candidate_identity")
+            for value in (" ", "unknown", "none")
+        ),
+        (
+            "_merge_submit_guard",
+            _submit,
+            "submission_ledger",
+            {
+                ("org/repo", 17, HEAD): {"state": "claimed", "submission_count": 0},
+                ("ORG/repo", 17, BASE): {"state": "submitted", "submission_count": 1},
+            },
+            "another head",
+        ),
+        (
+            "_merge_submit_guard",
+            _submit,
+            "submission_ledger",
+            {
+                ("org/repo", 17, HEAD): {"state": "claimed", "submission_count": 0},
+                ("org/repo", "17", BASE): {"state": "submitted", "submission_count": 1},
+            },
+            "key unread",
+        ),
+        (
+            "_merge_submit_guard",
+            _submit,
+            "submission_ledger",
+            {
+                ("org/repo", 17, HEAD): {"state": "claimed", "submission_count": 0},
+                ("org/repo", 17, BASE): {"state": "submitted", "submission_count": 1},
+            },
+            "another head",
+        ),
         ("_merge_review_guard", _review, "reviewer_identity", "author-1", "independent"),
-        ("_merge_review_guard", _review, "reviewer_family", "family-a", "family"),
+        ("_merge_review_guard", _review, "reviewer_family", "claude", "family"),
         ("_merge_review_guard", _review, "reviewed_head_sha", "c" * 40, "head"),
         ("_merge_review_guard", _review, "full_diff_covered", False, "diff"),
         ("_merge_review_guard", _review, "impact_covered", False, "impact"),
@@ -295,6 +409,7 @@ def test_guards_refuse_invalid_or_stale_evidence(
         ("_merge_review_guard", _review, "reviewer_identity"),
         ("_merge_scope_guard", _scope, "risk_tier"),
         ("_merge_submit_guard", _submit, "submission_ledger"),
+        ("_merge_submit_guard", _submit, "server_enforcement_verified"),
         ("_merge_isolation_guard", _isolation, "runtime_trusted"),
     ],
 )
