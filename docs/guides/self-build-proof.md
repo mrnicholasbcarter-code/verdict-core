@@ -110,10 +110,20 @@ If GitHub cannot be shown to refuse, automatic merge stays off.
 
 ### 6. Verify and close (#1603, #1438)
 
-1. Install the merge commit as in step 1, and check the feature against its acceptance criteria.
-2. Run `verdict closeout run --story <story>`. The [closeout guide](dod-closeout.md) explains the
-   waiting states and the confirmation by someone other than the author.
-3. Record the metrics with `verdict self-build-proof`, using honest intervention counts.
+1. Check that the [closeout declaration](dod-closeout.md#writing-a-declaration) for this story,
+   `proof/closeout/<story>.yaml`, has merged. Install the merge commit containing it and the
+   feature as in step 1, then check the feature against its acceptance criteria.
+2. Run `verdict closeout run --story <story>` using the declaration's filename without `.yaml`.
+   Follow the [closeout guide](dod-closeout.md) through waiting and independent confirmation.
+3. Keep the metrics from the proof run. `self-build-proof` advances stories; it is not a
+   reporting command. To run a proof for just the selected issue, use the actual counts:
+
+   ```bash
+   verdict self-build-proof --issue <issue> --consecutive 1 --interventions-manual <manual> --interventions-authorized <authorized> --json
+   ```
+
+   Without `--issue`, the runner selects eligible open stories. Do not use it to recover
+   missing metrics for a closed story.
 4. Interrupt one run and resume it, and run one labeled fault drill.
 5. Repeat until three consecutive stories are verified. A merged pull request is not yet a
    verified story.
