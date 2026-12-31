@@ -276,11 +276,13 @@ def _read_bytes_nofollow(path: Path) -> bytes:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise OrchestrationError(f"cannot read {path.name}: {exc}") from exc
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OrchestrationError(f"cannot read {path.name}: not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read()
+    finally:
         os.close(fd)
-        raise OrchestrationError(f"cannot read {path.name}: not a regular file")
-    with os.fdopen(fd, "rb") as fh:
-        return fh.read()
 
 
 def _parse_events_bytes(raw: bytes, path_hint: Path) -> list[RunEvent]:

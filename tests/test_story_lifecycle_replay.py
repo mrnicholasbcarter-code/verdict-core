@@ -33,7 +33,6 @@ from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
 from verdict.story_run import (
     build_ports,
-    make_ci_repair_port,
     make_deliver_port,
     make_execute_port,
     make_plan_port,
@@ -629,6 +628,7 @@ def test_production_wiring_reaches_done(
         verify_deps_override=shared,
         deliver_deps_override=shared,
         wait_checks_deps_override=shared,
+        ci_repair_deps_override=shared,
         ready_deps_override=shared,
         wait_merge_deps_override=shared,
         closeout_deps_override=shared,
@@ -641,6 +641,7 @@ def test_production_wiring_reaches_done(
         StoryState.VERIFY,
         StoryState.DELIVER,
         StoryState.WAIT_CHECKS,
+        StoryState.CI_REPAIR,
         StoryState.READY,
         StoryState.WAIT_MERGE,
         StoryState.CLOSEOUT,
@@ -675,7 +676,7 @@ def test_production_wiring_reaches_done(
             StoryState.WAIT_CHECKS: make_wait_checks_port(
                 root=repo, home=home, issue=42, deps=shared
             ),
-            StoryState.CI_REPAIR: make_ci_repair_port(root=repo, home=home, issue=42, deps=shared),
+            StoryState.CI_REPAIR: ports.stage(StoryState.CI_REPAIR),
             StoryState.READY: make_ready_port(root=repo, home=home, issue=42, deps=shared),
             StoryState.WAIT_MERGE: make_wait_merge_port(
                 root=repo, home=home, issue=42, deps=shared

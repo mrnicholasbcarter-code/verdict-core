@@ -94,6 +94,12 @@ def make_deliver_port(
                 plan = decision
         except Exception:
             plan = None
+        if plan is not None and any(
+            str(getattr(plan, name)) != str(sealed.fields.get(name) or "")
+            for name in ("integration_commit", "receipt_digest", "events_digest")
+        ):
+            # The run changed after VERIFY sealed it.
+            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
         needs_reviewer = plan is not None and plan.review.level != "family"
         reviewer: Any = None
         if "reviewer" in injected:

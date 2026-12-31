@@ -333,14 +333,51 @@ def test_deliver_publishes_bound_run_and_records_intent(tmp_path: Path) -> None:
     assert published.fields["evidence"]["pr_url"] == PR_URL
 
 
+def _run_digest(request: Any, name: str) -> str:
+    return "sha256:" + hashlib.sha256((Path(request.run_dir) / name).read_bytes()).hexdigest()
+
+
+def _route_reviewed_plan(request: Any) -> Any:
+    """The plan of the sealed run, reviewed by the implementer's own family."""
+    return SimpleNamespace(
+        review=SimpleNamespace(level="route", implementer_families=("claude",)),
+        integration_commit="f" * 40,
+        receipt_digest=_run_digest(request, "receipt.json"),
+        events_digest=_run_digest(request, "events.jsonl"),
+    )
+
+
+@pytest.mark.parametrize("name", ["integration_commit", "receipt_digest", "events_digest"])
+def test_deliver_blocks_a_run_that_changed_after_the_seal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    from verdict.story_lifecycle import deliver_stage
+
+    def changed(request: Any) -> Any:
+        return SimpleNamespace(**{**vars(_route_reviewed_plan(request)), name: "a" * 40})
+
+    monkeypatch.setattr(deliver_stage, "DeliverPlan", SimpleNamespace)
+    monkeypatch.setattr(deliver_stage, "plan_delivery", changed)
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    calls: list[dict[str, Any]] = []
+    deliver_port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps(calls, reviewer=object())
+    )
+    result, ledger = _drive(repo, home, deliver_port=deliver_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "receipt_mismatch"
+    assert calls == []
+
+
 def test_deliver_stage_supplies_cross_family_reviewer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from verdict.story_lifecycle import deliver_stage
 
-    plan = SimpleNamespace(review=SimpleNamespace(level="route", implementer_families=("claude",)))
     monkeypatch.setattr(deliver_stage, "DeliverPlan", SimpleNamespace)
-    monkeypatch.setattr(deliver_stage, "plan_delivery", lambda _request: plan)
+    monkeypatch.setattr(deliver_stage, "plan_delivery", _route_reviewed_plan)
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
@@ -364,9 +401,8 @@ def test_deliver_stage_missing_reviewer_blocks_before_publish(
 ) -> None:
     from verdict.story_lifecycle import deliver_stage
 
-    plan = SimpleNamespace(review=SimpleNamespace(level="route", implementer_families=("claude",)))
     monkeypatch.setattr(deliver_stage, "DeliverPlan", SimpleNamespace)
-    monkeypatch.setattr(deliver_stage, "plan_delivery", lambda _request: plan)
+    monkeypatch.setattr(deliver_stage, "plan_delivery", _route_reviewed_plan)
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
@@ -612,8 +648,8 @@ def test_deliver_stage_threads_capacity_to_reviewer(
             head_branch="verdict/issue-42",
             integration_commit="f" * 40,
             receipt_path=Path(request.run_dir) / "receipt.json",
-            receipt_digest="sha256:receipt",
-            events_digest="sha256:events",
+            receipt_digest=_run_digest(request, "receipt.json"),
+            events_digest=_run_digest(request, "events.jsonl"),
             openspec_change=None,
             nodes=(),
             review=ReviewEvidence(

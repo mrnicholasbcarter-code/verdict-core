@@ -28,7 +28,13 @@ from verdict.orchestration.contracts import (
     RunOutcome,
     route_family,
 )
-from verdict.orchestration.receipt import EVENTS_FILE, RECEIPT_FILE, EventLog, verify_run_receipt
+from verdict.orchestration.receipt import (
+    EVENTS_FILE,
+    RECEIPT_FILE,
+    _parse_events_bytes,
+    _read_bytes_nofollow,
+    verify_run_receipt_from_bytes,
+)
 
 DEFAULT_BASE_BRANCH = "main"
 BRANCH_PREFIX = "verdict/issue-"
@@ -144,14 +150,20 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
 
 
 def integration_commit(events: list[RunEvent]) -> str:
-    """The commit a COMPLETE run integrated, or "". The receipt does not carry it."""
-    finished = next((e for e in reversed(events) if e.type == "run_finished"), None)
+    """The commit the latest attempt integrated, or "" unless it finished COMPLETE.
+
+    A resume appends a new ``run_started`` to the same log, so a finish before it
+    belongs to an earlier attempt. The receipt does not carry the commit.
+    """
+    starts = [i for i, e in enumerate(events) if e.type == "run_started"]
+    attempt = events[starts[-1] :] if starts else events
+    finished = next((e for e in reversed(attempt) if e.type == "run_finished"), None)
     if finished is None or finished.data.get("outcome") != RunOutcome.COMPLETE.value:
         return ""
     ref = finished.data.get("integration_ref")
     if isinstance(ref, str) and ref.strip():
         return ref.strip()
-    for event in reversed(events):
+    for event in reversed(attempt):
         if event.type == "integrate":
             commit = event.data.get("commit")
             if isinstance(commit, str) and commit.strip():
@@ -246,8 +258,10 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
             DeliverReason.RUN_NOT_FOUND, f"no run found at {run_dir} (missing {EVENTS_FILE})", None
         )
 
+    # Read each file once: the checks, the commit and the digests describe these bytes.
     try:
-        events = EventLog(events_path, repair=False).read()
+        events_bytes = _read_bytes_nofollow(events_path)
+        events = _parse_events_bytes(events_bytes, events_path)
     except (OrchestrationError, OSError, ValueError) as exc:
         return _refuse(
             DeliverReason.RECEIPT_INVALID,
@@ -276,8 +290,8 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
             DeliverReason.RECEIPT_MISSING, f"run {run_dir.name} has no {RECEIPT_FILE}", run_dir
         )
     try:
-        problems = verify_run_receipt(run_dir, repair=False)
-        receipt_bytes = receipt_path.read_bytes()
+        receipt_bytes = _read_bytes_nofollow(receipt_path)
+        problems = verify_run_receipt_from_bytes(receipt_bytes, events_bytes, run_dir)
     except (OrchestrationError, OSError, ValueError) as exc:
         problems = [str(exc)]
         receipt_bytes = b""

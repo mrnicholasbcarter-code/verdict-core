@@ -19,6 +19,7 @@ from test_orch_runtime import Classifier, Executor, Reviewer, Selector
 from verdict.orchestration.contracts import WorkerTerminal, WorkGraph, WorkNode
 from verdict.orchestration.deliver import DeliverPlan, plan_delivery
 from verdict.orchestration.deliver_service import DeliverRunRequest
+from verdict.orchestration.receipt import write_run_receipt
 from verdict.orchestration.run import GoldenRunResult, run_golden_path
 from verdict.orchestration.runtime import RuntimePolicy
 from verdict.repository_identity import resolve_repository
@@ -26,7 +27,13 @@ from verdict.story_lifecycle.controller import Ports, StageResult, advance
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
-from verdict.story_run import build_ports, make_execute_port, make_plan_port, make_verify_port
+from verdict.story_run import (
+    build_ports,
+    make_deliver_port,
+    make_execute_port,
+    make_plan_port,
+    make_verify_port,
+)
 
 DIGEST = "b" * 64
 APPROVAL = SimpleNamespace(
@@ -377,7 +384,31 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     run_dir = home / "repos" / resolve_repository(repo).key / "runs" / result.story_id
     assert len(snapshots) == 1
     assert sealed["events_digest"] == "sha256:" + hashlib.sha256(snapshots[0]).hexdigest()
-    (run_dir / "events.jsonl").write_bytes(snapshots[0])
+    if resumed:
+        # The new log verifies on its own, but it is not the run VERIFY sealed.
+        write_run_receipt(run_dir)
+        published: list[Any] = []
+        deliver_port = make_deliver_port(
+            root=repo,
+            home=home,
+            issue=42,
+            deps=approved | {"deliverer": lambda *a, **_kw: published.append(a)},
+        )
+        ports = Ports(
+            FakeIntake(resolve_repository(repo).repository),
+            home,
+            lambda _story_id: None,
+            resolver=resolve_repository,
+            stages={StoryState.DELIVER: deliver_port},
+        )
+        plan = plan_delivery(DeliverRunRequest(run_dir=run_dir, issue_number=42, repo_root=repo))
+        assert isinstance(plan, DeliverPlan), plan
+        assert plan.integration_commit == "a" * 40
+        assert advance(repo, 42, ports=ports).state is StoryState.BLOCKED
+        assert not published
+        block = next(e for e in reversed(ledger.fold()) if e.kind == "transition")
+        assert block.fields["reason"] == "receipt_mismatch"
+        return
     plan = plan_delivery(DeliverRunRequest(run_dir=run_dir, issue_number=42, repo_root=repo))
     assert isinstance(plan, DeliverPlan), plan
     assert sealed["integration_commit"] == plan.integration_commit
@@ -390,6 +421,10 @@ def _finished(seq: int, commit: str | None, outcome: str = "COMPLETE") -> bytes:
     return (
         json.dumps({"seq": seq, "at": "t", "type": "run_finished", "data": data}) + "\n"
     ).encode()
+
+
+def _started(seq: int) -> bytes:
+    return (json.dumps({"seq": seq, "at": "t", "type": "run_started", "data": {}}) + "\n").encode()
 
 
 _INTEGRATED = (
@@ -405,6 +440,10 @@ _INTEGRATED = (
         pytest.param(_INTEGRATED + _finished(2, "f" * 40, "BLOCKED"), id="finished-blocked"),
         pytest.param(
             _finished(1, "f" * 40) + _finished(2, "f" * 40, "BLOCKED"), id="blocked-after-resume"
+        ),
+        pytest.param(_finished(1, "f" * 40) + _started(2), id="resume-not-finished"),
+        pytest.param(
+            _INTEGRATED + _started(2) + _finished(3, None), id="integrated-by-earlier-attempt"
         ),
     ],
 )

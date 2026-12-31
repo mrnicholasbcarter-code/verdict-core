@@ -24,7 +24,12 @@ from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
 from verdict.story_lifecycle.controller import Ports, StageResult, advance
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
+from verdict.story_lifecycle.machine import (
+    InvalidTransitionError,
+    NotInstalled,
+    StoryEvent,
+    StoryState,
+)
 from verdict.story_run import (
     build_ports,
     make_deliver_port,
@@ -167,12 +172,12 @@ def _verify_deps() -> dict[str, Any]:
     }
 
 
-def _write_delivery(run_dir: Path, *, story_id: str) -> None:
+def _write_delivery(run_dir: Path, *, story_id: str, pr_url: str = PR_URL) -> None:
     payload = {
         "schema": DELIVERY_SCHEMA,
         "run_id": story_id,
         "issue_number": 42,
-        "pr_url": PR_URL,
+        "pr_url": pr_url,
         "branch": BRANCH,
         "base_branch": "main",
         "integration_commit": HEAD,
@@ -247,6 +252,7 @@ def _start_merge_wait(ctx: Any) -> StageResult:
             "base_branch": "main",
             "head": HEAD,
             "consumed_head": HEAD,
+            "pr_url": PR_URL,
         },
     )
 
@@ -451,6 +457,54 @@ def test_takeover_replays_a_recorded_merge_without_reading_the_pull_request(tmp_
     result, ledger = _drive(repo, home, merge_port=unread, stop_at=StoryState.CLOSEOUT)
     assert result.state is StoryState.CLOSEOUT
     assert len([entry for entry in ledger.fold() if entry.kind == "merge_observed"]) == 1
+
+
+def test_takeover_refuses_a_recorded_merge_of_the_delivered_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replay skips the WAIT_MERGE stage, so the transition guard has to refuse it."""
+    monkeypatch.setattr(f"{__name__}._start_merge_wait_now", _repaired)
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    _result, ledger = _drive(repo, home, merge_port=lambda _ctx: None)
+    _crash_holding_the_lease(
+        ledger,
+        state="MERGED",
+        repository="acme/widgets",
+        base_branch="main",
+        head=HEAD,
+        consumed_head=HEAD,
+        merge_commit=MERGE,
+        merge_commit_on_base=True,
+    )
+    with pytest.raises(InvalidTransitionError, match="merged_head_mismatch"):
+        _drive(repo, home, stop_at=StoryState.CLOSEOUT)
+    assert not any(entry.fields.get("to") == "CLOSEOUT" for entry in ledger.fold())
+
+
+def test_wait_merge_rejects_a_replaced_pull_request(tmp_path: Path) -> None:
+    """The READY head merged through another pull request does not count."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    first, _ledger = _drive(repo, home)
+    run_dir = home / "repos" / resolve_repository(repo).key / "runs" / first.story_id
+    _write_delivery(run_dir, story_id=first.story_id, pr_url=PR_URL + "0")
+    merged = {
+        "state": "MERGED",
+        "head_sha": HEAD,
+        "base_branch": "main",
+        "repository": "acme/widgets",
+        "merge_commit": MERGE,
+    }
+    result, ledger = _drive(
+        repo,
+        home,
+        merge_overrides={"merge_reader": lambda _pr_url: merged},
+        stop_at=StoryState.CLOSEOUT,
+    )
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "evidence_missing"
 
 
 def test_takeover_does_not_replay_a_merge_from_an_ended_wait(tmp_path: Path) -> None:

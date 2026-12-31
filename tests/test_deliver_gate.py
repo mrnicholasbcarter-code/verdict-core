@@ -116,6 +116,31 @@ def test_complete_verified_run_yields_plan(tmp_path: Path) -> None:
     assert plan.review.reviewer_family not in plan.review.implementer_families
 
 
+def test_plan_describes_one_snapshot_when_the_run_resumes_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resume that finishes between two reads never mixes its receipt with the old commit."""
+    run_dir = _make_run(tmp_path)
+    before = plan_delivery(_request(run_dir))
+    parse = deliver._parse_events_bytes
+
+    def parse_then_resume(raw: bytes, path: Path) -> Any:
+        events = parse(raw, path)
+        log = EventLog(run_dir / "events.jsonl")
+        log.emit("run_started", run_id="run-1", goal="add feature x")
+        log.emit("run_finished", outcome="COMPLETE", reason="done", integration_ref="b" * 40)
+        write_run_receipt(run_dir)
+        return events
+
+    monkeypatch.setattr(deliver, "_parse_events_bytes", parse_then_resume)
+    refusal = _refused(plan_delivery(_request(run_dir)))
+    assert refusal.code is DeliverReason.RECEIPT_INVALID
+    monkeypatch.undo()
+    after = plan_delivery(_request(run_dir))
+    assert isinstance(before, DeliverPlan) and isinstance(after, DeliverPlan)
+    assert (before.integration_commit, after.integration_commit) == (INTEGRATION, "b" * 40)
+
+
 def test_plan_is_deterministic_and_does_not_write(tmp_path: Path) -> None:
     run_dir = _make_run(tmp_path)
     before = {p.name: p.read_bytes() for p in run_dir.iterdir()}

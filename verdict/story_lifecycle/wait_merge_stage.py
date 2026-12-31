@@ -34,8 +34,10 @@ def make_wait_merge_port(
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         # CI repair moves the head after delivery, so the delivery record can be behind it.
-        expected_head = _ready_head(ctx)
-        if len(expected_head) != 40:
+        ready = _ready_evidence(ctx)
+        expected_head = str(ready.get("head") or "").lower()
+        # Another pull request can carry the same head, so READY's URL must match too.
+        if len(expected_head) != 40 or ready.get("pr_url") != record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         snapshot = _observe(record.pr_url, ctx=ctx, root=root, deps=injected)
         if snapshot is None:
@@ -81,11 +83,11 @@ def make_wait_merge_port(
     return _port
 
 
-def _ready_head(ctx: StageContext) -> str:
-    """The head READY verified: the one this wait is about."""
+def _ready_evidence(ctx: StageContext) -> Mapping[str, Any]:
+    """The head and pull request READY verified: the ones this wait is about."""
     wait = active_merge_wait(ctx.ledger.fold())
     evidence = wait.fields.get("evidence") if wait is not None else None
-    return str(evidence.get("head") or "").lower() if isinstance(evidence, Mapping) else ""
+    return evidence if isinstance(evidence, Mapping) else {}
 
 
 def _observe(
