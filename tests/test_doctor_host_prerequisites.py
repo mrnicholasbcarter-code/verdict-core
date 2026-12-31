@@ -129,14 +129,11 @@ def test_prime_registry_rows_name_each_repair(host: FakeHost) -> None:
     assert row["status"] == "ok" and "1 model(s)" in row["detail"]
 
 
-def test_failing_prime_sync_service_names_the_repair(host: FakeHost) -> None:
-    assert "Prime-sync service" not in _rows(host)
-    object.__setattr__(host.env, "unit_result", lambda unit: "exit-code")
-    row = _rows(host)["Prime-sync service"]
-    assert row["status"] == "failed" and "exit-code" in row["detail"]
-    assert repair_command(row["detail"]) == "verdict harness prime sync-models"
-    object.__setattr__(host.env, "unit_result", lambda unit: "success")
-    assert _rows(host)["Prime-sync service"]["status"] == "ok"
+@pytest.mark.parametrize("result", [None, "exit-code", "success"])
+def test_prime_sync_service_row_is_absent(host: FakeHost, result: str | None) -> None:
+    object.__setattr__(host.env, "unit_result", lambda unit: result)
+    rows = setup_host.doctor_rows(host.env)
+    assert all(row["label"] != "Prime-sync service" for row in rows)
 
 
 def test_doctor_rows_use_the_host_environment(
@@ -209,11 +206,10 @@ def test_metadata_rows_name_the_exact_repair() -> None:
 
 
 @pytest.mark.usefixtures("_isolated")
-def test_identify_and_prime_sync_timer_rows_name_their_repair() -> None:
-    states = {"verdict-identify.timer": "missing", "verdict-prime-sync.timer": "failed"}
+def test_identify_timer_row_names_its_repair() -> None:
+    states = {"verdict-identify.timer": "missing"}
     rows = {r["label"]: r for r in dd.installed_service_rows(timer_state=_timer(states))}
     assert repair_command(rows["Identify timer"]["detail"]) == "verdict identify install-service"
-    assert repair_command(rows["Prime-sync timer"]["detail"]) == "verdict harness prime sync-models"
 
 
 def test_explicit_repair_wins_over_keyword_guesses() -> None:
@@ -229,21 +225,6 @@ def test_a_health_probe_exception_is_a_failed_row(host: FakeHost) -> None:
     row = _rows(host)["Verdict serve health"]
     assert row["status"] == "failed" and "TimeoutError" in row["detail"]
     assert repair_command(row["detail"]) == "systemctl --user restart verdict-serve.service"
-
-
-def test_a_missing_prime_sync_timer_names_the_documented_install() -> None:
-    assert dd._prime_sync_timer_repair("missing") == (
-        "; repair: verdict harness prime install-service"
-    )
-    assert repair_command("Prime-sync timer failed x" + dd._prime_sync_timer_repair("missing")) == (
-        "verdict harness prime install-service"
-    )
-    assert dd._prime_sync_timer_repair("inactive") == (
-        "; repair: systemctl --user enable --now verdict-prime-sync.timer"
-    )
-    assert repair_command(dd._prime_sync_timer_repair("failed")) == (
-        "verdict harness prime sync-models"
-    )
 
 
 @pytest.mark.parametrize(
@@ -413,21 +394,10 @@ def test_prime_rows_without_prime_are_not_installed_never_ok_or_failed(
 
 
 @pytest.mark.usefixtures("_isolated")
-def test_missing_prime_sync_timer_without_prime_is_not_installed() -> None:
+def test_missing_prime_sync_timer_is_not_a_doctor_row() -> None:
     states = {"verdict-prime-sync.timer": "missing"}
-    absent = {
-        r["label"]: r
-        for r in dd.installed_service_rows(
-            timer_state=_timer(states), prime_installed=lambda: False
-        )
-    }["Prime-sync timer"]
-    assert absent["status"] == "not-installed" and "optional harness" in absent["detail"]
-    present = {
-        r["label"]: r
-        for r in dd.installed_service_rows(timer_state=_timer(states), prime_installed=lambda: True)
-    }["Prime-sync timer"]
-    assert present["status"] == "failed"
-    assert repair_command(present["detail"]) == "verdict harness prime install-service"
+    rows = dd.installed_service_rows(timer_state=_timer(states))
+    assert all(row["label"] != "Prime-sync timer" for row in rows)
 
 
 def test_prime_installed_but_not_enabled_is_a_warning_row_with_enable_repair(

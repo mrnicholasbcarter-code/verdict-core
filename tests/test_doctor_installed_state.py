@@ -172,7 +172,7 @@ def test_installed_service_rows_reports_metadata_timer_never_completed(
     assert "never completed" in metadata_row["detail"]
 
 
-def test_installed_service_rows_fails_when_prime_sync_timer_is_failed(
+def test_installed_service_rows_omits_prime_sync_timer_when_it_failed(
     _isolated_health_cache: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / ".verdict"))
@@ -183,15 +183,9 @@ def test_installed_service_rows_fails_when_prime_sync_timer_is_failed(
             return {"installed": True, "failed": True, "active": False, "state": "failed"}
         return {"installed": True, "failed": False, "active": True, "state": "active"}
 
-    import verdict.prove_at_rest_service as pars
+    rows = dd.installed_service_rows(now=NOW, timer_state=fake_timer_state)
 
-    monkeypatch.setattr(pars, "timer_state", fake_timer_state)
-
-    rows = dd.installed_service_rows(now=NOW)
-
-    sync_row = next(r for r in rows if r["label"] == "Prime-sync timer")
-    assert sync_row["status"] == "failed"
-    assert "verdict-prime-sync.timer" in sync_row["detail"]
+    assert all(row["label"] != "Prime-sync timer" for row in rows)
 
 
 def test_installed_service_rows_all_ok_when_timers_active_and_cache_fresh(
@@ -334,6 +328,10 @@ def test_installed_service_rows_all_ok_when_timers_active_and_cache_fresh(
     )
     rows = dd.installed_service_rows(now=NOW, timer_state=fake_timer)
 
+    by_label = {row["label"]: row for row in rows}
+    assert by_label["Admit-snapshot keeper timer"]["status"] == "ok"
+    assert by_label["Admit-last-good freshness"]["status"] == "ok"
+    assert all(row["label"] != "Prime-sync timer" for row in rows)
     assert all(r["status"] == "ok" for r in rows)
 
 

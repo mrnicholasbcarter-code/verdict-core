@@ -864,14 +864,7 @@ def _prime_rows(env: HostEnvironment) -> list[dict[str, str]]:
         row = _row(label, "failed", f"{path} providers.omniroute has no models; {sync}")
     else:
         row = _row(label, "ok", f"{path}: providers.omniroute has {registry['models']} model(s)")
-    rows = [row, _prime_harness_row(env)]
-    result = env.unit_result(PRIME_SYNC_UNIT)
-    if result is not None:
-        detail = f"{PRIME_SYNC_UNIT} last result {result}"
-        if result != "success":
-            detail += f"; {sync}; logs: journalctl --user -u {PRIME_SYNC_UNIT}"
-        rows.append(_row("Prime-sync service", "ok" if result == "success" else "failed", detail))
-    return rows
+    return [row, _prime_harness_row(env)]
 
 
 def doctor_rows(env: HostEnvironment) -> list[dict[str, str]]:
