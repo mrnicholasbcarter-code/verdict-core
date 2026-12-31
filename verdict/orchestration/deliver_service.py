@@ -1175,6 +1175,41 @@ def _shows_sealed_run(
     )
 
 
+def delivery_shown_live(request: DeliverRunRequest, *, runner: CommandRunner | None = None) -> bool:
+    """True when the recorded pull request is on GitHub now, as recorded. Changes nothing."""
+    run_dir = Path(request.run_dir)
+    plan = plan_delivery(request)
+    if (
+        not isinstance(plan, DeliverPlan)
+        or (plan.integration_commit, plan.receipt_digest, plan.events_digest) != request.sealed_run
+    ):
+        return False
+    identity = resolve_repository(Path(request.repo_root or Path.cwd()).expanduser())
+    record = read_delivery_record(run_dir)
+    if (
+        record is None
+        or not _same_repo_safe(request.repository or "", identity.repository)
+        or _record_mismatches(record, plan, identity.repository)
+    ):
+        return False
+    live = read_pr_snapshot(
+        runner or run_command, record.pr_url, repository=identity.repository, cwd=identity.root
+    )
+    # A record that is not ready describes the draft that failed its checks.
+    return (
+        live is not None
+        and live.is_draft is (not record.ready)
+        and _shows_sealed_run(
+            live,
+            plan,
+            pr_url=record.pr_url,
+            head_sha=live.head_sha,
+            origin_repo=identity.repository,
+            run_dir=run_dir,
+        )
+    )
+
+
 def _readback_confirms_ready(
     snap: PrSnapshot | None, *, plan: DeliverPlan, pr_url: str, head_sha: str, origin_repo: str
 ) -> bool:
@@ -1803,6 +1838,31 @@ def _adopt_ready_pr(
                 message=ev.message or reason_code,
                 pr_url=snapshot.url,
                 ready=False,
+                title=title,
+                body=body,
+                created=created_flag,
+                branch=plan.head_branch,
+            ),
+            rev_retained,
+        )
+
+    # The review and checks take minutes; record only what the pull request still shows.
+    current = read_pr_snapshot(active_runner, snapshot.url, repository=origin_repo, cwd=origin_root)
+    confirmed = _readback_confirms_ready(
+        current, plan=plan, pr_url=snapshot.url, head_sha=snapshot.head_sha, origin_repo=origin_repo
+    )
+    if confirmed and current is not None and getattr(request, "sealed_run", None) is not None:
+        confirmed = describes_run(current.body, plan)
+    if not confirmed:
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.READY_UNPROVEN.value,
+                message="the pull request changed while its head was revalidated",
+                pr_url=snapshot.url,
+                ready=False,
+                ready_reason=DeliverServiceReason.READY_UNPROVEN.value,
                 title=title,
                 body=body,
                 created=created_flag,

@@ -6,20 +6,26 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.deliver import DEFAULT_BASE_BRANCH, DeliverPlan, plan_delivery
+from verdict.orchestration.deliver import (
+    DEFAULT_BASE_BRANCH,
+    DeliverPlan,
+    head_branch_name,
+    plan_delivery,
+)
 from verdict.orchestration.deliver_review import DEFAULT_GATEWAY, make_cross_family_reviewer
 from verdict.orchestration.deliver_service import (
     DeliverOutcome,
     DeliverRunRequest,
     DeliverStatus,
     deliver_run,
+    delivery_shown_live,
     read_delivery_record,
 )
 from verdict.orchestration.ready_gate import PrReadyReason
 from verdict.story_lifecycle.binding import ReadRunBindingPort
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.effects import Effect, EffectGate
-from verdict.story_lifecycle.machine import StoryEvent
+from verdict.story_lifecycle.machine import StoryEvent, is_pr_of
 from verdict.story_lifecycle.plan_stage import _bound_digest, _fresh_approval, _reserved_run_dir
 from verdict.story_lifecycle.repository import repository_state_dir
 
@@ -80,6 +86,13 @@ def make_deliver_port(
         def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
             observed = _observed_delivery(run_dir, ctx, issue, sealed_run)
             if observed is None:
+                return None
+            # The record may predate the interrupted publish, so ask GitHub before adopting it.
+            try:
+                shown = (injected.get("live_check") or delivery_shown_live)(request)
+            except Exception:
+                shown = False
+            if shown is not True:
                 return None
             if observed["ready_reason"] == PrReadyReason.CI_RED.value:
                 # A finished delivery with red checks goes on to CI repair, so an adopted one does.
@@ -194,6 +207,10 @@ def _observed_delivery(
         return None
     # READY and WAIT_MERGE take the base from this record, so it must be the one asked for.
     if record.base_branch != DEFAULT_BASE_BRANCH:
+        return None
+    if record.branch != head_branch_name(issue):
+        return None
+    if not is_pr_of(record.pr_url, ctx.identity.repository):
         return None
     if record.repository and record.repository.casefold() != ctx.identity.repository.casefold():
         return None

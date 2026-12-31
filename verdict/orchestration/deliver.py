@@ -155,8 +155,9 @@ def integration_commit(events: list[RunEvent]) -> str:
 
     A resume appends a new ``run_started`` to the same log, so events before it belong to an
     earlier attempt, and one that names another run makes the log unusable. The receipt does
-    not carry the commit. The runtime integrates before every COMPLETE finish, so a finish
-    without an integration, or one that names another commit, yields "".
+    not carry the commit. The runtime integrates, passes the integration barrier and passes the
+    review before every COMPLETE finish, in that order. A finish that names another commit, or a
+    last integration that any of those steps does not follow, yields "".
     """
     starts = [i for i, e in enumerate(events) if e.type == "run_started"]
     if any(events[i].data.get("run_id") != events[starts[0]].data.get("run_id") for i in starts):
@@ -166,13 +167,35 @@ def integration_commit(events: list[RunEvent]) -> str:
     if not finishes:
         return ""
     finished = attempt[finishes[-1]].data
-    integrations = [e for e in attempt[: finishes[-1]] if e.type == "integrate"]
+    integrations = [i for i, e in enumerate(attempt[: finishes[-1]]) if e.type == "integrate"]
     if finished.get("outcome") != RunOutcome.COMPLETE.value or not integrations:
         return ""
-    commit = integrations[-1].data.get("commit")
+    integrated = attempt[integrations[-1]].data
+    commit = integrated.get("commit")
+    if integrated.get("ok", True) is not True:
+        return ""
     if not isinstance(commit, str) or not _COMMIT_ID.fullmatch(commit):
         return ""
+    if not _passed_barrier_and_review(attempt[integrations[-1] + 1 : finishes[-1]]):
+        return ""
     return commit if finished.get("integration_ref") in (None, "", commit) else ""
+
+
+def _passed_barrier_and_review(events: list[RunEvent]) -> bool:
+    """True when the last integration barrier passed and the last review after it did too."""
+    barriers = [
+        i
+        for i, e in enumerate(events)
+        if e.type == "barrier" and e.data.get("name") == "integration"
+    ]
+    if not barriers or events[barriers[-1]].data.get("ok") is not True:
+        return False
+    reviews = [e.data for e in events[barriers[-1] + 1 :] if e.type == "review"]
+    return (
+        bool(reviews)
+        and reviews[-1].get("status") == _REVIEW_PASS
+        and reviews[-1].get("blocking") in (None, 0)
+    )
 
 
 def _review_level(receipt: Mapping[str, Any]) -> str:
@@ -352,7 +375,7 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
     if not integration:
         return _refuse(
             DeliverReason.NOTHING_TO_DELIVER,
-            f"run {run_dir.name} recorded no integration commit",
+            f"run {run_dir.name} recorded no integration commit that passed its barrier and review",
             run_dir,
         )
     if implement_ids and implement_ids <= unchanged:

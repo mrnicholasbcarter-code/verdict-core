@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+from tests.story_run_helpers import completed_events
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_publish import CommandResult
 from verdict.orchestration.deliver_service import (
@@ -119,19 +120,7 @@ def _execute_deps() -> dict[str, Any]:
         run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
         run_dir.mkdir(parents=True, exist_ok=True)
         receipt_path = run_dir / "receipt.json"
-        (run_dir / "events.jsonl").write_text(
-            json.dumps({"seq": 1, "at": "t", "type": "integrate", "data": {"commit": HEAD}})
-            + "\n"
-            + json.dumps(
-                {
-                    "seq": 2,
-                    "at": "t",
-                    "type": "run_finished",
-                    "data": {"outcome": "COMPLETE", "integration_ref": HEAD},
-                }
-            )
-            + "\n"
-        )
+        (run_dir / "events.jsonl").write_text(completed_events(HEAD))
         receipt_path.write_text(
             json.dumps(
                 {

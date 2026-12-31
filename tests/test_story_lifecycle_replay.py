@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from tests.story_run_helpers import completed_events
 from verdict.orchestration.ci_repair_repro import CiAdmission, RepairPolicy
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_service import (
@@ -477,19 +478,7 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
     def execute_runner(**kwargs: Any) -> GoldenRunResult:
         run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "events.jsonl").write_text(
-            json.dumps({"seq": 1, "at": "t", "type": "integrate", "data": {"commit": HEAD}})
-            + "\n"
-            + json.dumps(
-                {
-                    "seq": 2,
-                    "at": "t",
-                    "type": "run_finished",
-                    "data": {"outcome": "COMPLETE", "integration_ref": HEAD},
-                }
-            )
-            + "\n"
-        )
+        (run_dir / "events.jsonl").write_text(completed_events(HEAD))
         receipt = run_dir / "receipt.json"
         receipt.write_text(
             json.dumps(
@@ -533,6 +522,7 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
             else ("BLOCKED", "incomplete")
         ),
         "receipt_verifier": lambda *_args: [],
+        "live_check": lambda _request: True,
         "deliverer": deliverer,
         "pr_reader": lambda _pr_url: {
             "state": "OPEN",

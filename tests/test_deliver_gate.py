@@ -70,6 +70,7 @@ def _make_run(
         log.emit("controller", state="REVIEW_INDEPENDENCE", level=level, reviewer_route="x")
     if review is not None:
         (run_dir / "review.json").write_text(json.dumps(review))
+        log.emit("review", **review)
     if finished:
         log.emit("run_finished", outcome=outcome, reason="done", integration_ref=integration)
     if receipt:
@@ -137,6 +138,8 @@ def test_plan_describes_one_snapshot_when_the_run_resumes_meanwhile(
             log = EventLog(run_dir / "events.jsonl")
             log.emit("run_started", run_id="run-1", goal="add feature x")
             log.emit("integrate", ok=True, commits=["b" * 40], ref="b" * 40, commit="b" * 40)
+            log.emit("barrier", name="integration", ok=True)
+            log.emit("review", status="PASS", route_id="cx/gpt-5.5", blocking=0)
             log.emit("run_finished", outcome="COMPLETE", reason="done", integration_ref="b" * 40)
             write_run_receipt(run_dir)
         return read(path)

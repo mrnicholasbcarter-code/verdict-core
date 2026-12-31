@@ -57,6 +57,7 @@ def _make_run(
     log.emit("controller", state="REVIEW_INDEPENDENCE", level="family", reviewer_route="x")
     if review is not None:
         (run_dir / "review.json").write_text(json.dumps(review))
+        log.emit("review", **review)
     log.emit("run_finished", outcome=outcome, reason="done", integration_ref=INTEGRATION)
     write_run_receipt(run_dir)
     return run_dir
@@ -435,6 +436,106 @@ def test_a_sealed_ready_delivery_is_reported_only_while_github_shows_it(
         assert again.status is DeliverStatus.ALREADY_DELIVERED
         return
     assert (again.status, again.reason) == (DeliverStatus.FAILED, "delivery_record_mismatch")
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [{}, {"body": "replaced"}, {"head": "b" * 40}, {"is_draft": True}, {"state": "CLOSED"}],
+)
+def test_a_ready_pull_request_changed_during_revalidation_is_not_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: dict[str, Any]
+) -> None:
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    _seed_pending_record(run_dir)
+    runner = ReadyGhRunner(body=_digest_body(*digests))
+    runner.is_draft = False
+    original = _ds.revalidate_head
+
+    def change_meanwhile(*args: Any, **kwargs: Any) -> Any:
+        result = original(*args, **kwargs)
+        assert result[0].passed
+        for name, value in changed.items():
+            if name == "state":
+                runner.snapshot_overrides[name] = value
+            else:
+                setattr(runner, name, value)
+        return result
+
+    monkeypatch.setattr(_ds, "revalidate_head", change_meanwhile)
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    outcome = deliver_run(request, runner=runner, reviewer=_RecordingReviewer(), clock=_clock)
+    if not changed:
+        assert (outcome.status, outcome.ready) == (DeliverStatus.ADOPTED_READY, True)
+        return
+    assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, "ready_unproven")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / _ds.EVIDENCE_FILE).exists()
+
+
+@pytest.mark.parametrize("ready", [True, False])
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "",
+        "body",
+        "head",
+        "draft",
+        "closed",
+        "unreadable",
+        "record_url",
+        "record_commit",
+        "missing",
+        "seal",
+        "repository",
+        "log",
+    ],
+)
+def test_a_recorded_delivery_is_shown_live_only_while_github_agrees(
+    tmp_path: Path, ready: bool, changed: str
+) -> None:
+    from verdict.orchestration.deliver_service import delivery_shown_live
+
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    seal = (INTEGRATION, digests[0], digests[1])
+    runner = ReadyGhRunner()
+    request = _request(run_dir, sealed_run=seal, repository=runner.repo_slug, run_ready_gate=ready)
+    first = deliver_run(request, runner=runner, clock=_clock)
+    assert (first.status, first.ready) == (DeliverStatus.DELIVERED, ready)
+    record = read_delivery_record(run_dir)
+    assert record is not None
+    if changed == "body":
+        runner.body = "replaced"
+    elif changed == "head":
+        runner.head = "b" * 40
+    elif changed == "draft":
+        runner.is_draft = not runner.is_draft
+    elif changed == "closed":
+        runner.snapshot_overrides["state"] = "CLOSED"
+    elif changed == "unreadable":
+        runner.handlers[("gh", "pr", "view")] = CommandResult(1, "", "no answer")
+    elif changed == "record_url":
+        write_delivery_record(run_dir, replace(record, pr_url=PR_URL + "0"))
+    elif changed == "record_commit":
+        write_delivery_record(run_dir, replace(record, integration_commit="b" * 40))
+    elif changed == "missing":
+        for name in (DELIVERY_FILE, DELIVERY_DIGEST_FILE):
+            (run_dir / name).unlink()
+    elif changed == "seal":
+        request = replace(request, sealed_run=("b" * 40, digests[0], digests[1]))
+    elif changed == "repository":
+        request = replace(request, repository="acme/other")
+    elif changed == "log":
+        EventLog(run_dir / "events.jsonl").emit("run_started", run_id="run-1")
+    runner.calls.clear()
+    before = {path.name: path.read_bytes() for path in run_dir.iterdir() if path.is_file()}
+    assert delivery_shown_live(request, runner=runner) is (changed == "")
+    assert all(call[:3] == ["gh", "pr", "view"] for call in runner.calls)
+    assert before == {p.name: p.read_bytes() for p in run_dir.iterdir() if p.is_file()}
 
 
 @pytest.mark.parametrize("finished", ["pending", "draft", "ready"])

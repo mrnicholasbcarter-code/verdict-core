@@ -17,12 +17,14 @@ from typing import Any
 import pytest
 from test_orch_runtime import Classifier, Executor, Reviewer, Selector
 
+from tests.story_run_helpers import completed_events, reviewed_events, run_event
 from verdict.orchestration.contracts import WorkerTerminal, WorkGraph, WorkNode
 from verdict.orchestration.deliver import DeliverPlan, plan_delivery
 from verdict.orchestration.deliver_publish import CommandResult, run_command
 from verdict.orchestration.deliver_service import deliver_run
 from verdict.orchestration.receipt import (
     _read_bytes_nofollow,
+    verify_run_receipt,
     verify_run_receipt_from_bytes,
     write_run_receipt,
 )
@@ -119,19 +121,7 @@ def _execute_deps() -> dict[str, Any]:
         run_dir.mkdir(parents=True, exist_ok=True)
         events_path = run_dir / "events.jsonl"
         receipt_path = run_dir / "receipt.json"
-        events_path.write_text(
-            json.dumps({"seq": 1, "at": "t", "type": "integrate", "data": {"commit": "f" * 40}})
-            + "\n"
-            + json.dumps(
-                {
-                    "seq": 2,
-                    "at": "t",
-                    "type": "run_finished",
-                    "data": {"outcome": "COMPLETE", "integration_ref": "f" * 40},
-                }
-            )
-            + "\n"
-        )
+        events_path.write_text(completed_events("f" * 40))
         receipt_path.write_text(
             json.dumps(
                 {
@@ -489,24 +479,29 @@ def test_verify_checks_a_real_receipt_against_its_events(
     assert not any(e.kind == "run_sealed" for e in ledger.fold())
 
 
+# Each step below takes ten sequence numbers, so an integration has room for its checks.
 def _finished(seq: int, commit: str | None, outcome: str = "COMPLETE") -> bytes:
     data = {"outcome": outcome} | ({"integration_ref": commit} if commit else {})
-    return (
-        json.dumps({"seq": seq, "at": "t", "type": "run_finished", "data": data}) + "\n"
-    ).encode()
+    return run_event(seq * 10, "run_finished", **data).encode()
 
 
 def _started(seq: int, run_id: str = "") -> bytes:
-    data = {"run_id": run_id} if run_id else {}
-    return (
-        json.dumps({"seq": seq, "at": "t", "type": "run_started", "data": data}) + "\n"
-    ).encode()
+    return run_event(seq * 10, "run_started", **({"run_id": run_id} if run_id else {})).encode()
 
 
 def _integrated(seq: int, commit: Any = "f" * 40) -> bytes:
-    return (
-        json.dumps({"seq": seq, "at": "t", "type": "integrate", "data": {"commit": commit}}) + "\n"
-    ).encode()
+    return reviewed_events(seq * 10, commit).encode()
+
+
+def _checked(*steps: tuple[str, dict[str, Any]]) -> bytes:
+    """A COMPLETE finish after exactly these events, the integration included."""
+    log = "".join(run_event(seq, kind, **data) for seq, (kind, data) in enumerate(steps, 1))
+    return log.encode() + _finished(9, "f" * 40)
+
+
+_MERGE = ("integrate", {"ok": True, "commit": "f" * 40})
+_BARRIER = ("barrier", {"name": "integration", "ok": True})
+_REVIEW = ("review", {"status": "PASS", "blocking": 0})
 
 
 @pytest.mark.parametrize(
@@ -549,8 +544,43 @@ def _integrated(seq: int, commit: Any = "f" * 40) -> bytes:
             id="resumed-as-another-run",
         ),
         pytest.param(
-            _integrated(1) + _finished(2, "f" * 40).replace(b'"seq": 2', b'"seq": 1e999'),
+            _integrated(1) + _finished(2, "f" * 40).replace(b'"seq": 20', b'"seq": 1e999'),
             id="infinite-seq",
+        ),
+        *(
+            pytest.param(
+                _checked(("integrate", {"ok": ok, "commit": "f" * 40}), _BARRIER, _REVIEW),
+                id=f"integration-ok-{ok!r}",
+            )
+            for ok in (False, None, "yes")
+        ),
+        pytest.param(_checked(_MERGE, _REVIEW), id="no-barrier"),
+        pytest.param(_checked(_MERGE, _BARRIER), id="no-review"),
+        pytest.param(_checked(_BARRIER, _MERGE, _REVIEW), id="barrier-before-integration"),
+        pytest.param(_checked(_MERGE, _REVIEW, _BARRIER), id="review-before-barrier"),
+        pytest.param(
+            _checked(_MERGE, _BARRIER, _REVIEW, _MERGE), id="integrated-again-without-checks"
+        ),
+        pytest.param(
+            _checked(_MERGE, ("barrier", {"name": "no_change", "ok": True}), _REVIEW),
+            id="another-barrier",
+        ),
+        *(
+            pytest.param(
+                _checked(_MERGE, _BARRIER, ("barrier", {"name": "integration", "ok": ok}), _REVIEW),
+                id=f"last-barrier-{ok!r}",
+            )
+            for ok in (False, None, "yes")
+        ),
+        *(
+            pytest.param(
+                _checked(_MERGE, _BARRIER, _REVIEW, ("review", last)), id=f"last-review-{name}"
+            )
+            for name, last in (
+                ("error", {"status": "ERROR", "blocking": 0}),
+                ("blocking", {"status": "PASS", "blocking": 1}),
+                ("no-status", {}),
+            )
         ),
         pytest.param(
             _integrated(1)
@@ -588,6 +618,49 @@ def test_verify_blocks_a_run_without_a_completed_commit(
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "verification_incomplete"
     assert not any(entry.kind == "run_sealed" for entry in ledger.fold())
+
+
+@pytest.mark.parametrize("dropped", ["barrier", "review"])
+def test_verify_needs_the_checks_of_a_real_run_in_its_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dropped: str
+) -> None:
+    """The log lost a check before EXECUTE recorded it, and the rebuilt receipt verifies."""
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "t")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "t@example.org")
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+    _init_repo(repo)
+    graph = _graph()
+    node = replace(graph.nodes[0], verification_command=("test", "-f", "pkg/widget.py"))
+    approved = {"design_checker": lambda **_kw: (APPROVAL, None), "change_id": APPROVAL.change_id}
+    problems: list[list[str]] = []
+
+    def run_then_drop(**kwargs: Any) -> GoldenRunResult:
+        done = _real_run(**kwargs)
+        log = done.run_dir / "events.jsonl"
+        lines = log.read_text().splitlines(keepends=True)
+        kept = [
+            line
+            for line in lines
+            if json.loads(line)["type"] != dropped
+            or json.loads(line)["data"].get("name", "integration") != "integration"
+        ]
+        assert len(kept) == len(lines) - 1
+        log.write_text("".join(kept))
+        write_run_receipt(done.run_dir)
+        problems.append(verify_run_receipt(done.run_dir, repair=False))
+        return done
+
+    monkeypatch.setattr(f"{__name__}._graph", lambda: replace(graph, nodes=(node,)))
+    monkeypatch.setattr(f"{__name__}._execute_deps", lambda: approved | {"runner": run_then_drop})
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=approved)
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    assert problems == [[]]
+    assert result.state is StoryState.BLOCKED
+    block = next(e for e in reversed(ledger.fold()) if e.kind == "transition")
+    assert (block.fields["from"], block.fields["reason"]) == ("VERIFY", "verification_incomplete")
+    assert not any(e.kind == "run_sealed" for e in ledger.fold())
 
 
 def test_verify_blocks_an_event_payload_the_receipt_cannot_be_rebuilt_from(

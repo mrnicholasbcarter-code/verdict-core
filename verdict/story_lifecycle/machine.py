@@ -12,7 +12,7 @@ from typing import Any
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageEntry, StageLedger
 
-_PR_URL = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/[1-9][0-9]*")
+_PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/([1-9][0-9]*)")
 
 
 class StoryState(str, Enum):
@@ -144,8 +144,23 @@ TRANSITIONS: dict[tuple[StoryState, StoryEvent], Transition] = {
 }
 
 
-def _is_pr_url(value: Any) -> bool:
-    return isinstance(value, str) and bool(_PR_URL.fullmatch(value))
+def is_pr_of(url: Any, repository: Any) -> bool:
+    """True when ``url`` is a pull request of the ``owner/name`` repository."""
+    match = _PR_URL.fullmatch(url) if isinstance(url, str) else None
+    return (
+        match is not None
+        and isinstance(repository, str)
+        and match[1].casefold() == repository.casefold()
+    )
+
+
+def _names_one_pr(evidence: Mapping[str, Any]) -> bool:
+    """True when the pull request URL agrees with the repository and any number beside it."""
+    url = evidence.get("pr_url")
+    if not is_pr_of(url, evidence.get("repository")):
+        return False
+    number = evidence.get("pr_number")
+    return number is None or (type(number) is int and str(url).endswith(f"/pull/{number}"))
 
 
 def active_merge_wait(entries: Sequence[StageEntry]) -> StageEntry | None:
@@ -213,11 +228,12 @@ def transition(
             not expected.get("repository")
             or not expected.get("base_branch")
             or not expected.get("head")
-            or not _is_pr_url(expected.get("pr_url"))
+            or not _names_one_pr(expected)
         ):
             raise InvalidTransitionError("merged_head_mismatch")
         if (
             evidence.get("state") != "MERGED"
+            or not _names_one_pr(evidence)
             or evidence.get("repository") != expected.get("repository")
             or evidence.get("base_branch") != expected.get("base_branch")
             or evidence.get("head") != expected.get("head")
@@ -266,7 +282,7 @@ def transition(
         not evidence.get("repository")
         or not evidence.get("base_branch")
         or not evidence.get("head")
-        or not _is_pr_url(evidence.get("pr_url"))
+        or not _names_one_pr(evidence)
         or evidence.get("consumed_head", evidence.get("head")) != evidence.get("head")
     ):
         raise InvalidTransitionError("merged_head_mismatch")

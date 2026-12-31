@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from tests.story_run_helpers import completed_events
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_service import (
     DELIVERY_DIGEST_FILE,
@@ -112,19 +113,7 @@ def _execute_deps() -> dict[str, Any]:
         run_dir.mkdir(parents=True, exist_ok=True)
         events_path = run_dir / "events.jsonl"
         receipt_path = run_dir / "receipt.json"
-        events_path.write_text(
-            json.dumps({"seq": 1, "at": "t", "type": "integrate", "data": {"commit": "f" * 40}})
-            + "\n"
-            + json.dumps(
-                {
-                    "seq": 2,
-                    "at": "t",
-                    "type": "run_finished",
-                    "data": {"outcome": "COMPLETE", "integration_ref": "f" * 40},
-                }
-            )
-            + "\n"
-        )
+        events_path.write_text(completed_events("f" * 40))
         receipt_path.write_text(
             json.dumps(
                 {
@@ -166,7 +155,9 @@ def _verify_deps(**overrides: Any) -> dict[str, Any]:
     return deps
 
 
-def _write_delivery(run_dir: Path, *, story_id: str, issue: int = 42, ready: bool = False) -> None:
+def _write_delivery(
+    run_dir: Path, *, story_id: str, issue: int = 42, ready: bool = False, **changed: Any
+) -> None:
     payload = {
         "schema": DELIVERY_SCHEMA,
         "run_id": story_id,
@@ -184,7 +175,7 @@ def _write_delivery(run_dir: Path, *, story_id: str, issue: int = 42, ready: boo
         "ready": ready,
         "binding": "bound",
         "repository": "acme/widgets",
-    }
+    } | changed
     raw = (json.dumps(payload, sort_keys=True) + "\n").encode()
     (run_dir / DELIVERY_FILE).write_bytes(raw)
     (run_dir / DELIVERY_DIGEST_FILE).write_text(
@@ -527,10 +518,33 @@ def test_deliver_crash_after_intent_without_record_blocks_unconfirmed(tmp_path: 
     assert block.fields["reason"] == "effect_unconfirmed"
 
 
-@pytest.mark.parametrize("sealed", [True, False])
+def _unreachable(_request: Any) -> bool:
+    raise OSError("GitHub did not answer")
+
+
+@pytest.mark.parametrize(
+    ("changed", "live"),
+    [
+        pytest.param({}, lambda _request: True, id="sealed-run"),
+        pytest.param(None, lambda _request: True, id="another-receipt"),
+        pytest.param({"branch": BRANCH + "0"}, lambda _request: True, id="another-branch"),
+        pytest.param({"branch": ""}, lambda _request: True, id="no-branch"),
+        pytest.param(
+            {"pr_url": "https://github.com/acme/other/pull/99"},
+            lambda _request: True,
+            id="another-repository",
+        ),
+        pytest.param({"pr_url": PR_URL + "/files"}, lambda _request: True, id="not-a-pr-url"),
+        # The record matches in every field, but GitHub does not show it.
+        pytest.param({}, lambda _request: False, id="not-shown-live"),
+        pytest.param({}, _unreachable, id="github-unreachable"),
+        pytest.param({}, None, id="production-check"),
+    ],
+)
 def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
-    tmp_path: Path, sealed: bool
+    tmp_path: Path, changed: dict[str, Any] | None, live: Any
 ) -> None:
+    adopted = changed == {} and live is not None and live is not _unreachable and live(None)
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
@@ -541,9 +555,11 @@ def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
 
     def _publish_then_crash(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
         calls.append({"run_dir": Path(request.run_dir)})
-        if not sealed:
+        if changed is None:
             (run_dir / "receipt.json").write_text("{}")
-        _write_delivery(Path(request.run_dir), story_id=first.story_id, ready=True)
+        _write_delivery(
+            Path(request.run_dir), story_id=first.story_id, ready=True, **(changed or {})
+        )
         raise RuntimeError("crash_after_publish")
 
     crashing = make_deliver_port(
@@ -554,11 +570,14 @@ def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
     assert (run_dir / DELIVERY_FILE).is_file()
     recovered_calls: list[dict[str, Any]] = []
     recovered = make_deliver_port(
-        root=repo, home=home, issue=42, deps=_deliver_deps(recovered_calls)
+        root=repo,
+        home=home,
+        issue=42,
+        deps=_deliver_deps(recovered_calls, **({"live_check": live} if live else {})),
     )
     result, ledger = _drive(repo, home, deliver_port=recovered, stop_at=StoryState.WAIT_CHECKS)
     assert recovered_calls == []
-    if not sealed:
+    if not adopted:
         assert result.state is StoryState.BLOCKED
         block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
         assert block.fields["reason"] == "effect_unconfirmed"
