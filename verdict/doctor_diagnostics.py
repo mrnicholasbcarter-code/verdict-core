@@ -1524,9 +1524,7 @@ def first_run_status(row: Mapping[str, str], *, configured: bool) -> str:
 
 
 def installed_service_rows(
-    *,
-    now: datetime | None = None,
-    timer_state: Callable[[str], dict[str, Any]] | None = None,
+    *, now: datetime | None = None, timer_state: Callable[[str], dict[str, Any]] | None = None
 ) -> list[dict[str, str]]:
     """Doctor rows for each background systemd unit and the health cache.
 
