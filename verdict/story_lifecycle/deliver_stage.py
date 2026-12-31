@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.deliver import DeliverPlan, plan_delivery
+from verdict.orchestration.deliver import DEFAULT_BASE_BRANCH, DeliverPlan, plan_delivery
 from verdict.orchestration.deliver_review import DEFAULT_GATEWAY, make_cross_family_reviewer
 from verdict.orchestration.deliver_service import (
     DeliverOutcome,
@@ -78,7 +78,7 @@ def make_deliver_port(
         )
 
         def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
-            observed = _observed_delivery(run_dir, ctx.story_id, issue, sealed_run)
+            observed = _observed_delivery(run_dir, ctx, issue, sealed_run)
             if observed is None:
                 return None
             if observed["ready_reason"] == PrReadyReason.CI_RED.value:
@@ -153,7 +153,7 @@ def make_deliver_port(
                 {"reason": str(published.get("ready_reason") or "ready_gate_failed")},
             )
         # The gate replays a completed publish without dispatching, so check the record here too.
-        observed = _observed_delivery(run_dir, ctx.story_id, issue, sealed_run)
+        observed = _observed_delivery(run_dir, ctx, issue, sealed_run)
         if observed is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
         pr_url = str(observed["pr_url"])
@@ -180,7 +180,7 @@ def make_deliver_port(
 
 
 def _observed_delivery(
-    run_dir: Path, story_id: str, issue: int, sealed_run: tuple[str, str, str]
+    run_dir: Path, ctx: StageContext, issue: int, sealed_run: tuple[str, str, str]
 ) -> dict[str, Any] | None:
     try:
         record = read_delivery_record(run_dir)
@@ -188,9 +188,14 @@ def _observed_delivery(
         return None
     if record is None:
         return None
-    if record.run_id != story_id or record.issue_number != issue or not record.pr_url:
+    if record.run_id != ctx.story_id or record.issue_number != issue or not record.pr_url:
         return None
     if (record.integration_commit, record.receipt_digest, record.events_digest) != sealed_run:
+        return None
+    # READY and WAIT_MERGE take the base from this record, so it must be the one asked for.
+    if record.base_branch != DEFAULT_BASE_BRANCH:
+        return None
+    if record.repository and record.repository.casefold() != ctx.identity.repository.casefold():
         return None
     return {
         "status": "published",

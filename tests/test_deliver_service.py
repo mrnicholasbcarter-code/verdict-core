@@ -374,22 +374,25 @@ def _digest_body(receipt: str, events: str, *, damage: str = "") -> str:
     if damage in ("conflicting", "indented"):
         indent = " " if damage == "indented" else ""
         lines["other"] = f"{indent}- Receipt digest: `sha256:{'0' * 64}`"
-    if damage == "bullet":
-        lines["other"] = f"* Receipt digest: `sha256:{'0' * 64}`"
+    if damage in ("bullet", "ordered"):
+        mark = "*" if damage == "bullet" else "1."
+        lines["other"] = f"{mark} Receipt digest: `sha256:{'0' * 64}`"
     section = ["## Receipt", "", "- Receipt: `receipt.json` of run `run-1`", *lines.values(), ""]
     around = {"comment": ("<!--", "-->"), "backticks": ("```", "```"), "tildes": ("~~~", "~~~")}
+    around |= {"unclosed": ("````\r\n```", "````"), "mixed": ("```\r\n~~~", "```")}
     if damage in around:
         section = [around[damage][0], *section, around[damage][1]]
     return "\r\n".join(["<!-- note -->", "```", "code", "```", *section])
 
 
 DAMAGED_BODIES = ["receipt", "events", "elsewhere", "conflicting", "indented", "bullet"]
-DAMAGED_BODIES += ["comment", "backticks", "tildes"]
+DAMAGED_BODIES += ["ordered", "comment", "backticks", "tildes", "unclosed", "mixed"]
 
 
+@pytest.mark.parametrize("changed", [{"body": "replaced"}, {"head": "b" * 40}])
 @pytest.mark.parametrize(("good_reads", "readied"), [(1, False), (2, True)])
-def test_a_description_replaced_while_the_ready_gate_runs_is_not_delivered(
-    tmp_path: Path, good_reads: int, readied: bool
+def test_a_pull_request_changed_while_the_ready_gate_runs_is_not_delivered(
+    tmp_path: Path, good_reads: int, readied: bool, changed: dict[str, str]
 ) -> None:
     """Read at publication, again before the pull request leaves draft, and after it has."""
     run_dir = _make_run(tmp_path)
@@ -404,7 +407,7 @@ def test_a_description_replaced_while_the_ready_gate_runs_is_not_delivered(
             if list(argv[:3]) == ["gh", "pr", "view"] and "body" in " ".join(argv):
                 self.reads += 1
                 if self.reads > good_reads:
-                    self.body = "replaced"
+                    vars(self).update(changed)
             return super().__call__(argv, cwd, timeout=timeout)
 
     runner = Replacing()
@@ -414,6 +417,24 @@ def test_a_description_replaced_while_the_ready_gate_runs_is_not_delivered(
     assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, reason)
     assert (["gh", "pr", "ready"] in [call[:3] for call in runner.calls]) == readied
     assert not (run_dir / DELIVERY_FILE).exists()
+
+
+@pytest.mark.parametrize("changed", [{}, {"head": "b" * 40}, {"is_draft": True}])
+def test_a_sealed_ready_delivery_is_reported_only_while_github_shows_it(
+    tmp_path: Path, changed: dict[str, Any]
+) -> None:
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    runner = ReadyGhRunner()
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    first = deliver_run(request, runner=runner, clock=_clock)
+    assert (first.status, first.ready) == (DeliverStatus.DELIVERED, True)
+    vars(runner).update(changed)
+    again = deliver_run(request, runner=runner, clock=_clock)
+    if not changed:
+        assert again.status is DeliverStatus.ALREADY_DELIVERED
+        return
+    assert (again.status, again.reason) == (DeliverStatus.FAILED, "delivery_record_mismatch")
 
 
 @pytest.mark.parametrize("finished", ["pending", "draft", "ready"])

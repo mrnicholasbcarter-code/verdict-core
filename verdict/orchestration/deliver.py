@@ -151,33 +151,28 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
 
 
 def integration_commit(events: list[RunEvent]) -> str:
-    """The commit the latest attempt integrated, or "" unless it finished COMPLETE.
+    """The commit the latest attempt integrated and reviewed, or "" unless it finished COMPLETE.
 
-    A resume appends a new ``run_started`` to the same log, so a finish before it
-    belongs to an earlier attempt. The receipt does not carry the commit. A value
-    that is not a full commit ID yields "" too, and so does a finish that names another
-    commit than the integration before it: the review covered the integrated one.
+    A resume appends a new ``run_started`` to the same log, so events before it belong to an
+    earlier attempt, and one that names another run makes the log unusable. The receipt does
+    not carry the commit. The runtime integrates before every COMPLETE finish, so a finish
+    without an integration, or one that names another commit, yields "".
     """
     starts = [i for i, e in enumerate(events) if e.type == "run_started"]
+    if any(events[i].data.get("run_id") != events[starts[0]].data.get("run_id") for i in starts):
+        return ""
     attempt = events[starts[-1] :] if starts else events
     finishes = [i for i, e in enumerate(attempt) if e.type == "run_finished"]
-    finished = attempt[finishes[-1]] if finishes else None
-    if finished is None or finished.data.get("outcome") != RunOutcome.COMPLETE.value:
+    if not finishes:
         return ""
-    ref = finished.data.get("integration_ref")
-    if ref is not None and not isinstance(ref, str):
-        return ""  # Present but unreadable: an earlier event must not stand in for it.
-    ref = (ref or "").strip()
+    finished = attempt[finishes[-1]].data
     integrations = [e for e in attempt[: finishes[-1]] if e.type == "integrate"]
-    if integrations:
-        integrated = integrations[-1].data.get("commit")
-        if not isinstance(integrated, str):
-            return ""
-        integrated = integrated.strip()
-        if ref and ref.lower() != integrated.lower():
-            return ""
-        ref = integrated
-    return ref if _COMMIT_ID.fullmatch(ref) else ""
+    if finished.get("outcome") != RunOutcome.COMPLETE.value or not integrations:
+        return ""
+    commit = integrations[-1].data.get("commit")
+    if not isinstance(commit, str) or not _COMMIT_ID.fullmatch(commit):
+        return ""
+    return commit if finished.get("integration_ref") in (None, "", commit) else ""
 
 
 def _review_level(receipt: Mapping[str, Any]) -> str:

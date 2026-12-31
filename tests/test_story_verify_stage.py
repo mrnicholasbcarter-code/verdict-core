@@ -120,9 +120,11 @@ def _execute_deps() -> dict[str, Any]:
         events_path = run_dir / "events.jsonl"
         receipt_path = run_dir / "receipt.json"
         events_path.write_text(
-            json.dumps(
+            json.dumps({"seq": 1, "at": "t", "type": "integrate", "data": {"commit": "f" * 40}})
+            + "\n"
+            + json.dumps(
                 {
-                    "seq": 1,
+                    "seq": 2,
                     "at": "t",
                     "type": "run_finished",
                     "data": {"outcome": "COMPLETE", "integration_ref": "f" * 40},
@@ -417,8 +419,7 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
 
     def plan_then_resume(request: Any) -> Any:
         plan = plan_delivery(request)
-        integrated = _INTEGRATED.replace(b'"seq": 1', b'"seq": 1000000')
-        later = integrated.replace(b"f" * 40, other.encode()) + _finished(10**6 + 1, other)
+        later = _integrated(10**6, other) + _finished(10**6 + 1, other)
         (run_dir / "events.jsonl").write_bytes(snapshots[0] + later)
         write_run_receipt(run_dir)
         changed = plan_delivery(request)
@@ -495,52 +496,69 @@ def _finished(seq: int, commit: str | None, outcome: str = "COMPLETE") -> bytes:
     ).encode()
 
 
-def _started(seq: int) -> bytes:
-    return (json.dumps({"seq": seq, "at": "t", "type": "run_started", "data": {}}) + "\n").encode()
+def _started(seq: int, run_id: str = "") -> bytes:
+    data = {"run_id": run_id} if run_id else {}
+    return (
+        json.dumps({"seq": seq, "at": "t", "type": "run_started", "data": data}) + "\n"
+    ).encode()
 
 
-_INTEGRATED = (
-    json.dumps({"seq": 1, "at": "t", "type": "integrate", "data": {"commit": "f" * 40}}) + "\n"
-).encode()
+def _integrated(seq: int, commit: Any = "f" * 40) -> bytes:
+    return (
+        json.dumps({"seq": seq, "at": "t", "type": "integrate", "data": {"commit": commit}}) + "\n"
+    ).encode()
 
 
 @pytest.mark.parametrize(
     "events",
     [
         pytest.param(_finished(1, None), id="only-in-receipt"),
-        pytest.param(_finished(1, "not-a-commit"), id="not-a-commit"),
-        pytest.param(_INTEGRATED, id="never-finished"),
+        pytest.param(_finished(1, "f" * 40), id="not-integrated"),
+        pytest.param(_integrated(1, "not-a-commit") + _finished(2, None), id="not-a-commit"),
         pytest.param(
-            _INTEGRATED + _finished(2, "REF").replace(b'"REF"', b'{"commit": "x"}'),
-            id="malformed-commit-after-integration",
+            _integrated(1) + _finished(2, "REF").replace(b'"REF"', b'{"commit": "x"}'),
+            id="malformed-finish",
         ),
-        pytest.param(_INTEGRATED + _finished(2, "a" * 40), id="finished-with-another-commit"),
+        pytest.param(_integrated(1) + _finished(2, "a" * 40), id="finished-with-another-commit"),
         *(
             pytest.param(
-                _INTEGRATED
-                + _INTEGRATED.replace(b'"seq": 1', b'"seq": 2').replace(b'"%s"' % (b"f" * 40), bad)
-                + _finished(3, None),
-                id=f"last-integration-{name}",
+                _integrated(1) + _integrated(2, commit) + _finished(3, None),
+                id=f"last-integration-{commit!r}",
             )
-            for name, bad in {"blank": b'" "', "null": b"null", "number": b"7"}.items()
+            for commit in (" ", None, 7)
+        ),
+        pytest.param(_integrated(1), id="never-finished"),
+        pytest.param(_finished(1, None) + _integrated(2), id="integrated-after-finish"),
+        pytest.param(_integrated(1) + _finished(2, "f" * 40, "BLOCKED"), id="finished-blocked"),
+        pytest.param(
+            _integrated(1) + _finished(2, "f" * 40) + _finished(3, "f" * 40, "BLOCKED"),
+            id="blocked-after-resume",
         ),
         pytest.param(
-            _finished(1, None) + _INTEGRATED.replace(b'"seq": 1', b'"seq": 2'),
-            id="integrated-after-finish",
+            _integrated(1) + _finished(2, "f" * 40) + _started(3), id="resume-not-finished"
         ),
-        pytest.param(_INTEGRATED + _finished(2, "f" * 40, "BLOCKED"), id="finished-blocked"),
-        pytest.param(
-            _finished(1, "f" * 40) + _finished(2, "f" * 40, "BLOCKED"), id="blocked-after-resume"
-        ),
-        pytest.param(_finished(1, "f" * 40) + _started(2), id="resume-not-finished"),
-        pytest.param(
-            _INTEGRATED + _started(2) + _finished(3, None), id="integrated-by-earlier-attempt"
+        *(
+            pytest.param(
+                _integrated(1) + _started(2) + _finished(3, commit),
+                id=f"integrated-by-earlier-attempt-{commit is not None}",
+            )
+            for commit in (None, "f" * 40, "a" * 40)
         ),
         pytest.param(
-            _finished(1, "f" * 40).replace(b'"seq": 1', b'"seq": 1e999'), id="infinite-seq"
+            _started(1, "story") + _started(2, "other") + _integrated(3) + _finished(4, "f" * 40),
+            id="resumed-as-another-run",
         ),
         pytest.param(
-            _finished(1, "f" * 40)[:-3] + b', "deep": ' + b"[" * 10**5 + b"]" * 10**5 + b"}}\n",
+            _integrated(1) + _finished(2, "f" * 40).replace(b'"seq": 2', b'"seq": 1e999'),
+            id="infinite-seq",
+        ),
+        pytest.param(
+            _integrated(1)
+            + _finished(2, "f" * 40)[:-3]
+            + b', "deep": '
+            + b"[" * 10**5
+            + b"]" * 10**5
+            + b"}}\n",
             id="deep-event",
         ),
     ],

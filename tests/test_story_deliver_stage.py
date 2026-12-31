@@ -113,9 +113,11 @@ def _execute_deps() -> dict[str, Any]:
         events_path = run_dir / "events.jsonl"
         receipt_path = run_dir / "receipt.json"
         events_path.write_text(
-            json.dumps(
+            json.dumps({"seq": 1, "at": "t", "type": "integrate", "data": {"commit": "f" * 40}})
+            + "\n"
+            + json.dumps(
                 {
-                    "seq": 1,
+                    "seq": 2,
                     "at": "t",
                     "type": "run_finished",
                     "data": {"outcome": "COMPLETE", "integration_ref": "f" * 40},
@@ -580,6 +582,8 @@ def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
         "events_digest",
         "pr_url",
         "branch",
+        "base_branch",
+        "repository",
         "ready",
         "missing",
     ],
@@ -610,6 +614,8 @@ def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
         values = {
             "pr_url": PR_URL + "0",
             "branch": BRANCH + "0",
+            "base_branch": "release",
+            "repository": "acme/other",
             "ready": False,
             "integration_commit": "0" * 40,
             "receipt_digest": "sha256:" + "0" * 64,

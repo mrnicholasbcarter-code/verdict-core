@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -10,6 +11,8 @@ from typing import Any
 
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageEntry, StageLedger
+
+_PR_URL = re.compile(r"https://github\.com/[^/\s]+/[^/\s]+/pull/[1-9][0-9]*")
 
 
 class StoryState(str, Enum):
@@ -141,6 +144,10 @@ TRANSITIONS: dict[tuple[StoryState, StoryEvent], Transition] = {
 }
 
 
+def _is_pr_url(value: Any) -> bool:
+    return isinstance(value, str) and bool(_PR_URL.fullmatch(value))
+
+
 def active_merge_wait(entries: Sequence[StageEntry]) -> StageEntry | None:
     """The merge wait the story is in now, or None.
 
@@ -206,7 +213,7 @@ def transition(
             not expected.get("repository")
             or not expected.get("base_branch")
             or not expected.get("head")
-            or not expected.get("pr_url")
+            or not _is_pr_url(expected.get("pr_url"))
         ):
             raise InvalidTransitionError("merged_head_mismatch")
         if (
@@ -259,7 +266,7 @@ def transition(
         not evidence.get("repository")
         or not evidence.get("base_branch")
         or not evidence.get("head")
-        or not evidence.get("pr_url")
+        or not _is_pr_url(evidence.get("pr_url"))
         or evidence.get("consumed_head", evidence.get("head")) != evidence.get("head")
     ):
         raise InvalidTransitionError("merged_head_mismatch")

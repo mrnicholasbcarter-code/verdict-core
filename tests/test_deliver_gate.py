@@ -136,6 +136,7 @@ def test_plan_describes_one_snapshot_when_the_run_resumes_meanwhile(
             resumed.append(path)
             log = EventLog(run_dir / "events.jsonl")
             log.emit("run_started", run_id="run-1", goal="add feature x")
+            log.emit("integrate", ok=True, commits=["b" * 40], ref="b" * 40, commit="b" * 40)
             log.emit("run_finished", outcome="COMPLETE", reason="done", integration_ref="b" * 40)
             write_run_receipt(run_dir)
         return read(path)

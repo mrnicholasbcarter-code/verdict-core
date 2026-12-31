@@ -1152,6 +1152,29 @@ def _row2_identity_reason(
     return "", lineage
 
 
+def _shows_sealed_run(
+    snap: PrSnapshot,
+    plan: DeliverPlan,
+    *,
+    pr_url: str,
+    head_sha: str,
+    origin_repo: str,
+    run_dir: Path,
+) -> bool:
+    """True for the open pull request of this run, on its sealed or current repair head."""
+    reason, _lineage = _row2_identity_reason(
+        snap,
+        plan=plan,
+        origin_repo=origin_repo,
+        pending=None,
+        correlation_ok=snap.url == pr_url,
+        run_dir=run_dir,
+    )
+    return (
+        not reason and snap.head_sha.lower() == head_sha.lower() and describes_run(snap.body, plan)
+    )
+
+
 def _readback_confirms_ready(
     snap: PrSnapshot | None, *, plan: DeliverPlan, pr_url: str, head_sha: str, origin_repo: str
 ) -> bool:
@@ -1426,7 +1449,7 @@ def _gate_and_mark_draft(
         )
 
     sealed = getattr(request, "sealed_run", None) is not None
-    description_changed = False
+    not_sealed = False
     review_wt: ReviewWorktree | None = None
     gate: PrReadyOutcome
     extra: ReviewResult | None = None
@@ -1464,18 +1487,29 @@ def _gate_and_mark_draft(
                         polls=ev.polls,
                         extra_review=ev.extra_review,
                     )
-                # Review and CI took a while; the description was last read before them.
+                # Review and CI took a while; the pull request was last read before them.
                 if sealed:
-                    nonlocal description_changed
+                    nonlocal not_sealed
                     live = read_pr_snapshot(
                         active_runner, pr_url, repository=origin_repo, cwd=gate_cwd
                     )
-                    if live is None or not describes_run(live.body, plan):
-                        description_changed = True
+                    if (
+                        live is None
+                        or live.is_draft is not True
+                        or not _shows_sealed_run(
+                            live,
+                            plan,
+                            pr_url=pr_url,
+                            head_sha=head_sha,
+                            origin_repo=origin_repo,
+                            run_dir=run_dir,
+                        )
+                    ):
+                        not_sealed = True
                         return PrReadyOutcome(
                             False,
                             PrReadyReason.INVALID_REQUEST,
-                            "the pull request no longer describes the sealed run",
+                            "the pull request no longer shows the sealed run",
                             review_ran=ev.review_ran,
                             polls=ev.polls,
                             extra_review=ev.extra_review,
@@ -1538,8 +1572,8 @@ def _gate_and_mark_draft(
         else ()
     )
 
-    if description_changed:
-        # No finished record: the pending one lets a retry go on once the description is right.
+    if not_sealed:
+        # No finished record: the pending one lets a retry go on once the pull request is right.
         return _attach_retained(
             _outcome(
                 plan,
@@ -2386,12 +2420,23 @@ def deliver_run(
                     live = sealed and read_pr_snapshot(
                         active_runner, existing.pr_url, repository=origin_repo, cwd=origin_root
                     )
-                    if sealed and not (live and describes_run(live.body, plan)):
+                    if sealed and not (
+                        live
+                        and live.is_draft is False
+                        and _shows_sealed_run(
+                            live,
+                            plan,
+                            pr_url=existing.pr_url,
+                            head_sha=live.head_sha,
+                            origin_repo=origin_repo,
+                            run_dir=run_dir,
+                        )
+                    ):
                         return _outcome(
                             plan,
                             DeliverStatus.FAILED,
                             reason=DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value,
-                            message="the delivered pull request does not describe the sealed run",
+                            message="the delivered pull request does not show the sealed run",
                             pr_url=existing.pr_url,
                         )
                     _remove_transients(run_dir)

@@ -120,9 +120,11 @@ def _execute_deps() -> dict[str, Any]:
         run_dir.mkdir(parents=True, exist_ok=True)
         receipt_path = run_dir / "receipt.json"
         (run_dir / "events.jsonl").write_text(
-            json.dumps(
+            json.dumps({"seq": 1, "at": "t", "type": "integrate", "data": {"commit": HEAD}})
+            + "\n"
+            + json.dumps(
                 {
-                    "seq": 1,
+                    "seq": 2,
                     "at": "t",
                     "type": "run_finished",
                     "data": {"outcome": "COMPLETE", "integration_ref": HEAD},

@@ -165,8 +165,8 @@ def _verification_line(plan: DeliverPlan) -> str:
     return f"- Verification: {passed} of {len(results)} command(s) exited 0"
 
 
-_DIGEST_LABEL = re.compile(r"^\W*(?:receipt|events) digest\b", re.IGNORECASE | re.MULTILINE)
-_FENCE = re.compile(r"^ {0,3}(?:```|~~~)", re.MULTILINE)
+_DIGEST_LABEL = re.compile(r"^[\W\d]*(?:receipt|events) digest\b", re.IGNORECASE | re.MULTILINE)
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$", re.MULTILINE)
 
 
 def _receipt_section(plan: DeliverPlan) -> list[str]:
@@ -179,6 +179,16 @@ def _receipt_section(plan: DeliverPlan) -> list[str]:
     ]
 
 
+def _in_open_fence(text: str) -> bool:
+    fence = ""
+    for mark, rest in _FENCE.findall(text):
+        if not fence:
+            fence = mark
+        elif mark.startswith(fence) and not rest.strip():  # Same character, at least as long.
+            fence = ""
+    return bool(fence)
+
+
 def describes_run(body: str | None, plan: DeliverPlan) -> bool:
     """True when the body shows this run's receipt section and states no other digests.
 
@@ -186,7 +196,7 @@ def describes_run(body: str | None, plan: DeliverPlan) -> bool:
     """
     text = "\n".join(["", *(line.rstrip() for line in (body or "").splitlines()), ""])
     before, found, _after = text.partition("\n" + "\n".join(_receipt_section(plan)) + "\n")
-    hidden = before.rfind("<!--") > before.rfind("-->") or len(_FENCE.findall(before)) % 2 == 1
+    hidden = before.rfind("<!--") > before.rfind("-->") or _in_open_fence(before)
     return bool(found) and not hidden and len(_DIGEST_LABEL.findall(text)) == 2
 
 

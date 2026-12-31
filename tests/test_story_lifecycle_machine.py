@@ -95,6 +95,28 @@ def test_transition_table_accepts_only_registered_pairs_and_refusals_write_nothi
                 assert (ledger.path.read_bytes() if ledger.path.exists() else b"") == before
 
 
+@pytest.mark.parametrize("pr_url", [None, "", "   ", "https://github.com/acme/repo/pull/0", 10])
+def test_a_merge_wait_needs_the_url_of_a_pull_request(tmp_path: Path, pr_url: object):
+    """Equal values are no identity when neither names a pull request."""
+    ledger = StageLedger(tmp_path, "story")
+    waited = {"repository": "acme/repo", "base_branch": "main", "head": "h", "pr_url": pr_url}
+    with pytest.raises(InvalidTransitionError, match="merged_head_mismatch"):
+        transition(StoryState.READY, StoryEvent.MERGE_WAIT_STARTED, waited, ledger=ledger, fence=1)
+    assert not ledger.fold()
+    fields = {"from": "READY", "to": "WAIT_MERGE", "event": "merge_wait_started"}
+    ledger.append("transition", fields | {"evidence": waited}, fence=1)
+    observed = waited | {"state": "MERGED", "consumed_head": "h", "merge_commit": "m"}
+    with pytest.raises(InvalidTransitionError, match="merged_head_mismatch"):
+        transition(
+            StoryState.WAIT_MERGE,
+            StoryEvent.MERGE_OBSERVED,
+            observed | {"merge_commit_on_base": True},
+            ledger=ledger,
+            fence=1,
+        )
+    assert len(ledger.fold()) == 1
+
+
 def test_model_text_does_not_authorize_and_blocked_requires_typed_reason(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story")
     with pytest.raises(InvalidTransitionError):
