@@ -709,6 +709,12 @@ def test_production_wiring_reaches_done(
     waits = [e.fields for e in entries if e.fields.get("event") == "merge_wait_started"]
     assert [wait["evidence"]["head"] for wait in waits] == [head]
     assert [e.fields["head"] for e in entries if e.kind == "merge_observed"] == [head]
+    resumed = [
+        e.fields["evidence"]["resume_state"]
+        for e in entries
+        if e.fields.get("event") == "recovery_completed"
+    ]
+    assert resumed == (["WAIT_MERGE"] if takeover else [])
     record = read_delivery_record(run_dir)
     assert record is not None and record.integration_commit == HEAD
 

@@ -154,7 +154,7 @@ def make_deliver_port(
         if observed is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
         pr_url = str(observed["pr_url"])
-        if published.get("pr_url") not in {None, "", pr_url}:
+        if published.get("pr_url") not in {None, "", pr_url} or observed["ready"] is not True:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
         return StageResult(
             StoryEvent.DELIVERY_PUBLISHED,

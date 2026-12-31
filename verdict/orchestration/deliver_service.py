@@ -1940,6 +1940,7 @@ def _run_fresh_delivery(
         # GitHub cannot create a pull request for a head only if it is still that head, so the
         # branch can move after the push, and the lookup can return a fork's pull request.
         # Check what GitHub has now, and record nothing that is not the sealed run.
+        # A draft left on another head stays open: what to do with it is #1793.
         live = read_pr_snapshot(active_runner, pub.pr_url, repository=origin_repo, cwd=origin_root)
         identity_reason, _lineage = _row2_identity_reason(
             live,

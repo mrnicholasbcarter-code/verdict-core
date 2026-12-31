@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from verdict.orchestration import deliver
+from verdict.orchestration import receipt as receipt_module
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver import (
     DeliverPlan,
@@ -122,18 +123,23 @@ def test_plan_describes_one_snapshot_when_the_run_resumes_meanwhile(
     """A resume that finishes between two reads never mixes its receipt with the old commit."""
     run_dir = _make_run(tmp_path)
     before = plan_delivery(_request(run_dir))
-    parse = deliver._parse_events_bytes
+    read = receipt_module._read_bytes_nofollow
+    resumed: list[Path] = []
 
-    def parse_then_resume(raw: bytes, path: Path) -> Any:
-        events = parse(raw, path)
-        log = EventLog(run_dir / "events.jsonl")
-        log.emit("run_started", run_id="run-1", goal="add feature x")
-        log.emit("run_finished", outcome="COMPLETE", reason="done", integration_ref="b" * 40)
-        write_run_receipt(run_dir)
-        return events
+    def resume_then_read(path: Path) -> bytes:
+        if path.name == "receipt.json" and not resumed:
+            resumed.append(path)
+            log = EventLog(run_dir / "events.jsonl")
+            log.emit("run_started", run_id="run-1", goal="add feature x")
+            log.emit("run_finished", outcome="COMPLETE", reason="done", integration_ref="b" * 40)
+            write_run_receipt(run_dir)
+        return read(path)
 
-    monkeypatch.setattr(deliver, "_parse_events_bytes", parse_then_resume)
+    # Wherever the planner reads the receipt, the run resumes just before it.
+    monkeypatch.setattr(receipt_module, "_read_bytes_nofollow", resume_then_read)
+    monkeypatch.setattr(deliver, "_read_bytes_nofollow", resume_then_read, raising=False)
     refusal = _refused(plan_delivery(_request(run_dir)))
+    assert resumed
     assert refusal.code is DeliverReason.RECEIPT_INVALID
     monkeypatch.undo()
     after = plan_delivery(_request(run_dir))

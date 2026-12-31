@@ -571,7 +571,7 @@ def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
     assert published.fields["evidence"]["ready"] is True
 
 
-@pytest.mark.parametrize("changed", [None, "receipt_digest", "pr_url", "missing"])
+@pytest.mark.parametrize("changed", [None, "receipt_digest", "pr_url", "ready", "missing"])
 def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str | None
 ) -> None:
@@ -595,8 +595,10 @@ def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
         record.unlink()
         (record.parent / DELIVERY_DIGEST_FILE).unlink()
     elif changed:
-        value = PR_URL + "0" if changed == "pr_url" else "sha256:" + "0" * 64
-        raw = json.dumps(json.loads(record.read_bytes()) | {changed: value}).encode()
+        values = {"pr_url": PR_URL + "0", "ready": False, "receipt_digest": "sha256:" + "0" * 64}
+        raw = json.dumps(
+            json.loads(record.read_bytes()) | {changed: values[changed]}, sort_keys=True
+        ).encode()
         record.write_bytes(raw)
         digest = "sha256:" + hashlib.sha256(raw).hexdigest() + "\n"
         (record.parent / DELIVERY_DIGEST_FILE).write_text(digest)

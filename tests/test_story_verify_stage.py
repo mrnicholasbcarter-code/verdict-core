@@ -398,14 +398,18 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
             return CommandResult(1, "", "push refused")
         return run_command(argv, cwd)
 
+    # A commit DELIVER could check out, so only the seal stops it from being pushed.
+    other = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    assert other != sealed["integration_commit"]
+
     def plan_then_resume(request: Any) -> Any:
         plan = plan_delivery(request)
-        (run_dir / "events.jsonl").write_bytes(snapshots[0] + _finished(10**6, "a" * 40))
+        (run_dir / "events.jsonl").write_bytes(snapshots[0] + _finished(10**6, other))
         write_run_receipt(run_dir)
         changed = plan_delivery(request)
         assert isinstance(plan, DeliverPlan) and isinstance(changed, DeliverPlan)
         assert sealed["integration_commit"] == plan.integration_commit
-        assert changed.integration_commit == "a" * 40
+        assert changed.integration_commit == other
         return plan
 
     if resumed:
