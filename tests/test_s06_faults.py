@@ -98,13 +98,15 @@ def test_network_partition_refuses_then_recovers() -> None:
         server.server_close()
 
 
-def test_network_partition_requires_running_serve() -> None:
-    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    holder.bind(("127.0.0.1", 0))
-    port = int(holder.getsockname()[1])
-    holder.close()
-    with pytest.raises(S06FaultError, match="reachable"):
-        FaultHarness().inject_network_partition(host="127.0.0.1", port=port)
+def test_network_partition_requires_running_serve(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep the port reserved but not listening, including for both fallback probes.
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        port = holder.getsockname()[1]
+        monkeypatch.setenv("VERDICT_SERVE_URL", f"http://127.0.0.1:{port}")
+        monkeypatch.setenv("VERDICT_GATEWAY", f"http://127.0.0.1:{port}")
+        with pytest.raises(S06FaultError, match="reachable"):
+            FaultHarness().inject_network_partition(host="127.0.0.1", port=port)
 
 
 def test_receipt_labels_required() -> None:

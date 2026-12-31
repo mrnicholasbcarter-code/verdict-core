@@ -1140,6 +1140,33 @@ class TestDagRuntimeSalvageRestore:
             "stale research pack must be removed after interrupted-restore"
         )
 
+    def test_interrupted_restore_never_deletes_through_a_symlinked_pack_dir(
+        self, repo: Path
+    ) -> None:
+        run_dir = repo.parent / "run-symlinked-pack"
+        outside = repo.parent / "outside"
+        outside.mkdir()
+        run_dir.mkdir()
+        (outside / "a.json").write_text("not ours")
+        (run_dir / "context_artifacts").symlink_to(outside, target_is_directory=True)
+        events = Events()
+        runtime = DagRuntime(
+            repo=repo,
+            run_dir=run_dir,
+            graph=WorkGraph("g", (_node("a"),)),
+            selector=Selector(["r1/m1", "r2/m2"]),
+            executor=Executor(fail_on={("a", "r1/m1")}, partial_content="partial"),
+            classifier=SimpleClassifier(),
+            events=events,
+            prompt_for=lambda n, cwd, **kw: f"{n.node_id}: {n.objective}",
+            reviewer=None,
+            policy=RuntimePolicy(require_review=False, run_repo_gates=False),
+            now=lambda: NOW,
+        )
+        asyncio.run(runtime.run())
+        assert events.of("restore", "a")[0]["restored"] == ["a.txt"]
+        assert (outside / "a.json").read_text() == "not ours"
+
     def test_clear_error_on_rejection_keeps_clean_base_through_interrupted_attempt(
         self, repo: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

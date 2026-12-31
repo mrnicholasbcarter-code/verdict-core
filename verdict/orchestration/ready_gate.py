@@ -342,6 +342,16 @@ def _run_extra_review(
             ),
             summary,
         )
+    attempt = next((a for a in reversed(result.attempts) if a.get("status") == "PASS"), {})
+    if not attempt.get("head_at_start") == attempt.get("head_at_end") == head_sha:
+        return (
+            _stop(
+                PrReadyReason.REVIEW_FAILED,
+                "cross-family review did not prove it reviewed the exact head",
+                review_ran=True,
+            ),
+            summary,
+        )
     return None, summary
 
 

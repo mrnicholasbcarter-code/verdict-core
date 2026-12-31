@@ -1598,7 +1598,8 @@ async def run_golden_path(
                 prepared = None
         if prepared is None and pack_path.exists():
             try:
-                research = ResearchPack.from_dict(json.loads(pack_path.read_text()))
+                contained = context_artifact_path(run_dir, f"{node.node_id}.json")
+                research = ResearchPack.from_dict(json.loads(contained.read_text()))
                 repo_revision = _git_head(cwd)
                 research = reuse_research_pack(
                     node,
