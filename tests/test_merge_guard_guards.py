@@ -278,6 +278,9 @@ def test_scope_allows_approved_medium_risk_standalone_story() -> None:
                 ["author-1", None],
                 ["author-1\u200b"],
                 ["@author-1"],
+                ["author.1"],
+                ["author_1"],
+                ["a" * 40],
             )
         ),
         *(

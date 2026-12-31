@@ -63,13 +63,14 @@ def _known(value: Any) -> str:
     return "" if name in _UNKNOWN_WORDS or name.startswith("unknown") else name
 
 
-_IDENTITY = re.compile(r"[a-z0-9]+(?:[-_.][a-z0-9]+)*(?:\[bot\])?")
+_IDENTITY = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*(?:\[bot\])?")
 
 
 def _identity(value: Any) -> str:
     """A well-formed login, or ``""``: a malformed spelling is not a different person."""
     name = _known(value)
-    return name if _IDENTITY.fullmatch(name) else ""
+    login = name.removesuffix("[bot]")
+    return name if len(login) <= 39 and _IDENTITY.fullmatch(name) else ""
 
 
 def _family(value: Any) -> str:

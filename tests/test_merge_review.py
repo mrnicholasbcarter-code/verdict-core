@@ -18,8 +18,8 @@ def _review() -> dict[str, Any]:
         "status": "PASS",
         "author_identities": ["author-1"],
         "reviewer_identity": "reviewer-1",
-        "author_families": ["family-a"],
-        "reviewer_family": "family-b",
+        "author_families": ["claude"],
+        "reviewer_family": "gpt",
         "full_diff_covered": True,
         "impact_covered": True,
     }
