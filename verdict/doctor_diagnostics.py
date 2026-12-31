@@ -2394,7 +2394,7 @@ def arena_snapshot_row(*, now: datetime | None = None) -> dict[str, str]:
 # at a stale checkout), and retargeting it is deferred until the FREE-only
 # spend filter exists; it will be added to this tuple after the unit is
 # reinstalled from the main repo.
-_SERVICE_CODE_PATH_UNITS = (("verdict-prime-sync.service", "Prime-sync code path"),)
+_SERVICE_CODE_PATH_UNITS: tuple[tuple[str, str], ...] = ()
 
 _EXECSTART_PATH_RE = re.compile(r"path=([^;]+)")
 
@@ -2799,7 +2799,6 @@ _RUNTIME_UNITS = (
     "verdict-prove-at-rest.service",
     "verdict-census.service",
     "verdict-acceptance.service",
-    "verdict-prime-sync.service",
     "verdict-metadata-refresh.service",
     "verdict-serve.service",
 )

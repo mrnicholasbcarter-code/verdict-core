@@ -131,8 +131,15 @@ def test_prime_registry_rows_name_each_repair(host: FakeHost) -> None:
 
 @pytest.mark.parametrize("result", [None, "exit-code", "success"])
 def test_prime_sync_service_row_is_absent(host: FakeHost, result: str | None) -> None:
-    object.__setattr__(host.env, "unit_result", lambda unit: result)
+    queried: list[str] = []
+
+    def unit_result(unit: str) -> str | None:
+        queried.append(unit)
+        return result
+
+    object.__setattr__(host.env, "unit_result", unit_result)
     rows = setup_host.doctor_rows(host.env)
+    assert "verdict-prime-sync.service" not in queried
     assert all(row["label"] != "Prime-sync service" for row in rows)
 
 

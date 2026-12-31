@@ -66,7 +66,6 @@ ORDER = (
 )
 #: ``harness prime enable`` waits this many probes (one second apart) for serve.
 SERVE_HEALTH_ATTEMPTS = 15
-PRIME_SYNC_UNIT = "verdict-prime-sync.service"
 
 
 def setup_repair(provider_id: str) -> str:

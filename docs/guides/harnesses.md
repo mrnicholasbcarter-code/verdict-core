@@ -677,7 +677,7 @@ gateway plus `/v1`, `api: openai-completions`, `apiKey` is the env var name
 `OMNIROUTE_API_KEY`), then runs `verdict harness prime sync-models` and
 `verdict harness prime enable`. An existing file is never replaced. `verdict
 doctor` reports a missing registry, one without `providers.omniroute` or
-without models, and a failing `verdict-prime-sync.service`.
+without models. It does not query the optional Prime sync timer or service.
 
 Verdict refreshes `~/.prime/agent/models.json` from the live OmniRoute catalog
 whenever it selects a model (worker runs, `verdict eligibility`,
@@ -718,44 +718,6 @@ interpreter's install. `verdict harness prime install-service` sets
 `WorkingDirectory` to the directory that holds the `verdict` package it was
 run from: `site-packages` for an installed package, the checkout for an
 editable one. Re-run it after moving the install.
-
-`verdict doctor` checks this for a loaded `verdict-prime-sync.service`. The
-row label is `Prime-sync code path`, under the Installed services header.
-`verdict doctor --json` includes the same row in `sections` (`label`,
-`state`, `detail`). Only a unit whose `LoadState` is `loaded` produces a
-row. The check tracks `verdict-prime-sync.service` only.
-
-When the package imported from `WorkingDirectory` matches the package
-imported from a neutral directory, `state` is `ok`. The detail below is the
-wording; `/home/USER` stands in for the home directory, and the check prints
-the unit's real `WorkingDirectory` and package directory:
-
-```
-verdict-prime-sync.service: cwd /home/USER/dev/verdict-core, package /home/USER/dev/verdict-core/verdict
-```
-
-Text mode prints the label `Prime-sync code path` with `OK` and that detail.
-
-When the directories differ, `state` is `failed`, the detail is an issue,
-and `verdict doctor` exits 1 in text mode and with `--json`:
-
-```
-verdict-prime-sync.service: cwd /home/USER/dev/stale-checkout imports package /home/USER/dev/stale-checkout/verdict, not the configured checkout /home/USER/dev/verdict-core/verdict
-```
-
-Text mode prints `Prime-sync code path` with `FAILED`, that detail, and
-`Repair: verdict setup --recommended`. Both package paths are the directory
-of the imported `verdict` package. The words `configured checkout` are the
-message's name for the package imported from a neutral directory.
-
-A missing `WorkingDirectory` or ExecStart interpreter fails with:
-
-```
-verdict-prime-sync.service: missing WorkingDirectory or ExecStart interpreter
-```
-
-If the interpreter cannot import `verdict`, the detail is
-`verdict-prime-sync.service: cwd <WorkingDirectory>; could not resolve the verdict package the interpreter imports (configured=<path or None>, imported=<path or None>)`.
 
 ### Health-cache prober
 
