@@ -959,8 +959,10 @@ def test_replanned_receipt_is_checked_against_the_bytes_already_read(
     with log.path.open("ab") as stream:
         stream.write(b'{"seq": ')  # A second read would find a line that is still being written.
     assert verify_run_receipt(run.run_dir, repair=False)
+    (run.run_dir / "receipt.json").write_bytes(b"{")
     assert not verify_run_receipt_from_bytes(receipt, events, run.run_dir)
     assert verify_run_receipt_from_bytes(receipt, log.path.read_bytes(), run.run_dir)
+    assert verify_run_receipt_from_bytes(b"{", events, run.run_dir)
 
 
 def test_replanned_receipt_does_not_inherit_reused_node_failure(

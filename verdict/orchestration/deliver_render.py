@@ -173,9 +173,14 @@ def _digest_lines(plan: DeliverPlan) -> list[str]:
 
 
 def describes_run(body: str | None, plan: DeliverPlan) -> bool:
-    """True when the body states exactly this run's digests, each once, and no others."""
+    """True when the body states exactly this run's digests, each once, and no others.
+
+    An indented line is still a list item on GitHub, so it counts as a statement too.
+    """
     labels = ("- Receipt digest:", "- Events digest:")
-    stated = [line.rstrip() for line in (body or "").splitlines() if line.startswith(labels)]
+    stated = [
+        line.rstrip() for line in (body or "").splitlines() if line.lstrip().startswith(labels)
+    ]
     return sorted(stated) == sorted(_digest_lines(plan))
 
 

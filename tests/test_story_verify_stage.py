@@ -509,6 +509,10 @@ _INTEGRATED = (
         pytest.param(_finished(1, "not-a-commit"), id="not-a-commit"),
         pytest.param(_INTEGRATED, id="never-finished"),
         pytest.param(
+            _INTEGRATED + _finished(2, "REF").replace(b'"REF"', b'{"commit": "x"}'),
+            id="malformed-commit-after-integration",
+        ),
+        pytest.param(
             _finished(1, None) + _INTEGRATED.replace(b'"seq": 1', b'"seq": 2'),
             id="integrated-after-finish",
         ),

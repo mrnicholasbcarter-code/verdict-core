@@ -145,6 +145,8 @@ class ReadyGhRunner(FakeRunner):
             self.timeouts.append(timeout)
             self.is_draft = False
             return CommandResult(0, "")
+        if call[:3] == ["gh", "pr", "create"] and not self.body:
+            self.body = Path(call[call.index("--body-file") + 1]).read_text(encoding="utf-8")
         if call[:3] == ["gh", "pr", "view"] and ("gh", "pr", "view") not in self.handlers:
             payload = {
                 "number": 77,
@@ -284,6 +286,7 @@ def test_dry_run_runs_no_command_and_never_reaches_the_worktree_check(
         pytest.param({"baseRefName": "release"}, "pr_not_draft", id="other-base"),
         pytest.param({"url": PR_URL + "0", "number": 770}, "pr_not_draft", id="other-pr"),
         pytest.param({"isDraft": False}, "pr_not_draft", id="already-ready"),
+        pytest.param({"body": "replaced"}, "delivery_record_mismatch", id="body-replaced"),
     ],
 )
 def test_a_sealed_run_needs_a_pull_request_that_carries_it(
@@ -368,12 +371,57 @@ def _digest_body(receipt: str, events: str, *, damage: str = "") -> str:
     lines = {"receipt": f"- Receipt digest: `{receipt}`", "events": f"- Events digest: `{events}`"}
     if damage in lines:
         lines[damage] = lines[damage][:-65] + "0" * 64 + "`"
-    if damage == "conflicting":
-        lines["other"] = f"- Receipt digest: `sha256:{'0' * 64}`"
+    if damage in ("conflicting", "indented"):
+        indent = " " if damage == "indented" else ""
+        lines["other"] = f"{indent}- Receipt digest: `sha256:{'0' * 64}`"
     return "\r\n".join(["## Receipt", "", *lines.values(), ""])
 
 
-DAMAGED_BODIES = ["receipt", "events", "elsewhere", "conflicting"]
+DAMAGED_BODIES = ["receipt", "events", "elsewhere", "conflicting", "indented"]
+
+
+@pytest.mark.parametrize("finished", [False, True])
+def test_a_sealed_retry_checks_the_draft_an_unsealed_delivery_adopted(
+    tmp_path: Path, finished: bool
+) -> None:
+    """An unsealed delivery records the current digests without reading the description."""
+    from verdict.orchestration import deliver_service
+
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    body = _digest_body(*digests, damage="receipt")
+    runner = ReadyGhRunner(body=body)
+    row = {"number": 77, "url": PR_URL, "isDraft": True, "headRefOid": INTEGRATION}
+    row |= {"headRepository": {"nameWithOwner": runner.repo_slug}, "baseRefName": "main"}
+    row |= {"headRefName": BRANCH, "state": "OPEN", "body": body}
+    runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
+    pending: list[bytes] = []
+    original = deliver_service._write_delivery_pending
+
+    def keep(directory: Path, record: Any) -> Path:
+        path = original(directory, record)
+        pending.append(path.read_bytes())
+        return path
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(deliver_service, "_write_delivery_pending", keep)
+        first = deliver_run(_request(run_dir, run_ready_gate=False), runner=runner, clock=_clock)
+    assert first.status is DeliverStatus.DELIVERED
+    if not finished:  # The owner died before the finished record was written.
+        for name in (DELIVERY_FILE, DELIVERY_DIGEST_FILE):
+            (run_dir / name).unlink()
+        (run_dir / PENDING_FILE).write_bytes(pending[-1])
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, "delivery_record_mismatch")
+    assert ["gh", "pr", "ready"] not in [call[:3] for call in runner.calls]
+
+
+def test_a_log_the_receipt_cannot_be_rebuilt_from_is_refused(tmp_path: Path) -> None:
+    run_dir = _make_run(tmp_path)
+    EventLog(run_dir / "events.jsonl").emit("pack_withdraw", item_ids=7)
+    outcome = deliver_run(_request(run_dir), runner=FakeRunner(), clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "receipt_invalid")
 
 
 @pytest.mark.parametrize("damage", ["", *DAMAGED_BODIES])

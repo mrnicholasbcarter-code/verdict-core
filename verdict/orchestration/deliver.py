@@ -164,6 +164,8 @@ def integration_commit(events: list[RunEvent]) -> str:
     if finished is None or finished.data.get("outcome") != RunOutcome.COMPLETE.value:
         return ""
     ref = finished.data.get("integration_ref")
+    if ref is not None and not isinstance(ref, str):
+        return ""  # Present but unreadable: an earlier event must not stand in for it.
     if not (isinstance(ref, str) and ref.strip()):
         before = reversed(attempt[: finishes[-1]])
         integrated = (e.data.get("commit") for e in before if e.type == "integrate")
@@ -292,8 +294,9 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
     try:
         receipt_bytes = _read_bytes_nofollow(receipt_path)
         problems = verify_run_receipt_from_bytes(receipt_bytes, events_bytes, run_dir)
-    except (OrchestrationError, OSError, ValueError) as exc:
-        problems = [str(exc)]
+    except Exception as exc:
+        # Rebuilding reads every payload in the log; what it cannot read is not verified.
+        problems = [f"{type(exc).__name__}: {exc}"]
         receipt_bytes = b""
     if problems:
         return _refuse(

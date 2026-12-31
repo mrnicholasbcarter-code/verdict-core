@@ -572,7 +572,17 @@ def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
 
 
 @pytest.mark.parametrize(
-    "changed", [None, "receipt_digest", "pr_url", "branch", "ready", "missing"]
+    "changed",
+    [
+        None,
+        "integration_commit",
+        "receipt_digest",
+        "events_digest",
+        "pr_url",
+        "branch",
+        "ready",
+        "missing",
+    ],
 )
 def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str | None
@@ -601,7 +611,9 @@ def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
             "pr_url": PR_URL + "0",
             "branch": BRANCH + "0",
             "ready": False,
+            "integration_commit": "0" * 40,
             "receipt_digest": "sha256:" + "0" * 64,
+            "events_digest": "sha256:" + "0" * 64,
         }
         raw = json.dumps(
             json.loads(record.read_bytes()) | {changed: values[changed]}, sort_keys=True
