@@ -98,10 +98,11 @@ def harness(tmp_path: Path) -> Harness:
 
 
 def seed_state(ledger: StageLedger, target: StoryState, start: StoryState | None = None) -> None:
-    """Append real transition-table entries to target at fence=1 (from current state by default)."""
+    """Append real transition-table entries at the ledger's current fence (1 when fresh)."""
+    entries = ledger.fold()
     if start is None:
         start = StoryState.INTAKE
-        for entry in reversed(ledger.fold()):
+        for entry in reversed(entries):
             if entry.kind == "transition":
                 start = StoryState(str(entry.fields["to"]))
                 break
@@ -142,8 +143,9 @@ def seed_state(ledger: StageLedger, target: StoryState, start: StoryState | None
                 queue.append((tr.target, [*prefix, event]))
     assert path is not None, f"no clean seed path to {target}"
     state = start
+    fence = entries[-1].fence if entries else 1
     for event in path:
-        state = transition(state, event, {}, ledger=ledger, fence=1)
+        state = transition(state, event, {}, ledger=ledger, fence=fence)
 
 
 def debits(ledger: StageLedger) -> list[StageEntry]:
