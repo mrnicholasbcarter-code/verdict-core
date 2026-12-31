@@ -93,9 +93,6 @@ def make_deliver_port(
             observed = _sealed_delivery(record, ctx, issue, sealed_run)
             if observed is None:
                 return None
-            if observed["ready_reason"] == PrReadyReason.CI_RED.value:
-                # A finished delivery with red checks goes on to CI repair, so an adopted one does.
-                observed["ready"] = True
             return {"identity": identity, "state": "published", **observed}
 
         request = DeliverRunRequest(
@@ -158,22 +155,26 @@ def make_deliver_port(
             "published",
         }:
             return StageResult(StoryEvent.BLOCK, {"reason": reason or status or "delivery_failed"})
-        ready = published.get("ready") is True
-        if not ready:
+        # A red draft can reach CI repair only when the sealed record agrees.
+        observed = _observed_delivery(run_dir, ctx, issue, sealed_run)
+        red = PrReadyReason.CI_RED.value
+        for_repair = (
+            published.get("ready_reason") == red
+            and observed is not None
+            and observed["ready_reason"] == red
+            and observed["ready"] is False
+        )
+        if published.get("ready") is not True and not for_repair:
             return StageResult(
                 StoryEvent.BLOCK,
                 {"reason": str(published.get("ready_reason") or "ready_gate_failed")},
             )
         # The gate replays a completed publish without dispatching, so check the record here too.
-        observed = _observed_delivery(run_dir, ctx, issue, sealed_run)
         if observed is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
         pr_url = str(observed["pr_url"])
         if any(published.get(k) not in {None, "", observed[k]} for k in ("pr_url", "branch")):
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
-        # A draft with red checks goes on to CI repair; its record says so and stays not ready.
-        red = PrReadyReason.CI_RED.value
-        for_repair = published.get("ready_reason") == red and observed["ready_reason"] == red
         if observed["ready"] is not True and not for_repair:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
         return StageResult(

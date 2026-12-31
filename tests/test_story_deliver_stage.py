@@ -704,15 +704,16 @@ def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
 
 
 @pytest.mark.parametrize(
-    ("returned", "recorded", "state"),
+    ("ready", "returned", "recorded", "state"),
     [
-        ("ci_red", "ci_red", StoryState.WAIT_CHECKS),
-        ("ci_red", "head_moved", StoryState.BLOCKED),
-        ("", "ci_red", StoryState.BLOCKED),
+        (False, "ci_red", "ci_red", StoryState.WAIT_CHECKS),
+        (True, "ci_red", "ci_red", StoryState.WAIT_CHECKS),
+        (True, "ci_red", "head_moved", StoryState.BLOCKED),
+        (True, "", "ci_red", StoryState.BLOCKED),
     ],
 )
 def test_deliver_hands_a_draft_to_ci_repair_only_when_its_record_says_red(
-    tmp_path: Path, returned: str, recorded: str, state: StoryState
+    tmp_path: Path, ready: bool, returned: str, recorded: str, state: StoryState
 ) -> None:
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
@@ -730,7 +731,7 @@ def test_deliver_hands_a_draft_to_ci_repair_only_when_its_record_says_red(
             pr_url=PR_URL,
             branch=BRANCH,
             run_id=run_dir.name,
-            ready=True,
+            ready=ready,
             ready_reason=returned,
         )
 
