@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ from verdict.orchestration.receipt import (
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _bound_digest, _fresh_approval, _reserved_run_dir
+
+_LOG = logging.getLogger(__name__)
 
 
 def make_verify_port(
@@ -48,9 +51,10 @@ def make_verify_port(
         verifier = injected.get("receipt_verifier") or verify_run_receipt_from_bytes
         try:
             problems = verifier(receipt_raw, events_raw, run_dir)
-        except Exception:
+        except Exception as exc:
             # Rebuilding the receipt reads every payload in the log, and replan files from disk.
             # Evidence it cannot even read is not verified; a crash here would only be retried.
+            _LOG.warning("receipt check of %s raised %s", ctx.story_id, type(exc).__name__)
             return StageResult(StoryEvent.BLOCK, {"reason": "receipt_unverifiable"})
         if problems:
             return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})

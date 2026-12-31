@@ -1958,6 +1958,14 @@ def _run_fresh_delivery(
         # Only the ready gate may take the pull request out of draft, and it has not run yet.
         if not identity_reason and (live is None or live.is_draft is not True):
             identity_reason = DeliverServiceReason.PR_NOT_DRAFT.value
+        # A draft found by its branch may describe an earlier run that ended on the same commit.
+        described = (live.body if live is not None else None) or ""
+        if (
+            not identity_reason
+            and not pub.created
+            and (plan.receipt_digest not in described or plan.events_digest not in described)
+        ):
+            identity_reason = DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value
         if identity_reason:
             return _attach_retained(
                 _outcome(
@@ -2096,15 +2104,19 @@ def _run_resume_delivery(
         correlation_ok=correlation_ok,
         run_dir=run_dir,
     )
-    # Repair heads count only once a record shows that the sealed run itself was delivered.
+    # Repair heads and a ready pull request count only once a record shows that the sealed run
+    # itself was delivered: the record is written before the ready gate and any repair.
     if (
         not reason_code
+        and snapshot is not None
         and getattr(request, "sealed_run", None) is not None
         and pending is None
         and existing is None
-        and (snapshot is None or snapshot.head_sha.lower() != plan.integration_commit.lower())
     ):
-        reason_code = DeliverServiceReason.HEAD_MOVED.value
+        if snapshot.head_sha.lower() != plan.integration_commit.lower():
+            reason_code = DeliverServiceReason.HEAD_MOVED.value
+        elif snapshot.is_draft is not True:
+            reason_code = DeliverServiceReason.PR_NOT_DRAFT.value
     if reason_code:
         status = (
             DeliverStatus.FAILED

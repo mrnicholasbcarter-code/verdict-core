@@ -549,26 +549,40 @@ def test_verify_blocks_a_run_without_a_completed_commit(
     assert not any(entry.kind == "run_sealed" for entry in ledger.fold())
 
 
-def test_verify_blocks_an_event_payload_the_receipt_cannot_be_rebuilt_from(tmp_path: Path) -> None:
-    """With the real verifier: the line parses, but rebuilding the receipt from it raises."""
-    repo, home = tmp_path / "repo", tmp_path / "home"
-    _init_repo(repo)
-    first, _ledger = _drive(repo, home)
-    run_dir = home / "repos" / resolve_repository(repo).key / "runs" / first.story_id
+def test_verify_blocks_an_event_payload_the_receipt_cannot_be_rebuilt_from(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the real verifier: every digest matches, but rebuilding the receipt raises."""
+    deps = _execute_deps()
+    write_run = deps["runner"]
     withdrawn = {"seq": 1, "at": "t", "type": "pack_withdraw", "data": {"item_ids": 7}}
     events = json.dumps(withdrawn).encode() + b"\n" + _finished(2, "f" * 40)
-    (run_dir / "events.jsonl").write_bytes(events)
-    deps = _verify_deps()
-    del deps["receipt_verifier"]
-    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=deps)
+
+    def runner(**kwargs: Any) -> GoldenRunResult:
+        done = write_run(**kwargs)
+        (done.run_dir / "events.jsonl").write_bytes(events)
+        receipt_path = done.run_dir / "receipt.json"
+        digest = "sha256:" + hashlib.sha256(events).hexdigest()
+        receipt = json.loads(receipt_path.read_text()) | {"events_digest": digest}
+        receipt_path.write_text(json.dumps(receipt))
+        return done
+
+    monkeypatch.setattr(f"{__name__}._execute_deps", lambda: deps | {"runner": runner})
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    verify_deps = _verify_deps()
+    del verify_deps["receipt_verifier"]
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=verify_deps)
     result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
-    assert block.fields["reason"] in {"receipt_mismatch", "receipt_unverifiable"}
+    assert block.fields["reason"] == "receipt_unverifiable"
     assert not any(entry.kind == "run_sealed" for entry in ledger.fold())
 
 
-def test_verify_says_when_the_check_itself_failed(tmp_path: Path) -> None:
+def test_verify_says_when_the_check_itself_failed(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
 
@@ -582,6 +596,26 @@ def test_verify_says_when_the_check_itself_failed(tmp_path: Path) -> None:
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "receipt_unverifiable"
+    assert "raised OSError" in caplog.text
+
+
+@pytest.mark.parametrize("name", ["graph.json", "review.json"])
+def test_receipt_check_does_not_hang_on_a_fifo_beside_the_log(tmp_path: Path, name: str) -> None:
+    os.mkfifo(tmp_path / name)
+    events = _finished(1, None, "BLOCKED")  # A run without a plan still reads both files.
+    receipt = json.dumps({"schema": "verdict.receipt.v1"}).encode()
+
+    def hung(*_args: Any) -> None:
+        raise AssertionError("the receipt check hung on a FIFO")
+
+    previous = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(20)
+    try:
+        problems = verify_run_receipt_from_bytes(receipt, events, tmp_path)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert any(f"cannot read {name}: not a regular file" in problem for problem in problems)
 
 
 def test_verify_blocks_a_receipt_nested_too_deep_to_parse(tmp_path: Path) -> None:

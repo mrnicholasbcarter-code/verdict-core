@@ -326,8 +326,8 @@ def _parse_events_bytes(raw: bytes, path_hint: Path) -> list[RunEvent]:
 
 def _load_json(path: Path) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        value = json.loads(_read_bytes_nofollow(path).decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise OrchestrationError(f"cannot read {path.name}: {exc}") from exc
     if not isinstance(value, dict):
         raise OrchestrationError(f"{path.name} must contain a JSON object")

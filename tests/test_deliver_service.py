@@ -342,6 +342,48 @@ def test_a_repair_head_is_not_the_sealed_run_that_was_just_published(
     assert not (run_dir / PENDING_FILE).exists()
 
 
+def test_a_ready_pull_request_known_only_by_its_marker_is_not_the_sealed_delivery(
+    tmp_path: Path,
+) -> None:
+    run_dir = _make_run(tmp_path)
+    (run_dir / "pr-create.intent").write_text("ab" * 16, encoding="ascii")
+    body = f"<!-- verdict-create:{'ab' * 16} -->"
+    runner = ReadyGhRunner(body=body)
+    runner.is_draft = False
+    row = {"number": 77, "url": PR_URL, "state": "OPEN", "isDraft": False}
+    row |= {"headRefOid": INTEGRATION, "body": body}
+    runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "pr_not_draft")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
+@pytest.mark.parametrize("missing", [None, 0, 1])
+def test_a_reused_draft_must_describe_the_sealed_run(tmp_path: Path, missing: int | None) -> None:
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    body = " ".join(digest for index, digest in enumerate(digests) if index != missing)
+    runner = ReadyGhRunner(body=body)
+    row = {"number": 77, "url": PR_URL, "isDraft": True, "headRefOid": INTEGRATION}
+    row |= {"headRepository": {"nameWithOwner": runner.repo_slug}, "baseRefName": "main"}
+    row |= {"headRefName": BRANCH, "state": "OPEN", "body": body}
+    runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), run_ready_gate=False
+    )
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert not outcome.created
+    if missing is None:
+        assert outcome.status is DeliverStatus.DELIVERED
+        return
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, "delivery_record_mismatch")
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
 @pytest.mark.parametrize("sealed", [False, True])
 def test_successful_deliver_returns_url_and_writes_record(tmp_path: Path, sealed: bool) -> None:
     run_dir = _make_run(tmp_path)

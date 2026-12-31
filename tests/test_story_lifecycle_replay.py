@@ -567,7 +567,11 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
 def _repair_deps(
     shared: dict[str, Any], run_dir: Path, repository: str, *, died: bool, published: list[str]
 ) -> dict[str, Any]:
-    """CI is red on the delivered head; a repair moves the pull request to a green one."""
+    """CI is red on the delivered head; a repair moves the pull request to a green one.
+
+    `verdict story run` supplies no repair ports or repaired review evidence yet (#1436), so this
+    covers how the stages hand over, not a repair that works in production.
+    """
     live = {"head": HEAD}
 
     def repair_flow(**_kwargs: Any) -> dict[str, str]:

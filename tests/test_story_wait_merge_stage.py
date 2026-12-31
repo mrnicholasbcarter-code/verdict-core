@@ -23,7 +23,7 @@ from verdict.orchestration.deliver_service import (
 )
 from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
-from verdict.story_lifecycle.controller import Ports, StageResult, advance
+from verdict.story_lifecycle.controller import Ports, StageResult, advance, clear_block
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState, transition
 from verdict.story_run import (
@@ -705,7 +705,6 @@ def test_takeover_does_not_replay_a_merge_from_an_ended_wait(
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
     _result, ledger = _drive(repo, home)
-    started = next(e for e in ledger.fold() if e.fields.get("event") == "merge_wait_started")
     fence = ledger.fold()[-1].fence
     merged = {
         "state": "MERGED",
@@ -720,7 +719,15 @@ def test_takeover_does_not_replay_a_merge_from_an_ended_wait(
     ledger.append("merge_observed", merged, fence=fence)
     ended = {"from": "WAIT_MERGE", "to": "BLOCKED", "event": "block", "reason": "operator_hold"}
     ledger.append("transition", ended, fence=fence)
-    ledger.append("transition", dict(started.fields), fence=fence)
+    identity = resolve_repository(repo)
+    ports = Ports(
+        FakeIntake(identity.repository), home, lambda _id: None, resolver=resolve_repository
+    )
+    clear_block(repo, 42, reason="hold lifted", ports=ports)
+    result, ledger = _drive(repo, home)
+    assert result.state is StoryState.WAIT_MERGE
+    waits = [e for e in ledger.fold() if e.fields.get("event") == "merge_wait_started"]
+    assert len(waits) == 2
     _crash_holding_the_lease(ledger)
     reads: list[str] = []
 
