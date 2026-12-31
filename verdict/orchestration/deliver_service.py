@@ -1175,26 +1175,26 @@ def _shows_sealed_run(
     )
 
 
-def delivery_shown_live(request: DeliverRunRequest, *, runner: CommandRunner | None = None) -> bool:
-    """True when the recorded pull request is on GitHub now, as recorded. Changes nothing."""
-    run_dir = Path(request.run_dir)
-    plan = plan_delivery(request)
-    if (
-        not isinstance(plan, DeliverPlan)
-        or (plan.integration_commit, plan.receipt_digest, plan.events_digest) != request.sealed_run
-    ):
+def _ready_head_proven(run_dir: Path, record: DeliveryRecord, head: str, repository: str) -> bool:
+    """True when ``head`` is the one this ready record covers, not only the current repair head."""
+    if not record.ready_evidence_digest:
+        return head.lower() == record.integration_commit.lower()
+    try:
+        ev = _read_delivery_evidence(run_dir)
+    except (ValueError, OSError):
         return False
-    identity = resolve_repository(Path(request.repo_root or Path.cwd()).expanduser())
-    record = read_delivery_record(run_dir)
-    if (
-        record is None
-        or not _same_repo_safe(request.repository or "", identity.repository)
-        or _record_mismatches(record, plan, identity.repository)
-    ):
-        return False
-    live = read_pr_snapshot(
-        runner or run_command, record.pr_url, repository=identity.repository, cwd=identity.root
+    return (
+        ev is not None
+        and _digest(json.dumps(ev.to_dict(), sort_keys=True).encode())
+        == record.ready_evidence_digest
+        and _evidence_valid_for(ev, repository=repository, pr_url=record.pr_url, head_sha=head)
     )
+
+
+def _record_shown_live(
+    run_dir: Path, record: DeliveryRecord, plan: DeliverPlan, live: PrSnapshot | None, repo: str
+) -> bool:
+    """True when ``live`` is the recorded pull request, still showing the sealed run."""
     # A record that is not ready describes the draft that failed its checks.
     return (
         live is not None
@@ -1204,10 +1204,36 @@ def delivery_shown_live(request: DeliverRunRequest, *, runner: CommandRunner | N
             plan,
             pr_url=record.pr_url,
             head_sha=live.head_sha,
-            origin_repo=identity.repository,
+            origin_repo=repo,
             run_dir=run_dir,
         )
+        and (not record.ready or _ready_head_proven(run_dir, record, live.head_sha, repo))
     )
+
+
+def delivery_shown_live(
+    request: DeliverRunRequest, *, runner: CommandRunner | None = None
+) -> DeliveryRecord | None:
+    """The delivery record, if GitHub shows its pull request as recorded. Changes nothing."""
+    run_dir = Path(request.run_dir)
+    plan = plan_delivery(request)
+    if (
+        not isinstance(plan, DeliverPlan)
+        or (plan.integration_commit, plan.receipt_digest, plan.events_digest) != request.sealed_run
+    ):
+        return None
+    identity = resolve_repository(Path(request.repo_root or Path.cwd()).expanduser())
+    record = read_delivery_record(run_dir)
+    if (
+        record is None
+        or not _same_repo_safe(request.repository or "", identity.repository)
+        or _record_mismatches(record, plan, identity.repository)
+    ):
+        return None
+    live = read_pr_snapshot(
+        runner or run_command, record.pr_url, repository=identity.repository, cwd=identity.root
+    )
+    return record if _record_shown_live(run_dir, record, plan, live, identity.repository) else None
 
 
 def _readback_confirms_ready(
@@ -2480,17 +2506,8 @@ def deliver_run(
                     live = sealed and read_pr_snapshot(
                         active_runner, existing.pr_url, repository=origin_repo, cwd=origin_root
                     )
-                    if sealed and not (
-                        live
-                        and live.is_draft is False
-                        and _shows_sealed_run(
-                            live,
-                            plan,
-                            pr_url=existing.pr_url,
-                            head_sha=live.head_sha,
-                            origin_repo=origin_repo,
-                            run_dir=run_dir,
-                        )
+                    if sealed and not _record_shown_live(
+                        run_dir, existing, plan, live or None, origin_repo
                     ):
                         return _outcome(
                             plan,

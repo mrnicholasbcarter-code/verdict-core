@@ -10,8 +10,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from story_run_helpers import completed_events
 
-from tests.story_run_helpers import completed_events
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_service import (
     DELIVERY_DIGEST_FILE,
@@ -19,6 +19,7 @@ from verdict.orchestration.deliver_service import (
     DELIVERY_SCHEMA,
     DeliverOutcome,
     DeliverStatus,
+    read_delivery_record,
 )
 from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
@@ -518,33 +519,38 @@ def test_deliver_crash_after_intent_without_record_blocks_unconfirmed(tmp_path: 
     assert block.fields["reason"] == "effect_unconfirmed"
 
 
-def _unreachable(_request: Any) -> bool:
+def _shown(request: Any) -> Any:
+    return read_delivery_record(Path(request.run_dir))
+
+
+def _not_shown(_request: Any) -> None:
+    return None
+
+
+def _unreachable(_request: Any) -> None:
     raise OSError("GitHub did not answer")
 
 
 @pytest.mark.parametrize(
     ("changed", "live"),
     [
-        pytest.param({}, lambda _request: True, id="sealed-run"),
-        pytest.param(None, lambda _request: True, id="another-receipt"),
-        pytest.param({"branch": BRANCH + "0"}, lambda _request: True, id="another-branch"),
-        pytest.param({"branch": ""}, lambda _request: True, id="no-branch"),
+        pytest.param({}, _shown, id="sealed-run"),
+        pytest.param(None, _shown, id="another-receipt"),
+        pytest.param({"branch": BRANCH + "0"}, _shown, id="another-branch"),
+        pytest.param({"branch": ""}, _shown, id="no-branch"),
         pytest.param(
-            {"pr_url": "https://github.com/acme/other/pull/99"},
-            lambda _request: True,
-            id="another-repository",
+            {"pr_url": "https://github.com/acme/other/pull/99"}, _shown, id="another-repository"
         ),
-        pytest.param({"pr_url": PR_URL + "/files"}, lambda _request: True, id="not-a-pr-url"),
+        pytest.param({"pr_url": PR_URL + "/files"}, _shown, id="not-a-pr-url"),
         # The record matches in every field, but GitHub does not show it.
-        pytest.param({}, lambda _request: False, id="not-shown-live"),
+        pytest.param({}, _not_shown, id="not-shown-live"),
         pytest.param({}, _unreachable, id="github-unreachable"),
-        pytest.param({}, None, id="production-check"),
     ],
 )
 def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
     tmp_path: Path, changed: dict[str, Any] | None, live: Any
 ) -> None:
-    adopted = changed == {} and live is not None and live is not _unreachable and live(None)
+    adopted = changed == {} and live is _shown
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
@@ -570,10 +576,7 @@ def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
     assert (run_dir / DELIVERY_FILE).is_file()
     recovered_calls: list[dict[str, Any]] = []
     recovered = make_deliver_port(
-        root=repo,
-        home=home,
-        issue=42,
-        deps=_deliver_deps(recovered_calls, **({"live_check": live} if live else {})),
+        root=repo, home=home, issue=42, deps=_deliver_deps(recovered_calls, live_check=live)
     )
     result, ledger = _drive(repo, home, deliver_port=recovered, stop_at=StoryState.WAIT_CHECKS)
     assert recovered_calls == []
@@ -590,6 +593,50 @@ def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
     )
     assert published.fields["evidence"]["pr_url"] == PR_URL
     assert published.fields["evidence"]["ready"] is True
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_deliver_recovery_adopts_the_record_the_live_check_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool
+) -> None:
+    """Through the production check, with the record replaced right after GitHub confirmed it."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    first, _ledger = _drive(repo, home, stop_at=StoryState.DELIVER)
+    requests: list[Any] = []
+
+    def publish_then_crash(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        requests.append(request)
+        _write_delivery(Path(request.run_dir), story_id=first.story_id, ready=True)
+        raise RuntimeError("crash_after_publish")
+
+    port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps([], deliverer=publish_then_crash)
+    )
+    with pytest.raises(RuntimeError, match="crash_after_publish"):
+        _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+
+    def confirm(request: Any) -> Any:
+        requests.append(request)
+        record = _shown(request)
+        if replaced:
+            _write_delivery(
+                Path(request.run_dir), story_id=first.story_id, ready=True, pr_url=PR_URL + "0"
+            )
+        return record
+
+    monkeypatch.setattr("verdict.story_lifecycle.deliver_stage.delivery_shown_live", confirm)
+    result, ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    assert len(requests) == 2 and requests[0] == requests[1]
+    assert requests[1].sealed_run[0] == "f" * 40
+    adopted = [e for e in ledger.fold() if e.fields.get("status") == "adopted"]
+    assert [entry.fields["result"]["pr_url"] for entry in adopted] == [PR_URL]
+    if not replaced:
+        assert result.state is StoryState.WAIT_CHECKS
+        return
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "delivery_failed"
 
 
 @pytest.mark.parametrize(

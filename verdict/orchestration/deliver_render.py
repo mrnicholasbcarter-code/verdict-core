@@ -165,8 +165,8 @@ def _verification_line(plan: DeliverPlan) -> str:
     return f"- Verification: {passed} of {len(results)} command(s) exited 0"
 
 
-_DIGEST_LABEL = re.compile(r"^[\W\d]*(?:receipt|events) digest\b", re.IGNORECASE | re.MULTILINE)
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$", re.MULTILINE)
+_DIGEST_LABEL = re.compile(r"^[\W\d]*(?:receipt|events)\s+digest\b", re.IGNORECASE | re.MULTILINE)
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
 
 
 def _receipt_section(plan: DeliverPlan) -> list[str]:
@@ -179,14 +179,27 @@ def _receipt_section(plan: DeliverPlan) -> list[str]:
     ]
 
 
-def _in_open_fence(text: str) -> bool:
-    fence = ""
-    for mark, rest in _FENCE.findall(text):
-        if not fence:
-            fence = mark
-        elif mark.startswith(fence) and not rest.strip():  # Same character, at least as long.
-            fence = ""
-    return bool(fence)
+def _ends_hidden(text: str) -> bool:
+    """True when the text ends inside a code fence or an HTML comment.
+
+    Each hides the other's marks, so one pass follows both.
+    """
+    fence, comment = "", False
+    for line in text.splitlines():
+        mark = None if comment else _FENCE.fullmatch(line)
+        if fence:
+            # A closing fence has the same character, is at least as long and stands alone.
+            if mark and mark[1].startswith(fence) and not mark[2].strip():
+                fence = ""
+            continue
+        if mark and not (mark[1][0] == "`" and "`" in mark[2]):
+            fence = mark[1]
+            continue
+        at = 0
+        while (at := line.find("-->" if comment else "<!--", at)) >= 0:
+            at += 3 if comment else 2  # "<!-->" is a whole comment.
+            comment = not comment
+    return comment or bool(fence)
 
 
 def describes_run(body: str | None, plan: DeliverPlan) -> bool:
@@ -196,8 +209,7 @@ def describes_run(body: str | None, plan: DeliverPlan) -> bool:
     """
     text = "\n".join(["", *(line.rstrip() for line in (body or "").splitlines()), ""])
     before, found, _after = text.partition("\n" + "\n".join(_receipt_section(plan)) + "\n")
-    hidden = before.rfind("<!--") > before.rfind("-->") or _in_open_fence(before)
-    return bool(found) and not hidden and len(_DIGEST_LABEL.findall(text)) == 2
+    return bool(found) and not _ends_hidden(before) and len(_DIGEST_LABEL.findall(text)) == 2
 
 
 def _node_block(node: NodeSummary, detail: NodeDetail | None) -> str:

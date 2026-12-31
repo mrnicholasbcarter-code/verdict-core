@@ -17,6 +17,7 @@ from verdict.orchestration.deliver_service import (
     DeliverOutcome,
     DeliverRunRequest,
     DeliverStatus,
+    DeliveryRecord,
     deliver_run,
     delivery_shown_live,
     read_delivery_record,
@@ -84,15 +85,13 @@ def make_deliver_port(
         )
 
         def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
-            observed = _observed_delivery(run_dir, ctx, issue, sealed_run)
-            if observed is None:
-                return None
-            # The record may predate the interrupted publish, so ask GitHub before adopting it.
+            # The record may predate the interrupted publish, so adopt only one GitHub shows.
             try:
-                shown = (injected.get("live_check") or delivery_shown_live)(request)
+                record = (injected.get("live_check") or delivery_shown_live)(request)
             except Exception:
-                shown = False
-            if shown is not True:
+                record = None
+            observed = _sealed_delivery(record, ctx, issue, sealed_run)
+            if observed is None:
                 return None
             if observed["ready_reason"] == PrReadyReason.CI_RED.value:
                 # A finished delivery with red checks goes on to CI repair, so an adopted one does.
@@ -199,6 +198,12 @@ def _observed_delivery(
         record = read_delivery_record(run_dir)
     except ValueError:
         return None
+    return _sealed_delivery(record, ctx, issue, sealed_run)
+
+
+def _sealed_delivery(
+    record: DeliveryRecord | None, ctx: StageContext, issue: int, sealed_run: tuple[str, str, str]
+) -> dict[str, Any] | None:
     if record is None:
         return None
     if record.run_id != ctx.story_id or record.issue_number != issue or not record.pr_url:

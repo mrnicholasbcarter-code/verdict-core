@@ -70,7 +70,13 @@ def _make_run(
         log.emit("controller", state="REVIEW_INDEPENDENCE", level=level, reviewer_route="x")
     if review is not None:
         (run_dir / "review.json").write_text(json.dumps(review))
-        log.emit("review", **review)
+        log.emit(
+            "review",
+            status=review["status"],
+            route_id=review.get("route_id", ""),
+            blocking=review.get("blocking", 0),
+            findings=len(review.get("findings", ())),
+        )
     if finished:
         log.emit("run_finished", outcome=outcome, reason="done", integration_ref=integration)
     if receipt:

@@ -15,9 +15,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from story_run_helpers import completed_events, reviewed_events, run_event
 from test_orch_runtime import Classifier, Executor, Reviewer, Selector
 
-from tests.story_run_helpers import completed_events, reviewed_events, run_event
 from verdict.orchestration.contracts import WorkerTerminal, WorkGraph, WorkNode
 from verdict.orchestration.deliver import DeliverPlan, plan_delivery
 from verdict.orchestration.deliver_publish import CommandResult, run_command
@@ -523,7 +523,10 @@ _REVIEW = ("review", {"status": "PASS", "blocking": 0})
             for commit in (" ", None, 7)
         ),
         pytest.param(_integrated(1), id="never-finished"),
-        pytest.param(_finished(1, None) + _integrated(2), id="integrated-after-finish"),
+        pytest.param(
+            _integrated(1) + _finished(2, "f" * 40) + _integrated(3, "a" * 40),
+            id="integrated-after-finish",
+        ),
         pytest.param(_integrated(1) + _finished(2, "f" * 40, "BLOCKED"), id="finished-blocked"),
         pytest.param(
             _integrated(1) + _finished(2, "f" * 40) + _finished(3, "f" * 40, "BLOCKED"),
@@ -554,6 +557,10 @@ _REVIEW = ("review", {"status": "PASS", "blocking": 0})
             )
             for ok in (False, None, "yes")
         ),
+        pytest.param(
+            _checked(("integrate", {"commit": "f" * 40}), _BARRIER, _REVIEW),
+            id="integration-ok-missing",
+        ),
         pytest.param(_checked(_MERGE, _REVIEW), id="no-barrier"),
         pytest.param(_checked(_MERGE, _BARRIER), id="no-review"),
         pytest.param(_checked(_BARRIER, _MERGE, _REVIEW), id="barrier-before-integration"),
@@ -579,7 +586,11 @@ _REVIEW = ("review", {"status": "PASS", "blocking": 0})
             for name, last in (
                 ("error", {"status": "ERROR", "blocking": 0}),
                 ("blocking", {"status": "PASS", "blocking": 1}),
-                ("no-status", {}),
+                ("no-status", {"blocking": 0}),
+                ("no-count", {"status": "PASS"}),
+                ("null-count", {"status": "PASS", "blocking": None}),
+                ("false-count", {"status": "PASS", "blocking": False}),
+                ("float-count", {"status": "PASS", "blocking": 0.0}),
             )
         ),
         pytest.param(

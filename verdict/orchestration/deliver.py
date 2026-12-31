@@ -156,8 +156,8 @@ def integration_commit(events: list[RunEvent]) -> str:
     A resume appends a new ``run_started`` to the same log, so events before it belong to an
     earlier attempt, and one that names another run makes the log unusable. The receipt does
     not carry the commit. The runtime integrates, passes the integration barrier and passes the
-    review before every COMPLETE finish, in that order. A finish that names another commit, or a
-    last integration that any of those steps does not follow, yields "".
+    review before every COMPLETE finish, in that order. A finish that names another commit, a last
+    integration that any of those steps does not follow, or one after the finish yields "".
     """
     starts = [i for i, e in enumerate(events) if e.type == "run_started"]
     if any(events[i].data.get("run_id") != events[starts[0]].data.get("run_id") for i in starts):
@@ -167,12 +167,14 @@ def integration_commit(events: list[RunEvent]) -> str:
     if not finishes:
         return ""
     finished = attempt[finishes[-1]].data
+    if any(e.type == "integrate" for e in attempt[finishes[-1] :]):
+        return ""
     integrations = [i for i, e in enumerate(attempt[: finishes[-1]]) if e.type == "integrate"]
     if finished.get("outcome") != RunOutcome.COMPLETE.value or not integrations:
         return ""
     integrated = attempt[integrations[-1]].data
     commit = integrated.get("commit")
-    if integrated.get("ok", True) is not True:
+    if integrated.get("ok") is not True:
         return ""
     if not isinstance(commit, str) or not _COMMIT_ID.fullmatch(commit):
         return ""
@@ -191,11 +193,10 @@ def _passed_barrier_and_review(events: list[RunEvent]) -> bool:
     if not barriers or events[barriers[-1]].data.get("ok") is not True:
         return False
     reviews = [e.data for e in events[barriers[-1] + 1 :] if e.type == "review"]
-    return (
-        bool(reviews)
-        and reviews[-1].get("status") == _REVIEW_PASS
-        and reviews[-1].get("blocking") in (None, 0)
-    )
+    if not reviews or reviews[-1].get("status") != _REVIEW_PASS:
+        return False
+    blocking = reviews[-1].get("blocking")
+    return type(blocking) is int and blocking == 0
 
 
 def _review_level(receipt: Mapping[str, Any]) -> str:

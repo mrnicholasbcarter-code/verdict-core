@@ -11,8 +11,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from story_run_helpers import completed_events
 
-from tests.story_run_helpers import completed_events
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_publish import CommandResult
 from verdict.orchestration.deliver_service import (

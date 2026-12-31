@@ -57,7 +57,13 @@ def _make_run(
     log.emit("controller", state="REVIEW_INDEPENDENCE", level="family", reviewer_route="x")
     if review is not None:
         (run_dir / "review.json").write_text(json.dumps(review))
-        log.emit("review", **review)
+        log.emit(
+            "review",
+            status=review["status"],
+            route_id=review.get("route_id", ""),
+            blocking=review.get("blocking", 0),
+            findings=len(review.get("findings", ())),
+        )
     log.emit("run_finished", outcome=outcome, reason="done", integration_ref=INTEGRATION)
     write_run_receipt(run_dir)
     return run_dir
@@ -375,19 +381,28 @@ def _digest_body(receipt: str, events: str, *, damage: str = "") -> str:
     if damage in ("conflicting", "indented"):
         indent = " " if damage == "indented" else ""
         lines["other"] = f"{indent}- Receipt digest: `sha256:{'0' * 64}`"
+    if damage in ("spaces", "tab", "nbsp"):
+        gap = {"spaces": "  ", "tab": "\t", "nbsp": "\u00a0"}[damage]
+        lines["other"] = f"- Receipt{gap}digest: `sha256:{'0' * 64}`"
     if damage in ("bullet", "ordered"):
         mark = "*" if damage == "bullet" else "1."
         lines["other"] = f"{mark} Receipt digest: `sha256:{'0' * 64}`"
     section = ["## Receipt", "", "- Receipt: `receipt.json` of run `run-1`", *lines.values(), ""]
     around = {"comment": ("<!--", "-->"), "backticks": ("```", "```"), "tildes": ("~~~", "~~~")}
     around |= {"unclosed": ("````\r\n```", "````"), "mixed": ("```\r\n~~~", "```")}
+    # Marks inside the other construct, or on a line that is no fence, do not count.
+    around |= {"fence-in-comment": ("<!--\r\n```\r\n-->\r\n```", "```")}
+    around |= {"comment-in-fence": ("```\r\n-->\r\n```\r\n<!--", "-->")}
+    around |= {"no-fence": ("```a`\r\n```", "```"), "empty-comment": ("<!-->\r\n```\r\n-->", "```")}
     if damage in around:
         section = [around[damage][0], *section, around[damage][1]]
-    return "\r\n".join(["<!-- note -->", "```", "code", "```", *section])
+    return "\r\n".join(["<!-- note -->", "<!-->", "```", "<!--", "```", *section])
 
 
 DAMAGED_BODIES = ["receipt", "events", "elsewhere", "conflicting", "indented", "bullet"]
 DAMAGED_BODIES += ["ordered", "comment", "backticks", "tildes", "unclosed", "mixed"]
+DAMAGED_BODIES += ["spaces", "tab", "nbsp", "fence-in-comment", "comment-in-fence", "no-fence"]
+DAMAGED_BODIES += ["empty-comment"]
 
 
 @pytest.mark.parametrize("changed", [{"body": "replaced"}, {"head": "b" * 40}])
@@ -533,9 +548,65 @@ def test_a_recorded_delivery_is_shown_live_only_while_github_agrees(
         EventLog(run_dir / "events.jsonl").emit("run_started", run_id="run-1")
     runner.calls.clear()
     before = {path.name: path.read_bytes() for path in run_dir.iterdir() if path.is_file()}
-    assert delivery_shown_live(request, runner=runner) is (changed == "")
+    assert delivery_shown_live(request, runner=runner) == (None if changed else record)
     assert all(call[:3] == ["gh", "pr", "view"] for call in runner.calls)
     assert before == {p.name: p.read_bytes() for p in run_dir.iterdir() if p.is_file()}
+
+
+@pytest.mark.parametrize(
+    ("proof", "shown"),
+    [
+        ("current", True),
+        ("other-head", False),
+        ("changed", False),
+        ("missing", False),
+        ("damaged", False),
+        ("unbound", False),
+    ],
+)
+def test_a_ready_record_covers_only_the_head_its_evidence_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proof: str, shown: bool
+) -> None:
+    """The repair lineage and the pull request moved on together, but the evidence may not have."""
+    from verdict.orchestration import deliver_service as _ds
+
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    runner = ReadyGhRunner()
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), repository=runner.repo_slug
+    )
+    assert deliver_run(request, runner=runner, clock=_clock).ready is True
+    record = read_delivery_record(run_dir)
+    assert record is not None and record.ready_evidence_digest == ""
+    assert _ds.delivery_shown_live(request, runner=runner) == record
+
+    repaired = "b" * 40
+    row = {"head": repaired, "parent": INTEGRATION, "origin": "loop_fix"}
+    row |= {"tree_digest": "t", "attempt": 1, "state": "observed"}
+    _write_ci_repair_file(run_dir, [row])
+    runner.head = repaired
+    if proof != "unbound":
+        path = _seed_ready_evidence(
+            run_dir, head_sha=INTEGRATION if proof == "other-head" else repaired
+        )
+        evidence = _ds.read_ready_evidence(run_dir)
+        digest = _ds._digest(json.dumps(evidence, sort_keys=True).encode())
+        write_delivery_record(run_dir, replace(record, ready_evidence_digest=digest))
+        if proof == "changed":
+            _seed_ready_evidence(run_dir, head_sha=repaired, ci_polls=7)
+        elif proof == "missing":
+            path.unlink()
+        elif proof == "damaged":
+            path.write_text("{")
+    live = _ds.delivery_shown_live(request, runner=runner)
+    assert (live is not None) == shown
+    again = deliver_run(request, runner=runner, clock=_clock)
+    if shown:
+        assert again.status is DeliverStatus.ALREADY_DELIVERED
+        return
+    assert (again.status, again.reason) == (DeliverStatus.FAILED, "delivery_record_mismatch")
 
 
 @pytest.mark.parametrize("finished", ["pending", "draft", "ready"])

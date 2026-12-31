@@ -103,7 +103,7 @@ def _ctx(
         {"ready_head": "c" * 40},
         {"named": MERGE | {"head": "c" * 40}},
         {"named": MERGE | {"merge_commit": "c" * 40}},
-        {"named": MERGE | {"pr_number": 14370}},
+        {"merged": OLD_MERGE, "named": OLD_MERGE | {"pr_number": 14370}},
     ],
 )
 def test_closeout_refuses_evidence_for_another_pull_request(

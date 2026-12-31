@@ -14,8 +14,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from story_run_helpers import completed_events
 
-from tests.story_run_helpers import completed_events
 from verdict.orchestration.ci_repair_repro import CiAdmission, RepairPolicy
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_service import (
@@ -522,7 +522,7 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
             else ("BLOCKED", "incomplete")
         ),
         "receipt_verifier": lambda *_args: [],
-        "live_check": lambda _request: True,
+        "live_check": lambda request: read_delivery_record(request.run_dir),
         "deliverer": deliverer,
         "pr_reader": lambda _pr_url: {
             "state": "OPEN",
