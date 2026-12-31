@@ -302,7 +302,11 @@ def test_a_sealed_run_needs_a_pull_request_that_carries_it(
     assert not (run_dir / PENDING_FILE).exists()
 
 
-def test_a_repair_head_is_not_the_sealed_run_that_was_just_published(tmp_path: Path) -> None:
+@pytest.mark.parametrize("retried", [False, True])
+def test_a_repair_head_is_not_the_sealed_run_that_was_just_published(
+    tmp_path: Path, retried: bool
+) -> None:
+    """Also when only the creation marker shows that an earlier attempt published it."""
     from verdict.orchestration import deliver_service
 
     run_dir = _make_run(tmp_path)
@@ -322,6 +326,13 @@ def test_a_repair_head_is_not_the_sealed_run_that_was_just_published(tmp_path: P
     digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
     runner = ReadyGhRunner()
     runner.snapshot_overrides = {"headRefOid": repaired}
+    if retried:
+        (run_dir / "pr-create.intent").write_text("ab" * 16, encoding="ascii")
+        body = f"<!-- verdict-create:{'ab' * 16} -->"
+        runner.snapshot_overrides["body"] = body
+        row = {"number": 77, "url": PR_URL, "state": "OPEN", "isDraft": True}
+        row |= {"headRefOid": repaired, "body": body}
+        runner.handlers[("gh", "pr", "list")] = CommandResult(0, json.dumps([row]))
     request = _request(
         run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), run_ready_gate=False
     )

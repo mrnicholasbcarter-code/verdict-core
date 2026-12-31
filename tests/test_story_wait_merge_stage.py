@@ -440,7 +440,6 @@ def test_wait_merge_reads_the_merge_from_github(
         asked = argv[argv.index("--json") + 1].split(",")
         return CommandResult(0, json.dumps({key: answer.get(key) for key in asked}))
 
-    monkeypatch.setattr("verdict.story_lifecycle.wait_merge_stage.run_command", gh)
     repo = tmp_path / "repo"
     _init_repo(repo)
     result, ledger = _drive(
@@ -677,17 +676,15 @@ def test_takeover_never_closes_out_a_replaced_pull_request(tmp_path: Path) -> No
     assert reads == []
 
 
-@pytest.mark.parametrize("state", ["OPEN", "CLOSED"])
-def test_wait_merge_ignores_an_answer_github_does_not_identify(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str
-) -> None:
-    """The URL and head match, but the number belongs to another pull request."""
+@pytest.mark.parametrize("state", ["OPEN", "CLOSED", "MERGED"])
+def test_wait_merge_ignores_an_answer_github_does_not_identify(tmp_path: Path, state: str) -> None:
+    """Everything matches except the number, which belongs to another pull request."""
     answer = {"number": 98, "url": PR_URL, "state": state, "headRefOid": HEAD}
+    answer |= {"baseRefName": "main", "mergeCommit": {"oid": MERGE}}
 
     def gh(_argv: Any, _cwd: Any = None, **_kwargs: Any) -> CommandResult:
         return CommandResult(0, json.dumps(answer))
 
-    monkeypatch.setattr("verdict.story_lifecycle.wait_merge_stage.run_command", gh)
     repo = tmp_path / "repo"
     _init_repo(repo)
     overrides = {"pr_reader": None, "runner": gh}
@@ -697,6 +694,7 @@ def test_wait_merge_ignores_an_answer_github_does_not_identify(
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "merge_unreadable"
+    assert not any(entry.kind == "merge_observed" for entry in ledger.fold())
 
 
 @pytest.mark.parametrize("merged_again", [False, True])

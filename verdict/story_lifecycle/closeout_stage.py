@@ -75,12 +75,11 @@ def _merge_accepted_for(pr_url: str, ctx: StageContext) -> bool:
     if merge.fields.get("pr_url"):
         return bool(merge.fields["pr_url"] == pr_url)
     # An older release recorded the number and repository instead of the URL.
-    number = _pr_number(pr_url)
-    repository = str(merge.fields.get("repository") or "").casefold()
+    repository = ctx.identity.repository.casefold()
+    number = merge.fields.get("pr_number")
     return (
-        number is not None
-        and merge.fields.get("pr_number") == number
-        and repository == ctx.identity.repository.casefold()
+        str(merge.fields.get("repository") or "").casefold() == repository
+        and pr_url.casefold() == f"https://github.com/{repository}/pull/{number}"
     )
 
 

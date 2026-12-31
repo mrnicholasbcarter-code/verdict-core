@@ -102,9 +102,8 @@ def _observe(
     if callable(reader):
         observed = reader(pr_url)
         return dict(observed) if isinstance(observed, Mapping) else None
-    snapshot = read_pr_snapshot(
-        run_command, pr_url, repository=ctx.identity.repository, cwd=Path(root)
-    )
+    runner = deps.get("runner", run_command)
+    snapshot = read_pr_snapshot(runner, pr_url, repository=ctx.identity.repository, cwd=Path(root))
     if snapshot is None or not snapshot.base_repo:
         # GitHub did not show which pull request answered, so nothing it says can be used.
         if not callable(deps.get("pr_reader")):

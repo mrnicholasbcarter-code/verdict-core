@@ -65,6 +65,7 @@ def _ctx(
     merged: dict[str, Any] | None = None,
     late: bool = True,
     accepted: bool = True,
+    repository: str = "acme/widgets",
 ) -> Any:
     ledger = StageLedger(root / "lifecycle", "story-id")
     waited = {"event": "merge_wait_started", "evidence": {"pr_url": waited_for}}
@@ -73,8 +74,8 @@ def _ctx(
         ledger.append(kind, fields, fence=1)
     if accepted:
         ledger.append("transition", {"event": "merge_observed"}, fence=1)
-    repository = SimpleNamespace(repository="acme/widgets")
-    return SimpleNamespace(story_id="story-id", ledger=ledger, identity=repository)
+    story = SimpleNamespace(repository=repository)
+    return SimpleNamespace(story_id="story-id", ledger=ledger, identity=story)
 
 
 @pytest.mark.parametrize(
@@ -85,6 +86,8 @@ def _ctx(
         {"merged": OLD_MERGE | {"pr_number": 14370}},
         {"merged": OLD_MERGE | {"repository": "acme/other"}},
         {"merged": {"repository": "acme/widgets"}},
+        {"merged": OLD_MERGE, "repository": "acme/other"},
+        {"merged": OLD_MERGE | {"repository": "acme/other"}, "repository": "acme/other"},
         {"late": False},
         {"accepted": False},
     ],

@@ -2096,6 +2096,15 @@ def _run_resume_delivery(
         correlation_ok=correlation_ok,
         run_dir=run_dir,
     )
+    # Repair heads count only once a record shows that the sealed run itself was delivered.
+    if (
+        not reason_code
+        and getattr(request, "sealed_run", None) is not None
+        and pending is None
+        and existing is None
+        and (snapshot is None or snapshot.head_sha.lower() != plan.integration_commit.lower())
+    ):
+        reason_code = DeliverServiceReason.HEAD_MOVED.value
     if reason_code:
         status = (
             DeliverStatus.FAILED

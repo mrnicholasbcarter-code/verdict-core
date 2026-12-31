@@ -558,16 +558,30 @@ def test_verify_blocks_an_event_payload_the_receipt_cannot_be_rebuilt_from(tmp_p
     withdrawn = {"seq": 1, "at": "t", "type": "pack_withdraw", "data": {"item_ids": 7}}
     events = json.dumps(withdrawn).encode() + b"\n" + _finished(2, "f" * 40)
     (run_dir / "events.jsonl").write_bytes(events)
-    with pytest.raises(TypeError):
-        verify_run_receipt_from_bytes((run_dir / "receipt.json").read_bytes(), events, run_dir)
     deps = _verify_deps()
     del deps["receipt_verifier"]
     verify_port = make_verify_port(root=repo, home=home, issue=42, deps=deps)
     result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
-    assert block.fields["reason"] == "receipt_mismatch"
+    assert block.fields["reason"] in {"receipt_mismatch", "receipt_unverifiable"}
     assert not any(entry.kind == "run_sealed" for entry in ledger.fold())
+
+
+def test_verify_says_when_the_check_itself_failed(tmp_path: Path) -> None:
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+
+    def broken(*_args: Any) -> list[str]:
+        raise OSError("disk")
+
+    verify_port = make_verify_port(
+        root=repo, home=home, issue=42, deps=_verify_deps(receipt_verifier=broken)
+    )
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "receipt_unverifiable"
 
 
 def test_verify_blocks_a_receipt_nested_too_deep_to_parse(tmp_path: Path) -> None:
@@ -577,7 +591,9 @@ def test_verify_blocks_a_receipt_nested_too_deep_to_parse(tmp_path: Path) -> Non
     run_dir = home / "repos" / resolve_repository(repo).key / "runs" / first.story_id
     deep = b'{"nodes": ' + b"[" * 10**5 + b"]" * 10**5 + b"}"
     (run_dir / "receipt.json").write_bytes(deep)
-    assert verify_run_receipt_from_bytes(deep, b"", run_dir)
+    events = (run_dir / "events.jsonl").read_bytes()
+    problems = verify_run_receipt_from_bytes(deep, events, run_dir)
+    assert len(problems) == 1 and problems[0].startswith("cannot read receipt.json")
     verify_port = make_verify_port(root=repo, home=home, issue=42, deps=_verify_deps())
     result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
     assert result.state is StoryState.BLOCKED
