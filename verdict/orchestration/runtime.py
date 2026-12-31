@@ -3217,13 +3217,12 @@ class DagRuntime:
         timeout_seconds = min(float(self.policy.attempt_timeout_seconds), 900.0)
 
         def check_dispatch() -> None:
-            if self.handoffs is None:
+            handoffs = getattr(self, "handoffs", None)
+            if handoffs is None:
                 return
             current = self.nodes[node_id]
             try:
-                problem = self.handoffs.check_dispatch(
-                    current, self._dependency_commits(current.node)
-                )
+                problem = handoffs.check_dispatch(current, self._dependency_commits(current.node))
             except Exception as exc:
                 raise DispatchCheckError(f"{type(exc).__name__}: {exc}") from exc
             if problem:
