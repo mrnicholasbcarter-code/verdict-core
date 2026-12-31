@@ -1425,6 +1425,8 @@ def _gate_and_mark_draft(
             success_message="draft pull request recorded without ready gate",
         )
 
+    sealed = getattr(request, "sealed_run", None) is not None
+    description_changed = False
     review_wt: ReviewWorktree | None = None
     gate: PrReadyOutcome
     extra: ReviewResult | None = None
@@ -1462,6 +1464,22 @@ def _gate_and_mark_draft(
                         polls=ev.polls,
                         extra_review=ev.extra_review,
                     )
+                # Review and CI took a while; the description was last read before them.
+                if sealed:
+                    nonlocal description_changed
+                    live = read_pr_snapshot(
+                        active_runner, pr_url, repository=origin_repo, cwd=gate_cwd
+                    )
+                    if live is None or not describes_run(live.body, plan):
+                        description_changed = True
+                        return PrReadyOutcome(
+                            False,
+                            PrReadyReason.INVALID_REQUEST,
+                            "the pull request no longer describes the sealed run",
+                            review_ran=ev.review_ran,
+                            polls=ev.polls,
+                            extra_review=ev.extra_review,
+                        )
                 # Review worktree removed (or retained if holders exist) before gh pr ready.
                 review_stack.close()
                 evidence = _DeliveryEvidence(
@@ -1520,6 +1538,23 @@ def _gate_and_mark_draft(
         else ()
     )
 
+    if description_changed:
+        # No finished record: the pending one lets a retry go on once the description is right.
+        return _attach_retained(
+            _outcome(
+                plan,
+                DeliverStatus.FAILED,
+                reason=DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value,
+                message=gate.message,
+                pr_url=pr_url,
+                title=title,
+                body=body,
+                created=created_flag,
+                branch=branch,
+            ),
+            rev_retained,
+        )
+
     if gate.reason == PrReadyReason.RECORD_WRITE_FAILED:
         rf_err = _ready_fields_from_pr(
             plan, gate, ready=False, ready_reason=DeliverServiceReason.RECORD_WRITE_FAILED.value
@@ -1569,7 +1604,7 @@ def _gate_and_mark_draft(
     snap2 = read_pr_snapshot(active_runner, pr_url, repository=origin_repo, cwd=gate_cwd)
     if not _readback_confirms_ready(
         snap2, plan=plan, pr_url=pr_url, head_sha=head_sha, origin_repo=origin_repo
-    ):
+    ) or (sealed and not describes_run(snap2.body if snap2 is not None else None, plan)):
         rf_u = _ready_fields_from_pr(
             plan, gate, ready=False, ready_reason=DeliverServiceReason.READY_UNPROVEN.value
         )
@@ -2347,6 +2382,18 @@ def deliver_run(
                         pr_url=existing.pr_url,
                     )
                 if existing.ready:
+                    # An unsealed delivery records a pull request without reading what it says.
+                    live = sealed and read_pr_snapshot(
+                        active_runner, existing.pr_url, repository=origin_repo, cwd=origin_root
+                    )
+                    if sealed and not (live and describes_run(live.body, plan)):
+                        return _outcome(
+                            plan,
+                            DeliverStatus.FAILED,
+                            reason=DeliverServiceReason.DELIVERY_RECORD_MISMATCH.value,
+                            message="the delivered pull request does not describe the sealed run",
+                            pr_url=existing.pr_url,
+                        )
                     _remove_transients(run_dir)
                     return _outcome(
                         plan,

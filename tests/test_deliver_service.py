@@ -365,7 +365,7 @@ def test_a_ready_pull_request_known_only_by_its_marker_is_not_the_sealed_deliver
 
 
 def _digest_body(receipt: str, events: str, *, damage: str = "") -> str:
-    """The digest lines of a rendered body, damaged one way."""
+    """The receipt section of a rendered body, damaged one way."""
     if damage == "elsewhere":  # The right values, but not where the body states its run.
         return f"Replaces {receipt} and {events}"
     lines = {"receipt": f"- Receipt digest: `{receipt}`", "events": f"- Events digest: `{events}`"}
@@ -374,15 +374,51 @@ def _digest_body(receipt: str, events: str, *, damage: str = "") -> str:
     if damage in ("conflicting", "indented"):
         indent = " " if damage == "indented" else ""
         lines["other"] = f"{indent}- Receipt digest: `sha256:{'0' * 64}`"
-    return "\r\n".join(["## Receipt", "", *lines.values(), ""])
+    if damage == "bullet":
+        lines["other"] = f"* Receipt digest: `sha256:{'0' * 64}`"
+    section = ["## Receipt", "", "- Receipt: `receipt.json` of run `run-1`", *lines.values(), ""]
+    around = {"comment": ("<!--", "-->"), "backticks": ("```", "```"), "tildes": ("~~~", "~~~")}
+    if damage in around:
+        section = [around[damage][0], *section, around[damage][1]]
+    return "\r\n".join(["<!-- note -->", "```", "code", "```", *section])
 
 
-DAMAGED_BODIES = ["receipt", "events", "elsewhere", "conflicting", "indented"]
+DAMAGED_BODIES = ["receipt", "events", "elsewhere", "conflicting", "indented", "bullet"]
+DAMAGED_BODIES += ["comment", "backticks", "tildes"]
 
 
-@pytest.mark.parametrize("finished", [False, True])
+@pytest.mark.parametrize(("good_reads", "readied"), [(1, False), (2, True)])
+def test_a_description_replaced_while_the_ready_gate_runs_is_not_delivered(
+    tmp_path: Path, good_reads: int, readied: bool
+) -> None:
+    """Read at publication, again before the pull request leaves draft, and after it has."""
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+
+    class Replacing(ReadyGhRunner):
+        reads = 0
+
+        def __call__(
+            self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None
+        ) -> CommandResult:
+            if list(argv[:3]) == ["gh", "pr", "view"] and "body" in " ".join(argv):
+                self.reads += 1
+                if self.reads > good_reads:
+                    self.body = "replaced"
+            return super().__call__(argv, cwd, timeout=timeout)
+
+    runner = Replacing()
+    request = _request(run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]))
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    reason = "ready_unproven" if readied else "delivery_record_mismatch"
+    assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, reason)
+    assert (["gh", "pr", "ready"] in [call[:3] for call in runner.calls]) == readied
+    assert not (run_dir / DELIVERY_FILE).exists()
+
+
+@pytest.mark.parametrize("finished", ["pending", "draft", "ready"])
 def test_a_sealed_retry_checks_the_draft_an_unsealed_delivery_adopted(
-    tmp_path: Path, finished: bool
+    tmp_path: Path, finished: str
 ) -> None:
     """An unsealed delivery records the current digests without reading the description."""
     from verdict.orchestration import deliver_service
@@ -405,9 +441,11 @@ def test_a_sealed_retry_checks_the_draft_an_unsealed_delivery_adopted(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(deliver_service, "_write_delivery_pending", keep)
-        first = deliver_run(_request(run_dir, run_ready_gate=False), runner=runner, clock=_clock)
-    assert first.status is DeliverStatus.DELIVERED
-    if not finished:  # The owner died before the finished record was written.
+        unsealed = _request(run_dir, run_ready_gate=finished == "ready")
+        first = deliver_run(unsealed, runner=runner, clock=_clock)
+    assert (first.status, first.ready) == (DeliverStatus.DELIVERED, finished == "ready")
+    runner.calls.clear()
+    if finished == "pending":  # The owner died before the finished record was written.
         for name in (DELIVERY_FILE, DELIVERY_DIGEST_FILE):
             (run_dir / name).unlink()
         (run_dir / PENDING_FILE).write_bytes(pending[-1])

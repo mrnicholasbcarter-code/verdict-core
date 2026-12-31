@@ -155,7 +155,8 @@ def integration_commit(events: list[RunEvent]) -> str:
 
     A resume appends a new ``run_started`` to the same log, so a finish before it
     belongs to an earlier attempt. The receipt does not carry the commit. A value
-    that is not a full commit ID yields "" too.
+    that is not a full commit ID yields "" too, and so does a finish that names another
+    commit than the integration before it: the review covered the integrated one.
     """
     starts = [i for i, e in enumerate(events) if e.type == "run_started"]
     attempt = events[starts[-1] :] if starts else events
@@ -166,11 +167,17 @@ def integration_commit(events: list[RunEvent]) -> str:
     ref = finished.data.get("integration_ref")
     if ref is not None and not isinstance(ref, str):
         return ""  # Present but unreadable: an earlier event must not stand in for it.
-    if not (isinstance(ref, str) and ref.strip()):
-        before = reversed(attempt[: finishes[-1]])
-        integrated = (e.data.get("commit") for e in before if e.type == "integrate")
-        ref = next((c for c in integrated if isinstance(c, str) and c.strip()), "")
-    return ref.strip() if _COMMIT_ID.fullmatch(ref.strip()) else ""
+    ref = (ref or "").strip()
+    integrations = [e for e in attempt[: finishes[-1]] if e.type == "integrate"]
+    if integrations:
+        integrated = integrations[-1].data.get("commit")
+        if not isinstance(integrated, str):
+            return ""
+        integrated = integrated.strip()
+        if ref and ref.lower() != integrated.lower():
+            return ""
+        ref = integrated
+    return ref if _COMMIT_ID.fullmatch(ref) else ""
 
 
 def _review_level(receipt: Mapping[str, Any]) -> str:

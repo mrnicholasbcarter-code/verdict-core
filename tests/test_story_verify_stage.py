@@ -417,7 +417,9 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
 
     def plan_then_resume(request: Any) -> Any:
         plan = plan_delivery(request)
-        (run_dir / "events.jsonl").write_bytes(snapshots[0] + _finished(10**6, other))
+        integrated = _INTEGRATED.replace(b'"seq": 1', b'"seq": 1000000')
+        later = integrated.replace(b"f" * 40, other.encode()) + _finished(10**6 + 1, other)
+        (run_dir / "events.jsonl").write_bytes(snapshots[0] + later)
         write_run_receipt(run_dir)
         changed = plan_delivery(request)
         planned.extend([plan, changed])
@@ -511,6 +513,16 @@ _INTEGRATED = (
         pytest.param(
             _INTEGRATED + _finished(2, "REF").replace(b'"REF"', b'{"commit": "x"}'),
             id="malformed-commit-after-integration",
+        ),
+        pytest.param(_INTEGRATED + _finished(2, "a" * 40), id="finished-with-another-commit"),
+        *(
+            pytest.param(
+                _INTEGRATED
+                + _INTEGRATED.replace(b'"seq": 1', b'"seq": 2').replace(b'"%s"' % (b"f" * 40), bad)
+                + _finished(3, None),
+                id=f"last-integration-{name}",
+            )
+            for name, bad in {"blank": b'" "', "null": b"null", "number": b"7"}.items()
         ),
         pytest.param(
             _finished(1, None) + _INTEGRATED.replace(b'"seq": 1', b'"seq": 2'),
