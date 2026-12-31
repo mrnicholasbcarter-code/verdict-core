@@ -320,6 +320,7 @@ def _seed_to(repo: Path, home: Path, target: StoryState) -> None:
                     "base_branch": "main",
                     "head": HEAD,
                     "consumed_head": HEAD,
+                    "pr_url": PR_URL,
                 },
             )
         return StageResult(event, {"ok": True})
@@ -554,6 +555,7 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
         "merge_reader": lambda _pr_url: {
             "state": "MERGED",
             "head_sha": HEAD,
+            "url": PR_URL,
             "base_branch": "main",
             "repository": identity.repository,
             "pr_number": 99,

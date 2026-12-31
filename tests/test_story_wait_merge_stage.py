@@ -413,6 +413,7 @@ def test_wait_merge_keeps_the_ready_head_across_takeovers(
     snapshot = {
         "state": "OPEN",
         "head_sha": OTHER,
+        "url": PR_URL,
         "base_branch": "main",
         "repository": "acme/widgets",
         "merge_commit": MERGE,
@@ -459,8 +460,8 @@ def test_takeover_replays_a_recorded_merge_without_reading_the_pull_request(tmp_
     "identity",
     [
         pytest.param({"head": HEAD, "consumed_head": HEAD, "pr_url": PR_URL}, id="delivered-head"),
+        pytest.param({"consumed_head": HEAD, "pr_url": PR_URL}, id="consumed-delivered-head"),
         pytest.param({"pr_url": PR_URL + "0"}, id="other-pull-request"),
-        pytest.param({"pr_number": 99}, id="recorded-without-url"),
     ],
 )
 def test_takeover_refuses_a_recorded_merge_that_ready_did_not_verify(
@@ -488,6 +489,66 @@ def test_takeover_refuses_a_recorded_merge_that_ready_did_not_verify(
     assert not any(entry.fields.get("to") == "CLOSEOUT" for entry in ledger.fold())
 
 
+@pytest.mark.parametrize("merged", [True, False])
+def test_takeover_rereads_a_merge_recorded_without_its_pull_request(
+    tmp_path: Path, merged: bool
+) -> None:
+    """An older release did not record the URL, so only a fresh read can settle that row."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    _result, ledger = _drive(repo, home)
+    recorded = {
+        "state": "MERGED",
+        "repository": "acme/widgets",
+        "base_branch": "main",
+        "head": HEAD,
+        "consumed_head": HEAD,
+        "merge_commit": MERGE,
+        "merge_commit_on_base": True,
+    }
+    _crash_holding_the_lease(ledger, **recorded)
+    live = {
+        "state": "MERGED",
+        "head_sha": HEAD if merged else OTHER,
+        "url": PR_URL,
+        "base_branch": "main",
+        "repository": "acme/widgets",
+        "merge_commit": MERGE,
+    }
+    overrides = {"merge_reader": lambda _pr_url: live}
+    result, ledger = _drive(repo, home, merge_overrides=overrides, stop_at=StoryState.CLOSEOUT)
+    assert result.state is (StoryState.CLOSEOUT if merged else StoryState.BLOCKED)
+    urls = [e.fields.get("pr_url") for e in ledger.fold() if e.kind == "merge_observed"]
+    assert urls == ([None, PR_URL] if merged else [None])
+
+
+@pytest.mark.parametrize("state", ["MERGED", "OPEN", "CLOSED"])
+@pytest.mark.parametrize("url", [PR_URL + "0", None])
+def test_wait_merge_rejects_an_answer_about_another_pull_request(
+    tmp_path: Path, state: str, url: str | None
+) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    answer = {
+        "state": state,
+        "head_sha": HEAD,
+        "url": url,
+        "base_branch": "main",
+        "repository": "acme/widgets",
+        "merge_commit": MERGE,
+    }
+    result, ledger = _drive(
+        repo,
+        tmp_path / "home",
+        merge_overrides={"merge_reader": lambda _pr_url: answer},
+        stop_at=StoryState.CLOSEOUT,
+    )
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "merge_unreadable"
+    assert not any(entry.kind == "merge_observed" for entry in ledger.fold())
+
+
 def test_wait_merge_rejects_a_replaced_pull_request(tmp_path: Path) -> None:
     """The READY head merged through another pull request does not count."""
     repo, home = tmp_path / "repo", tmp_path / "home"
@@ -498,6 +559,7 @@ def test_wait_merge_rejects_a_replaced_pull_request(tmp_path: Path) -> None:
     merged = {
         "state": "MERGED",
         "head_sha": HEAD,
+        "url": PR_URL,
         "base_branch": "main",
         "repository": "acme/widgets",
         "merge_commit": MERGE,
@@ -542,6 +604,7 @@ def test_takeover_does_not_replay_a_merge_from_an_ended_wait(tmp_path: Path) -> 
         return {
             "state": "OPEN",
             "head_sha": HEAD,
+            "url": PR_URL,
             "base_branch": "main",
             "repository": "acme/widgets",
         }
@@ -564,6 +627,7 @@ def test_wait_merge_rejects_the_delivered_head_after_a_repair(
     snapshot = {
         "state": state,
         "head_sha": HEAD,
+        "url": PR_URL,
         "base_branch": "main",
         "repository": "acme/widgets",
         "merge_commit": MERGE,

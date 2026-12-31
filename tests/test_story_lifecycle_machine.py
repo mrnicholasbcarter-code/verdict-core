@@ -53,7 +53,12 @@ def test_transition_table_accepts_only_registered_pairs_and_refusals_write_nothi
                     else {}
                 )
                 if event == StoryEvent.MERGE_WAIT_STARTED:
-                    evidence = {"repository": "acme/repo", "base_branch": "main", "head": "h"}
+                    evidence = {
+                        "repository": "acme/repo",
+                        "base_branch": "main",
+                        "head": "h",
+                        "pr_url": "https://github.com/acme/repo/pull/10",
+                    }
                 if event == StoryEvent.MERGE_OBSERVED:
                     transition(
                         StoryState.READY,

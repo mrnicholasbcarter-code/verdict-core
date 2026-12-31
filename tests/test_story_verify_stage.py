@@ -497,6 +497,8 @@ def test_verify_hands_an_override_the_bytes_it_seals(tmp_path: Path) -> None:
     def verifier(receipt: bytes, events: bytes, run_dir: Path) -> list[str]:
         with (run_dir / "events.jsonl").open("ab") as stream:
             stream.write(_finished(2, "a" * 40))
+        with (run_dir / "receipt.json").open("ab") as stream:
+            stream.write(b"\n")
         checked.extend("sha256:" + hashlib.sha256(raw).hexdigest() for raw in (receipt, events))
         return []
 

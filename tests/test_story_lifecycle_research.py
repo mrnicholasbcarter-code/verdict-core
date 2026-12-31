@@ -6,7 +6,13 @@ from pathlib import Path
 import pytest
 
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.machine import StoryEvent, StoryState, active_merge_wait, transition
+from verdict.story_lifecycle.machine import (
+    InvalidTransitionError,
+    StoryEvent,
+    StoryState,
+    active_merge_wait,
+    transition,
+)
 from verdict.story_lifecycle.research import ResearchBasis, source_revisions
 
 
@@ -121,25 +127,18 @@ def test_source_revisions_come_from_actual_evidence_sources():
 def test_external_merge_requires_exact_recorded_head_and_records_event(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story")
     kwargs = {"ledger": ledger, "fence": 1}
-    with pytest.raises(Exception, match="merged_head_mismatch"):
-        transition(
-            StoryState.READY,
-            StoryEvent.MERGE_WAIT_STARTED,
-            {"repository": "Acme/Project", "base_branch": "main"},
-            **kwargs,
-        )
+    named = {
+        "repository": "Acme/Project",
+        "base_branch": "main",
+        "head": "h1",
+        "pr_url": "https://github.com/acme/project/pull/1",
+    }
+    for missing in named:
+        unnamed = {key: value for key, value in named.items() if key != missing}
+        with pytest.raises(InvalidTransitionError, match="merged_head_mismatch"):
+            transition(StoryState.READY, StoryEvent.MERGE_WAIT_STARTED, unnamed, **kwargs)
     assert ledger.fold() == []
-    transition(
-        StoryState.READY,
-        StoryEvent.MERGE_WAIT_STARTED,
-        {
-            "repository": "Acme/Project",
-            "base_branch": "main",
-            "head": "h1",
-            "pr_url": "https://github.com/acme/project/pull/1",
-        },
-        **kwargs,
-    )
+    transition(StoryState.READY, StoryEvent.MERGE_WAIT_STARTED, named, **kwargs)
     invalid = {
         "state": "MERGED",
         "repository": "Acme/Project",
@@ -170,7 +169,12 @@ def test_merge_needs_a_wait_that_names_its_pull_request(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story-unnamed-pull-request")
     kwargs = {"ledger": ledger, "fence": 1}
     wait = {"repository": "Acme/Project", "base_branch": "main", "head": "h1"}
-    transition(StoryState.READY, StoryEvent.MERGE_WAIT_STARTED, wait, **kwargs)
+    # Only an older release could record such a wait: the transition refuses it now.
+    ledger.append(
+        "transition",
+        {"from": "READY", "to": "WAIT_MERGE", "event": "merge_wait_started", "evidence": wait},
+        fence=1,
+    )
     merged = {
         **wait,
         "state": "MERGED",
@@ -178,7 +182,7 @@ def test_merge_needs_a_wait_that_names_its_pull_request(tmp_path: Path):
         "merge_commit": "m",
         "merge_commit_on_base": True,
     }
-    with pytest.raises(Exception, match="merged_head_mismatch"):
+    with pytest.raises(InvalidTransitionError, match="merged_head_mismatch"):
         transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, merged, **kwargs)
     assert not any(entry.kind == "merge_observed" for entry in ledger.fold())
 
@@ -189,7 +193,12 @@ def test_old_merge_wait_cannot_override_later_story_state(tmp_path: Path):
     transition(
         StoryState.READY,
         StoryEvent.MERGE_WAIT_STARTED,
-        {"repository": "Acme/Project", "base_branch": "main", "head": "h1"},
+        {
+            "repository": "Acme/Project",
+            "base_branch": "main",
+            "head": "h1",
+            "pr_url": "https://github.com/acme/project/pull/1",
+        },
         **kwargs,
     )
     transition(StoryState.WAIT_MERGE, StoryEvent.BLOCK, {"reason": "operator_hold"}, **kwargs)
@@ -209,7 +218,12 @@ def test_old_merge_wait_cannot_override_later_story_state(tmp_path: Path):
 def test_recovery_does_not_revive_an_ended_merge_wait(tmp_path: Path):
     ledger = StageLedger(tmp_path, "story-ended-merge")
     kwargs = {"ledger": ledger, "fence": 1}
-    wait = {"repository": "Acme/Project", "base_branch": "main", "head": "h1"}
+    wait = {
+        "repository": "Acme/Project",
+        "base_branch": "main",
+        "head": "h1",
+        "pr_url": "https://github.com/acme/project/pull/1",
+    }
     transition(StoryState.READY, StoryEvent.MERGE_WAIT_STARTED, wait, **kwargs)
     resume = {"resume_state": "WAIT_MERGE"}
     transition(StoryState.WAIT_MERGE, StoryEvent.RECOVERY_STARTED, resume, **kwargs)

@@ -927,7 +927,7 @@ def build_run_receipt(
     *,
     repair: bool = True,
     _preread_events: list[RunEvent] | None = None,
-    _preread_events_digest: str | None = None,
+    _preread_events_raw: bytes | None = None,
 ) -> dict[str, Any]:
     run_dir = Path(run_dir)
     events_path = run_dir / EVENTS_FILE
@@ -966,7 +966,7 @@ def build_run_receipt(
     ).exists():
         from verdict.story_lifecycle.replan import current_generation
 
-        generation = current_generation(run_dir, events_digest=_preread_events_digest)
+        generation = current_generation(run_dir, events=_preread_events_raw)
         if generation and graph != generation.graph:
             raise OrchestrationError("replan_generation_unverifiable")
     current = events[generation.prior_event_count :] if generation else events
@@ -1056,8 +1056,8 @@ def build_run_receipt(
         ),
         "event_count": len(events),
         "events_digest": (
-            _preread_events_digest
-            if _preread_events_digest is not None
+            "sha256:" + hashlib.sha256(_preread_events_raw).hexdigest()
+            if _preread_events_raw is not None
             else _sha256_file(events_path)
         ),
         "started_at": (started.at if started else events[0].at) if events else None,
@@ -1422,7 +1422,7 @@ def verify_run_receipt_from_bytes(
 
     try:
         fresh = build_run_receipt(
-            run_dir, repair=False, _preread_events=preread, _preread_events_digest=digest
+            run_dir, repair=False, _preread_events=preread, _preread_events_raw=events_bytes
         )
     except OrchestrationError as exc:
         return [*problems, f"cannot rebuild receipt: {exc}"]

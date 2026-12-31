@@ -692,9 +692,12 @@ class PlanGeneration:
 
 
 def current_generation(
-    run_dir: Path, *, entries: list[StageEntry] | None = None, events_digest: str | None = None
+    run_dir: Path, *, entries: list[StageEntry] | None = None, events: bytes | None = None
 ) -> PlanGeneration | None:
-    """Resolve a replacement from the story ledger, never from an archive marker alone."""
+    """Resolve a replacement from the story ledger, never from an archive marker alone.
+
+    Pass ``events`` to check a log that was already read; the live file is then not opened.
+    """
     archive = run_dir / "prior-plan"
     try:
         if entries is None:
@@ -799,7 +802,8 @@ def current_generation(
         blocked = next(e for e in reversed(entries[: request.seq - 1]) if e.kind == "transition")
         _require(blocked.fields["from"] == "EXECUTE" and blocked.fields["to"] == "BLOCKED")
         _archive_proof(archive, store, auth, blocked.fields["reason"])
-        events = _read_bytes_nofollow(run_dir / "events.jsonl")
+        if events is None:
+            events = _read_bytes_nofollow(run_dir / "events.jsonl")
         boundary = link["planner_events_bytes"]
         _require(type(boundary) is int and auth["events_bytes"] < boundary <= len(events))
         _require(
@@ -835,8 +839,6 @@ def current_generation(
                 "verify",
             }:
                 _require(row["node_id"] in keys)
-        if events_digest is not None:
-            _require(_digest(events) == events_digest)
         return PlanGeneration(
             published.seq,
             auth["event_count"],

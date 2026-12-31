@@ -222,8 +222,14 @@ def transition(
             or evidence.get("merge_commit_on_base") is not True
         ):
             raise InvalidTransitionError("merged_head_mismatch")
+        # An older release recorded no pull request; a verified observation supersedes that row.
         observed = next(
-            (e for e in previous if e.seq > wait.seq and e.kind == "merge_observed"), None
+            (
+                e
+                for e in previous
+                if e.seq > wait.seq and e.kind == "merge_observed" and e.fields.get("pr_url")
+            ),
+            None,
         )
         if observed is not None:
             if observed.fields != evidence:
@@ -253,6 +259,7 @@ def transition(
         not evidence.get("repository")
         or not evidence.get("base_branch")
         or not evidence.get("head")
+        or not evidence.get("pr_url")
         or evidence.get("consumed_head", evidence.get("head")) != evidence.get("head")
     ):
         raise InvalidTransitionError("merged_head_mismatch")

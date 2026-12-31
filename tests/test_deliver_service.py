@@ -18,6 +18,7 @@ from verdict.orchestration.deliver_publish import DEFAULT_PUSH_TIMEOUT_S, Comman
 from verdict.orchestration.deliver_service import (
     DELIVERY_DIGEST_FILE,
     DELIVERY_FILE,
+    PENDING_FILE,
     DeliverOutcome,
     DeliverRunRequest,
     DeliverStatus,
@@ -219,9 +220,11 @@ def test_only_the_sealed_run_is_delivered(tmp_path: Path, changed: int | None) -
         "sha256:" + _sha(run_dir / "events.jsonl"),
     ]
     if changed is not None:
-        sealed[changed] = "0" * 40
+        sealed[changed] = "0" * 40 if changed == 0 else "sha256:" + "0" * 64
     runner = FakeRunner()
-    request = _request(run_dir, sealed_run=(sealed[0], sealed[1], sealed[2]), dry_run=True)
+    # A refusal has to hold for a real delivery too, so only the match is a dry run.
+    seal = (sealed[0], sealed[1], sealed[2])
+    request = _request(run_dir, sealed_run=seal, dry_run=changed is None)
     outcome = deliver_run(request, runner=runner, clock=_clock)
     if changed is None:
         assert outcome.status is DeliverStatus.DRY_RUN
@@ -271,10 +274,37 @@ def test_dry_run_runs_no_command_and_never_reaches_the_worktree_check(
     assert runner.calls == []
 
 
+@pytest.mark.parametrize(
+    ("published", "reason"),
+    [
+        pytest.param({"headRefOid": "b" * 40}, "head_moved", id="branch-moved"),
+        pytest.param(
+            {"headRepository": {"nameWithOwner": "someone/fork"}}, "pr_not_draft", id="fork"
+        ),
+        pytest.param({"baseRefName": "release"}, "pr_not_draft", id="other-base"),
+        pytest.param({"url": PR_URL + "0", "number": 770}, "pr_not_draft", id="other-pr"),
+    ],
+)
+def test_a_sealed_run_needs_a_pull_request_that_carries_it(
+    tmp_path: Path, published: dict[str, Any], reason: str
+) -> None:
+    run_dir = _make_run(tmp_path)
+    digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
+    runner = ReadyGhRunner()
+    runner.snapshot_overrides = published
+    request = _request(
+        run_dir, sealed_run=(INTEGRATION, digests[0], digests[1]), run_ready_gate=False
+    )
+    outcome = deliver_run(request, runner=runner, clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.REFUSED, reason)
+    assert not (run_dir / DELIVERY_FILE).exists()
+    assert not (run_dir / PENDING_FILE).exists()
+
+
 @pytest.mark.parametrize("sealed", [False, True])
 def test_successful_deliver_returns_url_and_writes_record(tmp_path: Path, sealed: bool) -> None:
     run_dir = _make_run(tmp_path)
-    runner = FakeRunner()
+    runner = ReadyGhRunner() if sealed else FakeRunner()
     digests = ["sha256:" + _sha(run_dir / name) for name in ("receipt.json", "events.jsonl")]
     seal = (INTEGRATION, digests[0], digests[1]) if sealed else None
     outcome = deliver_run(_request(run_dir, sealed_run=seal), runner=runner, clock=_clock)

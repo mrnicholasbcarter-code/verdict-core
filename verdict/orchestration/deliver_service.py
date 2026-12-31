@@ -1936,6 +1936,33 @@ def _run_fresh_delivery(
             retained_push,
         )
 
+    if getattr(request, "sealed_run", None) is not None:
+        # The branch can move, or the lookup can return a fork's pull request, after the push.
+        live = read_pr_snapshot(active_runner, pub.pr_url, repository=origin_repo, cwd=origin_root)
+        identity_reason, _lineage = _row2_identity_reason(
+            live,
+            plan=plan,
+            origin_repo=origin_repo,
+            pending=None,
+            correlation_ok=live is not None and live.url == pub.pr_url,
+            run_dir=run_dir,
+        )
+        if identity_reason:
+            return _attach_retained(
+                _outcome(
+                    plan,
+                    DeliverStatus.REFUSED,
+                    reason=identity_reason,
+                    message="the published pull request does not carry the sealed run",
+                    pr_url=pub.pr_url,
+                    title=rendered.title,
+                    body=rendered.body,
+                    created=pub.created,
+                    branch=pub.branch,
+                ),
+                retained_push,
+            )
+
     stamp = _timestamp(clock or _utc_now)
     pending = _DeliveryPending(
         run_id=plan.run_id,

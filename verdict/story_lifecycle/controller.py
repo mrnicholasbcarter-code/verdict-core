@@ -396,13 +396,14 @@ def _dispatch(
                 raise
             return block(str(exc))
 
-    # A crash between recording the observation and advancing needs no second PR read.
+    # A crash between recording the observation and advancing needs no second PR read,
+    # unless an older release recorded the merge without naming its pull request.
     wait = active_merge_wait(entries) if state is StoryState.WAIT_MERGE else None
     if wait is not None:
         for entry in reversed(entries):
             if entry.seq <= wait.seq:
                 break
-            if entry.kind == "merge_observed":
+            if entry.kind == "merge_observed" and entry.fields.get("pr_url"):
                 return settle(StoryEvent.MERGE_OBSERVED, entry.fields)
 
     # A pinned base means this story already reached PLAN. Recheck approval

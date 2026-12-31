@@ -42,6 +42,9 @@ def make_wait_merge_port(
         snapshot = _observe(record.pr_url, ctx=ctx, root=root, deps=injected)
         if snapshot is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
+        # Never credit this pull request with an answer about another one.
+        if snapshot.get("url") != record.pr_url:
+            return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
         state = str(snapshot.get("state") or "").upper()
         live_head = str(snapshot.get("head_sha") or "").lower()
         if state == "CLOSED":
@@ -107,6 +110,7 @@ def _observe(
     return {
         "state": snapshot.state,
         "head_sha": snapshot.head_sha,
+        "url": snapshot.url,
         "base_branch": snapshot.base_branch,
         "repository": snapshot.base_repo,
         "pr_number": snapshot.number,
