@@ -52,7 +52,9 @@ second copy of a run to get past a failure.
 3. Install with your usual procedure, outside the scheduled acceptance runs, and restart the
    services.
 4. In the installed checkout, `git rev-parse HEAD` must print the commit from step 2 and
-   `git status --porcelain` must print nothing. Closeout refuses any other install.
+   `git status --porcelain` must print nothing. Closeout refuses a dirty tree, or a checkout other
+   than the one the acceptance service runs from. It does not compare the commit with your note,
+   so compare it yourself.
 
 ### 2. Get the baseline green (#1530)
 
@@ -74,8 +76,13 @@ verdict story watch <issue>        # reads a story, never advances it
 - One small single-node story, then one with several independent nodes.
 - Do not use the stories from earlier pilots. Their attempts are spent, and their ledgers stay as
   evidence.
+- Each issue needs the labels `type/story`, `horizon:next` and either `size:S` or `size:M`. The proof
+  command in step 6 refuses any other issue, even one that is already built and merged.
+- For an autonomous claim the issue also needs the `merge:auto` label. The proof runner reads that
+  label as your recorded approval, and without it reports `assisted` even with no manual
+  intervention. The label does not turn automatic merge on.
 - `verdict build-issue <issue> --json` shows whether a story is accepted, and why not. It builds
-  nothing.
+  nothing, and it does not check the size, `horizon:next` or `merge:auto` labels.
 
 ### 4. Run each story
 
@@ -90,19 +97,25 @@ intervention, and the story then no longer counts as autonomous.
 When a story is BLOCKED, read the reason first. `verdict story clear-block <issue> --reason "..."`
 is an operator decision and counts as an intervention.
 
-Keep for each story: the run receipt (`verdict run-receipt <run> --json`), the pull request, the
-reviewer and its model family, the CI links for the exact head, and every intervention.
+Keep for each story: the run receipt, the pull request, the reviewer and its model family, the CI
+links for the exact head, and every intervention. `run-receipt` does not find a story by its id
+alone, so give it the run directory. `<story_id>` is in the `story run --json` output:
+
+```bash
+verdict run-receipt ~/.verdict/repos/<repository key>/runs/<story_id> --json
+```
 
 ### 5. Merge
 
 Automatic merge is off, so you merge, pinned to the reviewed head, and the proof records a human
-merge. Turning automatic merge on is a separate job. It needs all of the following
-([ADR-052](../adr/ADR-052-github-issue-to-ready-pr.md), A1, A5 and A6):
+merge. Turning automatic merge on is a separate job. In summary it needs the following;
+[ADR-052](../adr/ADR-052-github-issue-to-ready-pr.md) A1, A5 and A6 have the full rules:
 
 - the merge step itself, built and installed;
 - a merge identity that is not your login or the workers' login;
 - your public key and that identity pinned outside every checkout;
-- workers that run as another OS user and cannot read the merge credential;
+- workers and candidate code that cannot read, invoke or change the merge identity, the signing key
+  or the merge credential;
 - a demonstration that GitHub refuses the merge when the head or base moves at the last moment;
 - your signed, single-use grant for one story.
 
@@ -119,8 +132,11 @@ If GitHub cannot be shown to refuse, automatic merge stays off.
    reporting command. To run a proof for just the selected issue, use the actual counts:
 
    ```bash
-   verdict self-build-proof --issue <issue> --consecutive 1 --interventions-manual <manual> --interventions-authorized <authorized> --json
+   verdict self-build-proof --issue <issue> --consecutive 1 --interventions-manual <manual> --interventions-authorized <authorized> --output <directory for this story> --json
    ```
+
+   Give each story its own `--output` directory. The default is one shared directory, and each run
+   overwrites the files of the run before it.
 
    Without `--issue`, the runner selects eligible open stories. Do not use it to recover
    missing metrics for a closed story.
