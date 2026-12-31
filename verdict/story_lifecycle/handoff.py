@@ -414,8 +414,27 @@ class HandoffBook:
         Returns the reason the run must not start, or an empty string.
         """
         self.graph = graph
+        entries: list[StageEntry] | None = None
+        children: dict[str, dict[str, Any]] | None = None
+        parent: dict[str, Any] | None = None
         try:
             entries, children, parent = self._state()
+            if parent is None:
+                parent = {
+                    "schema": SCHEMA,
+                    "key": self._key(),
+                    "revision": 0,
+                    "issue": self.issue,
+                    "objective": _text(graph.goal),
+                    "target_sha": self.target_sha,
+                    "scope": "",
+                    "phase": "running",
+                    "children": {},
+                    "reviews": [],
+                    "proof": [],
+                    "blockers": [],
+                    "next_action": "",
+                }
             digest = self._graph_digest(entries)
             budget = self._budget(entries)
             changed: dict[str, dict[str, Any]] = {}
@@ -440,25 +459,18 @@ class HandoffBook:
                 unknown = sorted(set(children) - set(changed))
                 if any(children[n]["attempts"] or children[n]["result"] for n in unknown):
                     raise HandoffBlockedError("changed_scope", f"{unknown[0]} left the plan")
-            if parent is None:
-                parent = {
-                    "schema": SCHEMA,
-                    "key": self._key(),
-                    "revision": 0,
-                    "issue": self.issue,
-                    "objective": _text(graph.goal),
-                    "target_sha": self.target_sha,
-                    "scope": digest,
-                    "phase": "running",
-                    "children": {},
-                    "reviews": [],
-                    "proof": [],
-                    "blockers": [],
-                    "next_action": "",
-                }
             parent.update(scope=digest, target_sha=self.target_sha, blockers=problems)
             self._save(changed, self._project(parent, changed))
         except HandoffBlockedError as exc:
+            # Only persist against a successfully folded state; never repair malformed records.
+            if entries is not None and children is not None and exc.code != "revision_conflict":
+                assert parent is not None
+                parent["blockers"] = [_blocker(exc.code, exc.detail)]
+                parent["phase"] = "blocked"
+                parent["next_action"] = (
+                    f"blocked by {exc.code}: {_RECOVERY.get(exc.code, 'read the reason, fix it, then clear the block')}"
+                )
+                self._save({}, parent)
             return str(exc)
         return f"handoff_blocked: {problems[0]['code']}" if problems else ""
 
@@ -510,8 +522,18 @@ class HandoffBook:
         entries, children, _parent = self._state()
         record = children[node.node_id]
         try:
+            if record["phase"] != "assigned":
+                raise HandoffBlockedError(
+                    "conflicting_ownership", f"not assigned: {record['phase']}"
+                )
             if (record["owner"], record["generation"]) != self._held.get(node.node_id):
                 raise HandoffBlockedError("conflicting_ownership", record["owner"] or "no owner")
+            if record["owner"] != self._owner(run) or any(
+                a["status"] == "started" for a in record["attempts"]
+            ):
+                raise HandoffBlockedError(
+                    "conflicting_ownership", "assignment or prior attempt mismatch"
+                )
             self._validate(node, record, entries, children, commits)
         except HandoffBlockedError as exc:
             return self._refuse(record, exc)
@@ -531,6 +553,48 @@ class HandoffBook:
         )
         record["phase"] = "dispatched"
         self._save({node.node_id: record})
+        return ""
+
+    def check_dispatch(self, run: NodeRun, commits: Mapping[str, str]) -> str:
+        """Revalidate the authorized dispatch immediately before the external send."""
+        self.lease.perform_effect(lambda: None)
+        node = run.node
+        entries, children, _parent = self._state()
+        record = children[node.node_id]
+        try:
+            if (record["owner"], record["generation"]) != self._held.get(node.node_id):
+                raise HandoffBlockedError("conflicting_ownership", record["owner"] or "no owner")
+            if record["owner"] != self._owner(run) or record["phase"] != "dispatched":
+                raise HandoffBlockedError(
+                    "conflicting_ownership", "dispatch owner or phase changed"
+                )
+            authorization = record["authorization"]
+            expected_context = canonical_digest(
+                [record["scope"], record["dependencies"], self.target_sha]
+            )
+            if (
+                authorization
+                != {
+                    "operation_id": record["operation_id"],
+                    "generation": record["generation"],
+                    "context": expected_context,
+                }
+                or not record["attempts"]
+                or record["attempts"][-1]
+                != {
+                    "attempt": run.attempt,
+                    "route_id": run.route_id,
+                    "generation": record["generation"],
+                    "fence": self.lease.fence,
+                    "status": "started",
+                }
+            ):
+                raise HandoffBlockedError(
+                    "conflicting_ownership", "dispatch authorization mismatch"
+                )
+            self._validate(node, record, entries, children, commits)
+        except HandoffBlockedError as exc:
+            return self._refuse(record, exc)
         return ""
 
     def release(self, node_id: str, reason: str) -> None:
@@ -699,16 +763,25 @@ class HandoffBook:
         # The id names the question asked, so a second answer to it is a conflict. The merge
         # commit is not part of it: merging the same results again gives another commit.
         context = submission["context"]
-        review_id = canonical_digest([self._key(), review.route_id, context, cleared])
+        review_id = canonical_digest([self._key(), submission, cleared])
         known = [r for r in parent["reviews"] if r["id"] == review_id]
         same = any({k: r[k] for k in submission} == submission for r in known)
-        previous = [r for r in known if r["verdict"] != "error"]  # no answer is not a verdict
         problem = ""
-        if not (review.route_id or review.reviewer) or review.route_id in self.producers():
+        if (
+            not review.route_id
+            or not review.route_id.strip()
+            or review.route_id in self.producers()
+        ):
             problem = "self_review"
         elif verdict != "approve":
             problem = "review_rejected" if verdict == "reject" else "review_unavailable"
-        elif any(r["verdict"] != verdict for r in previous):
+        elif any(
+            r["route_id"] == review.route_id
+            and r["context"] == context
+            and r["cleared"] == cleared
+            and r["verdict"] == "reject"
+            for r in parent["reviews"]
+        ):
             problem = "review_conflict"
         elif any(
             r["verdict"] == "reject" and r["context"] == context and r["cleared"] == cleared

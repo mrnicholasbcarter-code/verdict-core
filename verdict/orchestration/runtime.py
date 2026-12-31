@@ -79,6 +79,7 @@ from verdict.orchestration.contracts import (
     route_provider,
 )
 from verdict.orchestration.controller_operations import (
+    DispatchCheckError,
     OwnershipError,
     bounded_executor_call,
     operation_scope,
@@ -753,6 +754,8 @@ class WorkerHandoffs(Protocol):
     def assign(self, run: NodeRun, commits: Mapping[str, str]) -> str: ...
 
     def authorize(self, run: NodeRun, commits: Mapping[str, str]) -> str: ...
+
+    def check_dispatch(self, run: NodeRun, commits: Mapping[str, str]) -> str: ...
 
     def brief(self, node_id: str) -> str: ...
 
@@ -2048,6 +2051,12 @@ class DagRuntime:
                 run.reason = problem
                 self._set(run, NodeState.BLOCKED, reason=problem)
                 return
+        if self.handoffs is not None:
+            problem = self.handoffs.check_dispatch(run, self._dependency_commits(node))
+            if problem:
+                run.reason = problem
+                self._set(run, NodeState.BLOCKED, reason=problem)
+                return
         self._set(run, NodeState.ADMITTED)
         self._set(run, NodeState.DISPATCHED)
         self._set(run, NodeState.RUNNING)
@@ -2663,7 +2672,7 @@ class DagRuntime:
                     await self.git.remove_worktree(worktree)
                     return True  # nothing was sent; do not reselect or retry
                 if self.handoffs is not None:
-                    # Last step before the send: nothing may change in between.
+                    # Last step before the executor boundary is checked again inside its task.
                     problem = self.handoffs.authorize(run, self._dependency_commits(node))
                     if problem:
                         terminal = WorkerTerminal(ok=False, error=problem)
@@ -2679,18 +2688,28 @@ class DagRuntime:
                         self._set(run, NodeState.BLOCKED, reason=problem)
                         await self.git.remove_worktree(worktree)
                         return True  # nothing was sent; do not reselect or retry
+                previous_dispatched_attempt = run.dispatched_attempt
                 origin_pinned = False  # the executor's run() takes over the pin
                 run.dispatched_attempt = run.attempt
-                terminal = await self._execute(
-                    prompt,
-                    run.route_id,
-                    worktree,
-                    node_id=node.node_id,
-                    attempt=run.attempt,
-                    effort=run.chosen_effort
-                    if run.effort_route_id == run.route_id and run.effort_attempt == run.attempt
-                    else EFFORT_OMITTED,
-                )
+                try:
+                    terminal = await self._execute(
+                        prompt,
+                        run.route_id,
+                        worktree,
+                        node_id=node.node_id,
+                        attempt=run.attempt,
+                        effort=run.chosen_effort
+                        if run.effort_route_id == run.route_id and run.effort_attempt == run.attempt
+                        else EFFORT_OMITTED,
+                    )
+                except DispatchCheckError as exc:
+                    reason = str(exc)
+                    run.dispatched_attempt = previous_dispatched_attempt
+                    origin_pinned = True
+                    run.reason = reason
+                    self._set(run, NodeState.BLOCKED, reason=reason)
+                    await self.git.remove_worktree(worktree)
+                    return True
             finally:
                 if origin_pinned:
                     release_executor_origin_pin(
@@ -3196,6 +3215,20 @@ class DagRuntime:
         effort: Any = EFFORT_OMITTED,
     ) -> WorkerTerminal:
         timeout_seconds = min(float(self.policy.attempt_timeout_seconds), 900.0)
+
+        def check_dispatch() -> None:
+            if self.handoffs is None:
+                return
+            current = self.nodes[node_id]
+            try:
+                problem = self.handoffs.check_dispatch(
+                    current, self._dependency_commits(current.node)
+                )
+            except Exception as exc:
+                raise DispatchCheckError(f"{type(exc).__name__}: {exc}") from exc
+            if problem:
+                raise DispatchCheckError(problem)
+
         try:
             return await bounded_executor_call(
                 self.executor,
@@ -3211,7 +3244,10 @@ class DagRuntime:
                 # and ``graph.json`` carry it); an executor that signs a credential binds it.
                 run_id=self.run_dir.name,
                 node_id=node_id,
+                before_send=check_dispatch,
             )
+        except DispatchCheckError:
+            raise
         except OwnershipError as exc:
             return WorkerTerminal(
                 ok=False, model=route_id, error=f"ownership_refused: {exc}", status_code=125

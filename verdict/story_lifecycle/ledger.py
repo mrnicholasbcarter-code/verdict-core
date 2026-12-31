@@ -104,7 +104,13 @@ class StageLedger:
         return entries
 
     def append(
-        self, kind: str, fields: dict[str, Any], *, fence: int, output: bytes | None = None
+        self,
+        kind: str,
+        fields: dict[str, Any],
+        *,
+        fence: int,
+        output: bytes | None = None,
+        expected_prev: str | None = None,
     ) -> StageEntry:
         """Write cited output first, then append the fenced entry as commit point."""
         if not isinstance(kind, str) or not _NAME.fullmatch(kind):
@@ -124,13 +130,16 @@ class StageLedger:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             entries = self.fold()
-            if any(entry.fence > fence for entry in entries):
+            previous = entries[-1].sha256 if entries else GENESIS
+            if (expected_prev is not None and previous != expected_prev) or any(
+                entry.fence > fence for entry in entries
+            ):
                 raise StoryFencedOutError()
             seq = len(entries) + 1
             body: dict[str, Any] = {
                 "schema_version": _SCHEMA_VERSION,
                 "seq": seq,
-                "prev": entries[-1].sha256 if entries else GENESIS,
+                "prev": previous,
                 "fence": fence,
                 "kind": kind,
                 **fields,

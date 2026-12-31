@@ -307,6 +307,39 @@ def test_assignment_and_dispatch_check_the_real_state(
     assert (after["owner"], after["generation"]) == (before["owner"], before["generation"])
 
 
+def test_a_duplicate_authorize_is_refused_without_starting_another_attempt(bench: Bench) -> None:
+    book = bench.book()
+    assert book.open(GRAPH, {}) == ""
+    run = _run("one")
+    assert book.assign(run, {}) == ""
+    assert book.authorize(run, {}) == ""
+    assert book.authorize(run, {})
+    assert len(bench.child("one")["attempts"]) == 1
+
+
+def test_a_dispatch_recheck_accepts_unchanged_proof_and_rejects_changed_head(bench: Bench) -> None:
+    book = bench.book()
+    assert book.open(GRAPH, {}) == ""
+    run = _run("one")
+    assert book.assign(run, {}) == ""
+    assert book.authorize(run, {}) == ""
+    assert book.check_dispatch(run, {}) == ""
+
+    _move_head(bench)
+    assert "stale_head" in book.check_dispatch(run, {})
+
+
+def test_a_dispatch_recheck_rejects_changed_dependency_proof(bench: Bench) -> None:
+    book = bench.book()
+    assert book.open(GRAPH, {}) == ""
+    commits = {"one": _finish_node(bench, book, "one", {})}
+    run = _run("two")
+    assert book.assign(run, commits) == ""
+    assert book.authorize(run, commits) == ""
+    _supersede_dependency(bench)
+    assert book.check_dispatch(run, commits)
+
+
 def test_an_unfinished_dependency_blocks_its_dependent(bench: Bench) -> None:
     book = bench.book()
     book.open(GRAPH, {})
@@ -502,6 +535,35 @@ def test_a_producer_cannot_review_its_own_result(bench: Bench, route: str) -> No
     assert "review_unavailable" in book.finish(GRAPH, {})
 
 
+def test_review_ids_track_verdict_and_reviewer_and_deduplicate_same_answer(bench: Bench) -> None:
+    book, commits = _accepted(bench)
+    assert book.reviewed(commits["two"], PASS) == ""
+    original = bench.parent()["reviews"][-1]["id"]
+    assert book.reviewed(commits["two"], PASS) == ""
+    assert bench.parent()["reviews"][-1]["id"] == original
+    assert "review_rejected" in book.reviewed(commits["two"], FAIL)
+    verdict_id = bench.parent()["reviews"][-1]["id"]
+    assert verdict_id != original
+    changed_reviewer = replace(PASS, route_id="gm/second")
+    assert "review_rejected" in book.reviewed(commits["two"], changed_reviewer)
+    assert bench.parent()["reviews"][-1]["id"] != verdict_id
+    assert "review_conflict" in book.reviewed(commits["two"], PASS)
+
+
+def test_a_named_reviewer_without_a_route_is_unavailable(bench: Bench) -> None:
+    book, commits = _accepted(bench)
+    assert "self_review" in book.reviewed(
+        commits["two"], ReviewResult("PASS", "named reviewer", "")
+    )
+
+
+def test_open_without_graph_evidence_records_parent_blocker(bench: Bench) -> None:
+    bench.run_dir.joinpath("graph.json").unlink()
+    book = bench.book()
+    assert book.open(GRAPH, {})
+    assert bench.parent()["blockers"]
+
+
 def test_a_rejection_stays_until_an_operator_clears_it(bench: Bench) -> None:
     book, commits = _accepted(bench)
     assert "review_rejected" in book.reviewed(commits["two"], FAIL)
@@ -649,6 +711,17 @@ def live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Live:
     knobs: dict[str, Any] = {}
     log = tmp_path / "calls.log"
 
+    class RuntimeSelector(Selector):
+        def inventory_route_ids(self) -> list[str]:
+            return self.routes
+
+        @property
+        def last_select_stats(self) -> dict[str, int]:
+            return {}
+
+        def set_planner_band(self, band: Any) -> None:
+            pass
+
     def execute(**kwargs: Any) -> Any:
         kwargs.pop("execution_base")
         worker = Worker(log, *(knobs.get(k, "") for k in ("die_on", "fail", "hang")))
@@ -658,7 +731,7 @@ def live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Live:
         return asyncio.run(
             run_golden_path(
                 **kwargs,
-                selector=Selector(["cc/worker", "cx/other", "gm/third"]),
+                selector=RuntimeSelector(["cc/worker", "cx/other", "gm/third"]),
                 executor=worker,
                 classifier=Classifier(),
                 reviewer=Judge(log, knobs.get("die_in_review", False), knobs.get("answer", PASS)),
@@ -747,6 +820,29 @@ def test_a_moved_checkout_stops_the_story_before_any_worker_starts(live: Live) -
     assert not live.log.exists()
     children, _parent = fold_handoffs(live.ledger.fold())
     assert children["one"]["blockers"][0]["code"] == "stale_head"
+
+
+def test_a_head_move_after_authorization_stops_before_worker_dispatch(
+    live: Live, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = HandoffBook.authorize
+    authorized: list[str] = []
+
+    def move_head_after_authorize(self: HandoffBook, run: Any, commits: Any) -> str:
+        result = original(self, run, commits)
+        if not result and not authorized:
+            authorized.append(run.node.node_id)
+            _git(live.repo, "commit", "--allow-empty", "-qm", "HEAD moved after authorization")
+        return result
+
+    monkeypatch.setattr(HandoffBook, "authorize", move_head_after_authorize)
+    result = live.go()
+    children, _parent = fold_handoffs(live.ledger.fold())
+
+    assert authorized == ["one"]
+    assert result.state is StoryState.BLOCKED
+    assert not live.log.exists()
+    assert [blocker["code"] for blocker in children["one"]["blockers"]] == ["stale_head"]
 
 
 def test_clearing_a_block_returns_no_attempts_and_continues_from_the_record(live: Live) -> None:
