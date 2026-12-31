@@ -389,18 +389,101 @@ def test_wait_merge_records_external_merge_of_recorded_head(tmp_path: Path) -> N
     assert observed.fields["base_branch"] == "main"
 
 
+def _repaired(ctx: Any) -> StageResult:
+    """READY after a CI repair: the head is newer than the delivery record's commit."""
+    started = _start_merge_wait(ctx)
+    return replace(started, evidence={**started.evidence, "head": OTHER, "consumed_head": OTHER})
+
+
+def _crash_holding_the_lease(ledger: StageLedger, **observed: Any) -> None:
+    """Leave the ledger as a killed owner does, so the next advance is a takeover."""
+    fence = max(entry.fence for entry in ledger.fold()) + 1
+    ledger.append("lease", {"action": "acquire"}, fence=fence)
+    if observed:
+        ledger.append("merge_observed", observed, fence=fence)
+
+
+def test_wait_merge_keeps_the_ready_head_across_takeovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(f"{__name__}._start_merge_wait_now", _repaired)
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    snapshot = {
+        "state": "OPEN",
+        "head_sha": OTHER,
+        "base_branch": "main",
+        "repository": "acme/widgets",
+        "merge_commit": MERGE,
+    }
+    overrides = {"merge_reader": lambda _pr_url: dict(snapshot)}
+    _result, ledger = _drive(repo, home, merge_overrides=overrides)
+    for _ in range(2):
+        _crash_holding_the_lease(ledger)
+        result, ledger = _drive(repo, home, merge_overrides=overrides)
+        assert result.state is StoryState.WAIT_MERGE
+    snapshot["state"] = "MERGED"
+    _crash_holding_the_lease(ledger)
+    result, ledger = _drive(repo, home, merge_overrides=overrides, stop_at=StoryState.CLOSEOUT)
+    assert result.state is StoryState.CLOSEOUT
+    observed = next(entry for entry in ledger.fold() if entry.kind == "merge_observed")
+    assert observed.fields["head"] == OTHER
+
+
+def test_takeover_replays_a_recorded_merge_without_reading_the_pull_request(tmp_path: Path) -> None:
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    _result, ledger = _drive(repo, home)
+    _crash_holding_the_lease(
+        ledger,
+        state="MERGED",
+        repository="acme/widgets",
+        base_branch="main",
+        head=HEAD,
+        consumed_head=HEAD,
+        merge_commit=MERGE,
+        merge_commit_on_base=True,
+    )
+
+    def unread(_ctx: Any) -> StageResult:
+        raise AssertionError("the merge was already observed")
+
+    result, ledger = _drive(repo, home, merge_port=unread, stop_at=StoryState.CLOSEOUT)
+    assert result.state is StoryState.CLOSEOUT
+    assert len([entry for entry in ledger.fold() if entry.kind == "merge_observed"]) == 1
+
+
+def test_wait_merge_rejects_the_delivered_head_after_a_repair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the READY head counts, never the older one in the delivery record."""
+    monkeypatch.setattr(f"{__name__}._start_merge_wait_now", _repaired)
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    snapshot = {
+        "state": "MERGED",
+        "head_sha": HEAD,
+        "base_branch": "main",
+        "repository": "acme/widgets",
+        "merge_commit": MERGE,
+    }
+    result, ledger = _drive(
+        repo,
+        tmp_path / "home",
+        merge_overrides={"merge_reader": lambda _pr_url: snapshot},
+        stop_at=StoryState.CLOSEOUT,
+    )
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "merged_head_mismatch"
+    assert not any(entry.kind == "merge_observed" for entry in ledger.fold())
+
+
 def test_wait_merge_follows_the_head_that_ci_repair_made_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The delivery record keeps the first commit; READY hands over the repaired head."""
-
-    def repaired(ctx: Any) -> StageResult:
-        started = _start_merge_wait(ctx)
-        return replace(
-            started, evidence={**started.evidence, "head": OTHER, "consumed_head": OTHER}
-        )
-
-    monkeypatch.setattr(f"{__name__}._start_merge_wait_now", repaired)
+    monkeypatch.setattr(f"{__name__}._start_merge_wait_now", _repaired)
     repo = tmp_path / "repo"
     _init_repo(repo)
     snapshot = {

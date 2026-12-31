@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.machine import StoryEvent, StoryState, transition
+from verdict.story_lifecycle.machine import StoryEvent, StoryState, active_merge_wait, transition
 from verdict.story_lifecycle.research import ResearchBasis, source_revisions
 
 
@@ -181,6 +181,23 @@ def test_old_merge_wait_cannot_override_later_story_state(tmp_path: Path):
     }
     with pytest.raises(Exception, match="invalid_transition"):
         transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, evidence, **kwargs)
+
+
+def test_recovery_does_not_revive_an_ended_merge_wait(tmp_path: Path):
+    ledger = StageLedger(tmp_path, "story-ended-merge")
+    kwargs = {"ledger": ledger, "fence": 1}
+    wait = {"repository": "Acme/Project", "base_branch": "main", "head": "h1"}
+    transition(StoryState.READY, StoryEvent.MERGE_WAIT_STARTED, wait, **kwargs)
+    resume = {"resume_state": "WAIT_MERGE"}
+    transition(StoryState.WAIT_MERGE, StoryEvent.RECOVERY_STARTED, resume, **kwargs)
+    transition(StoryState.RECOVERING, StoryEvent.RECOVERY_COMPLETED, resume, **kwargs)
+    active = active_merge_wait(ledger.fold())
+    assert active is not None and active.fields["evidence"] == wait
+    transition(StoryState.WAIT_MERGE, StoryEvent.BLOCK, {"reason": "operator_hold"}, **kwargs)
+    resume = {"resume_state": "BLOCKED"}
+    transition(StoryState.BLOCKED, StoryEvent.RECOVERY_STARTED, resume, **kwargs)
+    transition(StoryState.RECOVERING, StoryEvent.RECOVERY_COMPLETED, resume, **kwargs)
+    assert active_merge_wait(ledger.fold()) is None
 
 
 def test_closed_unmerged_pr_blocks(tmp_path: Path):

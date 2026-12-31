@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from verdict.story_lifecycle.lease import StoryLease
-from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.ledger import StageEntry, StageLedger
 
 
 class StoryState(str, Enum):
@@ -141,6 +141,28 @@ TRANSITIONS: dict[tuple[StoryState, StoryEvent], Transition] = {
 }
 
 
+def active_merge_wait(entries: Sequence[StageEntry]) -> StageEntry | None:
+    """The merge wait the story is in now, or None.
+
+    A takeover adds recovery transitions that resume the same wait. Any other
+    later transition ends it, so an earlier wait is never returned.
+    """
+    for entry in reversed(entries):
+        if entry.kind != "transition":
+            continue
+        event = entry.fields.get("event")
+        if event == StoryEvent.MERGE_WAIT_STARTED.value:
+            return entry
+        evidence = entry.fields.get("evidence")
+        if (
+            event not in {StoryEvent.RECOVERY_STARTED.value, StoryEvent.RECOVERY_COMPLETED.value}
+            or not isinstance(evidence, Mapping)
+            or evidence.get("resume_state") != StoryState.WAIT_MERGE.value
+        ):
+            return None
+    return None
+
+
 def transition(
     state: StoryState,
     event: StoryEvent,
@@ -173,13 +195,10 @@ def transition(
         # Lease, checkpoint and observation rows do not change the current state.
         previous = ledger.fold()
         current = next((e for e in reversed(previous) if e.kind == "transition"), None)
-        if (
-            current is None
-            or current.fields.get("to") != state.value
-            or current.fields.get("event") != StoryEvent.MERGE_WAIT_STARTED.value
-        ):
+        wait = active_merge_wait(previous)
+        if current is None or current.fields.get("to") != state.value or wait is None:
             raise InvalidTransitionError("invalid_transition")
-        expected_raw = current.fields.get("evidence")
+        expected_raw = wait.fields.get("evidence")
         if not isinstance(expected_raw, Mapping):
             raise InvalidTransitionError("merged_head_mismatch")
         expected: Mapping[str, Any] = expected_raw
@@ -202,7 +221,7 @@ def transition(
         ):
             raise InvalidTransitionError("merged_head_mismatch")
         observed = next(
-            (e for e in previous if e.seq > current.seq and e.kind == "merge_observed"), None
+            (e for e in previous if e.seq > wait.seq and e.kind == "merge_observed"), None
         )
         if observed is not None:
             if observed.fields != evidence:

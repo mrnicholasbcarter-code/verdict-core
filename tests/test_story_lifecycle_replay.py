@@ -566,7 +566,10 @@ def _production_deps(repo: Path, home: Path, evidence: Path) -> dict[str, Any]:
     return shared
 
 
-def test_production_wiring_reaches_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("takeover", [False, True])
+def test_production_wiring_reaches_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, takeover: bool
+) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
     repo = tmp_path / "repo"
@@ -648,6 +651,10 @@ def test_production_wiring_reaches_done(tmp_path: Path, monkeypatch: pytest.Monk
     result = None
     for _ in range(24):
         result = advance(repo, 42, ports=wired)
+        if takeover and result.state is StoryState.WAIT_MERGE:
+            # The owner died holding the lease, so the next advance recovers first.
+            held = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+            held.append("lease", {"action": "acquire"}, fence=held.fold()[-1].fence + 1)
         if result.state in {StoryState.DONE, StoryState.BLOCKED, StoryState.FAILED}:
             break
     assert result is not None

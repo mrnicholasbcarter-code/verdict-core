@@ -44,6 +44,7 @@ from verdict.story_lifecycle.machine import (
     NotInstalled,
     StoryEvent,
     StoryState,
+    active_merge_wait,
     block_not_installed,
     transition,
 )
@@ -387,9 +388,10 @@ def _dispatch(
         return apply(StoryEvent.BLOCK, {"reason": reason})
 
     # A crash between recording the observation and advancing needs no second PR read.
-    if state is StoryState.WAIT_MERGE:
+    wait = active_merge_wait(entries) if state is StoryState.WAIT_MERGE else None
+    if wait is not None:
         for entry in reversed(entries):
-            if entry.kind == "transition":
+            if entry.seq <= wait.seq:
                 break
             if entry.kind == "merge_observed":
                 return apply(StoryEvent.MERGE_OBSERVED, entry.fields)

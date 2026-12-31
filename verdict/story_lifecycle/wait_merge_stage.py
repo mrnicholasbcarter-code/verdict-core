@@ -9,7 +9,7 @@ from typing import Any
 from verdict.orchestration.deliver_publish import read_pr_snapshot, run_command
 from verdict.orchestration.deliver_service import read_delivery_record
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
-from verdict.story_lifecycle.machine import StoryEvent
+from verdict.story_lifecycle.machine import StoryEvent, active_merge_wait
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
 from verdict.story_lifecycle.wait_checks_stage import read_pr
 
@@ -83,10 +83,8 @@ def make_wait_merge_port(
 
 def _ready_head(ctx: StageContext) -> str:
     """The head READY verified: the one this wait is about."""
-    latest = next((e for e in reversed(ctx.ledger.fold()) if e.kind == "transition"), None)
-    if latest is None or latest.fields.get("event") != StoryEvent.MERGE_WAIT_STARTED.value:
-        return ""
-    evidence = latest.fields.get("evidence")
+    wait = active_merge_wait(ctx.ledger.fold())
+    evidence = wait.fields.get("evidence") if wait is not None else None
     return str(evidence.get("head") or "").lower() if isinstance(evidence, Mapping) else ""
 
 
