@@ -95,7 +95,12 @@ from verdict.orchestration.receipt import (
     producer_from_started,
     write_run_receipt,
 )
-from verdict.orchestration.runtime import DagRuntime, DispatchAuthority, RuntimePolicy
+from verdict.orchestration.runtime import (
+    DagRuntime,
+    DispatchAuthority,
+    RuntimePolicy,
+    WorkerHandoffs,
+)
 from verdict.orchestration.worker_isolation import context_artifact_path
 
 
@@ -1122,6 +1127,7 @@ async def run_golden_path(
     model_rows: Mapping[str, Mapping[str, Any]] | None = None,
     checkpoint_restore: Callable[..., Any] | None = None,
     checkpoint_save: Callable[..., Any] | None = None,
+    handoffs: WorkerHandoffs | None = None,
 ) -> GoldenRunResult:
     # TYPESAFE credentials migration: auto-wire factory default when no provider injected
     if decision_signal_provider is None:
@@ -1727,6 +1733,7 @@ async def run_golden_path(
         inflight=inflight,
         dispatch_authority=dispatch_authority,
         model_rows=model_rows,
+        handoffs=handoffs,
     )
     # Attempts dispatched by an earlier controller life keep their numbers; the
     # next attempt continues after them so the receipt never merges two lives.
@@ -1828,6 +1835,14 @@ async def run_golden_path(
         # BOD-203: advisory budget failure must never break the run.
         pass
 
+    # Settle the previous coordinator's open work before anything new is assigned.
+    handoff_problem = "" if handoffs is None else handoffs.open(graph, resumed)
+    if handoff_problem:
+        events.emit("run_finished", outcome=RunOutcome.BLOCKED.value, reason=handoff_problem)
+        _otel_root.end()
+        return GoldenRunResult(
+            run_dir, RunOutcome.BLOCKED.value, handoff_problem, run_dir / "receipt.json"
+        )
     result = await runtime.run()
     if checkpoint_save is not None:
         if supervisor_state is None:

@@ -37,6 +37,25 @@ from verdict.story_lifecycle.machine import StoryEvent, StoryState
 from verdict.story_run import build_ports, make_execute_port, make_plan_port
 
 
+def _write_ledger_entries(ledger: StageLedger, entries: list[Any]) -> None:
+    from verdict.closeout.ledger import GENESIS, _canonical, _digest
+
+    previous = GENESIS
+    lines = []
+    for seq, entry in enumerate(entries, start=1):
+        body = {
+            "schema_version": "1.0",
+            "seq": seq,
+            "prev": previous,
+            "fence": entry.fence,
+            "kind": entry.kind,
+            **entry.fields,
+        }
+        previous = _digest(body)
+        lines.append(_canonical({**body, "sha256": previous}))
+    ledger.path.write_text("\n".join(lines) + "\n")
+
+
 class NoRoute:
     def select(self, requirements: Any, *, now: Any) -> Any:
         return None, (
@@ -420,6 +439,7 @@ def test_even_verified_receipts_need_positive_preflight_proof(
         "missing_leases",
         "stale_fence",
         "missing_wait_approval",
+        "worker_started",
     ],
 )
 def test_inconsistent_ledger_never_authorizes(preflight_block: BlockedRun, case: str) -> None:
@@ -468,11 +488,17 @@ def test_inconsistent_ledger_never_authorizes(preflight_block: BlockedRun, case:
             if e.fields.get("budget") != "wait_approval"
             and e.fields.get("stage") != "WAIT_APPROVAL"
         ]
+    elif case == "worker_started":
+        saved = next(e for e in entries if e.kind == "handoff")
+        saved.fields["children"]["widget"]["attempts"] = [{"attempt": 1}]
     elif case == "prior_request":
         transitions["design_started"]["replan"] = {}
     run.ledger.path.unlink()
-    for e in entries:
-        run.ledger.append(e.kind, e.fields, fence=e.fence)
+    if case == "stale_fence":
+        _write_ledger_entries(run.ledger, entries)
+    else:
+        for e in entries:
+            run.ledger.append(e.kind, e.fields, fence=e.fence)
     if case == "stray_outcome":
         run.ledger.append(
             "outcome", {"stage": "EXECUTE", "status": "returned"}, fence=entries[-1].fence
@@ -1046,29 +1072,33 @@ def test_replanned_proof_tampering_blocks_execution_and_verification(
         run.ledger.path.unlink()
         if case == "orphan_request":
             archive.rename(run.repo / "removed")
-        for e in entries:
-            if case == "orphan_request" and e.kind in {
-                "replan_started",
-                "replan_staged",
-                "plan_replaced",
-            }:
-                continue
-            if e.kind == "plan_replaced":
-                if case == "stale_fence":
-                    e = replace(e, fence=e.fence - 1)
-                if case == "missing_link":
+        if case == "stale_fence":
+            entries = [
+                replace(e, fence=e.fence - 1) if e.kind == "plan_replaced" else e for e in entries
+            ]
+            _write_ledger_entries(run.ledger, entries)
+        else:
+            for e in entries:
+                if case == "orphan_request" and e.kind in {
+                    "replan_started",
+                    "replan_staged",
+                    "plan_replaced",
+                }:
                     continue
-                if case == "link":
-                    e.fields["events_bytes"] += 1
-                if case == "duplicate_link":
-                    run.ledger.append(e.kind, e.fields, fence=e.fence)
-            if (
-                case == "missing_transition"
-                and e.fields.get("event") == "plan_created"
-                and e.fields["evidence"]["graph_digest"] != run.graph.digest()
-            ):
-                continue
-            run.ledger.append(e.kind, e.fields, fence=e.fence)
+                if e.kind == "plan_replaced":
+                    if case == "missing_link":
+                        continue
+                    if case == "link":
+                        e.fields["events_bytes"] += 1
+                    if case == "duplicate_link":
+                        run.ledger.append(e.kind, e.fields, fence=e.fence)
+                if (
+                    case == "missing_transition"
+                    and e.fields.get("event") == "plan_created"
+                    and e.fields["evidence"]["graph_digest"] != run.graph.digest()
+                ):
+                    continue
+                run.ledger.append(e.kind, e.fields, fence=e.fence)
     assert verify_run_receipt(run.run_dir, repair=False)
     if case == "missing_ledger":
         return

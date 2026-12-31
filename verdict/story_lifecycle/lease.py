@@ -12,17 +12,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from verdict.closeout.ledger import GENESIS
 from verdict.orchestration import controller_operations as operations
 from verdict.story_lifecycle.ledger import StageEntry, StageLedger
-
-
-class StoryFencedOutError(RuntimeError):
-    """The ledger no longer contains the lease's current fence."""
-
-    code = "fenced_out"
-
-    def __init__(self) -> None:
-        super().__init__(self.code)
+from verdict.story_lifecycle.ledger import StoryFencedOutError as StoryFencedOutError
 
 
 class LockLostError(RuntimeError):
@@ -91,6 +84,7 @@ class StoryLease:
                 raise RuntimeError("story owner process identity unavailable")
             owner = {key: owner[key] for key in ("pid", "boot", "start", "pgid", "sid")}
             entries = ledger.fold()
+            expected_prev = entries[-1].sha256 if entries else GENESIS
             fence = max((entry.fence for entry in entries), default=0) + 1
             acquired = datetime.now(timezone.utc)
             takeover = _unreleased(entries) is not None
@@ -110,6 +104,7 @@ class StoryLease:
                     "expires_at": (acquired + timedelta(seconds=ttl_seconds)).isoformat(),
                 },
                 fence=fence,
+                expected_prev=expected_prev,
             )
             lease = cls(ledger, lock_file, owner, entry)
             if takeover:
@@ -127,7 +122,9 @@ class StoryLease:
         """Append only while this holder still owns the current fence."""
         self._assert_owned()
         _check_lock_path(self.ledger, self._lock_file)
-        self._tail = self.ledger.append(kind, fields, fence=self.fence).sha256
+        self._tail = self.ledger.append(
+            kind, fields, fence=self.fence, expected_prev=self._tail
+        ).sha256
 
     def perform_effect(self, effect: Callable[[], Any]) -> Any:
         """Run an effect only while both the lock path and fence still match."""
@@ -159,6 +156,7 @@ class StoryLease:
                 "lease",
                 {"action": "release", "owner": self.owner, "released_at": _now()},
                 fence=self.fence,
+                expected_prev=self._tail,
             )
         finally:
             self._released = True

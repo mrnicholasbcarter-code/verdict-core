@@ -47,6 +47,10 @@ class OwnershipError(RuntimeError):
     """Ownership cannot be established or cleanup cannot be verified."""
 
 
+class DispatchCheckError(RuntimeError):
+    """A final durable dispatch check refused to start the worker."""
+
+
 def process_identity(pid: int) -> dict[str, Any] | None:
     """Read Linux boot/start/session identity; a vanished process is absent."""
     try:
@@ -366,6 +370,7 @@ async def bounded_executor_call(
     effort: Any = EFFORT_OMITTED,
     run_id: str | None = None,
     node_id: str | None = None,
+    before_send: Callable[[], None] | None = None,
 ) -> WorkerTerminal:
     """Bound the whole initial/repair call, including direct HTTP multi-phase I/O.
 
@@ -403,23 +408,28 @@ async def bounded_executor_call(
                 duration_seconds=time.monotonic() - started,
             )
     started = time.monotonic()
+
+    async def invoke() -> WorkerTerminal:
+        if before_send is not None:
+            before_send()
+        return await run_executor(
+            executor,
+            prompt,
+            route_id=route_id,
+            cwd=cwd,
+            timeout_seconds=executor_timeout_within(timeout_seconds),
+            effort=effort,
+            run_id=run_id,
+            node_id=node_id,
+        )
+
     with operation_scope(
         run_dir, phase=phase, attempt_id=attempt_id, timeout_seconds=timeout_seconds
     ):
         try:
-            return await asyncio.wait_for(
-                run_executor(
-                    executor,
-                    prompt,
-                    route_id=route_id,
-                    cwd=cwd,
-                    timeout_seconds=executor_timeout_within(timeout_seconds),
-                    effort=effort,
-                    run_id=run_id,
-                    node_id=node_id,
-                ),
-                timeout_seconds,
-            )
+            return await asyncio.wait_for(invoke(), timeout_seconds)
+        except DispatchCheckError:
+            raise
         except asyncio.TimeoutError:
             return WorkerTerminal(
                 ok=False,

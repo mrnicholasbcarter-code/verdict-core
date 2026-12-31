@@ -303,6 +303,49 @@ def test_bounded_executor_call_times_out_whole_call(tmp_path: Path) -> None:
     assert not terminal.ok and terminal.error == "timeout"
 
 
+def test_bounded_executor_call_checks_before_send_when_scheduled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from verdict.orchestration.contracts import WorkerTerminal
+
+    invoked: list[bool] = []
+    allowed = [True]
+
+    class FakeExecutor:
+        async def run(
+            self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
+        ) -> WorkerTerminal:
+            invoked.append(True)
+            return WorkerTerminal(ok=True)
+
+    def before_send() -> None:
+        if not allowed[0]:
+            raise operations.DispatchCheckError("dispatch revoked")
+
+    async def delayed_wait_for(awaitable: Any, timeout: float) -> WorkerTerminal:
+        allowed[0] = False
+        return await awaitable
+
+    monkeypatch.setattr(asyncio, "wait_for", delayed_wait_for)
+
+    async def main() -> None:
+        with pytest.raises(operations.DispatchCheckError, match="dispatch revoked"):
+            await operations.bounded_executor_call(
+                FakeExecutor(),
+                "test",
+                route_id="fake",
+                cwd=tmp_path,
+                timeout_seconds=1,
+                run_dir=None,
+                phase="planner",
+                attempt_id="plan-1",
+                before_send=before_send,
+            )
+
+    asyncio.run(main())
+    assert invoked == []
+
+
 def test_bounded_planner_timeout_keeps_attested_terminal_for_session_feedback(
     tmp_path: Path,
 ) -> None:
