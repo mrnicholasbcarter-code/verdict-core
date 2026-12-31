@@ -22,6 +22,8 @@ def _service(
 ) -> IntelligenceService:
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(live, "NOW", now)
+    # Context hydration indexes the working directory; do not parse the whole checkout.
+    monkeypatch.chdir(path.parent)
     monkeypatch.setenv("VERDICT_HEALTH_CACHE", str(path))
     monkeypatch.setenv("VERDICT_HOME", str(path.parent))
     monkeypatch.setenv("VERDICT_OUTCOME_SHADOW_ROOTS", "")

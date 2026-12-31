@@ -579,6 +579,7 @@ def _two_cycles(
         agentic_transport=lambda rid, p, t: _turn(rid, p),
         screen_transport=screen,
         clock=clock,
+        sleep=lambda _seconds: None,  # the clock is frozen, so a real wait changes nothing
         interval_seconds=300,
     )
     prober.run_agentic_probes(CycleStats(), routes=routes)
