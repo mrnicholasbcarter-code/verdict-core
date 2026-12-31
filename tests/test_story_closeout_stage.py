@@ -8,6 +8,7 @@ import pytest
 
 from verdict.closeout import declaration, execute, identity
 from verdict.story_lifecycle import closeout_stage
+from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import StoryEvent
 
 STORY = "issue-1437-observer"
@@ -54,6 +55,26 @@ def _port(monkeypatch: pytest.MonkeyPatch, root: Path) -> Any:
     return closeout_stage.make_closeout_port(root=root, home=root / "home", issue=1437)
 
 
+def _ctx(root: Path, *, waited_for: str = PR_URL) -> Any:
+    ledger = StageLedger(root / "lifecycle", "story-id")
+    waited = {"event": "merge_wait_started", "evidence": {"pr_url": waited_for}}
+    ledger.append("transition", waited, fence=1)
+    return SimpleNamespace(story_id="story-id", ledger=ledger)
+
+
+def test_closeout_refuses_evidence_for_another_pull_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delivery record was replaced after the merge that the story accepted."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    calls = _setup_observer(monkeypatch, root)
+    result = _port(monkeypatch, root)(_ctx(root, waited_for=PR_URL + "0"))
+    assert result is not None and result.event is StoryEvent.BLOCK
+    assert result.evidence["reason"] == "evidence_missing"
+    assert calls == []
+
+
 def test_closeout_passed_emits_checked_evidence_and_does_not_mutate_closeout_ledger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -67,7 +88,7 @@ def test_closeout_passed_emits_checked_evidence_and_does_not_mutate_closeout_led
     original_ledger = ledger_file.read_bytes()
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
 
-    result = _port(monkeypatch, root)(SimpleNamespace(story_id="story-id"))
+    result = _port(monkeypatch, root)(_ctx(root))
 
     assert result is not None and result.event is StoryEvent.CLOSEOUT_PASSED
     assert result.evidence["status"] == "passed"

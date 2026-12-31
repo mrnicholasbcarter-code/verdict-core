@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from verdict.orchestration.contracts import WorkGraph, WorkNode
+from verdict.orchestration.deliver_publish import CommandResult
 from verdict.orchestration.deliver_service import (
     DELIVERY_DIGEST_FILE,
     DELIVERY_FILE,
@@ -24,7 +25,7 @@ from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
 from verdict.story_lifecycle.controller import Ports, StageResult, advance
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
+from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState, transition
 from verdict.story_run import (
     build_ports,
     make_deliver_port,
@@ -176,8 +177,10 @@ def _write_delivery(run_dir: Path, *, story_id: str, pr_url: str = PR_URL) -> No
         "branch": BRANCH,
         "base_branch": "main",
         "integration_commit": HEAD,
-        "receipt_digest": "sha256:" + ("c" * 64),
-        "events_digest": "sha256:" + ("d" * 64),
+        "receipt_digest": "sha256:"
+        + hashlib.sha256((run_dir / "receipt.json").read_bytes()).hexdigest(),
+        "events_digest": "sha256:"
+        + hashlib.sha256((run_dir / "events.jsonl").read_bytes()).hexdigest(),
         "delivered_at": "2026-12-25T00:00:00Z",
         "created": True,
         "ready": True,
@@ -396,6 +399,53 @@ def _repaired(ctx: Any) -> StageResult:
     return replace(started, evidence={**started.evidence, "head": OTHER, "consumed_head": OTHER})
 
 
+@pytest.mark.parametrize(
+    ("live", "state"),
+    [({}, StoryState.CLOSEOUT)]
+    + [
+        ({field: value}, StoryState.BLOCKED)
+        for field, value in {
+            "baseRefName": None,
+            "headRefOid": OTHER,
+            "url": PR_URL + "0",
+            "mergeCommit": None,
+        }.items()
+    ],
+)
+def test_wait_merge_reads_the_merge_from_github(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: dict[str, Any], state: StoryState
+) -> None:
+    """Through the production reader: a field GitHub leaves out is never filled in."""
+    answer = {
+        "number": 99,
+        "url": PR_URL,
+        "state": "MERGED",
+        "isDraft": False,
+        "headRefOid": HEAD,
+        "baseRefName": "main",
+        "headRefName": BRANCH,
+        "headRepository": {"nameWithOwner": "acme/widgets"},
+        "mergeCommit": {"oid": MERGE},
+    } | live
+
+    def gh(argv: Any, _cwd: Any = None, **_kwargs: Any) -> CommandResult:
+        assert list(argv[:3]) == ["gh", "pr", "view"]
+        return CommandResult(0, json.dumps(answer))
+
+    monkeypatch.setattr("verdict.story_lifecycle.wait_merge_stage.run_command", gh)
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    result, ledger = _drive(
+        repo,
+        tmp_path / "home",
+        merge_overrides={"pr_reader": None, "runner": gh},
+        stop_at=StoryState.CLOSEOUT,
+    )
+    assert result.state is state
+    observed = [entry for entry in ledger.fold() if entry.kind == "merge_observed"]
+    assert len(observed) == (state is StoryState.CLOSEOUT)
+
+
 def _crash_holding_the_lease(ledger: StageLedger, **observed: Any) -> None:
     """Leave the ledger as a killed owner does, so the next advance is a takeover."""
     fence = max(entry.fence for entry in ledger.fold()) + 1
@@ -432,7 +482,10 @@ def test_wait_merge_keeps_the_ready_head_across_takeovers(
     assert observed.fields["head"] == OTHER
 
 
-def test_takeover_replays_a_recorded_merge_without_reading_the_pull_request(tmp_path: Path) -> None:
+@pytest.mark.parametrize("deaths", [0, 2])
+def test_takeover_replays_a_recorded_merge_without_reading_the_pull_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deaths: int
+) -> None:
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
     _result, ledger = _drive(repo, home)
@@ -451,6 +504,17 @@ def test_takeover_replays_a_recorded_merge_without_reading_the_pull_request(tmp_
     def unread(_ctx: Any) -> StageResult:
         raise AssertionError("the merge was already observed")
 
+    def die(state: StoryState, event: StoryEvent, *args: Any, **kwargs: Any) -> StoryState:
+        if event is StoryEvent.MERGE_OBSERVED:
+            raise RuntimeError("died before the transition")
+        return transition(state, event, *args, **kwargs)
+
+    for _ in range(deaths):
+        with monkeypatch.context() as patch:
+            patch.setattr("verdict.story_lifecycle.controller.transition", die)
+            with pytest.raises(RuntimeError, match="died before"):
+                _drive(repo, home, merge_port=unread)
+        _crash_holding_the_lease(ledger)
     result, ledger = _drive(repo, home, merge_port=unread, stop_at=StoryState.CLOSEOUT)
     assert result.state is StoryState.CLOSEOUT
     assert len([entry for entry in ledger.fold() if entry.kind == "merge_observed"]) == 1

@@ -19,7 +19,8 @@ from test_orch_runtime import Classifier, Executor, Reviewer, Selector
 
 from verdict.orchestration.contracts import WorkerTerminal, WorkGraph, WorkNode
 from verdict.orchestration.deliver import DeliverPlan, plan_delivery
-from verdict.orchestration.deliver_service import DeliverRunRequest, deliver_run
+from verdict.orchestration.deliver_publish import CommandResult, run_command
+from verdict.orchestration.deliver_service import deliver_run
 from verdict.orchestration.receipt import _read_bytes_nofollow, write_run_receipt
 from verdict.orchestration.run import GoldenRunResult, run_golden_path
 from verdict.orchestration.runtime import RuntimePolicy
@@ -386,44 +387,84 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     assert len(snapshots) == 1
     assert sealed["events_digest"] == "sha256:" + hashlib.sha256(snapshots[0]).hexdigest()
     (run_dir / "events.jsonl").write_bytes(snapshots[0])
+    pushes: list[str] = []
+
+    def publish(argv: Any, cwd: Any = None, **_kwargs: Any) -> CommandResult:
+        """Real local git; nothing leaves the machine, and the push is refused."""
+        if argv[0] == "gh" or "ls-remote" in argv:
+            return CommandResult(0, "[]" if argv[0] == "gh" else "")
+        if "push" in argv:
+            pushes.append(argv[-1])
+            return CommandResult(1, "", "push refused")
+        return run_command(argv, cwd)
+
+    def plan_then_resume(request: Any) -> Any:
+        plan = plan_delivery(request)
+        (run_dir / "events.jsonl").write_bytes(snapshots[0] + _finished(10**6, "a" * 40))
+        write_run_receipt(run_dir)
+        changed = plan_delivery(request)
+        assert isinstance(plan, DeliverPlan) and isinstance(changed, DeliverPlan)
+        assert sealed["integration_commit"] == plan.integration_commit
+        assert changed.integration_commit == "a" * 40
+        return plan
+
     if resumed:
-        commands: list[Any] = []
-
-        def plan_then_resume(request: Any) -> Any:
-            plan = plan_delivery(request)
-            (run_dir / "events.jsonl").write_bytes(snapshots[0] + _finished(10**6, "a" * 40))
-            write_run_receipt(run_dir)
-            changed = plan_delivery(request)
-            assert isinstance(plan, DeliverPlan) and isinstance(changed, DeliverPlan)
-            assert sealed["integration_commit"] == plan.integration_commit
-            assert changed.integration_commit == "a" * 40
-            return plan
-
         monkeypatch.setattr("verdict.story_lifecycle.deliver_stage.plan_delivery", plan_then_resume)
-        deliverer = functools.partial(deliver_run, runner=lambda *a, **_kw: commands.append(a))
-        deliver_port = make_deliver_port(
-            root=repo,
-            home=home,
-            issue=42,
-            deps=approved | {"deliverer": deliverer, "reviewer": object()},
-        )
-        ports = Ports(
-            FakeIntake(resolve_repository(repo).repository),
-            home,
-            lambda _story_id: None,
-            resolver=resolve_repository,
-            stages={StoryState.DELIVER: deliver_port},
-        )
-        assert advance(repo, 42, ports=ports).state is StoryState.BLOCKED
-        block = next(e for e in reversed(ledger.fold()) if e.kind == "transition")
+    deliver_port = make_deliver_port(
+        root=repo,
+        home=home,
+        issue=42,
+        deps=approved
+        | {"deliverer": functools.partial(deliver_run, runner=publish), "reviewer": object()},
+    )
+    ports = Ports(
+        FakeIntake(resolve_repository(repo).repository),
+        home,
+        lambda _story_id: None,
+        resolver=resolve_repository,
+        stages={StoryState.DELIVER: deliver_port},
+    )
+    assert advance(repo, 42, ports=ports).state is StoryState.BLOCKED
+    block = next(e for e in reversed(ledger.fold()) if e.kind == "transition")
+    if resumed:
         assert block.fields["reason"] == "receipt_mismatch"
-        assert commands == []
+        assert pushes == []
         return
-    plan = plan_delivery(DeliverRunRequest(run_dir=run_dir, issue_number=42, repo_root=repo))
-    assert isinstance(plan, DeliverPlan), plan
-    assert sealed["integration_commit"] == plan.integration_commit
-    git = ["git", "cat-file", "-t", plan.integration_commit]
+    assert block.fields["reason"] == "push_failed"
+    assert [spec.split(":")[0] for spec in pushes] == [sealed["integration_commit"]]
+    git = ["git", "cat-file", "-t", sealed["integration_commit"]]
     assert subprocess.check_output(git, cwd=repo, text=True) == "commit\n"
+
+
+def test_verify_checks_a_real_receipt_against_its_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EXECUTE recorded these very files, so only the receipt check can see the mismatch."""
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "t")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "t@example.org")
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    monkeypatch.setenv("VERDICT_HOME", str(home))
+    _init_repo(repo)
+    graph = _graph()
+    node = replace(graph.nodes[0], verification_command=("test", "-f", "pkg/widget.py"))
+    approved = {"design_checker": lambda **_kw: (APPROVAL, None), "change_id": APPROVAL.change_id}
+
+    def run_then_forge(**kwargs: Any) -> GoldenRunResult:
+        done = _real_run(**kwargs)
+        receipt = json.loads((done.run_dir / "receipt.json").read_bytes())
+        receipt["nodes"][0]["attempts"] = []
+        (done.run_dir / "receipt.json").write_text(json.dumps(receipt))
+        return done
+
+    monkeypatch.setattr(f"{__name__}._graph", lambda: replace(graph, nodes=(node,)))
+    monkeypatch.setattr(f"{__name__}._execute_deps", lambda: approved | {"runner": run_then_forge})
+    verify_port = make_verify_port(root=repo, home=home, issue=42, deps=approved)
+    result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(e for e in reversed(ledger.fold()) if e.kind == "transition")
+    assert (block.fields["from"], block.fields["reason"]) == ("VERIFY", "receipt_mismatch")
+    assert not any(e.kind == "run_sealed" for e in ledger.fold())
 
 
 def _finished(seq: int, commit: str | None, outcome: str = "COMPLETE") -> bytes:

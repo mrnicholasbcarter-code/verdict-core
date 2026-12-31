@@ -31,6 +31,18 @@ def make_closeout_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        # Closeout evidence must be about the pull request whose merge was accepted.
+        waited = next(
+            (
+                entry.fields.get("evidence")
+                for entry in reversed(ctx.ledger.fold())
+                if entry.kind == "transition"
+                and entry.fields.get("event") == StoryEvent.MERGE_WAIT_STARTED.value
+            ),
+            None,
+        )
+        if not isinstance(waited, Mapping) or waited.get("pr_url") != record.pr_url:
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         observed = _observe_closeout(record.pr_url, root=root, deps=injected)
         if not isinstance(observed, Mapping):
             return None

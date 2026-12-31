@@ -173,8 +173,10 @@ def _write_delivery(run_dir: Path, *, story_id: str) -> None:
         "branch": BRANCH,
         "base_branch": "main",
         "integration_commit": HEAD,
-        "receipt_digest": "sha256:" + ("c" * 64),
-        "events_digest": "sha256:" + ("d" * 64),
+        "receipt_digest": "sha256:"
+        + hashlib.sha256((run_dir / "receipt.json").read_bytes()).hexdigest(),
+        "events_digest": "sha256:"
+        + hashlib.sha256((run_dir / "events.jsonl").read_bytes()).hexdigest(),
         "delivered_at": "2026-12-25T00:00:00Z",
         "created": True,
         "ready": True,

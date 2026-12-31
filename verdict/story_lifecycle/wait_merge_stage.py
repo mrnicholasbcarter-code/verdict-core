@@ -57,11 +57,12 @@ def make_wait_merge_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
         if live_head != expected_head:
             return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
-        base_branch = str(snapshot.get("base_branch") or record.base_branch or "")
-        if not base_branch or base_branch != (record.base_branch or base_branch):
+        # Only the live answer says where the pull request merged; never fill it in.
+        base_branch = str(snapshot.get("base_branch") or "")
+        if not base_branch or base_branch != ready.get("base_branch"):
             return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
         repository = str(snapshot.get("repository") or "")
-        if repository and repository.casefold() != ctx.identity.repository.casefold():
+        if repository.casefold() != ctx.identity.repository.casefold():
             return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
         merge_commit = str(snapshot.get("merge_commit") or "").lower()
         if len(merge_commit) != 40:

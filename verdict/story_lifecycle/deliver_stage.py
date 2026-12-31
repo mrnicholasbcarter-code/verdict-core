@@ -149,26 +149,20 @@ def make_deliver_port(
                 StoryEvent.BLOCK,
                 {"reason": str(published.get("ready_reason") or "ready_gate_failed")},
             )
-        pr_url = str(published.get("pr_url") or "")
-        if not pr_url:
-            observed = _observed_delivery(run_dir, ctx.story_id, issue, sealed_run)
-            if observed is None:
-                return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
-            published = {**dict(published), **observed}
-            pr_url = str(published.get("pr_url") or "")
-        if not pr_url:
+        # The gate replays a completed publish without dispatching, so check the record here too.
+        observed = _observed_delivery(run_dir, ctx.story_id, issue, sealed_run)
+        if observed is None:
+            return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
+        pr_url = str(observed["pr_url"])
+        if published.get("pr_url") not in {None, "", pr_url}:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
         return StageResult(
             StoryEvent.DELIVERY_PUBLISHED,
             {
                 "run_id": ctx.story_id,
                 "pr_url": pr_url,
-                "branch": str(published.get("branch") or ""),
-                "integration_commit": str(
-                    published.get("integration_commit")
-                    or sealed.fields.get("integration_commit")
-                    or ""
-                ),
+                "branch": str(observed["branch"] or ""),
+                "integration_commit": sealed_run[0],
                 "content_digest": str(binding.get("content_digest") or bound or ""),
                 "ready": True,
             },

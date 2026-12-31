@@ -1937,7 +1937,9 @@ def _run_fresh_delivery(
         )
 
     if getattr(request, "sealed_run", None) is not None:
-        # The branch can move, or the lookup can return a fork's pull request, after the push.
+        # GitHub cannot create a pull request for a head only if it is still that head, so the
+        # branch can move after the push, and the lookup can return a fork's pull request.
+        # Check what GitHub has now, and record nothing that is not the sealed run.
         live = read_pr_snapshot(active_runner, pub.pr_url, repository=origin_repo, cwd=origin_root)
         identity_reason, _lineage = _row2_identity_reason(
             live,

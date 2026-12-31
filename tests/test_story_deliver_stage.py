@@ -23,7 +23,7 @@ from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
 from verdict.story_lifecycle.controller import Ports, StageResult, advance
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
+from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState, transition
 from verdict.story_run import (
     build_ports,
     make_deliver_port,
@@ -201,6 +201,7 @@ def _deliver_deps(calls: list[dict[str, Any]], **overrides: Any) -> dict[str, An
                 "content_digest": request.content_digest,
                 "run_ready_gate": request.run_ready_gate,
                 "manual_unbound": request.manual_unbound,
+                "sealed_run": request.sealed_run,
                 "binding": binding,
                 "reviewer": reviewer,
             }
@@ -319,6 +320,12 @@ def test_deliver_publishes_bound_run_and_records_intent(tmp_path: Path) -> None:
     assert calls[0]["content_digest"] == DIGEST
     assert calls[0]["run_ready_gate"] is True
     assert calls[0]["manual_unbound"] is False
+    seal = next(entry.fields for entry in ledger.fold() if entry.kind == "run_sealed")
+    assert calls[0]["sealed_run"] == (
+        seal["integration_commit"],
+        seal["receipt_digest"],
+        seal["events_digest"],
+    )
     kinds = [entry.kind for entry in ledger.fold()]
     assert "intent" in kinds
     intent = next(
@@ -562,6 +569,45 @@ def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
     )
     assert published.fields["evidence"]["pr_url"] == PR_URL
     assert published.fields["evidence"]["ready"] is True
+
+
+@pytest.mark.parametrize("changed", [None, "receipt_digest", "pr_url", "missing"])
+def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str | None
+) -> None:
+    """The owner died after the publish finished but before the story advanced."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    calls: list[dict[str, Any]] = []
+    port = make_deliver_port(root=repo, home=home, issue=42, deps=_deliver_deps(calls))
+
+    def die(state: StoryState, event: StoryEvent, *args: Any, **kwargs: Any) -> StoryState:
+        if event is StoryEvent.DELIVERY_PUBLISHED:
+            raise RuntimeError("died before the transition")
+        return transition(state, event, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("verdict.story_lifecycle.controller.transition", die)
+        with pytest.raises(RuntimeError, match="died before"):
+            _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    record = calls[0]["run_dir"] / DELIVERY_FILE
+    if changed == "missing":
+        record.unlink()
+        (record.parent / DELIVERY_DIGEST_FILE).unlink()
+    elif changed:
+        value = PR_URL + "0" if changed == "pr_url" else "sha256:" + "0" * 64
+        raw = json.dumps(json.loads(record.read_bytes()) | {changed: value}).encode()
+        record.write_bytes(raw)
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest() + "\n"
+        (record.parent / DELIVERY_DIGEST_FILE).write_text(digest)
+    result, ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    assert len(calls) == 1
+    if changed is None:
+        assert result.state is StoryState.WAIT_CHECKS
+        return
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "delivery_failed"
 
 
 def test_deliver_refusal_blocks_with_service_reason(tmp_path: Path) -> None:
