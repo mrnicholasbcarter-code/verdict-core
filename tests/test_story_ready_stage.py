@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from story_run_helpers import completed_events
 
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_service import (
@@ -113,9 +114,7 @@ def _execute_deps() -> dict[str, Any]:
     def _runner(**kwargs: Any) -> GoldenRunResult:
         run_dir = Path(kwargs["runs_root"]) / str(kwargs["run_id"])
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / "events.jsonl").write_text(
-            '{"type":"run_finished","data":{"outcome":"COMPLETE"}}\n'
-        )
+        (run_dir / "events.jsonl").write_text(completed_events(HEAD))
         receipt_path = run_dir / "receipt.json"
         receipt_path.write_text(
             json.dumps(
@@ -124,7 +123,7 @@ def _execute_deps() -> dict[str, Any]:
                     "run_id": kwargs["run_id"],
                     "claimed_outcome": "COMPLETE",
                     "events_digest": "sha256:" + ("c" * 64),
-                    "integration": {"ok": True, "commit": HEAD},
+                    "integration": {"ok": True},
                     "review": {"status": "PASS"},
                 }
             )
@@ -147,7 +146,7 @@ def _verify_deps() -> dict[str, Any]:
     return {
         "design_checker": lambda **_kwargs: (APPROVAL, None),
         "change_id": APPROVAL.change_id,
-        "receipt_verifier": lambda _run_dir: [],
+        "receipt_verifier": lambda *_args: [],
         "completion_checker": lambda receipt: (
             ("COMPLETE", "ok")
             if receipt.get("claimed_outcome") == "COMPLETE"
@@ -165,8 +164,10 @@ def _write_delivery(run_dir: Path, *, story_id: str) -> None:
         "branch": BRANCH,
         "base_branch": "main",
         "integration_commit": HEAD,
-        "receipt_digest": "sha256:" + ("c" * 64),
-        "events_digest": "sha256:" + ("d" * 64),
+        "receipt_digest": "sha256:"
+        + hashlib.sha256((run_dir / "receipt.json").read_bytes()).hexdigest(),
+        "events_digest": "sha256:"
+        + hashlib.sha256((run_dir / "events.jsonl").read_bytes()).hexdigest(),
         "delivered_at": "2026-12-25T00:00:00Z",
         "created": True,
         "ready": True,

@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from verdict.orchestration.receipt import completion_verdict, verify_run_receipt
+from verdict.orchestration.contracts import OrchestrationError
+from verdict.orchestration.deliver import integration_commit
+from verdict.orchestration.receipt import (
+    _parse_events_bytes,
+    _read_bytes_nofollow,
+    completion_verdict,
+    verify_run_receipt_from_bytes,
+)
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _bound_digest, _fresh_approval, _reserved_run_dir
+
+_LOG = logging.getLogger(__name__)
 
 
 def make_verify_port(
@@ -29,13 +39,23 @@ def make_verify_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "run_missing"})
         receipt_path = run_dir / "receipt.json"
         events_path = run_dir / "events.jsonl"
-        receipt = _read_receipt(receipt_path)
-        if not receipt or not events_path.is_file():
+        # Read each file once: every check below, and the commit, describe these bytes.
+        try:
+            receipt_raw = _read_bytes_nofollow(receipt_path)
+            events_raw = _read_bytes_nofollow(events_path)
+        except (OrchestrationError, OSError):
             return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
-        verifier = injected.get("receipt_verifier") or (
-            lambda path: verify_run_receipt(path, repair=False)
-        )
-        problems = verifier(run_dir)
+        receipt = _parse_receipt(receipt_raw)
+        if not receipt:
+            return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
+        verifier = injected.get("receipt_verifier") or verify_run_receipt_from_bytes
+        try:
+            problems = verifier(receipt_raw, events_raw, run_dir)
+        except Exception as exc:
+            # Rebuilding the receipt reads every payload in the log, and replan files from disk.
+            # Evidence it cannot even read is not verified; a crash here would only be retried.
+            _LOG.warning("receipt check of %s raised %s", ctx.story_id, type(exc).__name__)
+            return StageResult(StoryEvent.BLOCK, {"reason": "receipt_unverifiable"})
         if problems:
             return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
         checker = injected.get("completion_checker") or completion_verdict
@@ -45,8 +65,8 @@ def make_verify_port(
         run_id = str(receipt.get("run_id") or "")
         if run_id and run_id != ctx.story_id:
             return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
-        receipt_digest = _file_digest(receipt_path)
-        events_digest = _file_digest(events_path)
+        receipt_digest = _digest(receipt_raw)
+        events_digest = _digest(events_raw)
         completed = next(
             (
                 entry
@@ -67,7 +87,11 @@ def make_verify_port(
         recorded = completed.fields.get("content_digest")
         if bound and recorded not in {None, bound}:
             return StageResult(StoryEvent.BLOCK, {"reason": "design_not_approved"})
-        commit = _integration_commit(receipt)
+        # The receipt binds events.jsonl by digest, so read the commit where DELIVER reads it.
+        try:
+            commit = integration_commit(_parse_events_bytes(events_raw, events_path))
+        except (OrchestrationError, ValueError):
+            commit = ""
         if not commit:
             return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
         sealed = next(
@@ -104,24 +128,13 @@ def make_verify_port(
     return _port
 
 
-def _read_receipt(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
+def _parse_receipt(raw: bytes) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
 
-def _file_digest(path: Path) -> str:
-    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def _integration_commit(receipt: Mapping[str, Any]) -> str:
-    integration = receipt.get("integration")
-    if isinstance(integration, Mapping):
-        commit = str(integration.get("commit") or "")
-        if commit:
-            return commit
-    return str(receipt.get("integration_commit") or "")
+def _digest(raw: bytes) -> str:
+    return "sha256:" + hashlib.sha256(raw).hexdigest()

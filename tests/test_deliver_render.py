@@ -20,6 +20,7 @@ from verdict.orchestration.deliver_render import (
     TRUNCATION_MARKER,
     NodeDetail,
     RenderedPullRequest,
+    describes_run,
     render_pull_request,
 )
 
@@ -99,6 +100,21 @@ def test_render_is_byte_identical_for_same_plan() -> None:
     assert isinstance(first, RenderedPullRequest)
     assert first.title.encode() == second.title.encode()
     assert first.body.encode() == second.body.encode()
+
+
+@pytest.mark.parametrize(
+    "goal",
+    [
+        "Receipt digest must be checked before delivery",
+        "Events digest mismatch blocks resume",
+        "1. Receipt digest: verify it",
+    ],
+)
+def test_rendered_goal_does_not_look_like_receipt_metadata(goal: str) -> None:
+    plan = _plan(goal=goal)
+    rendered = render_pull_request(plan)
+
+    assert describes_run(rendered.body, plan)
 
 
 def test_body_carries_required_facts() -> None:

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
 from verdict.story_lifecycle.lease import StoryLease
-from verdict.story_lifecycle.ledger import StageLedger
+from verdict.story_lifecycle.ledger import StageEntry, StageLedger
+
+_PR_URL = re.compile(r"https://github\.com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/([1-9][0-9]*)")
 
 
 class StoryState(str, Enum):
@@ -141,6 +144,47 @@ TRANSITIONS: dict[tuple[StoryState, StoryEvent], Transition] = {
 }
 
 
+def is_pr_of(url: Any, repository: Any) -> bool:
+    """True when ``url`` is a pull request of the ``owner/name`` repository."""
+    match = _PR_URL.fullmatch(url) if isinstance(url, str) else None
+    return (
+        match is not None
+        and isinstance(repository, str)
+        and match[1].casefold() == repository.casefold()
+    )
+
+
+def _names_one_pr(evidence: Mapping[str, Any]) -> bool:
+    """True when the pull request URL agrees with the repository and any number beside it."""
+    url = evidence.get("pr_url")
+    if not is_pr_of(url, evidence.get("repository")):
+        return False
+    number = evidence.get("pr_number")
+    return number is None or (type(number) is int and str(url).endswith(f"/pull/{number}"))
+
+
+def active_merge_wait(entries: Sequence[StageEntry]) -> StageEntry | None:
+    """The merge wait the story is in now, or None.
+
+    A takeover adds recovery transitions that resume the same wait. Any other
+    later transition ends it, so an earlier wait is never returned.
+    """
+    for entry in reversed(entries):
+        if entry.kind != "transition":
+            continue
+        event = entry.fields.get("event")
+        if event == StoryEvent.MERGE_WAIT_STARTED.value:
+            return entry
+        evidence = entry.fields.get("evidence")
+        if (
+            event not in {StoryEvent.RECOVERY_STARTED.value, StoryEvent.RECOVERY_COMPLETED.value}
+            or not isinstance(evidence, Mapping)
+            or evidence.get("resume_state") != StoryState.WAIT_MERGE.value
+        ):
+            return None
+    return None
+
+
 def transition(
     state: StoryState,
     event: StoryEvent,
@@ -173,13 +217,10 @@ def transition(
         # Lease, checkpoint and observation rows do not change the current state.
         previous = ledger.fold()
         current = next((e for e in reversed(previous) if e.kind == "transition"), None)
-        if (
-            current is None
-            or current.fields.get("to") != state.value
-            or current.fields.get("event") != StoryEvent.MERGE_WAIT_STARTED.value
-        ):
+        wait = active_merge_wait(previous)
+        if current is None or current.fields.get("to") != state.value or wait is None:
             raise InvalidTransitionError("invalid_transition")
-        expected_raw = current.fields.get("evidence")
+        expected_raw = wait.fields.get("evidence")
         if not isinstance(expected_raw, Mapping):
             raise InvalidTransitionError("merged_head_mismatch")
         expected: Mapping[str, Any] = expected_raw
@@ -187,22 +228,31 @@ def transition(
             not expected.get("repository")
             or not expected.get("base_branch")
             or not expected.get("head")
+            or not _names_one_pr(expected)
         ):
             raise InvalidTransitionError("merged_head_mismatch")
         if (
             evidence.get("state") != "MERGED"
+            or not _names_one_pr(evidence)
             or evidence.get("repository") != expected.get("repository")
             or evidence.get("base_branch") != expected.get("base_branch")
             or evidence.get("head") != expected.get("head")
             or evidence.get("consumed_head") != expected.get("head")
+            or evidence.get("pr_url") != expected.get("pr_url")
             or ("pr_number" in expected and evidence.get("pr_number") != expected["pr_number"])
             or not isinstance(evidence.get("merge_commit"), str)
             or not evidence["merge_commit"].strip()
             or evidence.get("merge_commit_on_base") is not True
         ):
             raise InvalidTransitionError("merged_head_mismatch")
+        # An older release recorded no pull request; a verified observation supersedes that row.
         observed = next(
-            (e for e in previous if e.seq > current.seq and e.kind == "merge_observed"), None
+            (
+                e
+                for e in previous
+                if e.seq > wait.seq and e.kind == "merge_observed" and e.fields.get("pr_url")
+            ),
+            None,
         )
         if observed is not None:
             if observed.fields != evidence:
@@ -232,6 +282,7 @@ def transition(
         not evidence.get("repository")
         or not evidence.get("base_branch")
         or not evidence.get("head")
+        or not _names_one_pr(evidence)
         or evidence.get("consumed_head", evidence.get("head")) != evidence.get("head")
     ):
         raise InvalidTransitionError("merged_head_mismatch")

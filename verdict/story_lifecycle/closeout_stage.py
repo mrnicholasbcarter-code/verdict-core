@@ -8,6 +8,7 @@ from typing import Any
 
 from verdict.orchestration.deliver_service import read_delivery_record
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
+from verdict.story_lifecycle.ledger import StageEntry
 from verdict.story_lifecycle.machine import StoryEvent
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
 
@@ -31,6 +32,9 @@ def make_closeout_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
+        # Closeout evidence must be about the pull request whose merge was accepted.
+        if not _merge_accepted_for(record.pr_url, ctx):
+            return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         observed = _observe_closeout(record.pr_url, root=root, deps=injected)
         if not isinstance(observed, Mapping):
             return None
@@ -50,6 +54,42 @@ def make_closeout_port(
         return None
 
     return _port
+
+
+def _merge_accepted_for(pr_url: str, ctx: StageContext) -> bool:
+    """True when both the last merge wait and the merge that ended it name this pull request."""
+    wait = merge = None
+    accepted: StageEntry | None = None
+    for entry in ctx.ledger.fold():
+        event = entry.fields.get("event") if entry.kind == "transition" else None
+        if event == StoryEvent.MERGE_WAIT_STARTED.value:
+            wait, merge, accepted = entry, None, None
+        elif event == StoryEvent.MERGE_OBSERVED.value:
+            accepted = entry
+        elif entry.kind == "merge_observed" and accepted is None:
+            merge = entry
+    if wait is None or merge is None or accepted is None:
+        return False
+    # The transition repeats the merge it accepted; both rows must describe the same one.
+    named = accepted.fields.get("merge")
+    if not isinstance(named, Mapping) or not named.get("merge_commit") or not named.get("head"):
+        return False
+    if any(merge.fields.get(key) != value for key, value in named.items()):
+        return False
+    waited = wait.fields.get("evidence")
+    if not isinstance(waited, Mapping) or waited.get("pr_url") != pr_url:
+        return False
+    if waited.get("head") != named["head"]:
+        return False
+    if merge.fields.get("pr_url"):
+        return bool(merge.fields["pr_url"] == pr_url)
+    # An older release recorded the number and repository instead of the URL.
+    repository = ctx.identity.repository.casefold()
+    number = merge.fields.get("pr_number")
+    return (
+        str(merge.fields.get("repository") or "").casefold() == repository
+        and pr_url.casefold() == f"https://github.com/{repository}/pull/{number}"
+    )
 
 
 def _observe_closeout(

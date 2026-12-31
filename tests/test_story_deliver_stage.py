@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from story_run_helpers import completed_events
 
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_service import (
@@ -18,12 +19,13 @@ from verdict.orchestration.deliver_service import (
     DELIVERY_SCHEMA,
     DeliverOutcome,
     DeliverStatus,
+    read_delivery_record,
 )
 from verdict.orchestration.run import GoldenRunResult
 from verdict.repository_identity import resolve_repository
 from verdict.story_lifecycle.controller import Ports, StageResult, advance
 from verdict.story_lifecycle.ledger import StageLedger
-from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
+from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState, transition
 from verdict.story_run import (
     build_ports,
     make_deliver_port,
@@ -112,7 +114,7 @@ def _execute_deps() -> dict[str, Any]:
         run_dir.mkdir(parents=True, exist_ok=True)
         events_path = run_dir / "events.jsonl"
         receipt_path = run_dir / "receipt.json"
-        events_path.write_text('{"type":"run_finished","data":{"outcome":"COMPLETE"}}\n')
+        events_path.write_text(completed_events("f" * 40))
         receipt_path.write_text(
             json.dumps(
                 {
@@ -120,7 +122,7 @@ def _execute_deps() -> dict[str, Any]:
                     "run_id": kwargs["run_id"],
                     "claimed_outcome": "COMPLETE",
                     "events_digest": "sha256:" + ("c" * 64),
-                    "integration": {"ok": True, "commit": "f" * 40},
+                    "integration": {"ok": True},
                     "review": {"status": "PASS"},
                 }
             )
@@ -143,7 +145,7 @@ def _verify_deps(**overrides: Any) -> dict[str, Any]:
     deps: dict[str, Any] = {
         "design_checker": lambda **_kwargs: (APPROVAL, None),
         "change_id": APPROVAL.change_id,
-        "receipt_verifier": lambda _run_dir: [],
+        "receipt_verifier": lambda *_args: [],
         "completion_checker": lambda receipt: (
             ("COMPLETE", "ok")
             if receipt.get("claimed_outcome") == "COMPLETE"
@@ -154,7 +156,9 @@ def _verify_deps(**overrides: Any) -> dict[str, Any]:
     return deps
 
 
-def _write_delivery(run_dir: Path, *, story_id: str, issue: int = 42, ready: bool = False) -> None:
+def _write_delivery(
+    run_dir: Path, *, story_id: str, issue: int = 42, ready: bool = False, **changed: Any
+) -> None:
     payload = {
         "schema": DELIVERY_SCHEMA,
         "run_id": story_id,
@@ -163,14 +167,16 @@ def _write_delivery(run_dir: Path, *, story_id: str, issue: int = 42, ready: boo
         "branch": BRANCH,
         "base_branch": "main",
         "integration_commit": "f" * 40,
-        "receipt_digest": "sha256:" + ("c" * 64),
-        "events_digest": "sha256:" + ("d" * 64),
+        "receipt_digest": "sha256:"
+        + hashlib.sha256((run_dir / "receipt.json").read_bytes()).hexdigest(),
+        "events_digest": "sha256:"
+        + hashlib.sha256((run_dir / "events.jsonl").read_bytes()).hexdigest(),
         "delivered_at": "2026-12-25T00:00:00Z",
         "created": True,
         "ready": ready,
         "binding": "bound",
         "repository": "acme/widgets",
-    }
+    } | changed
     raw = (json.dumps(payload, sort_keys=True) + "\n").encode()
     (run_dir / DELIVERY_FILE).write_bytes(raw)
     (run_dir / DELIVERY_DIGEST_FILE).write_text(
@@ -189,6 +195,7 @@ def _deliver_deps(calls: list[dict[str, Any]], **overrides: Any) -> dict[str, An
                 "content_digest": request.content_digest,
                 "run_ready_gate": request.run_ready_gate,
                 "manual_unbound": request.manual_unbound,
+                "sealed_run": request.sealed_run,
                 "binding": binding,
                 "reviewer": reviewer,
             }
@@ -307,6 +314,12 @@ def test_deliver_publishes_bound_run_and_records_intent(tmp_path: Path) -> None:
     assert calls[0]["content_digest"] == DIGEST
     assert calls[0]["run_ready_gate"] is True
     assert calls[0]["manual_unbound"] is False
+    seal = next(entry.fields for entry in ledger.fold() if entry.kind == "run_sealed")
+    assert calls[0]["sealed_run"] == (
+        seal["integration_commit"],
+        seal["receipt_digest"],
+        seal["events_digest"],
+    )
     kinds = [entry.kind for entry in ledger.fold()]
     assert "intent" in kinds
     intent = next(
@@ -506,7 +519,38 @@ def test_deliver_crash_after_intent_without_record_blocks_unconfirmed(tmp_path: 
     assert block.fields["reason"] == "effect_unconfirmed"
 
 
-def test_deliver_crash_after_publication_adopts_existing_record(tmp_path: Path) -> None:
+def _shown(request: Any) -> Any:
+    return read_delivery_record(Path(request.run_dir))
+
+
+def _not_shown(_request: Any) -> None:
+    return None
+
+
+def _unreachable(_request: Any) -> None:
+    raise OSError("GitHub did not answer")
+
+
+@pytest.mark.parametrize(
+    ("changed", "live"),
+    [
+        pytest.param({}, _shown, id="sealed-run"),
+        pytest.param(None, _shown, id="another-receipt"),
+        pytest.param({"branch": BRANCH + "0"}, _shown, id="another-branch"),
+        pytest.param({"branch": ""}, _shown, id="no-branch"),
+        pytest.param(
+            {"pr_url": "https://github.com/acme/other/pull/99"}, _shown, id="another-repository"
+        ),
+        pytest.param({"pr_url": PR_URL + "/files"}, _shown, id="not-a-pr-url"),
+        # The record matches in every field, but GitHub does not show it.
+        pytest.param({}, _not_shown, id="not-shown-live"),
+        pytest.param({}, _unreachable, id="github-unreachable"),
+    ],
+)
+def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
+    tmp_path: Path, changed: dict[str, Any] | None, live: Any
+) -> None:
+    adopted = changed == {} and live is _shown
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
@@ -517,7 +561,11 @@ def test_deliver_crash_after_publication_adopts_existing_record(tmp_path: Path) 
 
     def _publish_then_crash(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
         calls.append({"run_dir": Path(request.run_dir)})
-        _write_delivery(Path(request.run_dir), story_id=first.story_id, ready=True)
+        if changed is None:
+            (run_dir / "receipt.json").write_text("{}")
+        _write_delivery(
+            Path(request.run_dir), story_id=first.story_id, ready=True, **(changed or {})
+        )
         raise RuntimeError("crash_after_publish")
 
     crashing = make_deliver_port(
@@ -528,11 +576,16 @@ def test_deliver_crash_after_publication_adopts_existing_record(tmp_path: Path) 
     assert (run_dir / DELIVERY_FILE).is_file()
     recovered_calls: list[dict[str, Any]] = []
     recovered = make_deliver_port(
-        root=repo, home=home, issue=42, deps=_deliver_deps(recovered_calls)
+        root=repo, home=home, issue=42, deps=_deliver_deps(recovered_calls, live_check=live)
     )
     result, ledger = _drive(repo, home, deliver_port=recovered, stop_at=StoryState.WAIT_CHECKS)
-    assert result.state is StoryState.WAIT_CHECKS
     assert recovered_calls == []
+    if not adopted:
+        assert result.state is StoryState.BLOCKED
+        block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+        assert block.fields["reason"] == "effect_unconfirmed"
+        return
+    assert result.state is StoryState.WAIT_CHECKS
     published = next(
         entry
         for entry in reversed(ledger.fold())
@@ -540,6 +593,156 @@ def test_deliver_crash_after_publication_adopts_existing_record(tmp_path: Path) 
     )
     assert published.fields["evidence"]["pr_url"] == PR_URL
     assert published.fields["evidence"]["ready"] is True
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_deliver_recovery_adopts_the_record_the_live_check_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool
+) -> None:
+    """Through the production check, with the record replaced right after GitHub confirmed it."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    first, _ledger = _drive(repo, home, stop_at=StoryState.DELIVER)
+    requests: list[Any] = []
+
+    def publish_then_crash(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        requests.append(request)
+        _write_delivery(Path(request.run_dir), story_id=first.story_id, ready=True)
+        raise RuntimeError("crash_after_publish")
+
+    port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps([], deliverer=publish_then_crash)
+    )
+    with pytest.raises(RuntimeError, match="crash_after_publish"):
+        _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+
+    def confirm(request: Any) -> Any:
+        requests.append(request)
+        record = _shown(request)
+        if replaced:
+            _write_delivery(
+                Path(request.run_dir), story_id=first.story_id, ready=True, pr_url=PR_URL + "0"
+            )
+        return record
+
+    monkeypatch.setattr("verdict.story_lifecycle.deliver_stage.delivery_shown_live", confirm)
+    result, ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    assert len(requests) == 2 and requests[0] == requests[1]
+    assert requests[1].sealed_run[0] == "f" * 40
+    adopted = [e for e in ledger.fold() if e.fields.get("status") == "adopted"]
+    assert [entry.fields["result"]["pr_url"] for entry in adopted] == [PR_URL]
+    if not replaced:
+        assert result.state is StoryState.WAIT_CHECKS
+        return
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "delivery_failed"
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        None,
+        "integration_commit",
+        "receipt_digest",
+        "events_digest",
+        "pr_url",
+        "branch",
+        "base_branch",
+        "repository",
+        "ready",
+        "missing",
+    ],
+)
+def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str | None
+) -> None:
+    """The owner died after the publish finished but before the story advanced."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    calls: list[dict[str, Any]] = []
+    port = make_deliver_port(root=repo, home=home, issue=42, deps=_deliver_deps(calls))
+
+    def die(state: StoryState, event: StoryEvent, *args: Any, **kwargs: Any) -> StoryState:
+        if event is StoryEvent.DELIVERY_PUBLISHED:
+            raise RuntimeError("died before the transition")
+        return transition(state, event, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("verdict.story_lifecycle.controller.transition", die)
+        with pytest.raises(RuntimeError, match="died before"):
+            _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    record = calls[0]["run_dir"] / DELIVERY_FILE
+    if changed == "missing":
+        record.unlink()
+        (record.parent / DELIVERY_DIGEST_FILE).unlink()
+    elif changed:
+        values = {
+            "pr_url": PR_URL + "0",
+            "branch": BRANCH + "0",
+            "base_branch": "release",
+            "repository": "acme/other",
+            "ready": False,
+            "integration_commit": "0" * 40,
+            "receipt_digest": "sha256:" + "0" * 64,
+            "events_digest": "sha256:" + "0" * 64,
+        }
+        raw = json.dumps(
+            json.loads(record.read_bytes()) | {changed: values[changed]}, sort_keys=True
+        ).encode()
+        record.write_bytes(raw)
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest() + "\n"
+        (record.parent / DELIVERY_DIGEST_FILE).write_text(digest)
+    result, ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    assert len(calls) == 1
+    if changed is None:
+        assert result.state is StoryState.WAIT_CHECKS
+        return
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "delivery_failed"
+
+
+@pytest.mark.parametrize(
+    ("ready", "returned", "recorded", "state"),
+    [
+        (False, "ci_red", "ci_red", StoryState.WAIT_CHECKS),
+        (True, "ci_red", "ci_red", StoryState.WAIT_CHECKS),
+        (True, "ci_red", "head_moved", StoryState.BLOCKED),
+        (True, "", "ci_red", StoryState.BLOCKED),
+    ],
+)
+def test_deliver_hands_a_draft_to_ci_repair_only_when_its_record_says_red(
+    tmp_path: Path, ready: bool, returned: str, recorded: str, state: StoryState
+) -> None:
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+
+    def deliverer(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        run_dir = Path(request.run_dir)
+        _write_delivery(run_dir, story_id=run_dir.name)
+        record = json.loads((run_dir / DELIVERY_FILE).read_bytes()) | {"ready_reason": recorded}
+        raw = json.dumps(record, sort_keys=True).encode()
+        (run_dir / DELIVERY_FILE).write_bytes(raw)
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest() + "\n"
+        (run_dir / DELIVERY_DIGEST_FILE).write_text(digest)
+        return DeliverOutcome(
+            DeliverStatus.DELIVERED,
+            pr_url=PR_URL,
+            branch=BRANCH,
+            run_id=run_dir.name,
+            ready=ready,
+            ready_reason=returned,
+        )
+
+    port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps([], deliverer=deliverer)
+    )
+    result, ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    assert result.state is state
+    if state is StoryState.BLOCKED:
+        block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+        assert block.fields["reason"] == "delivery_failed"
 
 
 def test_deliver_refusal_blocks_with_service_reason(tmp_path: Path) -> None:

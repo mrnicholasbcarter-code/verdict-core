@@ -43,6 +43,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -131,6 +132,10 @@ def _fsync_dir(directory: Path) -> None:
         pass
     finally:
         os.close(fd)
+
+
+# What decoding one event line can raise, for example on an infinite seq or very deep nesting.
+_BAD_EVENT = (ValueError, KeyError, TypeError, OverflowError, RecursionError)
 
 
 class EventLog:
@@ -240,7 +245,7 @@ class EventLog:
                 continue
             try:
                 event = RunEvent.from_dict(json.loads(line))
-            except (ValueError, KeyError, TypeError) as exc:
+            except _BAD_EVENT as exc:
                 raise OrchestrationError(f"{self.path}:{number}: corrupt event: {exc}") from exc
             if event.seq <= last:
                 raise OrchestrationError(
@@ -263,18 +268,25 @@ def _read_bytes_nofollow(path: Path) -> bytes:
 
     Uses ``O_NOFOLLOW`` so the check and the read are one atomic operation:
     a symlink cannot be substituted between an ``is_symlink()`` guard and the
-    actual open.  Raises ``OrchestrationError`` on a symlink (ELOOP) or any
-    other ``OSError`` (missing, permission denied, …).
+    actual open.  Raises ``OrchestrationError`` on a symlink (ELOOP), on any
+    other ``OSError`` from the open (missing, permission denied, …) and on
+    anything that is not a regular file.  ``O_NONBLOCK`` keeps a FIFO from
+    blocking the open; it does not affect regular files.
 
     Exported so ``verdict.api`` can use the same helper for the list-runs
     summary path.
     """
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise OrchestrationError(f"cannot read {path.name}: {exc}") from exc
-    with os.fdopen(fd, "rb") as fh:
-        return fh.read()
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OrchestrationError(f"cannot read {path.name}: not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as fh:
+            return fh.read()
+    finally:
+        os.close(fd)
 
 
 def _parse_events_bytes(raw: bytes, path_hint: Path) -> list[RunEvent]:
@@ -299,7 +311,7 @@ def _parse_events_bytes(raw: bytes, path_hint: Path) -> list[RunEvent]:
             continue
         try:
             event = RunEvent.from_dict(json.loads(line))
-        except (ValueError, KeyError, TypeError) as exc:
+        except _BAD_EVENT as exc:
             if not has_trailing_newline and (number - 1) == last_nonempty_idx:
                 raise OrchestrationError(f"torn tail at line {number}") from exc
             raise OrchestrationError(f"{path_hint}:{number}: corrupt event: {exc}") from exc
@@ -314,8 +326,8 @@ def _parse_events_bytes(raw: bytes, path_hint: Path) -> list[RunEvent]:
 
 def _load_json(path: Path) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        value = json.loads(_read_bytes_nofollow(path).decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise OrchestrationError(f"cannot read {path.name}: {exc}") from exc
     if not isinstance(value, dict):
         raise OrchestrationError(f"{path.name} must contain a JSON object")
@@ -919,7 +931,7 @@ def build_run_receipt(
     *,
     repair: bool = True,
     _preread_events: list[RunEvent] | None = None,
-    _preread_events_digest: str | None = None,
+    _preread_events_raw: bytes | None = None,
 ) -> dict[str, Any]:
     run_dir = Path(run_dir)
     events_path = run_dir / EVENTS_FILE
@@ -958,7 +970,7 @@ def build_run_receipt(
     ).exists():
         from verdict.story_lifecycle.replan import current_generation
 
-        generation = current_generation(run_dir, events_digest=_preread_events_digest)
+        generation = current_generation(run_dir, events=_preread_events_raw)
         if generation and graph != generation.graph:
             raise OrchestrationError("replan_generation_unverifiable")
     current = events[generation.prior_event_count :] if generation else events
@@ -1048,8 +1060,8 @@ def build_run_receipt(
         ),
         "event_count": len(events),
         "events_digest": (
-            _preread_events_digest
-            if _preread_events_digest is not None
+            "sha256:" + hashlib.sha256(_preread_events_raw).hexdigest()
+            if _preread_events_raw is not None
             else _sha256_file(events_path)
         ),
         "started_at": (started.at if started else events[0].at) if events else None,
@@ -1390,7 +1402,7 @@ def verify_run_receipt_from_bytes(
     run_dir = Path(run_dir)
     try:
         stored_val: Any = json.loads(receipt_bytes)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return [f"cannot read {RECEIPT_FILE}: {exc}"]
     if not isinstance(stored_val, dict):
         return [f"{RECEIPT_FILE} must contain a JSON object"]
@@ -1414,7 +1426,7 @@ def verify_run_receipt_from_bytes(
 
     try:
         fresh = build_run_receipt(
-            run_dir, repair=False, _preread_events=preread, _preread_events_digest=digest
+            run_dir, repair=False, _preread_events=preread, _preread_events_raw=events_bytes
         )
     except OrchestrationError as exc:
         return [*problems, f"cannot rebuild receipt: {exc}"]

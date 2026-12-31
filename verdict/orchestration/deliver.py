@@ -28,7 +28,13 @@ from verdict.orchestration.contracts import (
     RunOutcome,
     route_family,
 )
-from verdict.orchestration.receipt import EVENTS_FILE, RECEIPT_FILE, EventLog, verify_run_receipt
+from verdict.orchestration.receipt import (
+    EVENTS_FILE,
+    RECEIPT_FILE,
+    _parse_events_bytes,
+    _read_bytes_nofollow,
+    verify_run_receipt_from_bytes,
+)
 
 DEFAULT_BASE_BRANCH = "main"
 BRANCH_PREFIX = "verdict/issue-"
@@ -36,6 +42,7 @@ MAX_SLUG_LENGTH = 40
 _REVIEW_PASS = "PASS"
 _REVIEW_INDEPENDENCE_STATE = "REVIEW_INDEPENDENCE"
 _SLUG_RUN = re.compile(r"[^a-z0-9]+")
+_COMMIT_ID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
 class DeliverReason(str, Enum):
@@ -143,18 +150,53 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def _integration_commit(events: list[RunEvent]) -> str:
-    finished = [e for e in events if e.type == "run_finished"]
-    if finished:
-        ref = finished[-1].data.get("integration_ref")
-        if isinstance(ref, str) and ref.strip():
-            return ref.strip()
-    for event in reversed(events):
-        if event.type == "integrate":
-            commit = event.data.get("commit")
-            if isinstance(commit, str) and commit.strip():
-                return commit.strip()
-    return ""
+def integration_commit(events: list[RunEvent]) -> str:
+    """The commit the latest attempt integrated and reviewed, or "" unless it finished COMPLETE.
+
+    A resume appends a new ``run_started`` to the same log, so events before it belong to an
+    earlier attempt, and one that names another run makes the log unusable. The receipt does
+    not carry the commit. The runtime integrates, passes the integration barrier and passes the
+    review before every COMPLETE finish, in that order. A finish that names another commit, a last
+    integration that any of those steps does not follow, or one after the finish yields "".
+    """
+    starts = [i for i, e in enumerate(events) if e.type == "run_started"]
+    if any(events[i].data.get("run_id") != events[starts[0]].data.get("run_id") for i in starts):
+        return ""
+    attempt = events[starts[-1] :] if starts else events
+    finishes = [i for i, e in enumerate(attempt) if e.type == "run_finished"]
+    if not finishes:
+        return ""
+    finished = attempt[finishes[-1]].data
+    if any(e.type == "integrate" for e in attempt[finishes[-1] :]):
+        return ""
+    integrations = [i for i, e in enumerate(attempt[: finishes[-1]]) if e.type == "integrate"]
+    if finished.get("outcome") != RunOutcome.COMPLETE.value or not integrations:
+        return ""
+    integrated = attempt[integrations[-1]].data
+    commit = integrated.get("commit")
+    if integrated.get("ok") is not True:
+        return ""
+    if not isinstance(commit, str) or not _COMMIT_ID.fullmatch(commit):
+        return ""
+    if not _passed_barrier_and_review(attempt[integrations[-1] + 1 : finishes[-1]]):
+        return ""
+    return commit if finished.get("integration_ref") in (None, "", commit) else ""
+
+
+def _passed_barrier_and_review(events: list[RunEvent]) -> bool:
+    """True when the last integration barrier passed and the last review after it did too."""
+    barriers = [
+        i
+        for i, e in enumerate(events)
+        if e.type == "barrier" and e.data.get("name") == "integration"
+    ]
+    if not barriers or events[barriers[-1]].data.get("ok") is not True:
+        return False
+    reviews = [e.data for e in events[barriers[-1] + 1 :] if e.type == "review"]
+    if not reviews or reviews[-1].get("status") != _REVIEW_PASS:
+        return False
+    blocking = reviews[-1].get("blocking")
+    return type(blocking) is int and blocking == 0
 
 
 def _review_level(receipt: Mapping[str, Any]) -> str:
@@ -244,8 +286,10 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
             DeliverReason.RUN_NOT_FOUND, f"no run found at {run_dir} (missing {EVENTS_FILE})", None
         )
 
+    # Read each file once: the checks, the commit and the digests describe these bytes.
     try:
-        events = EventLog(events_path, repair=False).read()
+        events_bytes = _read_bytes_nofollow(events_path)
+        events = _parse_events_bytes(events_bytes, events_path)
     except (OrchestrationError, OSError, ValueError) as exc:
         return _refuse(
             DeliverReason.RECEIPT_INVALID,
@@ -274,10 +318,11 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
             DeliverReason.RECEIPT_MISSING, f"run {run_dir.name} has no {RECEIPT_FILE}", run_dir
         )
     try:
-        problems = verify_run_receipt(run_dir, repair=False)
-        receipt_bytes = receipt_path.read_bytes()
-    except (OrchestrationError, OSError, ValueError) as exc:
-        problems = [str(exc)]
+        receipt_bytes = _read_bytes_nofollow(receipt_path)
+        problems = verify_run_receipt_from_bytes(receipt_bytes, events_bytes, run_dir)
+    except Exception as exc:
+        # Rebuilding reads every payload in the log; what it cannot read is not verified.
+        problems = [f"{type(exc).__name__}: {exc}"]
         receipt_bytes = b""
     if problems:
         return _refuse(
@@ -325,13 +370,13 @@ def plan_delivery(request: DeliverRequest) -> DeliverDecision:
         )
 
     nodes = tuple(_node_summary(_as_mapping(n)) for n in receipt.get("nodes") or [])
-    integration = _integration_commit(events)
+    integration = integration_commit(events)
     implement_ids = {n.node_id for n in nodes if n.kind == NodeKind.IMPLEMENT.value}
     unchanged = {str(n) for n in receipt.get("no_change_nodes") or []}
     if not integration:
         return _refuse(
             DeliverReason.NOTHING_TO_DELIVER,
-            f"run {run_dir.name} recorded no integration commit",
+            f"run {run_dir.name} recorded no integration commit that passed its barrier and review",
             run_dir,
         )
     if implement_ids and implement_ids <= unchanged:
