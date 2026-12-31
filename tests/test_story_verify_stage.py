@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import signal
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -145,7 +147,7 @@ def _verify_deps(**overrides: Any) -> dict[str, Any]:
     deps: dict[str, Any] = {
         "design_checker": lambda **_kwargs: (APPROVAL, None),
         "change_id": APPROVAL.change_id,
-        "receipt_verifier": lambda _run_dir: [],
+        "receipt_verifier": lambda *_args: [],
         "completion_checker": lambda receipt: (
             ("COMPLETE", "ok")
             if receipt.get("claimed_outcome") == "COMPLETE"
@@ -274,7 +276,7 @@ def test_verify_rejects_tampered_receipt(tmp_path: Path) -> None:
         root=repo,
         home=home,
         issue=42,
-        deps=_verify_deps(receipt_verifier=lambda _run_dir: ["events_digest mismatch"]),
+        deps=_verify_deps(receipt_verifier=lambda *_args: ["events_digest mismatch"]),
     )
     result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
     assert result.state is StoryState.BLOCKED
@@ -339,9 +341,11 @@ def _real_run(**kwargs: Any) -> GoldenRunResult:
     )
 
 
+@pytest.mark.parametrize("resumed", [False, True])
 def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resumed: bool
 ) -> None:
+    """With the real receipt verifier, even when the log grows after VERIFY read it."""
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "t")
         monkeypatch.setenv(f"GIT_{role}_EMAIL", "t@example.org")
@@ -353,11 +357,27 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     approved = {"design_checker": lambda **_kw: (APPROVAL, None), "change_id": APPROVAL.change_id}
     monkeypatch.setattr(f"{__name__}._graph", lambda: replace(graph, nodes=(node,)))
     monkeypatch.setattr(f"{__name__}._execute_deps", lambda: approved | {"runner": _real_run})
+    snapshots: list[bytes] = []
+
+    def read_then_resume(path: Path) -> bytes:
+        raw = path.read_bytes()
+        if path.name == "events.jsonl":
+            snapshots.append(raw)
+            if resumed:
+                path.write_bytes(raw + _finished(10**6, "a" * 40))
+        return raw
+
+    monkeypatch.setattr(
+        "verdict.story_lifecycle.verify_stage._read_bytes_nofollow", read_then_resume
+    )
     verify_port = make_verify_port(root=repo, home=home, issue=42, deps=approved)
     result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.DELIVER)
     assert result.state is StoryState.DELIVER
     sealed = next(e.fields for e in ledger.fold() if e.kind == "run_sealed")
     run_dir = home / "repos" / resolve_repository(repo).key / "runs" / result.story_id
+    assert len(snapshots) == 1
+    assert sealed["events_digest"] == "sha256:" + hashlib.sha256(snapshots[0]).hexdigest()
+    (run_dir / "events.jsonl").write_bytes(snapshots[0])
     plan = plan_delivery(DeliverRunRequest(run_dir=run_dir, issue_number=42, repo_root=repo))
     assert isinstance(plan, DeliverPlan), plan
     assert sealed["integration_commit"] == plan.integration_commit
@@ -365,24 +385,46 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
     assert subprocess.check_output(git, cwd=repo, text=True) == "commit\n"
 
 
-def test_verify_blocks_a_run_that_recorded_no_commit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def _finished(seq: int, commit: str | None, outcome: str = "COMPLETE") -> bytes:
+    data = {"outcome": outcome} | ({"integration_ref": commit} if commit else {})
+    return (
+        json.dumps({"seq": seq, "at": "t", "type": "run_finished", "data": data}) + "\n"
+    ).encode()
+
+
+_INTEGRATED = (
+    json.dumps({"seq": 1, "at": "t", "type": "integrate", "data": {"commit": "f" * 40}}) + "\n"
+).encode()
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        pytest.param(_finished(1, None), id="only-in-receipt"),
+        pytest.param(_INTEGRATED, id="never-finished"),
+        pytest.param(_INTEGRATED + _finished(2, "f" * 40, "BLOCKED"), id="finished-blocked"),
+        pytest.param(
+            _finished(1, "f" * 40) + _finished(2, "f" * 40, "BLOCKED"), id="blocked-after-resume"
+        ),
+    ],
+)
+def test_verify_blocks_a_run_without_a_completed_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, events: bytes
 ) -> None:
-    """A commit named only in the receipt does not count: DELIVER reads the events."""
+    """DELIVER publishes only the commit of a COMPLETE finish, so VERIFY seals nothing else."""
     deps = _execute_deps()
     write_run = deps["runner"]
 
-    def forgetful(**kwargs: Any) -> GoldenRunResult:
+    def runner(**kwargs: Any) -> GoldenRunResult:
         done = write_run(**kwargs)
-        finished = {"seq": 1, "at": "t", "type": "run_finished", "data": {"outcome": "COMPLETE"}}
-        (done.run_dir / "events.jsonl").write_text(json.dumps(finished) + "\n")
+        (done.run_dir / "events.jsonl").write_bytes(events)
         receipt_path = done.run_dir / "receipt.json"
         receipt = json.loads(receipt_path.read_text())
         receipt["integration"]["commit"] = "f" * 40
         receipt_path.write_text(json.dumps(receipt))
         return done
 
-    monkeypatch.setattr(f"{__name__}._execute_deps", lambda: deps | {"runner": forgetful})
+    monkeypatch.setattr(f"{__name__}._execute_deps", lambda: deps | {"runner": runner})
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
     verify_port = make_verify_port(root=repo, home=home, issue=42, deps=_verify_deps())
@@ -393,25 +435,47 @@ def test_verify_blocks_a_run_that_recorded_no_commit(
     assert not any(entry.kind == "run_sealed" for entry in ledger.fold())
 
 
-def test_verify_seals_the_commit_from_the_bytes_it_checked(tmp_path: Path) -> None:
-    """Events appended while VERIFY runs never reach the seal."""
+def test_verify_hands_an_override_the_bytes_it_seals(tmp_path: Path) -> None:
     repo, home = tmp_path / "repo", tmp_path / "home"
     _init_repo(repo)
     checked: list[str] = []
 
-    def resume_during_check(run_dir: Path) -> list[str]:
-        events = run_dir / "events.jsonl"
-        checked.append("sha256:" + hashlib.sha256(events.read_bytes()).hexdigest())
-        later = {"seq": 2, "at": "t", "type": "run_finished", "data": {"integration_ref": "a" * 40}}
-        with events.open("a") as stream:
-            stream.write(json.dumps(later) + "\n")
+    def verifier(receipt: bytes, events: bytes, run_dir: Path) -> list[str]:
+        with (run_dir / "events.jsonl").open("ab") as stream:
+            stream.write(_finished(2, "a" * 40))
+        checked.extend("sha256:" + hashlib.sha256(raw).hexdigest() for raw in (receipt, events))
         return []
 
     verify_port = make_verify_port(
-        root=repo, home=home, issue=42, deps=_verify_deps(receipt_verifier=resume_during_check)
+        root=repo, home=home, issue=42, deps=_verify_deps(receipt_verifier=verifier)
     )
     result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.DELIVER)
     assert result.state is StoryState.DELIVER
     sealed = next(entry.fields for entry in ledger.fold() if entry.kind == "run_sealed")
     assert sealed["integration_commit"] == "f" * 40
-    assert [sealed["events_digest"]] == checked
+    assert [sealed["receipt_digest"], sealed["events_digest"]] == checked
+
+
+@pytest.mark.parametrize("name", ["receipt.json", "events.jsonl"])
+def test_verify_does_not_hang_on_a_fifo(tmp_path: Path, name: str) -> None:
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    first, _ledger = _drive(repo, home)
+    artifact = home / "repos" / resolve_repository(repo).key / "runs" / first.story_id / name
+    artifact.unlink()
+    os.mkfifo(artifact)
+
+    def hung(*_args: Any) -> None:
+        raise AssertionError("VERIFY hung on a FIFO")
+
+    previous = signal.signal(signal.SIGALRM, hung)
+    signal.alarm(20)
+    try:
+        verify_port = make_verify_port(root=repo, home=home, issue=42, deps=_verify_deps())
+        result, ledger = _drive(repo, home, verify_port=verify_port, stop_at=StoryState.BLOCKED)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "verification_incomplete"

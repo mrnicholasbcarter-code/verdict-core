@@ -158,7 +158,7 @@ def _verify_deps() -> dict[str, Any]:
     return {
         "design_checker": lambda **_kwargs: (APPROVAL, None),
         "change_id": APPROVAL.change_id,
-        "receipt_verifier": lambda _run_dir: [],
+        "receipt_verifier": lambda *_args: [],
         "completion_checker": lambda receipt: (
             ("COMPLETE", "ok")
             if receipt.get("claimed_outcome") == "COMPLETE"
@@ -453,15 +453,55 @@ def test_takeover_replays_a_recorded_merge_without_reading_the_pull_request(tmp_
     assert len([entry for entry in ledger.fold() if entry.kind == "merge_observed"]) == 1
 
 
+def test_takeover_does_not_replay_a_merge_from_an_ended_wait(tmp_path: Path) -> None:
+    """A newer wait for the same head reads the pull request again."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    _result, ledger = _drive(repo, home)
+    started = next(e for e in ledger.fold() if e.fields.get("event") == "merge_wait_started")
+    fence = ledger.fold()[-1].fence
+    merged = {
+        "state": "MERGED",
+        "repository": "acme/widgets",
+        "base_branch": "main",
+        "head": HEAD,
+        "consumed_head": HEAD,
+        "merge_commit": MERGE,
+        "merge_commit_on_base": True,
+    }
+    ledger.append("merge_observed", merged, fence=fence)
+    ended = {"from": "WAIT_MERGE", "to": "BLOCKED", "event": "block", "reason": "operator_hold"}
+    ledger.append("transition", ended, fence=fence)
+    ledger.append("transition", dict(started.fields), fence=fence)
+    _crash_holding_the_lease(ledger)
+    reads: list[str] = []
+
+    def still_open(pr_url: str) -> dict[str, Any]:
+        reads.append(pr_url)
+        return {
+            "state": "OPEN",
+            "head_sha": HEAD,
+            "base_branch": "main",
+            "repository": "acme/widgets",
+        }
+
+    result, _ledger = _drive(repo, home, merge_overrides={"merge_reader": still_open})
+    assert result.state is StoryState.WAIT_MERGE
+    assert reads
+
+
+@pytest.mark.parametrize(
+    ("state", "reason"), [("MERGED", "merged_head_mismatch"), ("OPEN", "head_moved")]
+)
 def test_wait_merge_rejects_the_delivered_head_after_a_repair(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, reason: str
 ) -> None:
     """Only the READY head counts, never the older one in the delivery record."""
     monkeypatch.setattr(f"{__name__}._start_merge_wait_now", _repaired)
     repo = tmp_path / "repo"
     _init_repo(repo)
     snapshot = {
-        "state": "MERGED",
+        "state": state,
         "head_sha": HEAD,
         "base_branch": "main",
         "repository": "acme/widgets",
@@ -475,7 +515,7 @@ def test_wait_merge_rejects_the_delivered_head_after_a_repair(
     )
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
-    assert block.fields["reason"] == "merged_head_mismatch"
+    assert block.fields["reason"] == reason
     assert not any(entry.kind == "merge_observed" for entry in ledger.fold())
 
 

@@ -153,7 +153,7 @@ def _verify_deps(**overrides: Any) -> dict[str, Any]:
     deps: dict[str, Any] = {
         "design_checker": lambda **_kwargs: (APPROVAL, None),
         "change_id": APPROVAL.change_id,
-        "receipt_verifier": lambda _run_dir: [],
+        "receipt_verifier": lambda *_args: [],
         "completion_checker": lambda receipt: (
             ("COMPLETE", "ok")
             if receipt.get("claimed_outcome") == "COMPLETE"

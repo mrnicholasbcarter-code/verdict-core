@@ -144,12 +144,13 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
 
 
 def integration_commit(events: list[RunEvent]) -> str:
-    """The commit a finished run integrated. The receipt does not carry it."""
-    finished = [e for e in events if e.type == "run_finished"]
-    if finished:
-        ref = finished[-1].data.get("integration_ref")
-        if isinstance(ref, str) and ref.strip():
-            return ref.strip()
+    """The commit a COMPLETE run integrated, or "". The receipt does not carry it."""
+    finished = next((e for e in reversed(events) if e.type == "run_finished"), None)
+    if finished is None or finished.data.get("outcome") != RunOutcome.COMPLETE.value:
+        return ""
+    ref = finished.data.get("integration_ref")
+    if isinstance(ref, str) and ref.strip():
+        return ref.strip()
     for event in reversed(events):
         if event.type == "integrate":
             commit = event.data.get("commit")

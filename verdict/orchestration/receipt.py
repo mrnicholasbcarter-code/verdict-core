@@ -43,6 +43,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import threading
@@ -263,16 +264,21 @@ def _read_bytes_nofollow(path: Path) -> bytes:
 
     Uses ``O_NOFOLLOW`` so the check and the read are one atomic operation:
     a symlink cannot be substituted between an ``is_symlink()`` guard and the
-    actual open.  Raises ``OrchestrationError`` on a symlink (ELOOP) or any
-    other ``OSError`` (missing, permission denied, …).
+    actual open.  Raises ``OrchestrationError`` on a symlink (ELOOP), on any
+    other ``OSError`` from the open (missing, permission denied, …) and on
+    anything that is not a regular file.  ``O_NONBLOCK`` keeps a FIFO from
+    blocking the open; it does not affect regular files.
 
     Exported so ``verdict.api`` can use the same helper for the list-runs
     summary path.
     """
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError as exc:
         raise OrchestrationError(f"cannot read {path.name}: {exc}") from exc
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OrchestrationError(f"cannot read {path.name}: not a regular file")
     with os.fdopen(fd, "rb") as fh:
         return fh.read()
 

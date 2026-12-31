@@ -40,15 +40,13 @@ def make_verify_port(
         try:
             receipt_raw = _read_bytes_nofollow(receipt_path)
             events_raw = _read_bytes_nofollow(events_path)
-        except OrchestrationError:
+        except (OrchestrationError, OSError):
             return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
         receipt = _parse_receipt(receipt_raw)
         if not receipt:
             return StageResult(StoryEvent.BLOCK, {"reason": "verification_incomplete"})
-        verifier = injected.get("receipt_verifier") or (
-            lambda path: verify_run_receipt_from_bytes(receipt_raw, events_raw, path)
-        )
-        problems = verifier(run_dir)
+        verifier = injected.get("receipt_verifier") or verify_run_receipt_from_bytes
+        problems = verifier(receipt_raw, events_raw, run_dir)
         if problems:
             return StageResult(StoryEvent.BLOCK, {"reason": "receipt_mismatch"})
         checker = injected.get("completion_checker") or completion_verdict
