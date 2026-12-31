@@ -8,6 +8,7 @@ import signal
 import socket
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -31,16 +32,7 @@ from verdict.story_lifecycle.effects import Effect, EffectGate
 from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState
-from verdict.story_run import (
-    build_ports,
-    make_deliver_port,
-    make_execute_port,
-    make_plan_port,
-    make_ready_port,
-    make_verify_port,
-    make_wait_checks_port,
-    make_wait_merge_port,
-)
+from verdict.story_run import build_ports
 
 DIGEST = "b" * 64
 HEAD = "f" * 40
@@ -145,7 +137,7 @@ def _graph() -> WorkGraph:
     )
 
 
-def _write_delivery(run_dir: Path, *, story_id: str) -> None:
+def _write_delivery(run_dir: Path, *, story_id: str, ready_reason: str = "") -> None:
     payload = {
         "schema": DELIVERY_SCHEMA,
         "run_id": story_id,
@@ -164,7 +156,8 @@ def _write_delivery(run_dir: Path, *, story_id: str) -> None:
         else "sha256:" + ("d" * 64),
         "delivered_at": "2026-12-25T00:00:00Z",
         "created": True,
-        "ready": True,
+        "ready": not ready_reason,
+        "ready_reason": ready_reason,
         "binding": "bound",
         "repository": "acme/widgets",
     }
@@ -589,7 +582,14 @@ def _repair_deps(shared: dict[str, Any], run_dir: Path, repository: str) -> dict
             "checks": [{"name": "lint", "status": "completed", "conclusion": conclusion}],
         }
 
+    def deliverer(request: Any, **kwargs: Any) -> DeliverOutcome:
+        """What the delivery service returns and records when its gate finds red checks."""
+        outcome = shared["deliverer"](request, **kwargs)
+        _write_delivery(run_dir, story_id=run_dir.name, ready_reason="ci_red")
+        return replace(outcome, ready=False, ready_reason="ci_red")
+
     return shared | {
+        "deliverer": deliverer,
         "pr_reader": lambda url: {**shared["pr_reader"](url), "head_sha": live["head"]},
         "merge_reader": lambda url: {**shared["merge_reader"](url), "head_sha": live["head"]},
         "check_reader": checks,
@@ -670,20 +670,9 @@ def test_production_wiring_reaches_done(
         resolver=resolve_repository,
         specify=specify,
         stages={
+            # Every stage after the design is the one that production builds.
+            **{state: ports.stage(state) for state in path[2:]},
             StoryState.WAIT_APPROVAL: specify,
-            StoryState.PLAN: make_plan_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.EXECUTE: make_execute_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.VERIFY: make_verify_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.DELIVER: make_deliver_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.WAIT_CHECKS: make_wait_checks_port(
-                root=repo, home=home, issue=42, deps=shared
-            ),
-            StoryState.CI_REPAIR: ports.stage(StoryState.CI_REPAIR),
-            StoryState.READY: make_ready_port(root=repo, home=home, issue=42, deps=shared),
-            StoryState.WAIT_MERGE: make_wait_merge_port(
-                root=repo, home=home, issue=42, deps=shared
-            ),
-            StoryState.CLOSEOUT: ports.stage(StoryState.CLOSEOUT),
         },
         reconcile_run=ports.reconcile_run,
         runner=lambda argv, **kwargs: subprocess.run(
@@ -717,6 +706,7 @@ def test_production_wiring_reaches_done(
     assert resumed == (["WAIT_MERGE"] if takeover else [])
     record = read_delivery_record(run_dir)
     assert record is not None and record.integration_commit == HEAD
+    assert record.ready is not repaired
 
 
 @pytest.mark.skipif(not hasattr(signal, "SIGKILL"), reason="requires POSIX process signals")

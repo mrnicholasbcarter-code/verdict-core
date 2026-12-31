@@ -154,7 +154,12 @@ def make_deliver_port(
         if observed is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
         pr_url = str(observed["pr_url"])
-        if published.get("pr_url") not in {None, "", pr_url} or observed["ready"] is not True:
+        if any(published.get(k) not in {None, "", observed[k]} for k in ("pr_url", "branch")):
+            return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
+        # A draft with red checks goes on to CI repair; its record says so and stays not ready.
+        red = PrReadyReason.CI_RED.value
+        for_repair = published.get("ready_reason") == red and observed["ready_reason"] == red
+        if observed["ready"] is not True and not for_repair:
             return StageResult(StoryEvent.BLOCK, {"reason": "delivery_failed"})
         return StageResult(
             StoryEvent.DELIVERY_PUBLISHED,

@@ -22,7 +22,12 @@ from verdict.orchestration.deliver import (
     plan_delivery,
     slugify_title,
 )
-from verdict.orchestration.receipt import EventLog, verify_run_receipt, write_run_receipt
+from verdict.orchestration.receipt import (
+    EventLog,
+    verify_run_receipt,
+    verify_run_receipt_from_bytes,
+    write_run_receipt,
+)
 
 VERIFY = ("pytest", "-q", "tests/test_a.py")
 INTEGRATION = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0"
@@ -145,6 +150,27 @@ def test_plan_describes_one_snapshot_when_the_run_resumes_meanwhile(
     after = plan_delivery(_request(run_dir))
     assert isinstance(before, DeliverPlan) and isinstance(after, DeliverPlan)
     assert (before.integration_commit, after.integration_commit) == (INTEGRATION, "b" * 40)
+
+
+def test_plan_uses_the_receipt_bytes_it_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A receipt replaced right after it verified does not reach the plan."""
+    run_dir = _make_run(tmp_path)
+    expected = plan_delivery(_request(run_dir))
+    assert isinstance(expected, DeliverPlan)
+    replaced: list[bytes] = []
+
+    def verify_then_replace(*args: Any, **kwargs: Any) -> list[str]:
+        problems = verify_run_receipt_from_bytes(*args, **kwargs)
+        path = run_dir / "receipt.json"
+        path.write_bytes(json.dumps(json.loads(path.read_bytes()) | {"nodes": {}}).encode())
+        replaced.append(path.read_bytes())
+        return problems
+
+    monkeypatch.setattr(deliver, "verify_run_receipt_from_bytes", verify_then_replace)
+    assert plan_delivery(_request(run_dir)) == expected
+    assert replaced
 
 
 def test_plan_is_deterministic_and_does_not_write(tmp_path: Path) -> None:

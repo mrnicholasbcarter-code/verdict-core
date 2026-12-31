@@ -505,6 +505,9 @@ _INTEGRATED = (
         pytest.param(
             _INTEGRATED + _started(2) + _finished(3, None), id="integrated-by-earlier-attempt"
         ),
+        pytest.param(
+            _finished(1, "f" * 40).replace(b'"seq": 1', b'"seq": 1e999'), id="infinite-seq"
+        ),
     ],
 )
 def test_verify_blocks_a_run_without_a_completed_commit(
@@ -566,10 +569,13 @@ def test_verify_does_not_hang_on_a_fifo_swapped_in_before_the_open(
     first, _ledger = _drive(repo, home)
     artifact = home / "repos" / resolve_repository(repo).key / "runs" / first.story_id / name
 
+    swapped: list[Path] = []
+
     def swap_then_read(path: Path) -> bytes:
         if path == artifact:
             artifact.unlink()
             os.mkfifo(artifact)
+            swapped.append(path)
         return _read_bytes_nofollow(path)
 
     monkeypatch.setattr("verdict.story_lifecycle.verify_stage._read_bytes_nofollow", swap_then_read)
@@ -585,6 +591,7 @@ def test_verify_does_not_hang_on_a_fifo_swapped_in_before_the_open(
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
+    assert swapped == [artifact]
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "verification_incomplete"

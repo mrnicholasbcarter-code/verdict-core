@@ -571,7 +571,9 @@ def test_deliver_crash_after_publication_adopts_only_the_sealed_run(
     assert published.fields["evidence"]["ready"] is True
 
 
-@pytest.mark.parametrize("changed", [None, "receipt_digest", "pr_url", "ready", "missing"])
+@pytest.mark.parametrize(
+    "changed", [None, "receipt_digest", "pr_url", "branch", "ready", "missing"]
+)
 def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str | None
 ) -> None:
@@ -595,7 +597,12 @@ def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
         record.unlink()
         (record.parent / DELIVERY_DIGEST_FILE).unlink()
     elif changed:
-        values = {"pr_url": PR_URL + "0", "ready": False, "receipt_digest": "sha256:" + "0" * 64}
+        values = {
+            "pr_url": PR_URL + "0",
+            "branch": BRANCH + "0",
+            "ready": False,
+            "receipt_digest": "sha256:" + "0" * 64,
+        }
         raw = json.dumps(
             json.loads(record.read_bytes()) | {changed: values[changed]}, sort_keys=True
         ).encode()
@@ -610,6 +617,47 @@ def test_deliver_checks_the_record_when_a_finished_publish_is_replayed(
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "delivery_failed"
+
+
+@pytest.mark.parametrize(
+    ("returned", "recorded", "state"),
+    [
+        ("ci_red", "ci_red", StoryState.WAIT_CHECKS),
+        ("ci_red", "head_moved", StoryState.BLOCKED),
+        ("", "ci_red", StoryState.BLOCKED),
+    ],
+)
+def test_deliver_hands_a_draft_to_ci_repair_only_when_its_record_says_red(
+    tmp_path: Path, returned: str, recorded: str, state: StoryState
+) -> None:
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+
+    def deliverer(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        run_dir = Path(request.run_dir)
+        _write_delivery(run_dir, story_id=run_dir.name)
+        record = json.loads((run_dir / DELIVERY_FILE).read_bytes()) | {"ready_reason": recorded}
+        raw = json.dumps(record, sort_keys=True).encode()
+        (run_dir / DELIVERY_FILE).write_bytes(raw)
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest() + "\n"
+        (run_dir / DELIVERY_DIGEST_FILE).write_text(digest)
+        return DeliverOutcome(
+            DeliverStatus.DELIVERED,
+            pr_url=PR_URL,
+            branch=BRANCH,
+            run_id=run_dir.name,
+            ready=True,
+            ready_reason=returned,
+        )
+
+    port = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps([], deliverer=deliverer)
+    )
+    result, ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    assert result.state is state
+    if state is StoryState.BLOCKED:
+        block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+        assert block.fields["reason"] == "delivery_failed"
 
 
 def test_deliver_refusal_blocks_with_service_reason(tmp_path: Path) -> None:

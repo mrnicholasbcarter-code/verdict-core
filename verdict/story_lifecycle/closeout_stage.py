@@ -32,16 +32,7 @@ def make_closeout_port(
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         # Closeout evidence must be about the pull request whose merge was accepted.
-        waited = next(
-            (
-                entry.fields.get("evidence")
-                for entry in reversed(ctx.ledger.fold())
-                if entry.kind == "transition"
-                and entry.fields.get("event") == StoryEvent.MERGE_WAIT_STARTED.value
-            ),
-            None,
-        )
-        if not isinstance(waited, Mapping) or waited.get("pr_url") != record.pr_url:
+        if not _merge_accepted_for(record.pr_url, ctx):
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         observed = _observe_closeout(record.pr_url, root=root, deps=injected)
         if not isinstance(observed, Mapping):
@@ -62,6 +53,36 @@ def make_closeout_port(
         return None
 
     return _port
+
+
+def _merge_accepted_for(pr_url: str, ctx: StageContext) -> bool:
+    """True when both the last merge wait and the merge that ended it name this pull request."""
+    entries = ctx.ledger.fold()
+    wait = next(
+        (
+            entry
+            for entry in reversed(entries)
+            if entry.kind == "transition"
+            and entry.fields.get("event") == StoryEvent.MERGE_WAIT_STARTED.value
+        ),
+        None,
+    )
+    merge = next((entry for entry in reversed(entries) if entry.kind == "merge_observed"), None)
+    if wait is None or merge is None or merge.seq <= wait.seq:
+        return False
+    waited = wait.fields.get("evidence")
+    if not isinstance(waited, Mapping) or waited.get("pr_url") != pr_url:
+        return False
+    if merge.fields.get("pr_url"):
+        return bool(merge.fields["pr_url"] == pr_url)
+    # An older release recorded the number and repository instead of the URL.
+    number = _pr_number(pr_url)
+    repository = str(merge.fields.get("repository") or "").casefold()
+    return (
+        number is not None
+        and merge.fields.get("pr_number") == number
+        and repository == ctx.identity.repository.casefold()
+    )
 
 
 def _observe_closeout(

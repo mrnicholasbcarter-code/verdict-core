@@ -28,6 +28,7 @@ from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState, transition
 from verdict.story_run import (
     build_ports,
+    make_closeout_port,
     make_deliver_port,
     make_execute_port,
     make_plan_port,
@@ -277,6 +278,8 @@ def _drive(
             root=repo, home=home, issue=42, deps=_observe_deps(**(merge_overrides or {}))
         )
 
+    closeout_port = make_closeout_port(root=repo, home=home, issue=42, deps=_observe_deps())
+
     def start_run(story_id: str) -> Any:
         run_dir = home / "repos" / identity.key / "runs" / story_id
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -304,6 +307,8 @@ def _drive(
             return _start_merge_wait_now(ctx)
         if ctx.state is StoryState.WAIT_MERGE:
             return merge_port(ctx)
+        if ctx.state is StoryState.CLOSEOUT:
+            return closeout_port(ctx)
         return None
 
     stages: dict[StoryState, Any] = {
@@ -315,6 +320,7 @@ def _drive(
         StoryState.WAIT_CHECKS: dispatch,
         StoryState.READY: dispatch,
         StoryState.WAIT_MERGE: dispatch,
+        StoryState.CLOSEOUT: dispatch,
     }
     ports = Ports(
         FakeIntake(identity.repository),
@@ -638,6 +644,36 @@ def test_wait_merge_rejects_a_replaced_pull_request(tmp_path: Path) -> None:
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "evidence_missing"
+
+
+def test_takeover_never_closes_out_a_replaced_pull_request(tmp_path: Path) -> None:
+    """The delivery record changed after the merge was recorded but before the story moved."""
+    repo, home = tmp_path / "repo", tmp_path / "home"
+    _init_repo(repo)
+    first, ledger = _drive(repo, home)
+    recorded = {
+        "state": "MERGED",
+        "repository": "acme/widgets",
+        "base_branch": "main",
+        "pr_url": PR_URL,
+        "head": HEAD,
+        "consumed_head": HEAD,
+        "merge_commit": MERGE,
+        "merge_commit_on_base": True,
+    }
+    _crash_holding_the_lease(ledger, **recorded)
+    run_dir = home / "repos" / resolve_repository(repo).key / "runs" / first.story_id
+    _write_delivery(run_dir, story_id=first.story_id, pr_url=PR_URL + "0")
+    reads: list[str] = []
+    overrides = {"merge_reader": lambda url: reads.append(url)}
+    result, _ledger = _drive(repo, home, merge_overrides=overrides, stop_at=StoryState.CLOSEOUT)
+    # The merge itself was verified, so the story moves on; closeout refuses the new record.
+    assert result.state is StoryState.CLOSEOUT
+    result, ledger = _drive(repo, home, merge_overrides=overrides, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert block.fields["reason"] == "evidence_missing"
+    assert reads == []
 
 
 def test_takeover_does_not_replay_a_merge_from_an_ended_wait(tmp_path: Path) -> None:

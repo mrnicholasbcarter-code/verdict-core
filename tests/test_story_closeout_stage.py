@@ -55,21 +55,40 @@ def _port(monkeypatch: pytest.MonkeyPatch, root: Path) -> Any:
     return closeout_stage.make_closeout_port(root=root, home=root / "home", issue=1437)
 
 
-def _ctx(root: Path, *, waited_for: str = PR_URL) -> Any:
+OLD_MERGE = {"repository": "Acme/widgets", "pr_number": 1437}
+
+
+def _ctx(
+    root: Path, *, waited_for: str = PR_URL, merged: dict[str, Any] | None = None, late: bool = True
+) -> Any:
     ledger = StageLedger(root / "lifecycle", "story-id")
     waited = {"event": "merge_wait_started", "evidence": {"pr_url": waited_for}}
-    ledger.append("transition", waited, fence=1)
-    return SimpleNamespace(story_id="story-id", ledger=ledger)
+    rows = [("transition", waited), ("merge_observed", merged or {"pr_url": PR_URL})]
+    for kind, fields in rows if late else reversed(rows):
+        ledger.append(kind, fields, fence=1)
+    repository = SimpleNamespace(repository="acme/widgets")
+    return SimpleNamespace(story_id="story-id", ledger=ledger, identity=repository)
 
 
+@pytest.mark.parametrize(
+    "accepted",
+    [
+        {"waited_for": PR_URL + "0"},
+        {"merged": {"pr_url": PR_URL + "0"}},
+        {"merged": OLD_MERGE | {"pr_number": 14370}},
+        {"merged": OLD_MERGE | {"repository": "acme/other"}},
+        {"merged": {"repository": "acme/widgets"}},
+        {"late": False},
+    ],
+)
 def test_closeout_refuses_evidence_for_another_pull_request(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, accepted: dict[str, Any]
 ) -> None:
-    """The delivery record was replaced after the merge that the story accepted."""
+    """The accepted merge was of another pull request, or its identity cannot be shown."""
     root = tmp_path / "repo"
     root.mkdir()
     calls = _setup_observer(monkeypatch, root)
-    result = _port(monkeypatch, root)(_ctx(root, waited_for=PR_URL + "0"))
+    result = _port(monkeypatch, root)(_ctx(root, **accepted))
     assert result is not None and result.event is StoryEvent.BLOCK
     assert result.evidence["reason"] == "evidence_missing"
     assert calls == []
@@ -97,6 +116,16 @@ def test_closeout_passed_emits_checked_evidence_and_does_not_mutate_closeout_led
     assert calls[0][0:2] == ("check_dod", [f"docs/proof/dod/{STORY}.json"])
     assert calls[0][2]["timeout"] == 120
     assert ledger_file.read_bytes() == original_ledger
+
+
+def test_closeout_accepts_a_merge_recorded_by_an_older_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _setup_observer(monkeypatch, root)
+    result = _port(monkeypatch, root)(_ctx(root, merged=OLD_MERGE))
+    assert result is not None and result.event is StoryEvent.CLOSEOUT_PASSED
 
 
 def test_nonzero_check_dod_stays_in_closeout(

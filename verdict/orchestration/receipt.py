@@ -241,7 +241,7 @@ class EventLog:
                 continue
             try:
                 event = RunEvent.from_dict(json.loads(line))
-            except (ValueError, KeyError, TypeError) as exc:
+            except (ValueError, KeyError, TypeError, OverflowError) as exc:
                 raise OrchestrationError(f"{self.path}:{number}: corrupt event: {exc}") from exc
             if event.seq <= last:
                 raise OrchestrationError(
@@ -307,7 +307,7 @@ def _parse_events_bytes(raw: bytes, path_hint: Path) -> list[RunEvent]:
             continue
         try:
             event = RunEvent.from_dict(json.loads(line))
-        except (ValueError, KeyError, TypeError) as exc:
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
             if not has_trailing_newline and (number - 1) == last_nonempty_idx:
                 raise OrchestrationError(f"torn tail at line {number}") from exc
             raise OrchestrationError(f"{path_hint}:{number}: corrupt event: {exc}") from exc

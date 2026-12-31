@@ -165,7 +165,8 @@ def test_external_merge_requires_exact_recorded_head_and_records_event(tmp_path:
     assert ledger.fold()[-1].fields["event"] == "merge_observed"
 
 
-def test_merge_needs_a_wait_that_names_its_pull_request(tmp_path: Path):
+@pytest.mark.parametrize("url", [None, "https://github.com/acme/project/pull/1"])
+def test_merge_needs_a_wait_that_names_its_pull_request(tmp_path: Path, url: str | None):
     ledger = StageLedger(tmp_path, "story-unnamed-pull-request")
     kwargs = {"ledger": ledger, "fence": 1}
     wait = {"repository": "Acme/Project", "base_branch": "main", "head": "h1"}
@@ -181,10 +182,11 @@ def test_merge_needs_a_wait_that_names_its_pull_request(tmp_path: Path):
         "consumed_head": "h1",
         "merge_commit": "m",
         "merge_commit_on_base": True,
-    }
+    } | ({"pr_url": url} if url else {})
+    before = ledger.fold()
     with pytest.raises(InvalidTransitionError, match="merged_head_mismatch"):
         transition(StoryState.WAIT_MERGE, StoryEvent.MERGE_OBSERVED, merged, **kwargs)
-    assert not any(entry.kind == "merge_observed" for entry in ledger.fold())
+    assert ledger.fold() == before
 
 
 def test_old_merge_wait_cannot_override_later_story_state(tmp_path: Path):
