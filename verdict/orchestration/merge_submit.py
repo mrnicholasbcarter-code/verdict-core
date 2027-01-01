@@ -311,6 +311,8 @@ def _queue_clear(
                 "gh",
                 "api",
                 "graphql",
+                "--hostname",
+                "github.com",
                 "-f",
                 f"query={query}",
                 "-f",
@@ -361,7 +363,7 @@ def _live_evidence(
 
 
 def _read_github(runner: CommandRunner, path: str, cwd: Path) -> dict[str, Any]:
-    result = runner(["gh", "api", path], cwd)
+    result = runner(["gh", "api", path, "--hostname", "github.com"], cwd)
     if result.returncode != 0:
         return {}
     try:

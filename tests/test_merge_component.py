@@ -114,6 +114,7 @@ class Bench:
         return 0
 
     def runner(self, argv: Any, cwd: Path | None = None) -> Any:
+        assert argv[3:5] == ["--hostname", "github.com"]
         body = {
             "data": {
                 "repository": {
@@ -668,6 +669,7 @@ def test_confirmed_merge_releases_hold_for_another_pr(bench: Bench) -> None:
     original = bench.runner
 
     def runner(argv: Any, cwd: Path | None = None) -> Any:
+        assert argv[3:5] == ["--hostname", "github.com"]
         if argv[2] == "repos/org/repo/pulls/9":
             pull = {
                 "number": 9,
