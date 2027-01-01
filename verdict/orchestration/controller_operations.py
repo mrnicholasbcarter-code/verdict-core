@@ -51,6 +51,10 @@ class DispatchCheckError(RuntimeError):
     """A final durable dispatch check refused to start the worker."""
 
 
+class ExposureCheckError(RuntimeError):
+    """Exposure persistence failed at the final executor send boundary."""
+
+
 def process_identity(pid: int) -> dict[str, Any] | None:
     """Read Linux boot/start/session identity; a vanished process is absent."""
     try:
@@ -370,7 +374,7 @@ async def bounded_executor_call(
     effort: Any = EFFORT_OMITTED,
     run_id: str | None = None,
     node_id: str | None = None,
-    before_send: Callable[[], None] | None = None,
+    before_send: Callable[[], str | None] | None = None,
 ) -> WorkerTerminal:
     """Bound the whole initial/repair call, including direct HTTP multi-phase I/O.
 
@@ -407,11 +411,22 @@ async def bounded_executor_call(
                 model=route_id,
                 duration_seconds=time.monotonic() - started,
             )
-    started = time.monotonic()
 
     async def invoke() -> WorkerTerminal:
         if before_send is not None:
-            before_send()
+            try:
+                reason = before_send()
+            except DispatchCheckError:
+                raise
+            except Exception as exc:
+                raise ExposureCheckError(str(exc)) from exc
+            if reason is not None:
+                return WorkerTerminal(
+                    ok=False,
+                    error=f"exposure_refused: {reason}",
+                    model=route_id,
+                    duration_seconds=time.monotonic() - started,
+                )
         return await run_executor(
             executor,
             prompt,

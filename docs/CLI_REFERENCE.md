@@ -963,15 +963,11 @@ Issues (exit `1`):
 - Missing required credential.
 - Documentation preflight did not pass, unless it is network-only (see below),
   or timed out (`--preflight-timeout`).
-- Installed services: the identify, prime-sync and hourly acceptance timers
+- Installed services: the identify and hourly acceptance timers
   missing, inactive or failed; a failed or stale metadata refresh. Each row
   ends with its repair (`verdict identify install-service`,
   `verdict acceptance install-service`, `verdict metadata install-service` or
-  `verdict metadata refresh`). A missing prime-sync timer names
-  `verdict harness prime install-service` (see
-  [harnesses.md](guides/harnesses.md)), an inactive one
-  `systemctl --user enable --now verdict-prime-sync.timer`, a failed one
-  `verdict harness prime sync-models`.
+  `verdict metadata refresh`). Doctor does not query the optional Prime sync timer or service.
 - An `index.lock` in the installed-main worktree: 600 s or older is an issue, younger is a note.
   The row gives the path and age, names every visible thread with the lock open (`pid P tid T ('command')`).
   If none are visible, it says `no holder found`. Neither Verdict nor the suggested
@@ -989,8 +985,7 @@ Issues (exit `1`):
   answering `http://127.0.0.1:8000/health`, or with a probe that raises
   (`systemctl --user restart verdict-serve.service`); `~/.prime/agent/models.json`
   missing (`--allow host.prime-registry`), without `providers.omniroute` or
-  without models (`verdict harness prime sync-models`); a failing
-  `verdict-prime-sync.service`.
+  without models (`verdict harness prime sync-models`).
 
 Warnings (exit unaffected):
 

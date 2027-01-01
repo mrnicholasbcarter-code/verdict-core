@@ -20,11 +20,33 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from verdict import doctor_diagnostics as dd
 
 REPO_ROOT = Path(dd.__file__).resolve().parent.parent
 CONFIGURED_PACKAGE = Path(dd.__file__).resolve().parent
 PRIME_SYNC = "verdict-prime-sync.service"
+
+
+def test_doctor_never_queries_retired_prime_sync() -> None:
+    queried = []
+
+    def props(unit: str) -> dict[str, str]:
+        queried.append(unit)
+        return {}
+
+    dd.service_code_path_rows(unit_props=props)
+    dd.installed_runtime_rows(unit_props=props)
+    assert "verdict-serve.service" in queried
+    assert PRIME_SYNC not in queried
+    assert "verdict-prime-sync.timer" not in queried
+
+
+@pytest.fixture
+def historical_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Exercise the original shadowing incident without tracking this retired unit on hosts.
+    monkeypatch.setattr(dd, "_SERVICE_CODE_PATH_UNITS", ((PRIME_SYNC, "Prime-sync code path"),))
 
 
 def _fake_unit_props(
@@ -53,6 +75,7 @@ def _fake_unit_props(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("historical_unit")
 def test_prime_sync_row_fails_when_working_directory_shadows_configured_package(
     tmp_path: Path,
 ) -> None:
@@ -72,6 +95,7 @@ def test_prime_sync_row_fails_when_working_directory_shadows_configured_package(
     assert str(CONFIGURED_PACKAGE) in row["detail"]
 
 
+@pytest.mark.usefixtures("historical_unit")
 def test_prime_sync_row_ok_when_working_directory_matches_configured_package() -> None:
     rows = dd.service_code_path_rows(unit_props=_fake_unit_props(working_directory=str(REPO_ROOT)))
 
@@ -83,6 +107,7 @@ def test_prime_sync_row_ok_when_working_directory_matches_configured_package() -
     assert str(CONFIGURED_PACKAGE) in row["detail"]
 
 
+@pytest.mark.usefixtures("historical_unit")
 def test_prime_sync_row_skipped_when_unit_not_loaded() -> None:
     rows = dd.service_code_path_rows(
         unit_props=_fake_unit_props(working_directory=str(REPO_ROOT), load_state="not-found")
@@ -91,6 +116,7 @@ def test_prime_sync_row_skipped_when_unit_not_loaded() -> None:
     assert rows == []
 
 
+@pytest.mark.usefixtures("historical_unit")
 def test_prime_sync_row_fails_when_interpreter_cannot_import_verdict(tmp_path: Path) -> None:
     rows = dd.service_code_path_rows(
         unit_props=_fake_unit_props(
@@ -103,6 +129,7 @@ def test_prime_sync_row_fails_when_interpreter_cannot_import_verdict(tmp_path: P
     assert "could not resolve" in rows[0]["detail"]
 
 
+@pytest.mark.usefixtures("historical_unit")
 def test_prime_sync_row_fails_when_working_directory_is_missing() -> None:
     rows = dd.service_code_path_rows(
         unit_props=lambda unit: {

@@ -369,6 +369,60 @@ def test_every_attempt_links_verified_checker_without_rewriting_receipts(
     assert (run_dir / "receipt.json").read_bytes() == receipt_bytes
 
 
+def test_legacy_null_profile_digest_joins_only_exact_no_lineage_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+
+    from verdict.orchestration.receipt import write_run_receipt
+    from verdict.outcome_shadow import load_checked_attempts
+
+    store = tmp_path / "verdict-home"
+    monkeypatch.setenv("VERDICT_HOME", str(store))
+    run_dir = _s09_run(tmp_path / "runs")
+    write_run_receipt(run_dir)
+    ledger = attempt_records_path(store)
+    rows = _ledger_rows(store)
+    for row in rows:
+        if row["record_kind"] == "checker_result":
+            row["profile_digest"] = None
+    ledger.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    joined, rejected = load_checked_attempts(
+        run_dir, store_dir=store, as_of=datetime(2026, 10, 20, tzinfo=timezone.utc)
+    )
+    assert {(j.node_id, j.attempt_id) for j in joined} == {("a", "2"), ("b", "1")}
+    assert not rejected
+
+    # Early cutoff rejects the unchanged legacy rows as future.
+    early = datetime(2026, 10, 18, tzinfo=timezone.utc)
+    joined, rejected = load_checked_attempts(run_dir, store_dir=store, as_of=early)
+    assert joined == ()
+    assert len([r for r in rejected if r["reason"] == "future"]) == 2
+
+    # A duplicate legacy row is rejected without changing the original rows.
+    checkers = [r for r in rows if r["record_kind"] == "checker_result"]
+    ledger.write_text(
+        "".join(json.dumps(r) + "\n" for r in [*rows, dict(checkers[0])]), encoding="utf-8"
+    )
+    joined, rejected = load_checked_attempts(
+        run_dir, store_dir=store, as_of=datetime(2026, 10, 20, tzinfo=timezone.utc)
+    )
+    assert {(j.node_id, j.attempt_id) for j in joined} == {("a", "2"), ("b", "1")}
+    assert len([r for r in rejected if r["reason"] == "duplicate"]) == 1
+
+    # Non-null profile digests on the original rows are rejected as tampered.
+    for row in rows:
+        if row["record_kind"] == "checker_result":
+            row["profile_digest"] = "sha256:" + "0" * 64
+    ledger.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    joined, rejected = load_checked_attempts(
+        run_dir, store_dir=store, as_of=datetime(2026, 10, 20, tzinfo=timezone.utc)
+    )
+    assert joined == ()
+    assert len([r for r in rejected if r["reason"] == "tampered"]) == 2
+
+
 def test_short_write_never_leaves_a_torn_ledger_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

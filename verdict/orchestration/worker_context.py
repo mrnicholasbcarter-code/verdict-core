@@ -305,6 +305,8 @@ class WorkerPrompt:
     context: WorkerContext
     mandatory_prompt_tokens: int
     mandatory_prompt_bytes: int
+    #: The builder's declared identity (#1591). Never derived from ``text``.
+    prompt_id: str | None = None
 
     def evidence(self) -> dict[str, Any]:
         pack = self.context.pack

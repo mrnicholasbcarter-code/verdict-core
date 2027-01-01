@@ -610,7 +610,10 @@ def load_checked_attempts(
             reason = "checker_digest_mismatch"
         elif want is None:
             reason = "scope_mismatch"
-        elif row != want.to_dict():
+        # Legacy rows omitted profile_digest; accept only that exact projection.
+        elif row != want.to_dict() and not (
+            want.variant_digest is None and row == {**want.to_dict(), "profile_digest": None}
+        ):
             reason = "tampered"
         elif checked_at is None or checked_at > cutoff:
             reason = "future"

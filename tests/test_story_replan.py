@@ -298,6 +298,7 @@ def test_ambiguous_or_stale_proof_never_clears(
     "case",
     [
         "dispatch",
+        "exposure",
         "selection",
         "attempt",
         "route",
@@ -336,9 +337,9 @@ def test_even_verified_receipts_need_positive_preflight_proof(
     path = run.run_dir / "events.jsonl"
     events = [json.loads(line) for line in path.read_bytes().splitlines()]
     rows = {e["type"]: e for e in events}
-    if case == "dispatch":
+    if case in ("dispatch", "exposure"):
         rows["understand"].update(
-            type="dispatch", node_id="widget", data={"route_id": "cc/x", "attempt": 1}
+            type=case, node_id="widget", data={"route_id": "cc/x", "attempt": 1}
         )
     elif case == "selection":
         rows["eligibility"]["data"]["selected"] = "cc/x"

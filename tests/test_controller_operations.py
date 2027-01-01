@@ -278,6 +278,102 @@ def test_contained_cleanup_precedes_pending_or_lock_error(
     assert killed == ["token"]
 
 
+def test_before_send_runs_after_worker_contract_guard(tmp_path: Path, monkeypatch: Any) -> None:
+    from verdict.orchestration import model_preflight
+    from verdict.orchestration.contracts import WorkerTerminal
+
+    class SpyExecutor:
+        calls = 0
+
+        async def run(self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float):
+            self.calls += 1
+            return WorkerTerminal(ok=True, model=route_id)
+
+    monkeypatch.setattr(model_preflight, "contract_for_executor", lambda *args, **kwargs: object())
+    monkeypatch.setattr(
+        model_preflight, "contract_already_qualified", lambda *args, **kwargs: False
+    )
+    before_send_calls: list[str] = []
+    terminal = asyncio.run(
+        operations.bounded_executor_call(
+            SpyExecutor(),
+            "test",
+            route_id="fake",
+            cwd=tmp_path,
+            timeout_seconds=1,
+            run_dir=None,
+            phase="worker",
+            attempt_id="worker-1",
+            before_send=lambda: before_send_calls.append("called") or None,
+        )
+    )
+    assert terminal.error == "preflight_refused"
+    assert before_send_calls == []
+
+
+def test_before_send_waits_for_scheduled_executor(tmp_path: Path, monkeypatch: Any) -> None:
+    from verdict.orchestration import model_preflight
+    from verdict.orchestration.contracts import WorkerTerminal
+
+    order = []
+
+    class SpyExecutor:
+        async def run(self, *args: Any, **kwargs: Any) -> WorkerTerminal:
+            order.append("run")
+            return WorkerTerminal(ok=True)
+
+    async def schedule(coro: Any, timeout: float) -> WorkerTerminal:
+        order.append("scheduled")
+        return await coro
+
+    monkeypatch.setattr(model_preflight, "contract_for_executor", lambda *args, **kwargs: object())
+    monkeypatch.setattr(model_preflight, "contract_already_qualified", lambda *args, **kwargs: True)
+    monkeypatch.setattr(asyncio, "wait_for", schedule)
+    asyncio.run(
+        operations.bounded_executor_call(
+            SpyExecutor(),
+            "test",
+            route_id="fake",
+            cwd=tmp_path,
+            timeout_seconds=1,
+            run_dir=None,
+            phase="worker",
+            attempt_id="worker-1",
+            before_send=lambda: order.append("expose"),
+        )
+    )
+    assert order == ["scheduled", "expose", "run"]
+
+
+def test_before_send_exception_is_preserved(tmp_path: Path, monkeypatch: Any) -> None:
+    from verdict.orchestration import model_preflight
+
+    class SpyExecutor:
+        async def run(self, *args: Any, **kwargs: Any):
+            raise AssertionError("executor must not be called")
+
+    monkeypatch.setattr(model_preflight, "contract_for_executor", lambda *args, **kwargs: object())
+    monkeypatch.setattr(model_preflight, "contract_already_qualified", lambda *args, **kwargs: True)
+
+    def fail() -> None:
+        raise operations.ExposureCheckError("append uncertain")
+
+    with pytest.raises(operations.ExposureCheckError, match="append uncertain"):
+        asyncio.run(
+            operations.bounded_executor_call(
+                SpyExecutor(),
+                "test",
+                route_id="fake",
+                cwd=tmp_path,
+                timeout_seconds=1,
+                run_dir=None,
+                phase="worker",
+                attempt_id="worker-1",
+                before_send=fail,
+            )
+        )
+
+
 def test_bounded_executor_call_times_out_whole_call(tmp_path: Path) -> None:
     from verdict.orchestration.contracts import WorkerTerminal
 

@@ -102,13 +102,9 @@ def _hermetic_timer_state(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
 def _hermetic_service_code_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """No doctor test reads the host's tracked units or runs their interpreter (BOD-428).
 
-    ``service_code_path_rows`` runs ``systemctl --user show`` and then the
-    unit's ExecStart interpreter. On a host where verdict-prime-sync.service
-    is loaded, its row depends on that unit and on this process's env: with
-    ``PYTHONPATH`` pointing at a worktree, the neutral-cwd import resolves to
-    the worktree, the row fails and doctor exits 1. An empty property map is
-    the CI runner state (unit not loaded, row skipped). The check itself is
-    covered with injected units in ``test_doctor_service_code_path.py``.
+    A worktree on ``PYTHONPATH`` can change what a unit's interpreter imports.
+    An empty property map models a CI runner with no loaded units. The code-path
+    tests inject their own tracked units in ``test_doctor_service_code_path.py``.
     """
     monkeypatch.setattr(dd, "_systemctl_show_props", _no_tracked_unit_loaded)
 
@@ -1266,6 +1262,8 @@ def test_cli_memory_docs_json_reports_repaired_state(
 
 def _doctor_healthy_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Shared fixture: a fully healthy host for doctor exit-code tests."""
+    # This host has no optional OpenCode installation; never inspect the developer's PATH.
+    monkeypatch.setenv("VERDICT_OPENCODE_BIN", str(tmp_path / "absent-opencode"))
     cfg_dir = tmp_path / ".config" / "verdict"
     cfg_dir.mkdir(parents=True)
     (cfg_dir / "verdict.yaml").write_text(

@@ -893,6 +893,9 @@ def test_a_head_move_after_authorization_stops_before_worker_dispatch(
     assert authorized == ["one"]
     assert result.state is StoryState.BLOCKED
     assert not live.log.exists()
+    runs = live.ledger.directory.parents[2] / "runs" / live.ledger.directory.name
+    events = [json.loads(line) for line in (runs / "events.jsonl").read_text().splitlines()]
+    assert not [e for e in events if e["type"] == "exposure"]
     assert [blocker["code"] for blocker in children["one"]["blockers"]] == ["stale_head"]
 
 

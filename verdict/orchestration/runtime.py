@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import functools
 import hashlib
 import inspect
 import json
@@ -32,7 +33,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Future
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, cast
@@ -80,6 +81,7 @@ from verdict.orchestration.contracts import (
 )
 from verdict.orchestration.controller_operations import (
     DispatchCheckError,
+    ExposureCheckError,
     OwnershipError,
     bounded_executor_call,
     operation_scope,
@@ -111,8 +113,14 @@ from verdict.orchestration.health_cache import (
     HealthCache,
     default_cache_path,
 )
+from verdict.orchestration.model_preflight import PREFLIGHT_VERSION
 from verdict.orchestration.opencode_denial import PERMANENT_DENIAL_CODES
-from verdict.orchestration.recovery import RecoveryBudget, provider_error_policy_status
+from verdict.orchestration.receipt import ExposureRefusedError, capture_producer
+from verdict.orchestration.recovery import (
+    CLASSIFIER_VERSION,
+    RecoveryBudget,
+    provider_error_policy_status,
+)
 from verdict.orchestration.repo_gates import RepoGate, describe_gates, discover_repo_gates
 from verdict.orchestration.research_metrics import (
     measure_research_duplication,
@@ -151,6 +159,7 @@ from verdict.paths import verdict_home
 from verdict.relay import admission_proof, dispatch_scope
 from verdict.security import redact_text
 from verdict.subagent_selection import CONTEXT_LENGTH_CATEGORY
+from verdict.variants import EXPOSURE_EVENT, UnsafeExposureError, build_exposure, canonical_digest
 
 # Serve-denial recovery: run-scoped cooldowns, in seconds (never persisted).
 _DENIAL_PREFIX_COOLDOWN_S = 300.0
@@ -380,6 +389,26 @@ def node_profile_digest(node: WorkNode) -> str:
     }
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def runtime_policy_digest(policy: RuntimePolicy) -> str:
+    """Identity of the limits and code versions a run is controlled by (#1591)."""
+    values: dict[str, Any] = {}
+    for item in fields(policy):
+        value = getattr(policy, item.name)
+        values[item.name] = (
+            sorted(v.value for v in value) if isinstance(value, frozenset) else value
+        )
+    return canonical_digest(
+        {"policy": values, "classifier": CLASSIFIER_VERSION, "preflight": PREFLIGHT_VERSION}
+    )
+
+
+@functools.lru_cache(maxsize=1)
+def _running_revision() -> str | None:
+    """The commit this process was started from; a later checkout does not change it."""
+    revision = capture_producer()["git_sha"]
+    return revision if isinstance(revision, str) else None
 
 
 def _revocation_epoch(scope: DispatchScope) -> int:
@@ -804,7 +833,10 @@ class DagRuntime:
         dispatch_authority: DispatchAuthority | None = None,
         model_rows: Mapping[str, Mapping[str, Any]] | None = None,
         handoffs: WorkerHandoffs | None = None,
+        executor_label: Callable[[object], str] = lambda executor: type(executor).__name__,
     ) -> None:
+        self.executor_label = executor_label
+        self._verdict_revision: str | None = None  # read once when the run starts
         self.repo, self.run_dir, self.graph = repo, run_dir, graph
         self.handoffs = handoffs
         self.dispatch_authority = dispatch_authority
@@ -1246,6 +1278,7 @@ class DagRuntime:
         started = time.monotonic()
         self._run_started_monotonic = started
         self._base_sha = await self.git.head() if self.base_ref == "HEAD" else self.base_ref
+        self._verdict_revision = await asyncio.to_thread(_running_revision)
         self.events.emit(
             "topology",
             topology=self.graph.topology.value,
@@ -2730,9 +2763,15 @@ class DagRuntime:
                         self._set(run, NodeState.BLOCKED, reason=problem)
                         await self.git.remove_worktree(worktree)
                         return True  # nothing was sent; do not reselect or retry
-                previous_dispatched_attempt = run.dispatched_attempt
-                origin_pinned = False  # the executor's run() takes over the pin
-                run.dispatched_attempt = run.attempt
+
+                def before_send() -> str | None:
+                    nonlocal origin_pinned
+                    reason = self._expose(run, plan, budget, hydrated, worktree)
+                    if reason is None:
+                        origin_pinned = False  # executor.run now owns the pin
+                        run.dispatched_attempt = run.attempt
+                    return reason
+
                 try:
                     terminal = await self._execute(
                         prompt,
@@ -2743,11 +2782,32 @@ class DagRuntime:
                         effort=run.chosen_effort
                         if run.effort_route_id == run.route_id and run.effort_attempt == run.attempt
                         else EFFORT_OMITTED,
+                        before_send=before_send,
                     )
                 except DispatchCheckError as exc:
                     reason = str(exc)
-                    run.dispatched_attempt = previous_dispatched_attempt
-                    origin_pinned = True
+                    run.reason = reason
+                    self._set(run, NodeState.BLOCKED, reason=reason)
+                    await self.git.remove_worktree(worktree)
+                    return True
+                if origin_pinned and terminal.error == "preflight_refused":
+                    terminal = replace(
+                        terminal, error="exposure_refused: final worker contract was not qualified"
+                    )
+                if (
+                    origin_pinned
+                    and terminal.error
+                    and terminal.error.startswith("exposure_refused:")
+                ):
+                    reason = terminal.error
+                    self._record_failure(
+                        run,
+                        terminal,
+                        failures,
+                        failure=FailureClassification(
+                            "exposure_refused", "BLOCK", 0, "none", reason
+                        ),
+                    )
                     run.reason = reason
                     self._set(run, NodeState.BLOCKED, reason=reason)
                     await self.git.remove_worktree(worktree)
@@ -3246,6 +3306,54 @@ class DagRuntime:
             # Research persistence is advisory; a run must never fail because of it.
             pass
 
+    def _expose(
+        self,
+        run: NodeRun,
+        plan: ContextPlan,
+        budget: int,
+        hydrated: str | WorkerPrompt,
+        worktree: Path,
+    ) -> str | None:
+        """Commit what this attempt is about to run with; the reason when it was refused.
+
+        Observes the dispatch, never changes it. A failed or uncertain append raises, like
+        every other event, so the worker is not called and the append is not repeated.
+        """
+        pick = getattr(self.executor, "executor_for_node", None)
+        executor = pick(run.node.node_id) if callable(pick) else self.executor
+        gates: Any = {"disabled": True}
+        if self.policy.run_repo_gates:
+            try:
+                gates = describe_gates(discover_repo_gates(worktree))
+            except ValueError:
+                gates = None
+        settings = {
+            "route": run.route_id,
+            "capability_tier": run.last_selected_tier,
+            "policy": runtime_policy_digest(self.policy),
+            "context_strategy": canonical_digest(
+                [plan.retrieval_algorithm, plan.retrieval_version, plan.token_budget]
+            ),
+            "context_budget_bytes": budget,
+            "prompt": hydrated.prompt_id if isinstance(hydrated, WorkerPrompt) else None,
+            "repo_gates": None if gates is None else canonical_digest(gates),
+            "verification_command": canonical_digest(list(run.node.verification_command)),
+            "executor": self.executor_label(executor),
+            "executor_version": getattr(executor, "pinned_version", None),
+            "tools": None,  # no executor declares its tool names yet
+        }
+        try:
+            exposure = build_exposure(
+                settings,
+                attempt=run.attempt,
+                verdict_revision=self._verdict_revision,
+                work_base=run.worktree_base,
+            )
+            self.events.emit(EXPOSURE_EVENT, run.node.node_id, **exposure)
+        except (UnsafeExposureError, ExposureRefusedError) as exc:
+            return str(exc)
+        return None
+
     async def _execute(
         self,
         prompt: str,
@@ -3255,6 +3363,7 @@ class DagRuntime:
         node_id: str,
         attempt: int,
         effort: Any = EFFORT_OMITTED,
+        before_send: Callable[[], str | None] | None = None,
     ) -> WorkerTerminal:
         timeout_seconds = min(float(self.policy.attempt_timeout_seconds), 900.0)
 
@@ -3269,6 +3378,10 @@ class DagRuntime:
                 raise DispatchCheckError(f"{type(exc).__name__}: {exc}") from exc
             if problem:
                 raise DispatchCheckError(problem)
+
+        def final_check() -> str | None:
+            check_dispatch()  # ownership first: a refused dispatch records no exposure
+            return before_send() if before_send is not None else None
 
         try:
             return await bounded_executor_call(
@@ -3285,9 +3398,9 @@ class DagRuntime:
                 # and ``graph.json`` carry it); an executor that signs a credential binds it.
                 run_id=self.run_dir.name,
                 node_id=node_id,
-                before_send=check_dispatch,
+                before_send=final_check,
             )
-        except DispatchCheckError:
+        except (DispatchCheckError, ExposureCheckError):
             raise
         except OwnershipError as exc:
             return WorkerTerminal(

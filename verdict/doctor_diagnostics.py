@@ -1524,15 +1524,9 @@ def first_run_status(row: Mapping[str, str], *, configured: bool) -> str:
 
 
 def installed_service_rows(
-    *,
-    now: datetime | None = None,
-    timer_state: Callable[[str], dict[str, Any]] | None = None,
-    prime_installed: Callable[[], bool] | None = None,
+    *, now: datetime | None = None, timer_state: Callable[[str], dict[str, Any]] | None = None
 ) -> list[dict[str, str]]:
     """Doctor rows for each background systemd unit and the health cache.
-
-    Prime Agent is optional: a missing prime-sync timer on a host without the
-    Prime binary is ``not-installed`` (never ok, never an issue).
 
     A missing or inactive timer, an ``is-failed`` unit, or a health cache
     that is too stale or empty to be useful are all reported with ``status:
@@ -1549,43 +1543,26 @@ def installed_service_rows(
     injected_timer_state = timer_state
     timer_state = timer_state or _real_timer_state
     rows: list[dict[str, str]] = []
-    for unit, label in (
-        (TIMER, "Identify timer"),
-        (SCREEN_TIMER, "Identify screen timer"),
-        ("verdict-prime-sync.timer", "Prime-sync timer"),
-    ):
-        state = (
-            (injected_timer_state or identify_timer_state)(unit)
-            if unit in {TIMER, SCREEN_TIMER}
-            else timer_state(unit)
-        )
+    for unit, label in ((TIMER, "Identify timer"), (SCREEN_TIMER, "Identify screen timer")):
+        state = (injected_timer_state or identify_timer_state)(unit)
         failed = state.get("state") != "active" or state.get("result") not in {
             None,
             "unknown",
             "success",
         }
-        facts = f"{unit} is {state.get('state', 'unknown')}"
-        if unit in {TIMER, SCREEN_TIMER}:
-            command = (
-                "identify --passive --json --save-report --refresh-health-cache"
-                if unit == TIMER
-                else "identify --screen"
-            )
-            facts += f"; command verdict {command}"
-            facts += (
-                f"; last attempt {state.get('last_trigger', 'unknown')}; "
-                f"last completion {state.get('last_completion', 'unknown')}; "
-                f"result {state.get('result', 'unknown')}; next run {state.get('next_run', 'unknown')}"
-            )
-            if failed:
-                facts += "; repair: verdict identify install-service"
-        elif state.get("state") == "missing" and not _prime_present(prime_installed):
-            from verdict.setup_host import NOT_INSTALLED, PRIME_OPTIONAL_DETAIL
-
-            rows.append({"label": label, "status": NOT_INSTALLED, "detail": PRIME_OPTIONAL_DETAIL})
-            continue
-        elif failed:
-            facts += _prime_sync_timer_repair(str(state.get("state", "unknown")))
+        command = (
+            "identify --passive --json --save-report --refresh-health-cache"
+            if unit == TIMER
+            else "identify --screen"
+        )
+        facts = f"{unit} is {state.get('state', 'unknown')}; command verdict {command}"
+        facts += (
+            f"; last attempt {state.get('last_trigger', 'unknown')}; "
+            f"last completion {state.get('last_completion', 'unknown')}; "
+            f"result {state.get('result', 'unknown')}; next run {state.get('next_run', 'unknown')}"
+        )
+        if failed:
+            facts += "; repair: verdict identify install-service"
         rows.append({"label": label, "status": "failed" if failed else "ok", "detail": facts})
     rows.append(_acceptance_timer_row(timer_state))
     rows.append(_docs_refresh_timer_row(injected_timer_state))
@@ -1709,14 +1686,6 @@ def installed_service_rows(
     rows.append(health_cache_row(now=now))
     rows.append(arena_snapshot_row(now=now))
     return rows
-
-
-def _prime_present(probe: Callable[[], bool] | None) -> bool:
-    if probe is not None:
-        return probe()
-    from verdict.harness_prime import binary_installed
-
-    return binary_installed()
 
 
 def _prime_sync_timer_repair(state: str) -> str:
@@ -2425,7 +2394,7 @@ def arena_snapshot_row(*, now: datetime | None = None) -> dict[str, str]:
 # at a stale checkout), and retargeting it is deferred until the FREE-only
 # spend filter exists; it will be added to this tuple after the unit is
 # reinstalled from the main repo.
-_SERVICE_CODE_PATH_UNITS = (("verdict-prime-sync.service", "Prime-sync code path"),)
+_SERVICE_CODE_PATH_UNITS: tuple[tuple[str, str], ...] = ()
 
 _EXECSTART_PATH_RE = re.compile(r"path=([^;]+)")
 
@@ -2830,7 +2799,6 @@ _RUNTIME_UNITS = (
     "verdict-prove-at-rest.service",
     "verdict-census.service",
     "verdict-acceptance.service",
-    "verdict-prime-sync.service",
     "verdict-metadata-refresh.service",
     "verdict-serve.service",
 )
