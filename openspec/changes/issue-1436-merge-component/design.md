@@ -16,10 +16,11 @@ Non-goals: collecting the missing evidence, turning the switch on, train assembl
 - **Record before sending.** The claim says submitted before the command runs, so an interruption cannot cause a second send.
 - **An unresolved attempt stops the others.** Stricter than A6 needs after proof mode.
 - **The token must be in the merge identity's own `hosts.yml`.** Otherwise `gh` may use a token from the system keyring.
+- **Confirm before releasing the repository-wide hold.** A successful command can enqueue instead of merging, so GitHub must confirm the same repository, pull request and head merged.
 
 ## Risks / Trade-offs
 
-- `gh pr merge` on a branch with a merge queue enables auto-merge, which ADR-052 forbids. Whatever collects the required checks must refuse a merge queue.
+- `gh pr merge` on a branch with a merge queue can enable auto-merge or enqueue, which ADR-052 forbids. The submitter refuses if the pull request's queue status is enabled or unreadable.
 - The policy and claims are files owned by the user that runs Verdict. A worker under the same user could write them. The isolation guard has no evidence and refuses until that is solved.
 
 ## Security / trust implications

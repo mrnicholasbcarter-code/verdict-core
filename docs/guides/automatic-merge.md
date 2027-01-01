@@ -39,10 +39,10 @@ All are under `repos/<repository>/merge/` in the Verdict home, outside every che
 
 `fingerprint` is the SHA-256 of `{"account_id":...,"public_key":...}`. The signature is over `{"account_id","nonce","policy_sha256","binding"}`. Both use JSON with sorted keys and no spaces, so a change to the policy cancels every grant.
 
-`merge_identity_dir` is a `gh` configuration directory for a separate, least-privilege account. Its `hosts.yml` must hold that account's token.
+`merge_identity_dir` is a `gh` configuration directory outside every registered worktree for a separate, least-privilege account. Its `hosts.yml` must hold that account's token, which is reread and passed to `gh` at submission.
 
-Do not use this on a branch with a merge queue: there `gh pr merge` turns on GitHub's auto-merge, which ADR-052 forbids.
+Verdict refuses if GitHub reports a merge queue on the pull request's base, or cannot establish that there is none: there `gh pr merge` can enable auto-merge or enqueue rather than merge, which ADR-052 forbids.
 
 ## An unresolved attempt
 
-If a command failed, or Verdict stopped before it knew the result, no other merge is sent. Read the pull request on GitHub, then set `"state": "abandoned"` in that claim file. Do not delete a claim: it is what stops a signed grant being used twice.
+No other merge is sent until GitHub confirms the claimed repository, pull request and head merged, even if the command returned success. If the result cannot be confirmed, read the pull request on GitHub, then set `"state": "abandoned"` in that claim file after resolving it. Do not delete a claim: it is what stops a signed grant being used twice.

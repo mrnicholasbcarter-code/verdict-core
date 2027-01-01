@@ -113,6 +113,23 @@ class Bench:
         self.submissions.append((repository, pr, head, identity))
         return 0
 
+    def runner(self, argv: Any, cwd: Path | None = None) -> Any:
+        body = {
+            "data": {
+                "repository": {
+                    "nameWithOwner": "org/repo",
+                    "pullRequest": {
+                        "number": 17,
+                        "state": "OPEN",
+                        "headRefOid": HEAD,
+                        "baseRefName": "main",
+                        "isMergeQueueEnabled": False,
+                    },
+                }
+            }
+        }
+        return SimpleNamespace(returncode=0, stdout=json.dumps(body), stderr="")
+
     def attempt(
         self, collect: Callable[[], dict[str, Any]] | None = None, submitter: Any = None
     ) -> merge_submit.MergeAttempt:
@@ -122,6 +139,7 @@ class Bench:
             head_sha=HEAD,
             collect=collect or (lambda: dict(self.live)),
             submitter=submitter or self.submit,
+            runner=self.runner,
         )
 
     def claim(self) -> dict[str, Any] | None:
@@ -424,6 +442,10 @@ def test_the_command_is_pinned_and_uses_only_the_merge_identity(
     monkeypatch.setenv("GH_TOKEN", "operator-token")
     monkeypatch.setenv("GITHUB_TOKEN", "operator-token")
     monkeypatch.setattr(merge_submit.subprocess, "run", run)
+    (tmp_path / "id").mkdir()
+    (tmp_path / "id" / "hosts.yml").write_text(
+        "github.com:\n  oauth_token: dedicated-test-token\n", encoding="utf-8"
+    )
 
     assert merge_submit.gh_squash_merge("org/repo", 17, HEAD, tmp_path / "id", tmp_path) == 0
     assert seen["argv"] == [
@@ -438,7 +460,8 @@ def test_the_command_is_pinned_and_uses_only_the_merge_identity(
         HEAD,
     ]
     assert seen["env"]["GH_CONFIG_DIR"] == str(tmp_path / "id")
-    assert not {"GH_TOKEN", "GITHUB_TOKEN"} & seen["env"].keys()
+    assert seen["env"]["GH_TOKEN"] == "dedicated-test-token"
+    assert "GITHUB_TOKEN" not in seen["env"]
     assert seen["cwd"] == tmp_path and seen["timeout"] > 0
 
 
@@ -499,6 +522,21 @@ def test_a_used_grant_cannot_be_replayed_on_another_pull_request(bench: Bench) -
         },
     )
 
+    def confirmed(argv: Any, cwd: Path | None = None) -> Any:
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(
+                {
+                    "number": 9,
+                    "state": "closed",
+                    "merged_at": "2027-01-01T00:00:00Z",
+                    "base": {"repo": {"full_name": "org/repo"}},
+                    "head": {"sha": "d" * 40},
+                }
+            ),
+        )
+
+    bench.runner = confirmed  # type: ignore[method-assign]
     result = bench.attempt()
 
     assert "merge_trust: confirmation replayed" in result.refusals
@@ -519,3 +557,178 @@ def test_a_merge_identity_without_its_own_token_refuses(bench: Bench, hosts: str
 
     assert result.refusals == ("merge_submit: merge identity unavailable",)
     assert bench.submissions == []
+
+
+def test_missing_token_at_send_never_runs_gh(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    real_create = merge_submit._create_claim
+
+    def create(path: Path, record: dict[str, Any]) -> bool:
+        created = real_create(path, record)
+        bench.hosts.unlink()
+        return created
+
+    real_run = subprocess.run
+
+    def run(argv: Any, **kwargs: Any) -> Any:
+        assert argv[0] != "gh"
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(merge_submit, "_create_claim", create)
+    monkeypatch.setattr(merge_submit.subprocess, "run", run)
+    result = bench.attempt(submitter=merge_submit.gh_squash_merge)
+    assert result.state == "submitted"
+    assert (bench.claim() or {})["returncode"] is None
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_merge_queue_or_missing_queue_proof_refuses(bench: Bench, second: bool) -> None:
+    reads = 0
+    original = bench.runner
+
+    def runner(argv: Any, cwd: Path | None = None) -> Any:
+        nonlocal reads
+        reads += 1
+        result = original(argv, cwd)
+        body = json.loads(result.stdout)
+        if not second or reads == 2:
+            body["data"]["repository"]["pullRequest"]["isMergeQueueEnabled"] = True
+        return SimpleNamespace(returncode=0, stdout=json.dumps(body))
+
+    bench.runner = runner  # type: ignore[method-assign]
+    result = bench.attempt()
+    assert result.state == ("abandoned" if second else "refused")
+    assert "merge queue" in result.refusals[0]
+    assert bench.submissions == []
+
+
+@pytest.mark.parametrize("response", [{}, {"errors": [{"message": "unavailable"}]}])
+def test_unreadable_queue_preflight_refuses(bench: Bench, response: Any) -> None:
+    def runner(argv: Any, cwd: Path | None = None) -> Any:
+        return SimpleNamespace(returncode=0, stdout=json.dumps(response))
+
+    bench.runner = runner  # type: ignore[method-assign]
+    assert bench.attempt().state == "refused"
+    assert bench.claim() is None
+
+
+@pytest.mark.parametrize("changed", ["unmerged", "repository", "number", "head"])
+def test_successful_command_stays_unresolved_without_exact_merge_confirmation(
+    bench: Bench, changed: str
+) -> None:
+    bench.write(
+        "claims/pr-9.json",
+        {
+            "state": "submitted",
+            "returncode": 0,
+            "repository": "org/repo",
+            "pr": 9,
+            "head_sha": "d" * 40,
+            "nonce": "different",
+        },
+    )
+    pull: dict[str, Any] = {
+        "number": 9,
+        "state": "closed",
+        "merged_at": "2027-01-01T00:00:00Z",
+        "base": {"repo": {"full_name": "org/repo"}},
+        "head": {"sha": "d" * 40},
+    }
+    if changed == "unmerged":
+        pull["merged_at"] = None
+    elif changed == "repository":
+        pull["base"]["repo"]["full_name"] = "other/repo"
+    elif changed == "number":
+        pull["number"] = 10
+    else:
+        pull["head"]["sha"] = HEAD
+
+    def runner(argv: Any, cwd: Path | None = None) -> Any:
+        return SimpleNamespace(returncode=0, stdout=json.dumps(pull))
+
+    bench.runner = runner  # type: ignore[method-assign]
+    result = bench.attempt()
+    assert result.state == "refused"
+    assert "unresolved" in result.refusals[0]
+    assert bench.claim() is None
+
+
+def test_confirmed_merge_releases_hold_for_another_pr(bench: Bench) -> None:
+    bench.write(
+        "claims/pr-9.json",
+        {
+            "state": "submitted",
+            "returncode": 0,
+            "repository": "org/repo",
+            "pr": 9,
+            "head_sha": "d" * 40,
+            "nonce": "different",
+            "submission_count": 1,
+        },
+    )
+    original = bench.runner
+
+    def runner(argv: Any, cwd: Path | None = None) -> Any:
+        if argv[2] == "repos/org/repo/pulls/9":
+            pull = {
+                "number": 9,
+                "state": "closed",
+                "merged_at": "2027-01-01T00:00:00Z",
+                "base": {"repo": {"full_name": "org/repo"}},
+                "head": {"sha": "d" * 40},
+            }
+            return SimpleNamespace(returncode=0, stdout=json.dumps(pull))
+        return original(argv, cwd)
+
+    bench.runner = runner  # type: ignore[method-assign]
+    assert bench.attempt().state == "submitted"
+    assert len(bench.submissions) == 1
+
+
+def test_claim_parent_sync_failure_prevents_submission(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = merge_submit._sync_directory
+
+    def sync(path: Path) -> None:
+        if path == bench.store:
+            raise OSError("directory sync failed")
+        original(path)
+
+    monkeypatch.setattr(merge_submit, "_sync_directory", sync)
+    with pytest.raises(OSError, match="directory sync failed"):
+        bench.attempt()
+    assert bench.submissions == []
+    assert bench.claim() is None
+
+
+def test_identity_in_sibling_worktree_refuses(bench: Bench) -> None:
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=bench.repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "test@example.invalid"], cwd=bench.repo, check=True
+    )
+    subprocess.run(["git", "commit", "--allow-empty", "-qm", "fixture"], cwd=bench.repo, check=True)
+    sibling = bench.repo.parent / "sibling"
+    subprocess.run(["git", "worktree", "add", "--detach", str(sibling)], cwd=bench.repo, check=True)
+    directory = sibling / "credentials"
+    directory.mkdir()
+    (directory / "hosts.yml").write_text(bench.hosts.read_text(), encoding="utf-8")
+    bench.policy["merge_identity_dir"] = str(directory)
+    bench.write("policy.json", bench.policy)
+    result = bench.attempt()
+    assert result.refusals == ("merge_submit: merge identity unavailable",)
+    assert bench.claim() is None
+
+
+def test_unavailable_worktree_listing_refuses_identity(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_validate = merge_origin.validate_external_path
+
+    def validate(identity: RepositoryIdentity, directory: Path) -> None:
+        if directory == bench.identity_dir.resolve():
+            raise ValueError("worktrees unresolved")
+        real_validate(identity, directory)
+
+    monkeypatch.setattr(merge_origin, "validate_external_path", validate)
+    assert bench.attempt().refusals == ("merge_submit: merge identity unavailable",)
+    assert bench.claim() is None

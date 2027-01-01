@@ -53,6 +53,15 @@ def repository_home_path(identity: repository_identity.RepositoryIdentity) -> Pa
 def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
     """Return the repository's external state directory without creating it."""
     directory = repository_home_path(identity)
+    validate_external_path(identity, directory)
+    return directory
+
+
+def validate_external_path(
+    identity: repository_identity.RepositoryIdentity, directory: Path
+) -> None:
+    """Reject paths inside any registered worktree, or an incomplete worktree listing."""
+    directory = directory.resolve()
     try:
         result = subprocess.run(
             ["git", "worktree", "list", "--porcelain", "-z"],
@@ -96,7 +105,6 @@ def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
             raise ValueError("home inside checkout or worktree listing unresolved")
     except (UnicodeError, OSError, RuntimeError) as exc:
         raise ValueError("worktrees_unresolved") from exc
-    return directory
 
 
 def guard(evidence: dict[str, Any]) -> str | None:

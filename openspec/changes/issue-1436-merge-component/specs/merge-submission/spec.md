@@ -28,12 +28,16 @@ The system SHALL take one exclusive claim per pull request, record the submissio
 - **THEN** no second command is sent and the result is read from GitHub
 
 #### Scenario: Earlier attempt unresolved
-- **WHEN** another pull request's attempt failed or has no known result
-- **THEN** no merge is sent until the operator resolves it
+- **WHEN** another pull request's submitted attempt has not been confirmed merged by GitHub for its claimed repository, pull request and head
+- **THEN** no merge is sent until GitHub confirms it or the operator resolves it
+
+#### Scenario: Merge queue enabled or unknown
+- **WHEN** the base requires a merge queue or its queue status cannot be established
+- **THEN** no merge is sent
 
 ### Requirement: The command is pinned and uses only the merge identity
 The system SHALL send `gh pr merge <n> --squash --match-head-commit <sha>` for the bound repository, with no bypass or auto-merge flag, using only the token stored for the merge identity.
 
 #### Scenario: No separate identity
-- **WHEN** the merge identity directory is missing, shared with the controller, inside the checkout or holds no token
+- **WHEN** the merge identity directory is missing, shared with the controller, inside a registered worktree or holds no token at submission
 - **THEN** nothing is sent

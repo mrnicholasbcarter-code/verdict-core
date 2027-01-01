@@ -45,8 +45,12 @@ class MergeAttempt:
 
 def gh_squash_merge(repository: str, pr: int, head_sha: str, identity_dir: Path, cwd: Path) -> int:
     """The pinned command of ADR-052 A1.6, run as the merge identity and no other login."""
+    token = _merge_token(identity_dir)
+    if token is None:
+        raise ValueError("merge identity token unavailable")
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GH_", "GITHUB_"))}
     env["GH_CONFIG_DIR"] = str(identity_dir)
+    env["GH_TOKEN"] = token
     env["GH_PROMPT_DISABLED"] = "1"
     argv = [
         "gh",
@@ -120,10 +124,10 @@ def _attempt_locked(
     claim_path = store / "claims" / f"pr-{pr}.json"
     if claim_path.exists():
         return finish("held", "merge_submit: the claim is consumed; waiting to observe the result")
-    identity_dir = _merge_identity(policy, identity.root)
+    identity_dir = _merge_identity(policy, identity)
     if identity_dir is None:
         return finish("refused", "merge_submit: merge identity unavailable")
-    if unresolved := _unresolved_claim(store, besides=pr):
+    if unresolved := _unresolved_claim(store, identity.repository, runner, besides=pr):
         return finish("refused", unresolved)
 
     source = collect or (lambda: _live_evidence(identity, pr, runner, store))
@@ -134,6 +138,8 @@ def _attempt_locked(
         return finish("refused", *decision.refusals)
     if first["head_sha"] != head_sha or first["repository"] != identity.repository:
         return finish("refused", "merge_submit: the evidence is not about this pull request")
+    if not _queue_clear(identity, pr, head_sha, runner, store):
+        return finish("refused", "merge_submit: merge queue enabled or unreadable")
 
     record: dict[str, Any] = {
         "repository": identity.repository,
@@ -167,12 +173,15 @@ def _attempt_locked(
     if not decision.allowed or moved:
         _write(claim_path, {**record, "state": "abandoned"})
         return finish("abandoned", *(decision.refusals or ("merge_submit: evidence moved",)))
+    if not _queue_clear(identity, pr, head_sha, runner, store):
+        _write(claim_path, {**record, "state": "abandoned"})
+        return finish("abandoned", "merge_submit: merge queue enabled or unreadable")
 
     # Recorded before sending, so an interruption can never lead to a second send.
     record.update(state="submitted", submission_count=1, returncode=None)
     _write(claim_path, record)
     # After an error the request may still have reached GitHub, so the result stays unknown.
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
+    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
         record["returncode"] = submitter(identity.repository, pr, head_sha, identity_dir, store)
     _write(claim_path, record)
     return finish("submitted")
@@ -249,16 +258,85 @@ def _claims(store: Path, *, besides: int) -> list[dict[str, Any]] | None:
     return claims
 
 
-def _unresolved_claim(store: Path, *, besides: int) -> str | None:
+def _unresolved_claim(
+    store: Path, repository: str, runner: CommandRunner, *, besides: int
+) -> str | None:
     """A failed or unconfirmed attempt stops all automation until the operator resolves it."""
     claims = _claims(store, besides=besides)
     if claims is None:
         return "merge_submit: a claim cannot be read"
     for claim in claims:
-        sent = claim.get("state") == "submitted" and claim.get("returncode") == 0
-        if not sent and claim.get("state") != "abandoned":
-            return f"merge_submit: the attempt on pull request {claim.get('pr')} is unresolved"
+        if claim.get("state") == "abandoned":
+            continue
+        pr, head = claim.get("pr"), claim.get("head_sha")
+        if (
+            claim.get("state") == "submitted"
+            and claim.get("repository") == repository
+            and type(pr) is int
+            and pr > 0
+            and isinstance(head, str)
+        ):
+            pull = _read_github(runner, f"repos/{repository}/pulls/{pr}", store)
+            base, live_head = pull.get("base"), pull.get("head")
+            base_repo = base.get("repo") if isinstance(base, dict) else None
+            if (
+                pull.get("number") == pr
+                and pull.get("state") == "closed"
+                and isinstance(pull.get("merged_at"), str)
+                and bool(pull["merged_at"])
+                and isinstance(base_repo, dict)
+                and base_repo.get("full_name") == repository
+                and isinstance(live_head, dict)
+                and live_head.get("sha") == head
+            ):
+                continue
+        return f"merge_submit: the attempt on pull request {pr} is unresolved"
     return None
+
+
+def _queue_clear(
+    identity: RepositoryIdentity, pr: int, head: str, runner: CommandRunner, cwd: Path
+) -> bool:
+    query = """query($owner:String!,$name:String!,$number:Int!) {
+      repository(owner:$owner,name:$name) {
+        nameWithOwner
+        pullRequest(number:$number) {
+          number state headRefOid baseRefName isMergeQueueEnabled
+        }
+      }
+    }"""
+    try:
+        result = runner(
+            [
+                "gh",
+                "api",
+                "graphql",
+                "-f",
+                f"query={query}",
+                "-f",
+                f"owner={identity.owner}",
+                "-f",
+                f"name={identity.name}",
+                "-F",
+                f"number={pr}",
+            ],
+            cwd,
+        )
+        data = json.loads(result.stdout)
+        repo = data["data"]["repository"]
+        pull = repo["pullRequest"]
+        return (
+            result.returncode == 0
+            and not data.get("errors")
+            and repo["nameWithOwner"].casefold() == identity.repository.casefold()
+            and pull["number"] == pr
+            and pull["state"] == "OPEN"
+            and pull["headRefOid"] == head
+            and pull["baseRefName"] == "main"
+            and pull["isMergeQueueEnabled"] is False
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        return False
 
 
 def _live_evidence(
@@ -293,7 +371,7 @@ def _read_github(runner: CommandRunner, path: str, cwd: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _merge_identity(policy: Mapping[str, Any], checkout: Path) -> Path | None:
+def _merge_identity(policy: Mapping[str, Any], identity: RepositoryIdentity) -> Path | None:
     """The merge login's own ``gh`` directory: never the controller's, never in the checkout.
 
     Its ``hosts.yml`` must hold the token. Without one ``gh`` may take a token from the system
@@ -308,13 +386,21 @@ def _merge_identity(policy: Mapping[str, Any], checkout: Path) -> Path | None:
         ambient = {(config / "gh").resolve()}
         if os.environ.get("GH_CONFIG_DIR"):
             ambient.add(Path(os.environ["GH_CONFIG_DIR"]).resolve())
-        if directory in ambient or directory.is_relative_to(checkout.resolve()):
+        if directory in ambient:
             return None
-        hosts = yaml.safe_load((directory / "hosts.yml").read_text(encoding="utf-8"))
-        token = hosts["github.com"]["oauth_token"]
+        merge_origin.validate_external_path(identity, directory)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, yaml.YAMLError):
         return None
-    return directory if isinstance(token, str) and token else None
+    return directory if _merge_token(directory) is not None else None
+
+
+def _merge_token(directory: Path) -> str | None:
+    try:
+        hosts = yaml.safe_load((directory / "hosts.yml").read_text(encoding="utf-8"))
+        token = hosts["github.com"]["oauth_token"]
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return None
+    return token if isinstance(token, str) and token.strip() == token and token else None
 
 
 def _digest(value: Any) -> str:
@@ -333,6 +419,7 @@ def _read_object(path: Path) -> dict[str, Any] | None:
 def _create_claim(path: Path, record: dict[str, Any]) -> bool:
     """Take the pull request's only claim. Exactly one caller ever gets ``True``."""
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _sync_directory(path.parent.parent)
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
