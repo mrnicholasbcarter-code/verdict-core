@@ -4,7 +4,7 @@ This guide describes an evidence-driven way to change Verdict. A change is not
 complete until its code, documentation, validation, review, and pull-request
 state agree.
 
-For the [release-readiness milestone](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness), track work in the existing GitHub project. Verdict must produce an independently reviewed PR with passing checks. The operator merges it unless guarded [automatic merge](../adr/ADR-052-github-issue-to-ready-pr.md#amendment-2-automatic-merge-from-the-first-delivery) is enabled; it is off today. Then [verify the installed result](dod-closeout.md). A successful worker run alone does not prove delivery.
+For the [release-readiness milestone](https://github.com/mrnicholasbcarter-code/verdict-core/issues?q=is%3Aissue%20is%3Aopen%20label%3Arelease-readiness), track work in the existing GitHub project. Verdict must produce an independently reviewed PR with passing checks. The operator merges it unless guarded [automatic merge](../adr/ADR-052-github-issue-to-ready-pr.md#amendment-2-automatic-merge-from-the-first-delivery) is enabled; [it is off today](automatic-merge.md). Then [verify the installed result](dod-closeout.md). A successful worker run alone does not prove delivery.
 
 > **Current orchestration:** For goal-to-receipt execution, use
 > [ADR-036](../adr/ADR-036-goal-to-receipt-orchestration.md) and the

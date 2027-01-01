@@ -1,4 +1,8 @@
-"""WAIT_MERGE stage: observe an external merge and never perform one."""
+"""WAIT_MERGE stage: observe the merge. This stage never merges.
+
+With the operator's switch on, an open pull request is offered to ``merge_submit``, which
+decides alone. Off, which is the default, the stage only waits.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +12,7 @@ from typing import Any
 
 from verdict.orchestration.deliver_publish import read_pr_snapshot, run_command
 from verdict.orchestration.deliver_service import read_delivery_record
+from verdict.orchestration.merge_submit import attempt_merge, sent_by_verdict
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
 from verdict.story_lifecycle.machine import StoryEvent, active_merge_wait
 from verdict.story_lifecycle.plan_stage import _fresh_approval, _reserved_run_dir
@@ -47,11 +52,15 @@ def make_wait_merge_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
         state = str(snapshot.get("state") or "").upper()
         live_head = str(snapshot.get("head_sha") or "").lower()
+        number = snapshot.get("pr_number")
+        pr_number = number if type(number) is int and number > 0 else None
         if state == "CLOSED":
             return StageResult(StoryEvent.BLOCK, {"reason": "pr_closed_unmerged"})
         if state == "OPEN":
             if live_head != expected_head:
                 return StageResult(StoryEvent.BLOCK, {"reason": "head_moved"})
+            if pr_number is not None and snapshot.get("base_branch") == "main":
+                attempt_merge(identity=ctx.identity, pr=pr_number, head_sha=expected_head)
             return None
         if state != "MERGED":
             return StageResult(StoryEvent.BLOCK, {"reason": "merge_unreadable"})
@@ -69,7 +78,6 @@ def make_wait_merge_port(
             return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
         if not _on_base(merge_commit, base_branch, root=root, deps=injected):
             return StageResult(StoryEvent.BLOCK, {"reason": "merged_head_mismatch"})
-        pr_number = snapshot.get("pr_number")
         evidence: dict[str, Any] = {
             "state": "MERGED",
             "repository": ctx.identity.repository,
@@ -79,9 +87,10 @@ def make_wait_merge_port(
             "consumed_head": live_head,
             "merge_commit": merge_commit,
             "merge_commit_on_base": True,
-            "merge_authorized": False,
+            "merge_authorized": pr_number is not None
+            and sent_by_verdict(ctx.identity, pr_number, expected_head),
         }
-        if isinstance(pr_number, int) and not isinstance(pr_number, bool):
+        if pr_number is not None:
             evidence["pr_number"] = pr_number
         return StageResult(StoryEvent.MERGE_OBSERVED, evidence)
 
