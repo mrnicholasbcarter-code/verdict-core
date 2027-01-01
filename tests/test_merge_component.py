@@ -6,12 +6,14 @@ import base64
 import hashlib
 import json
 import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from tests.test_merge_guard_guards import _binding, _checks, _review, _scope, _trust
@@ -139,17 +141,44 @@ def _must_not_run(*_args: Any, **_kwargs: Any) -> Any:
 
 
 @pytest.mark.parametrize("policy", [None, {}, {"merge_enable": "true"}, {"merge_enable": 1}, "x"])
-def test_switch_off_reads_and_runs_nothing(bench: Bench, policy: Any) -> None:
+def test_switch_off_reads_and_runs_nothing(
+    bench: Bench, policy: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
     if policy is None:
         (bench.store / "policy.json").unlink()
     else:
         bench.write("policy.json", policy)
 
+    monkeypatch.setattr(subprocess, "run", _must_not_run)
     result = bench.attempt(collect=_must_not_run, submitter=_must_not_run)
 
     assert result.state == "off"
     assert bench.claim() is None
     assert not (bench.store / "status").exists()
+
+
+def test_enabled_policy_requires_validated_worktrees(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def invalid(_identity: RepositoryIdentity) -> Path:
+        raise ValueError("worktrees unresolved")
+
+    monkeypatch.setattr(merge_origin, "repository_home", invalid)
+    result = bench.attempt(collect=_must_not_run, submitter=_must_not_run)
+
+    assert result.state == "refused"
+    assert bench.claim() is None
+
+
+def test_lock_failure_refuses_without_claim(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    def unavailable(*_args: Any) -> None:
+        raise OSError("lock unavailable")
+
+    monkeypatch.setattr(merge_submit.fcntl, "flock", unavailable)
+    result = bench.attempt(collect=_must_not_run, submitter=_must_not_run)
+
+    assert result.state == "refused"
+    assert bench.claim() is None
 
 
 def test_complete_evidence_submits_once_and_never_again(bench: Bench) -> None:
@@ -237,6 +266,108 @@ def test_a_switch_turned_off_after_the_claim_stops_the_merge(bench: Bench) -> No
 
     assert result.state == "abandoned"
     assert bench.submissions == []
+
+
+@pytest.mark.parametrize("change", ["binding", "policy", "anchor"])
+def test_changed_signed_authorization_is_abandoned(bench: Bench, change: str) -> None:
+    decisions: list[bool] = []
+    real_evaluate = merge_submit.merge_guard.evaluate
+
+    def evaluate(evidence: dict[str, Any], policy: dict[str, Any]) -> Any:
+        decision = real_evaluate(evidence, policy)
+        decisions.append(decision.allowed)
+        return decision
+
+    def collect() -> dict[str, Any]:
+        live = dict(bench.live)
+        if bench.claim() is not None:
+            if change == "binding":
+                bench.binding["run"] = "another-run"
+                live["live_binding"] = dict(bench.binding)
+                live["run_id"] = live["ledger_run_id"] = "another-run"
+                bench.sign("nonce-1")
+            elif change == "anchor":
+                key = Ed25519PrivateKey.from_private_bytes(b"\x02" * 32)
+                public_key = base64.b64encode(
+                    key.public_key().public_bytes(
+                        serialization.Encoding.Raw, serialization.PublicFormat.Raw
+                    )
+                ).decode()
+                anchor = {
+                    "account_id": "42",
+                    "public_key": public_key,
+                    "fingerprint": hashlib.sha256(
+                        _canonical({"account_id": "42", "public_key": public_key})
+                    ).hexdigest(),
+                    "revoked": [],
+                }
+                bench.write("anchor.json", anchor)
+                grant = json.loads((bench.store / "grants" / "pr-17.json").read_text())
+                payload = {
+                    "account_id": grant["account_id"],
+                    "nonce": grant["nonce"],
+                    "binding": grant["binding"],
+                    "policy_sha256": hashlib.sha256(_canonical(bench.policy)).hexdigest(),
+                }
+                grant["signature"] = base64.b64encode(key.sign(_canonical(payload))).decode()
+                bench.write("grants/pr-17.json", grant)
+        return live
+
+    # Policy is read before collect, so replace it immediately after the first claim.
+    real_create = merge_submit._create_claim
+
+    def create(path: Path, record: dict[str, Any]) -> bool:
+        created = real_create(path, record)
+        if change == "policy":
+            new_identity = bench.identity_dir.parent / "other-identity"
+            new_identity.mkdir()
+            (new_identity / "hosts.yml").write_text(bench.hosts.read_text(), encoding="utf-8")
+            bench.policy["merge_identity_dir"] = str(new_identity)
+            bench.write("policy.json", bench.policy)
+            bench.sign("nonce-1")
+        return created
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(merge_submit, "_create_claim", create)
+        patch.setattr(merge_submit.merge_guard, "evaluate", evaluate)
+        result = bench.attempt(collect=collect)
+
+    assert decisions == [True, True]
+    assert result.state == "abandoned"
+    assert result.refusals == ("merge_submit: evidence moved",)
+    assert (bench.claim() or {}).get("state") == "abandoned"
+    assert bench.submissions == []
+
+
+def test_concurrent_offer_cannot_pass_an_unresolved_submission(bench: Bench) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    results: list[merge_submit.MergeAttempt] = []
+
+    def lost(*_args: Any) -> int:
+        entered.set()
+        assert release.wait(10)
+        raise subprocess.TimeoutExpired("gh", 1)
+
+    thread = threading.Thread(target=lambda: results.append(bench.attempt(submitter=lost)))
+    thread.start()
+    try:
+        assert entered.wait(10)
+        other = merge_submit.attempt_merge(
+            identity=bench.identity, pr=18, head_sha=HEAD, collect=_must_not_run
+        )
+        assert other.state == "refused"
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert results[0].state == "submitted"
+    other = merge_submit.attempt_merge(
+        identity=bench.identity, pr=18, head_sha=HEAD, collect=_must_not_run
+    )
+    assert other.state == "refused"
+    assert "unresolved" in other.refusals[0]
+    assert not (bench.store / "claims" / "pr-18.json").exists()
 
 
 def test_a_second_controller_that_loses_the_claim_does_not_submit(bench: Bench) -> None:

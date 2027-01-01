@@ -39,15 +39,20 @@ def _worktree_path(record: list[bytes]) -> Path:
         raise ValueError("symlinked worktree path loop") from exc
 
 
-def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
-    """Return the repository's external state directory without creating it."""
+def repository_home_path(identity: repository_identity.RepositoryIdentity) -> Path:
+    """Resolve the state directory without running commands."""
     home = verdict_home()
     if not home.is_absolute() or not identity.root.is_absolute():
         raise ValueError("absolute paths required")
     try:
-        directory = (home / "repos" / identity.key).resolve()
+        return (home / "repos" / identity.key).resolve()
     except RuntimeError as exc:
         raise ValueError("repository home symlink loop") from exc
+
+
+def repository_home(identity: repository_identity.RepositoryIdentity) -> Path:
+    """Return the repository's external state directory without creating it."""
+    directory = repository_home_path(identity)
     try:
         result = subprocess.run(
             ["git", "worktree", "list", "--porcelain", "-z"],

@@ -13,6 +13,7 @@ refuse by name.
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -74,9 +75,37 @@ def attempt_merge(
 ) -> MergeAttempt:
     """Offer one open pull request for merge. With the switch off, only the policy is read."""
     try:
-        store = merge_origin.repository_home(identity) / "merge"
+        store = merge_origin.repository_home_path(identity) / "merge"
     except (OSError, ValueError):
         return MergeAttempt("off")
+    policy = _read_object(store / "policy.json")
+    if policy is None or policy.get("merge_enable") is not True:
+        return MergeAttempt("off")
+
+    try:
+        if merge_origin.repository_home(identity) / "merge" != store:
+            return MergeAttempt("refused", ("merge_submit: repository home changed",))
+        store.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock = (store / "submission.lock").open("a")
+    except (OSError, ValueError):
+        return MergeAttempt("refused", ("merge_submit: repository home or lock unavailable",))
+    with lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return MergeAttempt("refused", ("merge_submit: repository home or lock unavailable",))
+        return _attempt_locked(identity, pr, head_sha, collect, submitter, runner, store)
+
+
+def _attempt_locked(
+    identity: RepositoryIdentity,
+    pr: int,
+    head_sha: str,
+    collect: Collector | None,
+    submitter: Submitter,
+    runner: CommandRunner,
+    store: Path,
+) -> MergeAttempt:
     policy = _read_object(store / "policy.json")
     if policy is None or policy.get("merge_enable") is not True:
         return MergeAttempt("off")
@@ -124,7 +153,17 @@ def attempt_merge(
         return finish("abandoned", "merge_guard: switch off")
     second = _evidence(store, current, source, key)
     decision = merge_guard.evaluate(second, current)
-    moved = any(second.get(name) != first.get(name) for name in ("head_sha", "base_sha", "nonce"))
+    moved = any(
+        second.get(name) != first.get(name)
+        for name in (
+            "head_sha",
+            "base_sha",
+            "signed_payload",
+            "signature",
+            "anchor_fingerprint",
+            "pinned_anchor_fingerprint",
+        )
+    )
     if not decision.allowed or moved:
         _write(claim_path, {**record, "state": "abandoned"})
         return finish("abandoned", *(decision.refusals or ("merge_submit: evidence moved",)))
