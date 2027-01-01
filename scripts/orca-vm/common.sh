@@ -45,6 +45,16 @@ inject_git_auth() {
   docker exec -u orca -e HOME=/home/orca "$1" gh auth setup-git >&2
 }
 
+# Drop our own known_hosts lines for a port (only those with key $2, if given).
+# Not `ssh-keygen -R`: it refuses to edit a file with any unrelated bad line.
+forget_host() {
+  [ -f "$KNOWN_HOSTS" ] || return 0
+  local rest
+  rest="$(awk -v h="[127.0.0.1]:$1" -v k="${2:-}" '!($1 == h && (k == "" || $3 == k))' "$KNOWN_HOSTS")"
+  # Rewrite in place so permissions and a symlinked file survive.
+  printf '%s\n' "$rest" >"$KNOWN_HOSTS"
+}
+
 # Record the container's host key (read through docker, not the network) and
 # wait until sshd accepts the recipe key.
 connect_ssh() {
@@ -56,7 +66,7 @@ connect_ssh() {
   done
   [ -n "$host_key" ] || { docker logs "$name" >&2; die "sshd host key never appeared"; }
   mkdir -p "$(dirname "$KNOWN_HOSTS")"; touch "$KNOWN_HOSTS"
-  ssh-keygen -R "[127.0.0.1]:$port" -f "$KNOWN_HOSTS" >/dev/null 2>&1 || true
+  forget_host "$port"
   printf '[127.0.0.1]:%s %s\n' "$port" "$(cut -d' ' -f1,2 <<<"$host_key")" >>"$KNOWN_HOSTS"
   for _ in $(seq 60); do
     ssh -i "$KEY" -p "$port" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
