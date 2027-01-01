@@ -509,6 +509,7 @@ class HandoffBook:
             attempts = children[name]["attempts"]
             if not attempts or children[name]["phase"] != "ready":
                 continue
+            run.route_id = attempts[-1]["route_id"]
             settled = max(
                 e.seq
                 for e in entries

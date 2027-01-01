@@ -8,14 +8,20 @@ from typing import Any
 
 import pytest
 from test_orch_escalation import EscalationSelector
-from test_story_handoff import PASS, Classifier, Judge, Live, live  # noqa: F401
+from test_story_handoff import PASS, Classifier, Judge, Live, Worker, live  # noqa: F401
 
-from verdict.orchestration.contracts import CapacityClass, FailureClassification, ReviewResult
+from verdict.orchestration.contracts import (
+    CapacityClass,
+    FailureClassification,
+    ReviewResult,
+    WorkerTerminal,
+)
 from verdict.orchestration.credential_pools import pool_of
 from verdict.story_lifecycle.budget import restore_budget
 from verdict.story_lifecycle.controller import clear_block
 from verdict.story_lifecycle.handoff import HandoffBook, fold_handoffs
 from verdict.story_lifecycle.machine import StoryState
+from verdict.subagent_selection import CONTEXT_LENGTH_CATEGORY
 
 WEAK, SAME, STRONG = "cc/weak", "cx/same", "gm/strong"
 
@@ -102,6 +108,17 @@ def test_a_killed_run_keeps_failures_routes_and_level(live: Live) -> None:  # no
     (prompt,) = prompts
     assert "failed: verification_failed" in prompt and "attempt 2 on cc/weak" in prompt
     assert restore_budget(live.ledger).spent["execute"] == 2
+    (event,) = _events(live, "escalation")
+    assert event["from_route"] == WEAK
+
+
+def test_exhaustion_after_a_restart_names_the_last_route(live: Live) -> None:  # noqa: F811
+    routes = ((WEAK, 2), (SAME, 2))
+    live.knobs.update(selector=_tiers(*routes), bad={f"two@{WEAK}"}, attempts=4)
+    live.die(selector=_DiesOnEscalation(list(routes)))
+    assert live.go().state is StoryState.BLOCKED
+    child = fold_handoffs(live.ledger.fold())[0]["two"]
+    assert f"no stronger route than {WEAK};" in child["blockers"][0]["detail"]
 
 
 class _DiesAfterStrongFails(EscalationSelector):
@@ -120,6 +137,51 @@ def test_a_route_that_failed_stays_excluded_after_a_crash(live: Live) -> None:  
     assert live.go().state is StoryState.VERIFY
     # The failed route is not sent to again, and the weak one stays below the level.
     assert [r for r, _ in _attempts(live, "two")] == [WEAK, WEAK, STRONG, SAME]
+
+
+def test_context_overflow_retry_is_not_reset_by_a_crash(
+    live: Live,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live.knobs.update(selector=_tiers((WEAK, 2), (SAME, 2)), attempts=4)
+    worker = Worker.run
+    classify = Classifier.classify
+    release = HandoffBook.release
+
+    async def overflow(
+        self: Any, prompt: str, *, route_id: str, cwd: Any, timeout_seconds: float
+    ) -> Any:
+        if cwd.name.startswith("two-a") and route_id == WEAK:
+            return WorkerTerminal(ok=False, model=route_id, error="context overflow")
+        return await worker(
+            self, prompt, route_id=route_id, cwd=cwd, timeout_seconds=timeout_seconds
+        )
+
+    def classify_overflow(self: Any, terminal: Any, *, now: Any) -> FailureClassification:
+        if terminal.error == "context overflow":
+            return FailureClassification(CONTEXT_LENGTH_CATEGORY, "REROUTE", 0, "none", "overflow")
+        return classify(self, terminal, now=now)
+
+    def die_after_release(book: HandoffBook, run: Any, reason: str) -> None:
+        release(book, run, reason)
+        if run.node.node_id == "two" and run.attempt == 1:
+            os._exit(9)
+
+    monkeypatch.setattr(Worker, "run", overflow)
+    monkeypatch.setattr(Classifier, "classify", classify_overflow)
+    with monkeypatch.context() as patch:
+        patch.setattr(HandoffBook, "release", die_after_release)
+        live.die()
+
+    progress = fold_handoffs(live.ledger.fold())[0]["two"]["attempts"][-1]["progress"]
+    assert progress["context_budget"] == 30_000
+    assert progress["repacked_routes"] == [WEAK]
+    assert live.go().state is StoryState.VERIFY
+    assert [r for r, _ in _attempts(live, "two")] == [WEAK, WEAK, SAME]
+    budgets = [
+        event["budget_bytes"] for event in _events(live, "hydrate") if event["node_id"] == "two"
+    ]
+    assert budgets == [60_000, 30_000, 15_000]
 
 
 @pytest.mark.parametrize("quota", [False, True])

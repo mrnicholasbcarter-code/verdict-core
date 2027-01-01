@@ -70,6 +70,8 @@ def test_checkpoint_matches_uninterrupted_execution(tmp_path: Path) -> None:
     ref.failures = [FailureClassification("timeout", "REROUTE", 4, "route", "detail")]
     ref.excluded_routes = {"r"}
     ref.excluded_pools = {"p"}
+    ref.context_budget = 30000
+    ref.repacked_routes = {"r"}
     ref.judged_failure_count = 2
     ref.last_selected_tier = 1
     ref.escalation_tier_ceiling = 0
@@ -97,7 +99,8 @@ def test_legacy_checkpoint_without_rejected_tier(tmp_path: Path, extra: bool) ->
     with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
         checkpoint(lease, {"n": original}, set(), SupervisorState(1, 90), {})
         fields = ledger.fold()[-1].fields
-        del fields["nodes"]["n"]["rejected_tier"]
+        for field in ("rejected_tier", "context_budget", "repacked_routes"):
+            del fields["nodes"]["n"][field]
         if extra:
             fields["nodes"]["n"]["unexpected"] = True
         lease.append("checkpoint", fields)
@@ -110,6 +113,25 @@ def test_legacy_checkpoint_without_rejected_tier(tmp_path: Path, extra: bool) ->
         assert restored.attempt == 2
         assert restored.excluded_routes == {"failed"}
         assert restored.rejected_tier is None
+        assert restored.context_budget == 0
+        assert restored.repacked_routes == set()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("context_budget", -1), ("context_budget", True), ("repacked_routes", [""])],
+)
+def test_invalid_context_retry_state_is_unrestorable(
+    tmp_path: Path, field: str, value: Any
+) -> None:
+    ledger = bound(tmp_path)
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        checkpoint(lease, {"n": node()}, set(), SupervisorState(1, 90), {})
+        fields = ledger.fold()[-1].fields
+        fields["nodes"]["n"][field] = value
+        lease.append("checkpoint", fields)
+    with pytest.raises(CheckpointUnrestorableError):
+        restore_checkpoint(ledger, {"n": node()}, set(), SupervisorState(0, 0))
 
 
 @pytest.mark.parametrize(

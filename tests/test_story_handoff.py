@@ -209,6 +209,7 @@ def test_attempts_saved_before_escalation_state_was_kept_still_resume(bench: Ben
     run = _run("one", route="cx/other")
 
     assert not later.restore({"one": run})
+    assert run.route_id == "cc/worker"
     assert "attempt 1 on cc/worker: failed: unknown" in later.brief("one")
     assert later.assign(run, {}) == ""
 
