@@ -1836,15 +1836,15 @@ async def run_golden_path(
         pass
 
     # Settle the previous coordinator's open work before anything new is assigned.
-    handoff_problem = "" if handoffs is None else handoffs.open(graph, resumed)
+    handoff_problem = (
+        "" if handoffs is None else handoffs.open(graph, resumed) or handoffs.restore(runtime.nodes)
+    )
     if handoff_problem:
         events.emit("run_finished", outcome=RunOutcome.BLOCKED.value, reason=handoff_problem)
         _otel_root.end()
         return GoldenRunResult(
             run_dir, RunOutcome.BLOCKED.value, handoff_problem, run_dir / "receipt.json"
         )
-    if handoffs is not None:
-        handoffs.restore(runtime.nodes)
     result = await runtime.run()
     if checkpoint_save is not None:
         if supervisor_state is None:

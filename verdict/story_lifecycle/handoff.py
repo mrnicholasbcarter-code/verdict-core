@@ -496,13 +496,14 @@ class HandoffBook:
             self._own(record, "")
         record["phase"] = "ready"
 
-    def restore(self, nodes: Mapping[str, NodeRun]) -> None:
+    def restore(self, nodes: Mapping[str, NodeRun]) -> str:
         """Give each node back what its earlier attempts showed.
 
         A checkpoint is written only when a run ends, so after a crash the failures, the
-        excluded routes and the escalation level come from here.
+        excluded routes and the escalation level come from here. Returns the reason the
+        story may not continue.
         """
-        entries, children, _parent = self._state()
+        entries, children, parent = self._state()
         saved = max((e.seq for e in entries if e.kind == "checkpoint"), default=0)
         for name, run in nodes.items():
             attempts = children[name]["attempts"]
@@ -517,15 +518,23 @@ class HandoffBook:
                     for a in e.fields["children"].get(name, {}).get("attempts", [])
                 )
             )
-            if settled < saved:
+            progress = attempts[-1].get("progress")
+            if settled < saved or progress is None:  # None: saved before progress was kept
                 continue
             try:
-                fields = _decode(attempts[-1]["progress"])
-            except (CheckpointUnrestorableError, KeyError, TypeError, ValueError) as exc:
-                raise HandoffBlockedError("incomplete_record", f"{name}: progress") from exc
+                fields = _decode(progress)
+            except (CheckpointUnrestorableError, KeyError, TypeError, ValueError):
+                exc = HandoffBlockedError("incomplete_record", f"{name}: progress")
+                record = children[name]
+                record["blockers"] = [_blocker(exc.code, exc.detail)]
+                assert parent is not None
+                parent["blockers"] = record["blockers"]
+                self._save({name: record}, self._project(parent, children))
+                return str(exc)
             fields["attempt"] = max(run.attempt, fields["attempt"])
             for field_name, value in fields.items():
                 setattr(run, field_name, value)
+        return ""
 
     # -------------------------------------------------------------- workers
 
@@ -547,7 +556,7 @@ class HandoffBook:
         if last is not None and last["route_id"] != run.route_id:
             kind = "changed route" if run.escalation_tier_ceiling is None else "escalated"
             record["decisions"].append(
-                f"attempt {run.attempt}: {kind} from {last['route_id']} (tier {last['tier']}) "
+                f"attempt {run.attempt}: {kind} from {last['route_id']} (tier {last.get('tier')}) "
                 f"to {run.route_id} (tier {run.last_selected_tier}) after {last['status']}"
             )
         record.update(phase="assigned", blockers=[], budget=self._budget(entries))
@@ -664,6 +673,18 @@ class HandoffBook:
         self._held.pop(node_id, None)
         self._save({node_id: record})
 
+    def remember(self, run: NodeRun) -> None:
+        """Save what was decided after an attempt was given back."""
+        node_id = run.node.node_id
+        _entries, children, _parent = self._state()
+        record = children[node_id]
+        if not record["attempts"] or record["phase"] != "ready":
+            return
+        progress = self._progress(run)
+        if record["attempts"][-1].get("progress") != progress:
+            record["attempts"][-1]["progress"] = progress
+            self._save({node_id: record})
+
     def blocked(self, run: NodeRun, reason: str) -> None:
         """Record why a node stopped, for whoever continues it."""
         node_id = run.node.node_id
@@ -729,7 +750,7 @@ class HandoffBook:
             return ""
         lines = [
             f"- attempt {a['attempt']} on {a['route_id']}: {a['status']}"
-            + (f"\n  {a['finding'][-600:]}" if a["finding"] else "")
+            + (f"\n  {a['finding'][-600:]}" if a.get("finding") else "")
             for a in earlier
         ]
         return (

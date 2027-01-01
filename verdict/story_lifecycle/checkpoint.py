@@ -62,6 +62,7 @@ def _snapshot(run: NodeRun) -> dict[str, Any]:
         excluded_pools=sorted(run.excluded_pools),
         judged_failure_count=run.judged_failure_count,
         last_selected_tier=run.last_selected_tier,
+        rejected_tier=run.rejected_tier,
         escalation_tier_ceiling=run.escalation_tier_ceiling,
         escalation_capacity_classes=None if classes is None else sorted(c.value for c in classes),
         last_rejected=run.last_rejected,
@@ -79,6 +80,8 @@ def _decode(data: dict[str, Any]) -> dict[str, Any]:
         fields[key] = _count(data[key])
     for key in ("last_selected_tier", "escalation_tier_ceiling"):
         fields[key] = None if data[key] is None else _count(data[key])
+    rejected = data.get("rejected_tier")  # absent from checkpoints saved before #1725
+    fields["rejected_tier"] = None if rejected is None else _count(rejected)
     for key in ("last_rejected", "salvage_poisoned"):
         if type(data[key]) is not bool:
             raise CheckpointUnrestorableError()

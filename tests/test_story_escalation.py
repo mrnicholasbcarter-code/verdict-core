@@ -103,6 +103,24 @@ def test_a_killed_run_keeps_failures_routes_and_level(live: Live) -> None:  # no
     assert restore_budget(live.ledger).spent["execute"] == 2
 
 
+class _DiesAfterStrongFails(EscalationSelector):
+    """Kills the coordinator once the failed stronger route is excluded, before the next send."""
+
+    def select(self, requirements: Any, *, now: Any) -> Any:
+        if STRONG in requirements.exclude_routes:
+            os._exit(9)
+        return super().select(requirements, now=now)
+
+
+def test_a_route_that_failed_stays_excluded_after_a_crash(live: Live) -> None:  # noqa: F811
+    routes = ((WEAK, 2), (STRONG, 1), (SAME, 1))
+    live.knobs.update(selector=_tiers(*routes), bad={f"two@{WEAK}"}, fail_route=STRONG, attempts=5)
+    live.die(selector=_DiesAfterStrongFails(list(routes)))
+    assert live.go().state is StoryState.VERIFY
+    # The failed route is not sent to again, and the weak one stays below the level.
+    assert [r for r, _ in _attempts(live, "two")] == [WEAK, WEAK, STRONG, SAME]
+
+
 def test_a_worker_killed_after_the_escalated_send_is_not_repeated(live: Live) -> None:  # noqa: F811
     live.knobs.update(
         selector=_tiers((WEAK, 2), (SAME, 2), (STRONG, 1)), bad={f"two@{WEAK}"}, attempts=5

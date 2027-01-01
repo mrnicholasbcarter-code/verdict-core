@@ -464,6 +464,8 @@ class NodeRun:
     # frozenset() (empty) = restriction active but nothing allowed →
     #   escalation produces no candidates, _drive emits 'escalation_exhausted'.
     escalation_capacity_classes: frozenset[CapacityClass] | None = None
+    # #1725: strongest (lowest) measured tier whose work was judged wrong.
+    rejected_tier: int | None = None
 
 
 @dataclass(frozen=True)
@@ -754,7 +756,7 @@ class WorkerHandoffs(Protocol):
 
     def open(self, graph: WorkGraph, resumed: Mapping[str, tuple[str, str]]) -> str: ...
 
-    def restore(self, nodes: Mapping[str, NodeRun]) -> None: ...
+    def restore(self, nodes: Mapping[str, NodeRun]) -> str: ...
 
     def assign(self, run: NodeRun, commits: Mapping[str, str]) -> str: ...
 
@@ -765,6 +767,8 @@ class WorkerHandoffs(Protocol):
     def brief(self, node_id: str) -> str: ...
 
     def release(self, run: NodeRun, reason: str) -> None: ...
+
+    def remember(self, run: NodeRun) -> None: ...
 
     def blocked(self, run: NodeRun, reason: str) -> None: ...
 
@@ -1421,10 +1425,8 @@ class DagRuntime:
             _esc_ceiling = run.escalation_tier_ceiling
             _strongest_failed = (
                 not self.policy.escalation_fallback
-                and run.last_selected_tier == 0
+                and run.rejected_tier == 0
                 and run.judged_failure_count >= _ESCALATION_JUDGED_FAILURE_THRESHOLD
-                and bool(failures)
-                and failures[-1].category in _ESCALATION_JUDGED_CATEGORIES
             )
             _esc_considered: tuple[RouteVerdict, ...] = ()
             _esc_post: dict[str, int] = {}
@@ -1919,6 +1921,9 @@ class DagRuntime:
                 tried.add(run.route_id)
                 if failures and failures[-1].category in POOL_COOLDOWN_CATEGORIES:
                     run.excluded_pools.add(pool_of(run.route_id))
+            if self.handoffs is not None:
+                # The exclusions above bind whoever runs this node next, crash or not.
+                self.handoffs.remember(run)
             if failures and failures[-1].action == "BLOCK":
                 run.reason = f"non-recoverable: {failures[-1].category}"
                 self._set(run, NodeState.BLOCKED, reason=run.reason)
@@ -3352,46 +3357,16 @@ class DagRuntime:
         # timeout) do not count — only failures that mean the work was wrong.
         if judged or failure.category in _ESCALATION_JUDGED_CATEGORIES:
             run.judged_failure_count += 1
+            if run.last_selected_tier is not None and (
+                run.rejected_tier is None or run.last_selected_tier < run.rejected_tier
+            ):
+                run.rejected_tier = run.last_selected_tier
             if run.judged_failure_count >= _ESCALATION_JUDGED_FAILURE_THRESHOLD:
-                t = run.last_selected_tier
-                if t is not None and t > 1:
-                    new_ceil = t - 1
-                    if (
-                        run.escalation_tier_ceiling is None
-                        or new_ceil < run.escalation_tier_ceiling
-                    ):
-                        run.escalation_tier_ceiling = new_ceil
-                elif t is None:
-                    # Unknown-tier route: treat as weaker than any known tier.
-                    # Set ceiling to _ESCALATION_UNKNOWN_TIER_CEILING (3) so the
-                    # eligibility check excludes unknown-tier routes while keeping
-                    # all routes with a measured capability_tier.
-                    new_ceil = _ESCALATION_UNKNOWN_TIER_CEILING
-                    if (
-                        run.escalation_tier_ceiling is None
-                        or new_ceil < run.escalation_tier_ceiling
-                    ):
-                        run.escalation_tier_ceiling = new_ceil
-                elif t == 1:
-                    # t == 1 (Sonnet-class): attempt to escalate to tier-0 (frontier).
-                    # Restrict selection to subscription/free capacity so the runtime
-                    # never reaches for METERED or UNKNOWN-capacity tier-0 routes
-                    # through the escalation path.  Whether a qualifying tier-0
-                    # candidate exists is resolved lazily by _drive; if none is found,
-                    # _drive emits 'escalation_exhausted'.
-                    new_ceil = 0
-                    if (
-                        run.escalation_tier_ceiling is None
-                        or new_ceil < run.escalation_tier_ceiling
-                    ):
-                        run.escalation_tier_ceiling = new_ceil
-                        run.escalation_capacity_classes = (
-                            self.policy.escalation_tier0_capacity_classes
-                        )
-                else:
-                    # t == 0: already running at tier-0 (frontier); no stronger tier
-                    # exists.  Emit exhausted from _record_failure so the receipt
-                    # captures it immediately (no escalation ceiling can be set here).
+                # Stronger means stronger than the strongest work already rejected.
+                t = run.rejected_tier
+                if t == 0:
+                    # Already at tier-0 (frontier); no stronger tier exists.  Emit
+                    # exhausted here so the receipt captures it immediately.
                     self.events.emit(
                         "escalation_exhausted",
                         run.node.node_id,
@@ -3399,6 +3374,22 @@ class DagRuntime:
                         judged_failure_count=run.judged_failure_count,
                         reason="at_strongest_tier",
                     )
+                else:
+                    # Unknown-tier route: treat as weaker than any known tier, so the
+                    # eligibility check excludes unknown-tier routes and keeps all
+                    # routes with a measured capability_tier.
+                    new_ceil = _ESCALATION_UNKNOWN_TIER_CEILING if t is None else t - 1
+                    if (
+                        run.escalation_tier_ceiling is None
+                        or new_ceil < run.escalation_tier_ceiling
+                    ):
+                        run.escalation_tier_ceiling = new_ceil
+                        # Escalation never reaches for a METERED or UNKNOWN-capacity
+                        # tier-0 route, whichever tier the rejected work ran on.  A
+                        # missing tier-0 candidate is found lazily by _drive.
+                        run.escalation_capacity_classes = (
+                            self.policy.escalation_tier0_capacity_classes
+                        )
         if validated:
             self._set(run, NodeState.REJECTED, reason=failure.category)
         else:

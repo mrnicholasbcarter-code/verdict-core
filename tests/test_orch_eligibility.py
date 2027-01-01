@@ -2067,6 +2067,20 @@ def test_escalation_capacity_excluded_rejects_metered_tier0_route(tmp_path: Path
     )
 
 
+def test_escalation_capacity_limit_applies_to_the_top_tier_only(tmp_path: Path) -> None:
+    rows = [{**row("cx/gpt-6-sol", owned_by="codex"), "capability_tier": 1}]
+    ladder, _ = make_ladder(tmp_path, rows, [conn("codex", auth="apikey", plan="pay")])
+
+    req = TaskRequirements(
+        max_capability_tier=3,
+        escalation_max_tier=1,
+        escalation_capacity_classes=frozenset({CapacityClass.SUBSCRIPTION, CapacityClass.FREE}),
+    )
+    _, verdicts = ladder.select(req, now=NOW)
+
+    assert by_route(verdicts)["cx/gpt-6-sol"].failed_stage is None
+
+
 def test_escalation_capacity_allows_subscription_tier0_route(tmp_path: Path) -> None:
     """A tier-0 SUBSCRIPTION route must pass when escalation_capacity_classes
     includes SUBSCRIPTION.

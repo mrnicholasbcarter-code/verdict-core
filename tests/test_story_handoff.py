@@ -184,6 +184,47 @@ PASS = ReviewResult("PASS", "ocr", "gm/reviewer")
 FAIL = ReviewResult("FAIL", "ocr", "gm/reviewer", (ReviewFinding("high", "bug", "a", 1, "bad"),))
 
 
+def _attempted(bench: Bench) -> HandoffBook:
+    """A book whose first node has one attempt that failed and was given back."""
+    book = bench.book()
+    assert book.open(GRAPH, {}) == ""
+    run = _run("one")
+    assert book.assign(run, {}) == ""
+    assert book.authorize(run, {}) == ""
+    book.release(run, "unknown")
+    return book
+
+
+def test_attempts_saved_before_escalation_state_was_kept_still_resume(bench: Bench) -> None:
+    book = _attempted(bench)
+    record = fold_handoffs(bench.ledger.fold())[0]["one"]
+    for name in ("tier", "finding", "progress"):
+        del record["attempts"][-1][name]
+    book._save({"one": record})
+    bench.lease.release()
+    bench.lease = StoryLease.acquire(bench.ledger, ttl_seconds=60)
+    later = bench.book()
+    assert later.open(GRAPH, {}) == ""
+
+    run = _run("one", route="cx/other")
+
+    assert not later.restore({"one": run})
+    assert "attempt 1 on cc/worker: failed: unknown" in later.brief("one")
+    assert later.assign(run, {}) == ""
+
+
+def test_an_unreadable_saved_attempt_blocks_the_story(bench: Bench) -> None:
+    book = _attempted(bench)
+    record = fold_handoffs(bench.ledger.fold())[0]["one"]
+    record["attempts"][-1]["progress"] = {"attempt": "one"}
+    book._save({"one": record})
+
+    assert "incomplete_record" in book.restore({"one": _run("one")})
+    children, parent = fold_handoffs(bench.ledger.fold())
+    assert children["one"]["blockers"][0]["code"] == "incomplete_record"
+    assert parent is not None and parent["phase"] == "blocked"
+
+
 def test_a_fresh_session_reads_the_whole_job_from_the_record(bench: Bench) -> None:
     assert bench.book().open(GRAPH, {}) == ""
     fresh = StageLedger(bench.ledger.directory.parent.parent, "story-1")

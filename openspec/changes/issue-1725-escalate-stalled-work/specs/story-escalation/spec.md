@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Stalled story work moves only to a stronger route
-After two rejected attempts, the system SHALL select a story node's next route only from qualified routes at a stronger measured tier, using the ordinary eligibility gate. The system SHALL stop the node when none qualifies.
+After two rejected attempts, the system SHALL select a story node's next route only from qualified routes at a measured tier stronger than every tier whose work was rejected, using the ordinary eligibility gate. The system SHALL stop the node when none qualifies. No escalation SHALL select a pay-per-token or unknown-capacity tier-0 route.
 
 #### Scenario: A stronger route qualifies
 - **WHEN** a node's work was rejected twice on one tier and a stronger route qualifies
@@ -13,16 +13,24 @@ After two rejected attempts, the system SHALL select a story node's next route o
 - **WHEN** only equally strong, weaker or pay-per-token top-tier routes remain
 - **THEN** the node stops with `escalation_exhausted` and no other worker starts
 
+#### Scenario: A weaker route is rejected after a stronger one
+- **WHEN** work from a route is rejected, and the next rejected work comes from a weaker route
+- **THEN** the next route is stronger than the stronger of the two
+
 #### Scenario: The strongest route fails
 - **WHEN** work from a tier-0 route is rejected after escalation
 - **THEN** the node stops
 
 ### Requirement: Escalation state survives a crash
-The system SHALL save a node's failures, excluded routes, escalation level and attempt count with each attempt, and SHALL restore them before it assigns more work. Finished nodes SHALL NOT run again.
+The system SHALL save a node's failures, excluded routes, escalation level and attempt count with each attempt, including what a failure excluded, and SHALL restore them before it assigns more work. Finished nodes SHALL NOT run again.
 
 #### Scenario: The coordinator is killed after an escalation
 - **WHEN** a new coordinator resumes the story and every earlier send has a recorded result
 - **THEN** the node continues at the same level, excluded routes stay excluded and earlier findings reach the next worker
+
+#### Scenario: The coordinator is killed between a failure and the next send
+- **WHEN** a route failed and the coordinator is killed before it sends work to another
+- **THEN** the new coordinator does not send to the failed route again
 
 #### Scenario: The coordinator is killed after an escalated send
 - **WHEN** the send to the stronger route has no recorded result
