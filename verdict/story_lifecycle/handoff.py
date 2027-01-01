@@ -673,18 +673,6 @@ class HandoffBook:
         self._held.pop(node_id, None)
         self._save({node_id: record})
 
-    def remember(self, run: NodeRun) -> None:
-        """Save what was decided after an attempt was given back."""
-        node_id = run.node.node_id
-        _entries, children, _parent = self._state()
-        record = children[node_id]
-        if not record["attempts"] or record["phase"] != "ready":
-            return
-        progress = self._progress(run)
-        if record["attempts"][-1].get("progress") != progress:
-            record["attempts"][-1]["progress"] = progress
-            self._save({node_id: record})
-
     def blocked(self, run: NodeRun, reason: str) -> None:
         """Record why a node stopped, for whoever continues it."""
         node_id = run.node.node_id

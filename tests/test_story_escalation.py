@@ -8,12 +8,13 @@ from typing import Any
 
 import pytest
 from test_orch_escalation import EscalationSelector
-from test_story_handoff import PASS, Judge, Live, live  # noqa: F401
+from test_story_handoff import PASS, Classifier, Judge, Live, live  # noqa: F401
 
-from verdict.orchestration.contracts import CapacityClass, ReviewResult
+from verdict.orchestration.contracts import CapacityClass, FailureClassification, ReviewResult
+from verdict.orchestration.credential_pools import pool_of
 from verdict.story_lifecycle.budget import restore_budget
 from verdict.story_lifecycle.controller import clear_block
-from verdict.story_lifecycle.handoff import fold_handoffs
+from verdict.story_lifecycle.handoff import HandoffBook, fold_handoffs
 from verdict.story_lifecycle.machine import StoryState
 
 WEAK, SAME, STRONG = "cc/weak", "cx/same", "gm/strong"
@@ -118,6 +119,39 @@ def test_a_route_that_failed_stays_excluded_after_a_crash(live: Live) -> None:  
     live.die(selector=_DiesAfterStrongFails(list(routes)))
     assert live.go().state is StoryState.VERIFY
     # The failed route is not sent to again, and the weak one stays below the level.
+    assert [r for r, _ in _attempts(live, "two")] == [WEAK, WEAK, STRONG, SAME]
+
+
+@pytest.mark.parametrize("quota", [False, True])
+def test_crash_immediately_after_failed_attempt_saves_exclusions(
+    live: Live,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    quota: bool,
+) -> None:
+    routes = ((WEAK, 2), (STRONG, 1), (SAME, 1))
+    live.knobs.update(selector=_tiers(*routes), bad={f"two@{WEAK}"}, fail_route=STRONG, attempts=5)
+    release = HandoffBook.release
+    classify = Classifier.classify
+
+    def die_after_release(book: HandoffBook, run: Any, reason: str) -> None:
+        release(book, run, reason)
+        if run.route_id == STRONG:
+            os._exit(9)
+
+    def classify_quota(self: Any, terminal: Any, *, now: Any) -> FailureClassification:
+        if quota and terminal.model == STRONG:
+            return FailureClassification("quota_exhausted", "REROUTE", 3600, "provider", "quota")
+        return classify(self, terminal, now=now)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HandoffBook, "release", die_after_release)
+        patch.setattr(Classifier, "classify", classify_quota)
+        live.die()
+
+    progress = fold_handoffs(live.ledger.fold())[0]["two"]["attempts"][-1]["progress"]
+    assert STRONG in progress["excluded_routes"]
+    assert (pool_of(STRONG) in progress["excluded_pools"]) is quota
+    assert live.go().state is StoryState.VERIFY
     assert [r for r, _ in _attempts(live, "two")] == [WEAK, WEAK, STRONG, SAME]
 
 

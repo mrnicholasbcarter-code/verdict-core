@@ -88,6 +88,30 @@ def test_checkpoint_matches_uninterrupted_execution(tmp_path: Path) -> None:
     assert restore_budget(ledger).remaining["execute"] == 5
 
 
+@pytest.mark.parametrize("extra", [False, True])
+def test_legacy_checkpoint_without_rejected_tier(tmp_path: Path, extra: bool) -> None:
+    ledger = bound(tmp_path)
+    original = node()
+    original.attempt = 2
+    original.excluded_routes = {"failed"}
+    with StoryLease.acquire(ledger, ttl_seconds=30) as lease:
+        checkpoint(lease, {"n": original}, set(), SupervisorState(1, 90), {})
+        fields = ledger.fold()[-1].fields
+        del fields["nodes"]["n"]["rejected_tier"]
+        if extra:
+            fields["nodes"]["n"]["unexpected"] = True
+        lease.append("checkpoint", fields)
+    restored = node()
+    if extra:
+        with pytest.raises(CheckpointUnrestorableError):
+            restore_checkpoint(ledger, {"n": restored}, set(), SupervisorState(0, 0))
+    else:
+        restore_checkpoint(ledger, {"n": restored}, set(), SupervisorState(0, 0))
+        assert restored.attempt == 2
+        assert restored.excluded_routes == {"failed"}
+        assert restored.rejected_tier is None
+
+
 @pytest.mark.parametrize(
     "field",
     [

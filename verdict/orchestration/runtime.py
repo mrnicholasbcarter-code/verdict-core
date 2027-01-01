@@ -797,8 +797,6 @@ class WorkerHandoffs(Protocol):
 
     def release(self, run: NodeRun, reason: str) -> None: ...
 
-    def remember(self, run: NodeRun) -> None: ...
-
     def blocked(self, run: NodeRun, reason: str) -> None: ...
 
     def guard(self, node_id: str) -> None: ...
@@ -1896,8 +1894,6 @@ class DagRuntime:
             if ok:
                 run.verification_feedback = ""
                 return
-            if self.handoffs is not None:
-                self.handoffs.release(run, failures[-1].category if failures else "failed")
             run.failure_feedback = ""
             if failures:
                 last = failures[-1]
@@ -1918,8 +1914,8 @@ class DagRuntime:
                     run.failure_feedback = last.evidence[-2000:]
             run.verification_feedback = ""
             if failures and failures[-1].action == "RETRY_INFRA":
-                # Gateway-local transient: same route is still healthy; wait and retry.
-                await asyncio.sleep(min(failures[-1].cooldown_seconds, 60.0))
+                # Gateway-local transient: same route is still healthy.
+                pass
             elif failures and failures[-1].category == CONTEXT_LENGTH_CATEGORY:
                 # BOD-272: the request, not the route, was too large. Shrink the
                 # pack for every later attempt. Retry the SAME route at most once,
@@ -1955,8 +1951,9 @@ class DagRuntime:
                 if failures and failures[-1].category in POOL_COOLDOWN_CATEGORIES:
                     run.excluded_pools.add(pool_of(run.route_id))
             if self.handoffs is not None:
-                # The exclusions above bind whoever runs this node next, crash or not.
-                self.handoffs.remember(run)
+                self.handoffs.release(run, failures[-1].category if failures else "failed")
+            if failures and failures[-1].action == "RETRY_INFRA":
+                await asyncio.sleep(min(failures[-1].cooldown_seconds, 60.0))
             if failures and failures[-1].action == "BLOCK":
                 run.reason = f"non-recoverable: {failures[-1].category}"
                 self._set(run, NodeState.BLOCKED, reason=run.reason)

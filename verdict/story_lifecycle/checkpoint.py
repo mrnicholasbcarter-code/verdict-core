@@ -71,6 +71,7 @@ def _snapshot(run: NodeRun) -> dict[str, Any]:
 
 
 def _decode(data: dict[str, Any]) -> dict[str, Any]:
+    data = {"rejected_tier": None, **data}
     if not isinstance(data["failures"], list):
         raise CheckpointUnrestorableError()
     fields: dict[str, Any] = {"failures": [_failure(f) for f in data["failures"]]}
@@ -80,7 +81,7 @@ def _decode(data: dict[str, Any]) -> dict[str, Any]:
         fields[key] = _count(data[key])
     for key in ("last_selected_tier", "escalation_tier_ceiling"):
         fields[key] = None if data[key] is None else _count(data[key])
-    rejected = data.get("rejected_tier")  # absent from checkpoints saved before #1725
+    rejected = data["rejected_tier"]
     fields["rejected_tier"] = None if rejected is None else _count(rejected)
     for key in ("last_rejected", "salvage_poisoned"):
         if type(data[key]) is not bool:
