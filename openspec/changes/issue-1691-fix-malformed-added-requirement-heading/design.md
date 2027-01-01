@@ -44,9 +44,9 @@ Non-Goals:
 
 4. **Put the new check in `scripts/check_openspec_vendor.py`.** This gate is repository-owned and already runs in CI for touched changes. Patching the vendored validator or the CLI is prohibited, and a separate script would need extra CI wiring.
 
-5. **Define a malformed heading narrowly.** Within an `## ADDED Requirements` section, inspect headings of level three to six. Take the text before the first colon, or the whole heading if there is no colon. If it contains the word Requirement in any letter case, the line must have the exact form `### Requirement: <non-empty name>`. Anything else is malformed. This catches operation prefixes, wrong levels, wrong case, a missing colon, missing space after the hashes and an empty name. Scenario headings that mention a requirement only after the colon are not flagged.
+5. **Define a malformed heading narrowly.** While an `## ADDED Requirements` section is active, inspect heading-like lines beginning with one to six hashes, including forms without a space after the hashes. Take the text before the first colon, or the whole heading if there is no colon. If it contains the word Requirement in any letter case, the line must have the exact form `### Requirement: <non-empty name>`. Anything else is malformed. This catches operation prefixes, wrong levels, wrong case, a missing colon, missing space after the hashes and an empty name. Scenario headings that mention a requirement only after the colon are not flagged. Boundary tests must include level-one and level-two requirement headings beside a valid sibling.
 
-6. **Respect Markdown structure.** The ADDED section ends at the next level-one or level-two heading. Ignore lines inside fenced code blocks so that examples do not fail the gate.
+6. **Respect Markdown structure.** Ignore lines inside fenced code blocks so that examples do not fail the gate. The ADDED section ends at the next level-one or level-two heading; check that boundary heading for a malformed requirement before closing the section.
 
 7. **Evaluate every heading independently.** Report all malformed headings in every delta spec of each touched change. A valid sibling requirement must not suppress a failure.
 
