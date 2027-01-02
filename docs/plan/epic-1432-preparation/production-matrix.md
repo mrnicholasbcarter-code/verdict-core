@@ -6,7 +6,7 @@ Design only, against `8f4c5192495a69ad5af77b5fc497bd2e0d50f062`. The [first-wave
 
 ## Reconciliation at `391d4b4b`
 
-Dated 2027-01-02; not independently reviewed or approved. The sections after this one remain the `8f4c5192` record. Their line anchors are baseline positions and may now point elsewhere. Evidence and tool limits are in the [design reconciliation](../../../openspec/changes/self-build-s1-issue-1433/design.md#reconciliation-at-391d4b4b).
+Dated 2027-01-02; not approved. Independent review is tracked under task 3.1 of `self-build-s1-issue-1433`, not in this file. The sections after this one remain the `8f4c5192` record. Their line anchors are baseline positions and may now point elsewhere. Evidence and tool limits are in the [design reconciliation](../../../openspec/changes/self-build-s1-issue-1433/design.md#reconciliation-at-391d4b4b).
 
 | Baseline statement | At `391d4b4b` |
 |---|---|

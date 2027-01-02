@@ -16,7 +16,7 @@ The [earlier audit](https://github.com/mrnicholasbcarter-code/verdict-core/issue
 
 ## Reconciliation at `391d4b4b`
 
-Rechecked 2027-01-02 at `391d4b4bf9aaf401315c8d39147f8a68c7b8f935`, 152 commits after the baseline, in response to an advisory review. **This section, and the notes and threat rows that point to it, are not independently reviewed or approved.**
+Rechecked 2027-01-02 at `391d4b4bf9aaf401315c8d39147f8a68c7b8f935`, 152 commits after the baseline, in response to an advisory review. **This section, and the notes and threat rows that point to it, are not approved. Their independent review is tracked under task 3.1, not in this file.**
 
 ### Tools run and their limits
 
