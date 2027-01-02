@@ -118,7 +118,7 @@ def recompute_ready(
     if not family:
         return False, "review_not_passed"
     blocked_families = set(producer_families or ()) | set(fixer_families or ())
-    if family in blocked_families:
+    if family.lower() in {item.strip().lower() for item in blocked_families}:
         return False, "review_not_passed"
     adapter = coverage_adapter or ReviewCoverageAdapter(root=run_dir)
     raw_ref = review_raw_ref or str(evidence.get("raw_ref") or "")

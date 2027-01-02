@@ -2172,6 +2172,26 @@ def _write_ci_repair_file(run_dir: Path, records: list[dict[str, Any]]) -> None:
     _ds._atomic_write(run_dir / "ci_repair.sha256", (_ds._digest(data) + "\n").encode())
 
 
+@pytest.mark.parametrize("families", [None, (), (" GPT ",), ("fixer", "gpt"), ("",)])
+def test_ready_repair_needs_independent_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, families: tuple[str, ...] | None
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "vh"))
+    run_dir = _make_run(tmp_path)
+    _seed_pending_record(run_dir)
+    head = "b" * 40
+    row = {"head": head, "parent": INTEGRATION, "origin": "loop_fix"}
+    row |= {"tree_digest": "t", "attempt": 1, "state": "observed"}
+    _write_ci_repair_file(run_dir, [row])
+    _seed_ready_evidence(run_dir, head_sha=head, fixer_families=families)
+    runner = ReadyGhRunner(head=head)
+    runner.is_draft = False
+    outcome = deliver_run(_request(run_dir), runner=runner, clock=_clock)
+    assert (outcome.status, outcome.reason) == (DeliverStatus.FAILED, "ready_unproven")
+    assert not outcome.ready and read_delivery_record(run_dir) is None
+    assert not any(c[:3] == ["gh", "pr", "ready"] for c in runner.calls)
+
+
 def test_repair_lineage_heads_and_evidence_rules(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2222,7 +2242,7 @@ def test_repair_lineage_heads_and_evidence_rules(
     assert out_u.reason == "head_moved"
 
     # Ready PR at current repair tip hc with matching recorded evidence -> adopted.
-    _seed_ready_evidence(run_dir, head_sha=hc)
+    _seed_ready_evidence(run_dir, head_sha=hc, fixer_families=("first", "second"))
     runner_ok = ReadyGhRunner(head=hc)
     runner_ok.is_draft = False
     out_ok = deliver_run(_request(run_dir), runner=runner_ok, clock=_clock)

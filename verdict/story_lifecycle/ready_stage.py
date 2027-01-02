@@ -215,6 +215,9 @@ def make_ready_port(
         if producer_families is None or fixer_families is None or ledger_fixer_families is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_malformed"})
         fixer_families.update(ledger_fixer_families)
+        repaired = live_head != str(record.integration_commit or "").lower()
+        if _repair_family_unresolved(ctx) or (repaired and not fixer_families):
+            return StageResult(StoryEvent.BLOCK, {"reason": "no_cross_family_reviewer"})
         raw_ref = evidence.get("raw_ref")
         if not isinstance(raw_ref, str) or not raw_ref:
             return StageResult(StoryEvent.BLOCK, {"reason": "review_coverage_unverified"})
@@ -306,12 +309,28 @@ def _fixer_families_from_ledger(ctx: StageContext) -> set[str] | None:
         if not isinstance(evidence, Mapping):
             return None
         family = evidence.get("fixer_family")
-        if family is None:
-            continue
-        if not isinstance(family, str) or not family.strip():
-            return None
-        families.add(family.strip().lower())
+        if family is not None:
+            if not isinstance(family, str) or not family.strip():
+                return None
+            families.add(family.strip().lower())
+        families.update(_resolve_families(evidence.get("fixer_families")) or ())
     return families
+
+
+def _repair_family_unresolved(ctx: StageContext) -> bool:
+    """True when a completed repair does not name the family of every fixer route."""
+    for entry in ctx.ledger.fold():
+        if (
+            entry.kind != "transition"
+            or entry.fields.get("event") != StoryEvent.REPAIR_COMPLETED.value
+        ):
+            continue
+        evidence = entry.fields.get("evidence") or {}
+        if evidence.get("fixer_family") is None:
+            return True
+        if "fixer_families" in evidence and _resolve_families(evidence["fixer_families"]) is None:
+            return True
+    return False
 
 
 def _mark_ready(

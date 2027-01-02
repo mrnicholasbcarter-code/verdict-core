@@ -611,10 +611,24 @@ def _repair_deps(
     }
 
 
-@pytest.mark.parametrize("repaired", [False, True])
+@pytest.mark.parametrize(
+    ("repair", "blocked"),
+    [
+        (None, ""),
+        ({"fixer_family": "fixer"}, ""),
+        ({"fixer_family": "fixer", "fixer_families": ["first", "fixer"]}, ""),
+        ({}, "no_cross_family_reviewer"),
+        ({"fixer_family": "fixer", "fixer_families": [" Other ", "fixer"]}, "review_not_passed"),
+        ({"fixer_family": "fixer", "fixer_families": [None]}, "no_cross_family_reviewer"),
+    ],
+)
 @pytest.mark.parametrize("takeover", [False, True])
-def test_production_wiring_reaches_done(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, takeover: bool, repaired: bool
+def test_production_wiring_checks_repair_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    takeover: bool,
+    repair: dict[str, Any] | None,
+    blocked: str,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
@@ -627,10 +641,12 @@ def test_production_wiring_reaches_done(
     identity = resolve_repository(repo)
     run_dir = home / "repos" / identity.key / "runs" / f"story-42-{DIGEST[:12]}"
     published: list[str] = []
-    if repaired:
+    repaired = repair is not None
+    if repair is not None:
         shared = _repair_deps(
             shared, run_dir, identity.repository, died=takeover, published=published
         )
+        shared["repair_flow"] = lambda **_: {"head": REPAIRED, **repair}
     ports = build_ports(
         42,
         home=home,
@@ -708,6 +724,12 @@ def test_production_wiring_reaches_done(
             break
     assert result is not None
     ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    if blocked:
+        assert result.state is StoryState.BLOCKED
+        entries = ledger.fold()
+        assert [e.fields for e in entries if e.kind == "transition"][-1]["reason"] == blocked
+        assert not any(e.kind in {"ready_evidence", "merge_observed"} for e in entries)
+        return
     if result.state is not StoryState.DONE:
         reasons = [entry.fields for entry in ledger.fold() if entry.kind == "transition"]
         raise AssertionError(f"{result.state}: {reasons[-3:]}")

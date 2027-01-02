@@ -1738,6 +1738,15 @@ def _gate_and_mark_draft(
     return out
 
 
+def _repair_review_independent(ev: _DeliveryEvidence) -> bool:
+    """A repaired head needs known fixer families, none of them the reviewer's."""
+    fixers = {family.strip().lower() for family in ev.fixer_families or ()}
+    if not fixers or "" in fixers:
+        return False
+    producers = {family.strip().lower() for family in ev.producer_families or ()}
+    return ev.reviewer_family.strip().lower() not in fixers | producers
+
+
 def _adopt_ready_pr(
     plan: DeliverPlan,
     request: DeliverRunRequest | DeliverRequest,
@@ -1770,6 +1779,7 @@ def _adopt_ready_pr(
             recorded_ev, repository=origin_repo, pr_url=snapshot.url, head_sha=snapshot.head_sha
         )
         and recorded_ev is not None
+        and (lineage is None or _repair_review_independent(recorded_ev))
     ):
         rf: dict[str, Any] = {
             "ready": True,
