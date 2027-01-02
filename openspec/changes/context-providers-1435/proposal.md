@@ -62,7 +62,8 @@ the operator host. That check is post-merge.
 - Timeouts fail open.
 - Every hit carries `source_sha`.
 - Disclosure stays inside the token budget.
-- `node_pack` and `record_context_consumption` are production-wired.
+- `node_pack` and `record_context_consumption` are production-wired. Not met:
+  `node_pack` is wired in tests only; the production caller is missing.
 - Focused pytest, ruff, strict mypy and the reachability ratchet pass.
 - (post-merge) Live Hindsight recall is invoked on installed main and the
   consumed pack digest is recorded.

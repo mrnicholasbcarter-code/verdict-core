@@ -4,13 +4,26 @@ Review the [S01 preparation change](../../../openspec/changes/self-build-s1-issu
 
 Design only, against `8f4c5192495a69ad5af77b5fc497bd2e0d50f062`. The [first-wave plan](../../superpowers/plans/2026-12-20-self-build-first-wave.md) and [reuse audit](reuse-audit.md) are handoff documents, not runtime evidence. The [research record](../../../openspec/changes/self-build-s1-issue-1433/design.md#research-evidence-and-limits) documents the later Hindsight, Context7, graph and source checks. These checks do not establish live provider acceptance.
 
+## Reconciliation at `391d4b4b`
+
+Dated 2027-01-02; not approved. Independent review is tracked under task 3.1 of `self-build-s1-issue-1433`, not in this file. The sections after this one remain the `8f4c5192` record. Their line anchors are baseline positions and may now point elsewhere. Evidence and tool limits are in the [design reconciliation](../../../openspec/changes/self-build-s1-issue-1433/design.md#reconciliation-at-391d4b4b).
+
+| Baseline statement | At `391d4b4b` |
+|---|---|
+| No production issue-to-approved-build entry point | **Superseded, as plumbing only.** `verdict build-issue` runs [intake](../../../verdict/intake.py); `verdict story run` runs the [lifecycle controller](../../../verdict/story_lifecycle/controller.py) through [story_run](../../../verdict/story_run.py). No recorded story ledger has reached CLOSEOUT or DONE. |
+| STORY table is "design, not production" | **Superseded** for wiring, as plumbing only: the stage ports are built and called. No recorded story ledger has reached CLOSEOUT or DONE. |
+| Delivery is reached from `dispatch` | Also from the [lifecycle deliver stage](../../../verdict/story_lifecycle/deliver_stage.py) through `deliver_run`. |
+| Closeout is reached from its CLI | The lifecycle closeout stage also observes closeout; `cycle.run_story` is still CLI only. |
+| #1435 consumption still to prove | **Still unproven.** The receipt goes to a side ledger and `ResearchBasis.node_pack` has no production caller. |
+| Dependency and approval order | Historical. Current order: [self-build-completion](../../../openspec/changes/self-build-completion/design.md). Approval evidence and its gaps are in the design reconciliation. |
+
 ## Production matrix
 
 Links identify callers at the baseline. Tests are inspection targets, not results. An OpenSpec change, even a merged design, does not establish an installed command.
 
 | Boundary | Production path and test evidence | Missing proof / owner |
 |---|---|---|
-| Intake and design | No production issue-to-approved-build entry point identified. [Intake](../../../openspec/changes/build-issue-intake/design.md) and [drafting](../../../openspec/changes/story-spec-drafting/design.md) specify contracts, not passing runtime tests. | #1270 checks the named issue; #1271 publishes the design and verifies approval. Neither selects backlog work. |
+| Intake and design | No production issue-to-approved-build entry point identified (baseline only; [superseded](#reconciliation-at-391d4b4b) as plumbing only: no recorded story ledger has reached CLOSEOUT or DONE). [Intake](../../../openspec/changes/build-issue-intake/design.md) and [drafting](../../../openspec/changes/story-spec-drafting/design.md) specify contracts, not passing runtime tests. | #1270 checks the named issue; #1271 publishes the design and verifies approval. Neither selects backlog work. |
 | Session and memory | [Replay](../../../verdict/actions/registry.py#L1523) calls [ExecutionSession](../../../verdict/execution_session.py#L226).resume with [MemoryPlane](../../../verdict/memory_plane.py); [memory search](../../../verdict/actions/extra.py#L557) queries the plane. [Crash resume](../../../tests/test_execution_session.py#L60), [scoped search](../../../tests/test_memory_plane.py). | Checkpoints and recall are not story authority. #1434 needs a durable binding across effects, not a second session implementation. |
 | DAG and supervision | [Orchestration CLI](../../../verdict/orchestration/cli.py#L1065) calls [run_golden_path](../../../verdict/orchestration/run.py#L926); [launch action](../../../verdict/actions/launch.py#L56) runs [ControllerSupervisor](../../../verdict/orchestration/supervisor.py#L198). [Graph reload](../../../tests/test_orch_graph_loader.py#L184), [restart after crash](../../../tests/test_orch_supervisor.py#L153). | Keep node execution and worker containment here. A controller restart alone cannot reconcile a GitHub write or renew a story budget. |
 | Worker context | [ContextPack](../../../verdict/context_pack.py#L624) is compiled by [ContextPackCompiler.compile_units](../../../verdict/context_pack.py#L872) in [build_worker_context](../../../verdict/orchestration/worker_context.py#L794). [Runtime](../../../verdict/orchestration/runtime.py#L2700) persists research; [run](../../../verdict/orchestration/run.py#L1367) validates and projects reuse into [hydrate_node_prompt](../../../verdict/orchestration/planner.py#L796), which accepts prepared context or builds fresh. [Budget](../../../tests/test_context_pack.py#L38), [retry](../../../tests/test_orch_research_runtime.py#L234), [stale rebuild](../../../tests/test_orch_research_runtime.py#L305). | A rendered ContextView is not a compiled pack. #1435 must prove consumption of current provider facts, not just serialization or display. |
@@ -28,7 +41,7 @@ Links identify callers at the baseline. Tests are inspection targets, not result
 
 ## STORY transitions and resume — #1434 design, not production
 
-Derived from [story-lifecycle D1–D15](../../../openspec/changes/story-lifecycle/design.md). Proposed `verdict build-issue N` remains intake-only; `verdict story run N` starts or resumes. One story per resolved repository, issue and content digest; one run ID equal to the story ID. Fold the verified ledger under the story lock, debit budgets before dispatch, recheck the exact intake decision `(seq, sha256)` and live eligibility at authority gates. Only typed service results and verified reads advance state. Waits persist and exit; resume re-reads the predicate, not the model's account of it.
+Heading is the baseline status; the runtime has [since landed](#reconciliation-at-391d4b4b) as plumbing only, not proven end to end. Derived from [story-lifecycle D1–D15](../../../openspec/changes/story-lifecycle/design.md). Proposed `verdict build-issue N` remains intake-only; `verdict story run N` starts or resumes. One story per resolved repository, issue and content digest; one run ID equal to the story ID. Fold the verified ledger under the story lock, debit budgets before dispatch, recheck the exact intake decision `(seq, sha256)` and live eligibility at authority gates. Only typed service results and verified reads advance state. Waits persist and exit; resume re-reads the predicate, not the model's account of it.
 
 | Story state / transition | Guard and resume behavior |
 |---|---|

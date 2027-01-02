@@ -2,6 +2,8 @@
 
 **Baseline:** `8f4c5192495a69ad5af77b5fc497bd2e0d50f062` (GitHub `main`). The operator checkout is not an input to verification. Installed `131479700ebb7a10d788e249bcb4c5fe8a70a473` stays untouched. Use a separate clean worktree for each story. No new model spend, credentials changes, services, GitHub merge, or authority changes in this wave.
 
+**Status 2027-01-02, at `391d4b4b`:** this plan is the 2026-12-20 record. Lifecycle and intake runtime have since landed as plumbing only, not proven end to end. For current state see the [design reconciliation](../../../openspec/changes/self-build-s1-issue-1433/design.md#reconciliation-at-391d4b4b); for current order see [self-build-completion](../../../openspec/changes/self-build-completion/design.md). Check issue state before acting on an unticked box below.
+
 **Goal:** Leave #1433 with a source-backed design ready for independent review, and convert each #1597 release blocker into a deterministic offline check or an explicit evidence/operator gate. Passing local tests does not close a production issue.
 
 ## Wave A — independent work
