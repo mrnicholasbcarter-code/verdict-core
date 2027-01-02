@@ -36,6 +36,18 @@ The system SHALL save a node's failures, excluded routes, escalation level and a
 - **WHEN** the send to the stronger route has no recorded result
 - **THEN** the node stops with `outcome_ambiguous` and no worker starts
 
+#### Scenario: Saved state predates or differs from the capacity policy
+- **WHEN** a resumed node has a saved level with no capacity limit, or with another one
+- **THEN** the current policy's top-tier capacity limit applies
+
+#### Scenario: The coordinator is killed while a node is stopping for good
+- **WHEN** a failure that cannot be retried is saved and the coordinator is killed before the node is marked blocked
+- **THEN** the new coordinator blocks the story without sending work, until an operator clears the block
+
+#### Scenario: Several nodes stopped for good
+- **WHEN** more than one node has a failure that cannot be retried
+- **THEN** the story's blockers name every one of them, and one `clear_block` releases them all
+
 #### Scenario: A replaced worker's route is offered as reviewer
 - **WHEN** a story is reviewed after a restart
 - **THEN** every route that worked on it in any earlier run is excluded from the review

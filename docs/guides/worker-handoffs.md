@@ -53,6 +53,8 @@ Reconcile an ambiguous attempt before retrying. A commit on a worker's branch al
 - **Rejected work:** after two rejected attempts, the node moves only to a stronger route that passes the ordinary eligibility checks. Stronger means stronger than every tier whose work was rejected, and no escalation selects a pay-per-token top-tier route. If there is none, or work from the strongest tier is rejected, the node stops with `escalation_exhausted`.
 - **Provider failures:** a rate limit or timeout changes the route but does not count as rejected work.
 - **After a crash:** if no send is left unconfirmed, the node keeps its failures, excluded routes, level and attempt count. The next worker is shown what the earlier attempts got wrong.
+- **Current limits:** a resume keeps the level, but the top-tier capacity limit always comes from the current policy.
+- **Stopped for good:** a failure that cannot be retried blocks the story even if the coordinator is killed while stopping, until you clear the block.
 
 Each route change and its reason is in the child record's `decisions`.
 

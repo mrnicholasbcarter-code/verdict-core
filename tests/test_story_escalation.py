@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from typing import Any
 
 import pytest
 from test_orch_escalation import EscalationSelector
-from test_story_handoff import PASS, Classifier, Judge, Live, Worker, live  # noqa: F401
+from test_story_handoff import (  # noqa: F401
+    PASS,
+    TWO_LEAVES,
+    Classifier,
+    Judge,
+    Live,
+    Worker,
+    live,
+)
 
 from verdict.orchestration.contracts import (
     CapacityClass,
@@ -256,3 +265,136 @@ def test_a_cleared_block_keeps_the_level_and_the_attempt_limit(
     done = live.go().state is StoryState.VERIFY
     assert done is (attempts == 3)
     assert [r for r, _ in _attempts(live, "two")] == [WEAK, WEAK, STRONG][:attempts]
+
+
+@pytest.mark.parametrize("sent", [True, False], ids=["after-send", "before-send"])
+def test_a_terminal_block_survives_a_crash_until_it_is_cleared(
+    live: Live,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    sent: bool,
+) -> None:
+    live.knobs.update(selector=_tiers((WEAK, 2), (SAME, 2)), bad={f"two@{WEAK}"}, attempts=5)
+    release = HandoffBook.release
+    authorize = HandoffBook.authorize
+
+    def die_after_release(book: HandoffBook, run: Any, reason: str) -> None:
+        release(book, run, reason)
+        if run.node.node_id == "two":
+            os._exit(9)
+
+    def classify_block(self: Any, terminal: Any, *, now: Any) -> FailureClassification:
+        return FailureClassification("dispatch_denied", "BLOCK", 0, "none", "denied")
+
+    def refuse(book: HandoffBook, run: Any, commits: Any) -> str:
+        if run.node.node_id != "two":
+            return authorize(book, run, commits)
+        run.failures.append(FailureClassification("dispatch_denied", "BLOCK", 0, "none", "no"))
+        die_after_release(book, run, "dispatch_denied")
+        return ""
+
+    with monkeypatch.context() as patch:
+        patch.setattr(HandoffBook, "release", die_after_release if sent else release)
+        if sent:
+            patch.setattr(Classifier, "classify", classify_block)
+        else:
+            patch.setattr(HandoffBook, "authorize", refuse)
+        live.die()
+
+    before = len(live.lines())
+    assert live.go().state is StoryState.BLOCKED
+    assert len(live.lines()) == before
+    (blocker,) = fold_handoffs(live.ledger.fold())[0]["two"]["blockers"]
+    assert blocker["code"] == "node_blocked"
+    assert "non-recoverable: dispatch_denied" in blocker["detail"]
+
+    clear_block(live.repo, 42, ports=live.ports, reason="the denial was lifted")
+    live.knobs["bad"] = set()
+    assert live.go().state is StoryState.VERIFY
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["older-wider-policy", "legacy-no-limit"])
+def test_a_resume_from_saved_progress_applies_the_current_capacity_policy(
+    live: Live,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    legacy: bool,
+) -> None:
+    metered = "gm/metered"
+    routes = ((WEAK, 2), (metered, 0, CapacityClass.METERED), (STRONG, 1))
+    wider = frozenset({CapacityClass.SUBSCRIPTION, CapacityClass.METERED})
+    save = HandoffBook._progress
+
+    def older(book: HandoffBook, run: Any) -> dict[str, Any]:
+        progress = save(book, run)
+        if legacy:
+            progress["escalation_capacity_classes"] = None
+        return progress
+
+    live.knobs.update(selector=_tiers(*routes), bad={f"two@{WEAK}"}, attempts=4)
+    with monkeypatch.context() as patch:
+        patch.setattr(HandoffBook, "_progress", older)
+        live.die(
+            selector=_DiesOnEscalation(list(routes)),
+            policy={"escalation_tier0_capacity_classes": wider},
+        )
+    progress = fold_handoffs(live.ledger.fold())[0]["two"]["attempts"][-1]["progress"]
+    assert progress["escalation_tier_ceiling"] == 1
+    assert progress["escalation_capacity_classes"] == (
+        None if legacy else ["metered", "subscription"]
+    )
+
+    assert live.go().state is StoryState.VERIFY
+    assert [r for r, _ in _attempts(live, "two")] == [WEAK, WEAK, STRONG]
+
+
+@pytest.mark.parametrize("crash", [False, True], ids=["normal-stop", "killed-while-stopping"])
+def test_one_clear_block_releases_every_stopped_node_it_reported(
+    live: Live,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    crash: bool,
+) -> None:
+    live.knobs.update(graph=TWO_LEAVES, selector=_tiers((WEAK, 2), (SAME, 2)), attempts=5)
+    release = HandoffBook.release
+
+    def die_after_both(book: HandoffBook, run: Any, reason: str) -> None:
+        release(book, run, reason)
+        if all("terminal" in c for c in fold_handoffs(live.ledger.fold())[0].values()):
+            os._exit(9)
+
+    def classify_block(self: Any, terminal: Any, *, now: Any) -> FailureClassification:
+        return FailureClassification("dispatch_denied", "BLOCK", 0, "none", "denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Classifier, "classify", classify_block)
+        patch.setattr(Worker, "run", _fails_after_both_are_sent(live))
+        if crash:
+            patch.setattr(HandoffBook, "release", die_after_both)
+            live.die()
+        assert live.go().state is StoryState.BLOCKED
+
+    children, parent = fold_handoffs(live.ledger.fold())
+    assert parent is not None
+    assert {b["detail"].partition(":")[0] for b in parent["blockers"]} == {"one", "two"}
+    assert all(children[name]["blockers"] for name in ("one", "two"))
+    sent = len(live.lines())
+    assert sent == 2
+
+    clear_block(live.repo, 42, ports=live.ports, reason="the denial was lifted")
+    assert live.go().state is StoryState.VERIFY
+    assert sorted(line.split()[0] for line in live.lines()[sent:-1]) == ["one", "two"]
+
+
+def _fails_after_both_are_sent(story: Live) -> Any:
+    """Answer no node until both were sent, so neither stop can end the other's attempt."""
+
+    async def run(
+        self: Any, prompt: str, *, route_id: str, cwd: Any, timeout_seconds: float
+    ) -> WorkerTerminal:
+        with self.log.open("a") as stream:
+            stream.write(f"{cwd.name.rsplit('-a', 1)[0]} sent\n")
+        for _ in range(3000):
+            if len(story.lines()) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        return WorkerTerminal(ok=False, model=route_id, error="denied")
+
+    return run

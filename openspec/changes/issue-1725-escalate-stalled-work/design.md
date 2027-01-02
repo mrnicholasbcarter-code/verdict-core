@@ -16,6 +16,8 @@ Non-goals: new tiers, new capacity classes, a different threshold, stopping `ver
 - **One spend limit on the top tier.** No escalation selects a pay-per-token or unknown-capacity tier-0 route, whichever tier the rejected work ran on. Before, only a move from tier 1 was limited. This and the rule above also apply to `verdict orchestrate`, and only narrow what it may select.
 - **A provider failure is not lack of progress.** Rate limits and timeouts change the route but do not raise the level. Once the level is raised, it never drops.
 - **Save progress with the attempt.** The handoff entry written before each send, and after each failure once its exclusions are decided, holds the same fields as a checkpoint. After a crash the newer of the two is restored. Only the latest copy is kept in the record.
+- **Saved state is not policy.** A resume restores the level but takes the top-tier capacity limit from the current policy.
+- **A stop for good is saved with the release.** The handoff record notes a non-retryable failure in the same write that frees the node, and holds until a later `clear_block`. An older Verdict refuses such a record. Clearing is story-wide, so a resume reports every stopped node first.
 - **Never repeat an unconfirmed send.** A worker that was sent work before the crash and has no result still blocks the node, as #1724 requires. Restoring progress does not change that.
 - **Remember who worked.** #1724 already keeps every earlier route out of the review, whichever run it worked in.
 - **Findings stay.** A rejected review already stays in force until an operator clears it. A rejected attempt's finding stays in the record and reaches the next worker, cut to 600 characters.
@@ -34,7 +36,7 @@ Selection still uses the ordinary eligibility gate, so capacity, tool proof, hea
 
 ## Migration / rollback
 
-No migration. Attempts saved before this change have no progress, so such a story resumes from its last checkpoint alone, as it did before. Saved progress that cannot be read blocks the story with `incomplete_record`. An older Verdict ignores the extra fields.
+No migration. Attempts saved before this change have no progress, so such a story resumes from its last checkpoint alone, as it did before. Saved progress that cannot be read blocks the story with `incomplete_record`. An older Verdict ignores the saved progress, but refuses with `incomplete_record` a record of a node stopped for good (`terminal`), so after a rollback that story fails closed until it runs on the newer Verdict again.
 
 ## ADR impact
 

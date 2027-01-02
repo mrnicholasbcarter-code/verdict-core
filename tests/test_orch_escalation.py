@@ -879,3 +879,29 @@ async def test_no_escalation_reaches_a_pay_per_token_top_tier_route(repo: Path) 
     await rt.run()
 
     assert [route for _, route in ex.calls] == ["cc/weak", "cc/weak"]
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [None, frozenset({CapacityClass.METERED, CapacityClass.SUBSCRIPTION})],
+    ids=["legacy-no-limit", "older-wider-policy"],
+)
+async def test_a_restored_level_uses_the_current_top_tier_capacity_policy(
+    repo: Path, saved: frozenset[CapacityClass] | None
+) -> None:
+    """#1725: saved state keeps the level, never the spend limit it was saved under."""
+    ex = CallCountingExecutor(lambda node_id, route, call_num: "ok")
+    rt, _ev, _sel = make_esc(
+        repo,
+        WorkGraph("g", (node("n"),)),
+        ex,
+        [("cx/metered", 0, CapacityClass.METERED), ("cc/sub", 1)],
+        escalation_fallback=False,
+    )
+    run = rt.nodes["n"]
+    run.escalation_tier_ceiling, run.rejected_tier, run.judged_failure_count = 1, 2, 2
+    run.escalation_capacity_classes = saved
+
+    await rt.run()
+
+    assert [route for _, route in ex.calls] == ["cc/sub"]

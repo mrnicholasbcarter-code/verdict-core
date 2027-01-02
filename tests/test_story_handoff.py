@@ -791,6 +791,7 @@ def live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Live:
                     max_attempts_per_node=knobs.get("attempts", 2),
                     run_deadline_seconds=knobs.get("deadline", 600.0),
                     escalation_fallback=False,
+                    **knobs.get("policy", {}),
                 ),
             )
         )

@@ -71,6 +71,8 @@ _CHILD: dict[str, type] = {
     "blockers": list,
     "next_action": str,
 }
+# Present only once a node has stopped for good; see ``HandoffBook.release``.
+_OPTIONAL = {"terminal"}
 _PARENT: dict[str, type] = {
     "schema": int,
     "key": dict,
@@ -123,10 +125,12 @@ def _check(record: Any, fields: Mapping[str, type], label: str) -> dict[str, Any
         raise HandoffBlockedError("unsupported_record", label)
     wrong = sorted(
         {name for name in fields if type(record.get(name)) is not fields[name]}
-        | (record.keys() - fields.keys())
+        | (record.keys() - fields.keys() - (_OPTIONAL if fields is _CHILD else set()))
     )
     if wrong:
         raise HandoffBlockedError("incomplete_record", f"{label}: {', '.join(wrong)}")
+    if "terminal" in record and type(record["terminal"]) is not dict:
+        raise HandoffBlockedError("incomplete_record", f"{label}: terminal")
     if record["revision"] < 1 or record.get("generation", 0) < 0:
         raise HandoffBlockedError("incomplete_record", label)
     if not _KEY - {"node_id"} <= record["key"].keys() <= _KEY:
@@ -505,6 +509,36 @@ class HandoffBook:
         """
         entries, children, parent = self._state()
         saved = max((e.seq for e in entries if e.kind == "checkpoint"), default=0)
+        cleared = max(
+            (
+                e.seq
+                for e in entries
+                if e.kind == "transition" and e.fields.get("event") == "clear_block"
+            ),
+            default=0,
+        )
+        stopped: dict[str, dict[str, Any]] = {}
+        for name in nodes:
+            record = children[name]
+            terminal = record.get("terminal")
+            if terminal is not None and cleared < min(
+                e.seq
+                for e in entries
+                if e.kind == KIND and e.fields["children"].get(name, {}).get("terminal") == terminal
+            ):
+                reason = f"non-recoverable: {terminal.get('category')}"
+                record["blockers"] = [_blocker("node_blocked", reason)]
+                stopped[name] = record
+        if stopped:
+            # Report every stopped node: one ``clear_block`` releases them all.
+            assert parent is not None
+            parent["blockers"] = [
+                {**blocker, "detail": f"{name}: {blocker['detail']}"}
+                for name, child in stopped.items()
+                for blocker in child["blockers"]
+            ]
+            self._save(stopped, self._project(parent, children))
+            return f"handoff_blocked: node_blocked: {', '.join(stopped)}"
         for name, run in nodes.items():
             attempts = children[name]["attempts"]
             if not attempts or children[name]["phase"] != "ready":
@@ -669,6 +703,13 @@ class HandoffBook:
                 attempt["status"] = f"failed: {_text(reason)[:80]}"
                 attempt["finding"] = _text(run.failures[-1].evidence) if run.failures else ""
                 attempt["progress"] = self._progress(run)
+        if run.failures and run.failures[-1].action == "BLOCK":
+            # Saved with the release, so a crash before ``blocked`` cannot lose the stop.
+            record["terminal"] = {
+                "category": run.failures[-1].category,
+                "attempt": run.attempt,
+                "fence": self.lease.fence,
+            }
         self._own(record, "")
         record["phase"] = "ready"
         self._held.pop(node_id, None)

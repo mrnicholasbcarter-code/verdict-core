@@ -1461,6 +1461,10 @@ class DagRuntime:
             )
             _esc_considered: tuple[RouteVerdict, ...] = ()
             _esc_post: dict[str, int] = {}
+            if _esc_ceiling is not None:
+                # A restored level keeps the level only: the spend limit on the
+                # top tier is always the one the current policy declares.
+                run.escalation_capacity_classes = self.policy.escalation_tier0_capacity_classes
             if _esc_ceiling is not None and not _strongest_failed:
                 _esc_requirements = TaskRequirements.for_node(
                     run.node,
