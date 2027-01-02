@@ -2,6 +2,8 @@
 set -euo pipefail
 source "$(dirname "$0")/common.sh"
 name="$(container_name)"
+NAME="$name"
+INSTANCE="$ORCA_VM_INSTANCE_ID"
 docker image inspect "$IMAGE" >/dev/null 2>&1 ||
   die "Image $IMAGE is missing. Run scripts/orca-vm/build-base.sh, then auth.sh start and commit."
 if [ ! -f "$KEY" ]; then
@@ -9,13 +11,17 @@ if [ ! -f "$KEY" ]; then
   ssh-keygen -q -t ed25519 -N '' -C verdict-orca -f "$KEY" >&2
 fi
 
-if docker container inspect "$name" >/dev/null 2>&1; then
+if find_owned; then
   docker start "$name" >/dev/null
 else
-  trap 'docker rm -f "$name" >/dev/null 2>&1 || true' EXIT
-  docker run -d --name "$name" --init -p 127.0.0.1::22 \
+  # Clean up by the id `create` returned: only what this run made, even if a
+  # concurrent create took the name or Docker can no longer be inspected.
+  created=""
+  trap '[ -z "$created" ] || docker rm -f "$created" >/dev/null 2>&1 || log "Could not remove $name"' EXIT
+  created="$(docker create --name "$name" --label "$OWNER_LABEL=$INSTANCE" --init -p 127.0.0.1::22 \
     --tmpfs /home/orca/.config/gh:uid=1000,gid=1000,mode=0700 \
-    -e "ORCA_SSH_PUBLIC_KEY=$(cat "$KEY.pub")" "$IMAGE" >/dev/null
+    -e "ORCA_SSH_PUBLIC_KEY=$(cat "$KEY.pub")" "$IMAGE")"
+  docker start "$created" >/dev/null
 fi
 connect_ssh "$name"
 inject_git_auth "$name"

@@ -28,6 +28,10 @@ orca vm env doctor --run-setup --json                                # inside a 
   is held in memory (tmpfs) inside the container. Agents there can use it with
   all of its scopes; export a fine-grained `GH_TOKEN` to narrow that.
 - The desktop SSH key is generated in `scripts/orca-vm/.ssh/` (ignored by Git).
+- Suspend, resume and destroy act only on the container named for the workspace
+  and labelled with its instance id. Remove an unlabelled one by hand.
+- The scripts tag their `~/.ssh/known_hosts` lines `verdict-orca:<container>`
+  and leave other lines alone.
 - The container clones `main` from GitHub, so unpushed local work is not there.
 - Verdict services, the OmniRoute gateway and the `vgate` push hook are not in
   the container. Run live proof and `vgate` on the host.
