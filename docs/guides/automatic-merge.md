@@ -23,7 +23,16 @@ While a story waits for its merge and the switch is on, Verdict judges the open 
 gh pr merge <n> --repo <owner/name> --squash --match-head-commit <sha>
 ```
 
-It then waits for GitHub to show the result. It never sends a second command for the same pull request.
+It then waits for GitHub to show the result. It never sends a second command for the same pull request. The merge is recorded as Verdict's own only if the switch is still on when the result is observed, and the claim names that repository, pull request and head.
+
+## Turning it off after an attempt
+
+Check the merge result first, then switch off:
+
+1. Leave `merge_enable` on until the story has recorded the merge. The record says whether Verdict sent it (`merge_authorized`).
+2. Then set `merge_enable` to `false`.
+
+A merge first observed with the switch off is recorded as not sent by Verdict.
 
 ## Files
 
@@ -39,10 +48,10 @@ All are under `repos/<repository>/merge/` in the Verdict home, outside every che
 
 `fingerprint` is the SHA-256 of `{"account_id":...,"public_key":...}`. The signature is over `{"account_id","nonce","policy_sha256","binding"}`. Both use JSON with sorted keys and no spaces, so a change to the policy cancels every grant.
 
-`merge_identity_dir` is a `gh` configuration directory outside every registered worktree for a separate, least-privilege account. Its `hosts.yml` must hold that account's token, which is reread and passed to `gh` at submission.
+`merge_identity_dir` is a `gh` configuration directory outside every registered worktree for a separate, least-privilege account. Its `hosts.yml` must be a file of its own, not a symbolic or hard link, holding that account's token, which is reread and passed to `gh` at submission.
 
 Verdict refuses if GitHub reports a merge queue on the pull request's base, or cannot establish that there is none: there `gh pr merge` can enable auto-merge or enqueue rather than merge, which ADR-052 forbids.
 
 ## An unresolved attempt
 
-No other merge is sent until GitHub confirms the claimed repository, pull request and head merged, even if the command returned success. If the result cannot be confirmed, read the pull request on GitHub, then set `"state": "abandoned"` in that claim file after resolving it. Do not delete a claim: it is what stops a signed grant being used twice.
+No other merge is sent until GitHub confirms the claimed repository, pull request and head merged into `main`, with the landed commit on `main`, even if the command returned success. If the result cannot be confirmed, read the pull request on GitHub, then set `"state": "abandoned"` in that claim file after resolving it. Do not delete a claim: it is what stops a signed grant being used twice.

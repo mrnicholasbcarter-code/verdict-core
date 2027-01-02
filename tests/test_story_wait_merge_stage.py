@@ -979,9 +979,21 @@ def test_an_open_pull_request_is_offered_for_merge_only_when_enabled(
         assert recorded["refusals"] == ["merge_submit: merge identity unavailable"]
 
 
-@pytest.mark.parametrize("claimed", [False, True])
+@pytest.mark.parametrize(
+    ("claimed", "switched_off", "authorized"),
+    [
+        (False, None, False),
+        (True, None, True),
+        (True, "after_observation", True),  # ADR-052 A6.4: check the result, then switch off
+        (True, "before_observation", False),
+    ],
+)
 def test_the_merge_record_says_when_verdict_sent_the_merge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claimed: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    claimed: bool,
+    switched_off: str | None,
+    authorized: bool,
 ) -> None:
     monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
     repo = tmp_path / "repo"
@@ -990,8 +1002,18 @@ def test_the_merge_record_says_when_verdict_sent_the_merge(
     if claimed:
         claims = merge_origin.repository_home(resolve_repository(repo)) / "merge" / "claims"
         claims.mkdir(parents=True)
+        (claims.parent / "policy.json").write_text('{"merge_enable": true}', encoding="utf-8")
         (claims / "pr-99.json").write_text(
-            json.dumps({"head_sha": HEAD, "state": "submitted", "returncode": 0}), encoding="utf-8"
+            json.dumps(
+                {
+                    "repository": "acme/widgets",
+                    "pr": 99,
+                    "head_sha": HEAD,
+                    "state": "submitted",
+                    "returncode": 0,
+                }
+            ),
+            encoding="utf-8",
         )
     merged = {
         "state": "MERGED",
@@ -1003,6 +1025,13 @@ def test_the_merge_record_says_when_verdict_sent_the_merge(
         "pr_number": 99,
     }
 
+    def switch_off() -> None:
+        policy = merge_origin.repository_home(resolve_repository(repo)) / "merge" / "policy.json"
+        policy.write_text('{"merge_enable": false}', encoding="utf-8")
+
+    if switched_off == "before_observation":
+        switch_off()
+
     _result, ledger = _drive(
         repo,
         home,
@@ -1010,6 +1039,9 @@ def test_the_merge_record_says_when_verdict_sent_the_merge(
         stop_at=StoryState.CLOSEOUT,
     )
 
+    if switched_off == "after_observation":
+        switch_off()
+
     observed = next(entry for entry in ledger.fold() if entry.kind == "merge_observed")
     assert observed.fields["merge_commit"] == MERGE
-    assert observed.fields["merge_authorized"] is claimed
+    assert observed.fields["merge_authorized"] is authorized

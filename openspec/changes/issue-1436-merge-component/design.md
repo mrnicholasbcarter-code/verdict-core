@@ -15,8 +15,9 @@ Non-goals: collecting the missing evidence, turning the switch on, train assembl
 - **Judge, claim, judge again.** The second judgement reads the switch, the grant and GitHub afresh.
 - **Record before sending.** The claim says submitted before the command runs, so an interruption cannot cause a second send.
 - **An unresolved attempt stops the others.** Stricter than A6 needs after proof mode.
-- **The token must be in the merge identity's own `hosts.yml`.** Otherwise `gh` may use a token from the system keyring.
-- **Confirm before releasing the repository-wide hold.** A successful command can enqueue instead of merging, so GitHub must confirm the same repository, pull request and head merged.
+- **The token must be in the merge identity's own `hosts.yml`.** Otherwise `gh` may use a token from the system keyring. A symbolic or hard link there is refused, so the token cannot be another login's or a checkout's file.
+- **Confirm before releasing the repository-wide hold.** A successful command can enqueue instead of merging, so GitHub must confirm the same repository, pull request and head merged into `main`, and that the landed commit is on `main`.
+- **Attribute nothing with the switch off.** An observation made after the switch is turned off records the merge as not authorized by Verdict, even if Verdict sent it. ADR-052 A6.4 therefore reconciles the attempt before proof mode is turned off.
 
 ## Risks / Trade-offs
 
@@ -37,4 +38,4 @@ No existing state changes. Without `policy.json` behaviour is as before. Revert 
 
 ## ADR impact
 
-Implements part of ADR-052 Amendment 1. No decision changes.
+Implements part of ADR-052 Amendment 1. One change, decided by the operator on 2027-01-02: A6.4 now reconciles the attempt before proof mode is turned off, not after.

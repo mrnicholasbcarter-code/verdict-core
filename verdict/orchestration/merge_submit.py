@@ -17,6 +17,8 @@ import fcntl
 import hashlib
 import json
 import os
+import re
+import stat
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -27,12 +29,13 @@ import yaml
 
 from verdict.orchestration import merge_guard, merge_origin
 from verdict.orchestration.deliver_publish import CommandRunner, run_command
-from verdict.repository_identity import RepositoryIdentity
+from verdict.repository_identity import RepositoryIdentity, same_repository
 
 Collector = Callable[[], Mapping[str, Any]]
 Submitter = Callable[[str, int, str, Path, Path], int]
 
 _SUBMIT_TIMEOUT_S = 120
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
 
 
 @dataclass(frozen=True)
@@ -188,16 +191,34 @@ def _attempt_locked(
 
 
 def sent_by_verdict(identity: RepositoryIdentity, pr: int, head_sha: str) -> bool:
-    """Whether this component's own merge command for exactly this head succeeded."""
+    """Whether this component's own merge command for exactly this pull request succeeded.
+
+    With the switch off, only the policy is read and nothing is attributed to Verdict.
+    """
     try:
-        store = merge_origin.repository_home(identity) / "merge"
+        store = merge_origin.repository_home_path(identity) / "merge"
+        policy = _read_object(store / "policy.json")
+        if policy is None or policy.get("merge_enable") is not True:
+            return False
+        if merge_origin.repository_home(identity) / "merge" != store:
+            return False
     except (OSError, ValueError):
         return False
     claim = _read_object(store / "claims" / f"pr-{pr}.json") or {}
+    repository, number, returncode = (
+        claim.get("repository"),
+        claim.get("pr"),
+        claim.get("returncode"),
+    )
     return (
-        claim.get("head_sha") == head_sha
+        isinstance(repository, str)
+        and same_repository(repository, identity.repository)
+        and type(number) is int
+        and number == pr
+        and claim.get("head_sha") == head_sha
         and claim.get("state") == "submitted"
-        and claim.get("returncode") == 0
+        and type(returncode) is int
+        and returncode == 0
     )
 
 
@@ -286,12 +307,27 @@ def _unresolved_claim(
                 and bool(pull["merged_at"])
                 and isinstance(base_repo, dict)
                 and base_repo.get("full_name") == repository
+                and isinstance(base, dict)
+                and base.get("ref") == "main"
                 and isinstance(live_head, dict)
                 and live_head.get("sha") == head
+                and _on_main(repository, pull.get("merge_commit_sha"), runner, store)
             ):
                 continue
         return f"merge_submit: the attempt on pull request {pr} is unresolved"
     return None
+
+
+def _on_main(repository: str, commit: Any, runner: CommandRunner, cwd: Path) -> bool:
+    """Whether GitHub shows the landed commit in the history of ``main`` now."""
+    if not isinstance(commit, str) or not _COMMIT_SHA.fullmatch(commit):
+        return False
+    ref = _read_github(runner, f"repos/{repository}/git/ref/heads/main", cwd).get("object")
+    tip = ref.get("sha") if isinstance(ref, dict) else None
+    if not isinstance(tip, str) or not _COMMIT_SHA.fullmatch(tip):
+        return False
+    compared = _read_github(runner, f"repos/{repository}/compare/{commit}...{tip}", cwd)
+    return compared.get("status") in ("ahead", "identical")
 
 
 def _queue_clear(
@@ -376,8 +412,8 @@ def _read_github(runner: CommandRunner, path: str, cwd: Path) -> dict[str, Any]:
 def _merge_identity(policy: Mapping[str, Any], identity: RepositoryIdentity) -> Path | None:
     """The merge login's own ``gh`` directory: never the controller's, never in the checkout.
 
-    Its ``hosts.yml`` must hold the token. Without one ``gh`` may take a token from the system
-    keyring, which can be another login's.
+    Its ``hosts.yml`` must itself be a file holding the token, not a link to another. Without
+    one ``gh`` may take a token from the system keyring, which can be another login's.
     """
     value = policy.get("merge_identity_dir")
     if not isinstance(value, str) or not Path(value).is_absolute():
@@ -398,7 +434,15 @@ def _merge_identity(policy: Mapping[str, Any], identity: RepositoryIdentity) -> 
 
 def _merge_token(directory: Path) -> str | None:
     try:
-        hosts = yaml.safe_load((directory / "hosts.yml").read_text(encoding="utf-8"))
+        # Never follow a link out of the checked directory, into another login or a checkout.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with open(
+            directory / "hosts.yml", encoding="utf-8", opener=lambda p, _: os.open(p, flags)
+        ) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            hosts = yaml.safe_load(stream)
         token = hosts["github.com"]["oauth_token"]
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
         return None
