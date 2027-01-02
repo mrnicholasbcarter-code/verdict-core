@@ -12,8 +12,9 @@
 ## 2. ResearchBasis
 
 - [x] 2.1 Add `ResearchBasis.node_pack()` compiling provider units.
-- [x] 2.2 Call `node_pack` and `record_context_consumption` from
+- [ ] 2.2 Call `node_pack` and `record_context_consumption` from
   `hydrate_with_research_pack`.
+  Open: `node_pack` is wired in tests only; the production caller is missing.
   Verify: `uv run python -m pytest -q tests/test_context_providers.py tests/test_context_provenance.py`
 
 ## 3. Tests

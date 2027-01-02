@@ -8,6 +8,7 @@
 
 - Submit the [production matrix](../../../docs/plan/epic-1432-preparation/production-matrix.md) and [reuse audit](../../../docs/plan/epic-1432-preparation/reuse-audit.md) for review at `8f4c5192495a69ad5af77b5fc497bd2e0d50f062`.
 - Connect their evidence to the [design](design.md), including admission, recovery examples, trust boundaries, dependencies and falsifiable acceptance checks. Use the [checklist](tasks.md) to separate preparation from authorization.
+- Add a dated [reconciliation at `391d4b4b`](design.md#reconciliation-at-391d4b4b): rechecked call paths, merge and approval evidence, the #1434/#1435 handover, and supply-chain, diagnostic-secret and restart threats. It records changes since the baseline without replacing the baseline evidence, and is not reviewed.
 
 ## Evidence boundary
 

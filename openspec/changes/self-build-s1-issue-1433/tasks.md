@@ -25,4 +25,14 @@ Run from the repository root. Include untracked preparation files explicitly.
 - [ ] 3.1 Change owner: include the four change files and three supporting documents in the scoped diff. Run applicable [repository gates](../../../AGENTS.md#commands) and clean-tree operator gate before PR review. Obtain independent cross-family review and required CI on the exact head. Record raw results, not inferred passes.
 - [ ] 3.2 Operator: resolve outstanding S01 evidence and review findings, approve the design explicitly and record the approved revision under #1432 before any runtime dispatch. Keep merge operator-only. Follow [repo DoD](../../../AGENTS.md#definition-of-done) for applicable closeout evidence, including independent confirmation; do not close on merge alone.
 
+**Recorded gap, keep:** preparation PR #1612 merged with zero submitted reviews and no recovered pre-merge approval ([retrospective](https://github.com/mrnicholasbcarter-code/verdict-core/issues/1433#issuecomment-8293713911)). Neither that retrospective nor the later S02 design permission satisfies 3.1 or 3.2.
+
 **Next owners, not S01 completion tasks:** verify #1502/#1507/#1503/#1500 approval records and lifecycle alignment before #1434; prove #1435 consumption separately. Delivery owns binding and archive ordering, #1272 repair lineage, #1436 authorization prerequisites, #1437 installed closeout and #1438 measured live repeats. Use the design's acceptance contract; none of those results is asserted here.
+
+## 4. Reconciliation at `391d4b4b` (unreviewed draft)
+
+- [x] 4.1 Recheck call paths, impact, critical path and dependency order, and record tool limits and merge evidence in [the reconciliation](design.md#reconciliation-at-391d4b4b).
+- [x] 4.2 Record the #1434/#1435 handover and the supply-chain, diagnostic-secret and restart gaps. No gap is fixed here.
+- [x] 4.3 Rerun 2.1 and 2.2 on the edited files with OpenSpec 1.13.2.
+
+Independent review of this reconciliation is part of 3.1 and has not happened.
