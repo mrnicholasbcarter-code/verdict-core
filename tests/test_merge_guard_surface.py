@@ -451,6 +451,7 @@ def find_forbidden_gh_calls(source: str) -> list[tuple[int, str]]:
     return findings
 
 
+_MERGE_COMPONENT = "verdict/orchestration/merge_submit.py"
 _VERDICT_DIR = Path(__file__).parent.parent / "verdict"
 _MIN_MODULES = 50  # sanity-check: a vacuous empty walk must not pass
 
@@ -470,6 +471,7 @@ def test_no_verdict_module_invokes_gh_pr_merge() -> None:
     )
 
     violations: list[str] = []
+    sanctioned: list[str] = []
     for path in py_files:
         try:
             source = path.read_text(encoding="utf-8")
@@ -479,9 +481,16 @@ def test_no_verdict_module_invokes_gh_pr_merge() -> None:
         # An unparsable file is reported as a finding, so the walk fails closed.
         findings = find_forbidden_gh_calls(source)
         for line, description in findings:
-            rel = path.relative_to(_VERDICT_DIR.parent)
+            rel = path.relative_to(_VERDICT_DIR.parent).as_posix()
+            if rel == _MERGE_COMPONENT and description == "gh pr merge":
+                sanctioned.append(f"{rel}:{line}")
+                continue
             violations.append(f"{rel}:{line}: {description}")
 
+    # ADR-052 Amendment 1: one merge command, in the one component that guards it.
+    assert len(sanctioned) == 1, sanctioned
+    source = (_VERDICT_DIR.parent / _MERGE_COMPONENT).read_text(encoding="utf-8")
+    assert "--admin" not in source and "--auto" not in source
     assert not violations, (
         "verdict/ modules must not invoke forbidden gh mutating subcommands.\n"
         + "\n".join(violations)
@@ -633,6 +642,7 @@ _GH_SPAWN_ALLOWLIST = frozenset(
         "verdict/intake_reads.py",
         "verdict/orchestration/ci_repair_evidence.py",
         "verdict/orchestration/deliver_publish.py",
+        "verdict/orchestration/merge_submit.py",
         "verdict/orchestration/ready_gate.py",
         "verdict/pr_watcher_github.py",
         "verdict/provider_detection.py",

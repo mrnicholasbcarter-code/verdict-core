@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from story_run_helpers import completed_events
 
+from verdict.orchestration import merge_origin
 from verdict.orchestration.contracts import WorkGraph, WorkNode
 from verdict.orchestration.deliver_publish import CommandResult
 from verdict.orchestration.deliver_service import (
@@ -944,3 +945,103 @@ def test_wait_merge_commit_not_on_base_blocks(tmp_path: Path) -> None:
     assert result.state is StoryState.BLOCKED
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "merged_head_mismatch"
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_an_open_pull_request_is_offered_for_merge_only_when_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    store = merge_origin.repository_home(resolve_repository(repo)) / "merge"
+    store.mkdir(parents=True)
+    (store / "policy.json").write_text(json.dumps({"merge_enable": enabled}), encoding="utf-8")
+    open_pr = {
+        "state": "OPEN",
+        "head_sha": HEAD,
+        "url": PR_URL,
+        "base_branch": "main",
+        "repository": "acme/widgets",
+        "pr_number": 99,
+    }
+
+    overrides = {"merge_reader": lambda _url: open_pr}
+    _drive(repo, home, merge_overrides=overrides)  # reaches the wait
+    result, _ledger = _drive(repo, home, merge_overrides=overrides)  # observes the open PR
+
+    assert result.state is StoryState.WAIT_MERGE
+    status = store / "status" / "pr-99.json"
+    assert status.exists() is enabled
+    if enabled:
+        recorded = json.loads(status.read_text(encoding="utf-8"))
+        assert recorded["refusals"] == ["merge_submit: merge identity unavailable"]
+
+
+@pytest.mark.parametrize(
+    ("claimed", "switched_off", "authorized"),
+    [
+        (False, None, False),
+        (True, None, True),
+        (True, "after_observation", True),  # ADR-052 A6.4: check the result, then switch off
+        (True, "before_observation", False),
+    ],
+)
+def test_the_merge_record_says_when_verdict_sent_the_merge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    claimed: bool,
+    switched_off: str | None,
+    authorized: bool,
+) -> None:
+    monkeypatch.setenv("VERDICT_HOME", str(tmp_path / "verdict-home"))
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    home = tmp_path / "home"
+    if claimed:
+        claims = merge_origin.repository_home(resolve_repository(repo)) / "merge" / "claims"
+        claims.mkdir(parents=True)
+        (claims.parent / "policy.json").write_text('{"merge_enable": true}', encoding="utf-8")
+        (claims / "pr-99.json").write_text(
+            json.dumps(
+                {
+                    "repository": "acme/widgets",
+                    "pr": 99,
+                    "head_sha": HEAD,
+                    "state": "submitted",
+                    "returncode": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+    merged = {
+        "state": "MERGED",
+        "head_sha": HEAD,
+        "url": PR_URL,
+        "base_branch": "main",
+        "repository": "acme/widgets",
+        "merge_commit": MERGE,
+        "pr_number": 99,
+    }
+
+    def switch_off() -> None:
+        policy = merge_origin.repository_home(resolve_repository(repo)) / "merge" / "policy.json"
+        policy.write_text('{"merge_enable": false}', encoding="utf-8")
+
+    if switched_off == "before_observation":
+        switch_off()
+
+    _result, ledger = _drive(
+        repo,
+        home,
+        merge_overrides={"merge_reader": lambda _url: merged},
+        stop_at=StoryState.CLOSEOUT,
+    )
+
+    if switched_off == "after_observation":
+        switch_off()
+
+    observed = next(entry for entry in ledger.fold() if entry.kind == "merge_observed")
+    assert observed.fields["merge_commit"] == MERGE
+    assert observed.fields["merge_authorized"] is authorized
