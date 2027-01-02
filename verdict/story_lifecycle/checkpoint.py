@@ -60,8 +60,11 @@ def _snapshot(run: NodeRun) -> dict[str, Any]:
         failures=[asdict(f) for f in run.failures],
         excluded_routes=sorted(run.excluded_routes),
         excluded_pools=sorted(run.excluded_pools),
+        context_budget=run.context_budget,
+        repacked_routes=sorted(run.repacked_routes),
         judged_failure_count=run.judged_failure_count,
         last_selected_tier=run.last_selected_tier,
+        rejected_tier=run.rejected_tier,
         escalation_tier_ceiling=run.escalation_tier_ceiling,
         escalation_capacity_classes=None if classes is None else sorted(c.value for c in classes),
         last_rejected=run.last_rejected,
@@ -70,15 +73,18 @@ def _snapshot(run: NodeRun) -> dict[str, Any]:
 
 
 def _decode(data: dict[str, Any]) -> dict[str, Any]:
+    data = {"rejected_tier": None, "context_budget": 0, "repacked_routes": [], **data}
     if not isinstance(data["failures"], list):
         raise CheckpointUnrestorableError()
     fields: dict[str, Any] = {"failures": [_failure(f) for f in data["failures"]]}
-    for key in ("excluded_routes", "excluded_pools"):
+    for key in ("excluded_routes", "excluded_pools", "repacked_routes"):
         fields[key] = _strings(data[key])
-    for key in ("attempt", "judged_failure_count"):
+    for key in ("attempt", "judged_failure_count", "context_budget"):
         fields[key] = _count(data[key])
     for key in ("last_selected_tier", "escalation_tier_ceiling"):
         fields[key] = None if data[key] is None else _count(data[key])
+    rejected = data["rejected_tier"]
+    fields["rejected_tier"] = None if rejected is None else _count(rejected)
     for key in ("last_rejected", "salvage_poisoned"):
         if type(data[key]) is not bool:
             raise CheckpointUnrestorableError()

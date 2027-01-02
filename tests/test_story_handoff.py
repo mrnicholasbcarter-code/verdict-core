@@ -184,6 +184,48 @@ PASS = ReviewResult("PASS", "ocr", "gm/reviewer")
 FAIL = ReviewResult("FAIL", "ocr", "gm/reviewer", (ReviewFinding("high", "bug", "a", 1, "bad"),))
 
 
+def _attempted(bench: Bench) -> HandoffBook:
+    """A book whose first node has one attempt that failed and was given back."""
+    book = bench.book()
+    assert book.open(GRAPH, {}) == ""
+    run = _run("one")
+    assert book.assign(run, {}) == ""
+    assert book.authorize(run, {}) == ""
+    book.release(run, "unknown")
+    return book
+
+
+def test_attempts_saved_before_escalation_state_was_kept_still_resume(bench: Bench) -> None:
+    book = _attempted(bench)
+    record = fold_handoffs(bench.ledger.fold())[0]["one"]
+    for name in ("tier", "finding", "progress"):
+        del record["attempts"][-1][name]
+    book._save({"one": record})
+    bench.lease.release()
+    bench.lease = StoryLease.acquire(bench.ledger, ttl_seconds=60)
+    later = bench.book()
+    assert later.open(GRAPH, {}) == ""
+
+    run = _run("one", route="cx/other")
+
+    assert not later.restore({"one": run})
+    assert run.route_id == "cc/worker"
+    assert "attempt 1 on cc/worker: failed: unknown" in later.brief("one")
+    assert later.assign(run, {}) == ""
+
+
+def test_an_unreadable_saved_attempt_blocks_the_story(bench: Bench) -> None:
+    book = _attempted(bench)
+    record = fold_handoffs(bench.ledger.fold())[0]["one"]
+    record["attempts"][-1]["progress"] = {"attempt": "one"}
+    book._save({"one": record})
+
+    assert "incomplete_record" in book.restore({"one": _run("one")})
+    children, parent = fold_handoffs(bench.ledger.fold())
+    assert children["one"]["blockers"][0]["code"] == "incomplete_record"
+    assert parent is not None and parent["phase"] == "blocked"
+
+
 def test_a_fresh_session_reads_the_whole_job_from_the_record(bench: Bench) -> None:
     assert bench.book().open(GRAPH, {}) == ""
     fresh = StageLedger(bench.ledger.directory.parent.parent, "story-1")
@@ -234,7 +276,7 @@ def test_records_hold_no_secrets(bench: Bench) -> None:
     book = bench.book()
     book.open(GRAPH, {})
     token = "ghp_" + "a" * 36
-    book.blocked("one", f"push failed for https://user:{token}@example.org")
+    book.blocked(_run("one"), f"push failed for https://user:{token}@example.org")
     assert all(token not in json.dumps(e.fields) for e in bench.ledger.fold())
 
 
@@ -345,7 +387,7 @@ def test_an_unfinished_dependency_blocks_its_dependent(bench: Bench) -> None:
     book.open(GRAPH, {})
     assert "dependency_unresolved: one" in book.assign(_run("two"), {"one": ""})
     book.assign(_run("one"), {})
-    book.release("one", "verification_failed")
+    book.release(_run("one"), "verification_failed")
     assert "dependency_unresolved: one" in book.assign(_run("two"), {"one": ""})
     done = _finish_node(bench, book, "one", {})
     assert "dependency_unresolved: one" in book.assign(_run("two"), {"one": bench.base})
@@ -371,7 +413,7 @@ def test_one_owner_at_a_time_and_generations_never_repeat(bench: Bench) -> None:
     assert "conflicting_ownership" in book.assign(_run("one", 2), {})
     again = bench.child("one")
     assert (again["owner"], again["generation"]) == (held["owner"], 1)
-    book.release("one", "quota_exhausted")
+    book.release(_run("one"), "quota_exhausted")
     assert (bench.child("one")["owner"], bench.child("one")["generation"]) == ("", 2)
     assert book.assign(_run("one", 2), {}) == ""
     assert bench.child("one")["generation"] == 3
@@ -446,7 +488,7 @@ def test_a_replaced_coordinator_cannot_accept_or_integrate_any_node(bench: Bench
     ):
         with pytest.raises(StoryFencedOutError):
             act()
-    old.blocked("one", "late report")  # ignored, never recorded
+    old.blocked(_run("one"), "late report")  # ignored, never recorded
     assert len(bench.ledger.fold()) == count
 
 
@@ -632,9 +674,15 @@ def test_the_watch_row_shows_the_next_action(bench: Bench) -> None:
 
 
 class Worker:
-    def __init__(self, log: Path, die_on: str = "", fail: str = "", hang: str = "") -> None:
-        self.log, self.die_on, self.fail, self.hang = log, die_on, fail, hang
-        self.fail_route = ""
+    """Does its node's job, unless its script names the node, its route or both."""
+
+    def __init__(self, log: Path, script: dict[str, Any]) -> None:
+        self.log = log
+        self.die_on, self.fail, self.hang, self.fail_route = (
+            script.get(key, "") for key in ("die_on", "fail", "hang", "fail_route")
+        )
+        self.bad: set[str] = script.get("bad", set())
+        self.prompts: list[str] = script.get("prompts", [])
 
     async def run(
         self, prompt: str, *, route_id: str, cwd: Path, timeout_seconds: float
@@ -642,10 +690,13 @@ class Worker:
         name = cwd.name.rsplit("-a", 1)[0]
         with self.log.open("a") as stream:
             stream.write(f"{name} earlier={'EARLIER_ATTEMPTS' in prompt}\n")
-        if name == self.die_on:
+        self.prompts.append(prompt)
+        if self.die_on in (name, f"{name}@{route_id}"):
             os._exit(9)
         if name == self.hang:
             await asyncio.sleep(60)
+        if f"{name}@{route_id}" in self.bad:  # answers, but leaves the file out
+            return WorkerTerminal(ok=True, output="RESULT: DONE", model=route_id)
         if name == self.fail or route_id == self.fail_route:
             return WorkerTerminal(ok=False, model=route_id, error="worker broke")
         (cwd / f"{name}.txt").write_text(name)
@@ -724,21 +775,23 @@ def live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Live:
 
     def execute(**kwargs: Any) -> Any:
         kwargs.pop("execution_base")
-        worker = Worker(log, *(knobs.get(k, "") for k in ("die_on", "fail", "hang")))
-        worker.fail_route = knobs.get("fail_route", "")
         if knobs.get("die_before_ack"):
             monkeypatch.setattr(HandoffBook, "accept", lambda *_a: os._exit(9))
         return asyncio.run(
             run_golden_path(
                 **kwargs,
-                selector=RuntimeSelector(["cc/worker", "cx/other", "gm/third"]),
-                executor=worker,
+                selector=knobs.get("selector")
+                or RuntimeSelector(["cc/worker", "cx/other", "gm/third"]),
+                executor=Worker(log, knobs),
                 classifier=Classifier(),
-                reviewer=Judge(log, knobs.get("die_in_review", False), knobs.get("answer", PASS)),
+                reviewer=knobs.get("reviewer")
+                or Judge(log, knobs.get("die_in_review", False), knobs.get("answer", PASS)),
                 policy=RuntimePolicy(
                     require_review=True,
                     max_attempts_per_node=knobs.get("attempts", 2),
                     run_deadline_seconds=knobs.get("deadline", 600.0),
+                    escalation_fallback=False,
+                    **knobs.get("policy", {}),
                 ),
             )
         )

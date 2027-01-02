@@ -315,7 +315,9 @@ def _live_run(
             reviewer=reviewer,
             graph=graph,
             run_id=run_id,
-            policy=RuntimePolicy(require_review=True, run_deadline_seconds=remaining),
+            policy=RuntimePolicy(
+                require_review=True, run_deadline_seconds=remaining, escalation_fallback=False
+            ),
             checkpoint_restore=checkpoint_restore,
             checkpoint_save=checkpoint_save,
             handoffs=handoffs,

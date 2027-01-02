@@ -27,6 +27,7 @@ from verdict.orchestration.deliver_publish import run_command
 from verdict.orchestration.runtime import NodeRun
 from verdict.security import redact_text
 from verdict.story_lifecycle.budget import fold_budget
+from verdict.story_lifecycle.checkpoint import CheckpointUnrestorableError, _decode, _snapshot
 from verdict.story_lifecycle.lease import LockLostError, StoryFencedOutError, StoryLease
 from verdict.story_lifecycle.ledger import StageEntry
 
@@ -70,6 +71,8 @@ _CHILD: dict[str, type] = {
     "blockers": list,
     "next_action": str,
 }
+# Present only once a node has stopped for good; see ``HandoffBook.release``.
+_OPTIONAL = {"terminal"}
 _PARENT: dict[str, type] = {
     "schema": int,
     "key": dict,
@@ -122,10 +125,12 @@ def _check(record: Any, fields: Mapping[str, type], label: str) -> dict[str, Any
         raise HandoffBlockedError("unsupported_record", label)
     wrong = sorted(
         {name for name in fields if type(record.get(name)) is not fields[name]}
-        | (record.keys() - fields.keys())
+        | (record.keys() - fields.keys() - (_OPTIONAL if fields is _CHILD else set()))
     )
     if wrong:
         raise HandoffBlockedError("incomplete_record", f"{label}: {', '.join(wrong)}")
+    if "terminal" in record and type(record["terminal"]) is not dict:
+        raise HandoffBlockedError("incomplete_record", f"{label}: terminal")
     if record["revision"] < 1 or record.get("generation", 0) < 0:
         raise HandoffBlockedError("incomplete_record", label)
     if not _KEY - {"node_id"} <= record["key"].keys() <= _KEY:
@@ -495,6 +500,77 @@ class HandoffBook:
             self._own(record, "")
         record["phase"] = "ready"
 
+    def restore(self, nodes: Mapping[str, NodeRun]) -> str:
+        """Give each node back what its earlier attempts showed.
+
+        A checkpoint is written only when a run ends, so after a crash the failures, the
+        excluded routes and the escalation level come from here. Returns the reason the
+        story may not continue.
+        """
+        entries, children, parent = self._state()
+        saved = max((e.seq for e in entries if e.kind == "checkpoint"), default=0)
+        cleared = max(
+            (
+                e.seq
+                for e in entries
+                if e.kind == "transition" and e.fields.get("event") == "clear_block"
+            ),
+            default=0,
+        )
+        stopped: dict[str, dict[str, Any]] = {}
+        for name in nodes:
+            record = children[name]
+            terminal = record.get("terminal")
+            if terminal is not None and cleared < min(
+                e.seq
+                for e in entries
+                if e.kind == KIND and e.fields["children"].get(name, {}).get("terminal") == terminal
+            ):
+                reason = f"non-recoverable: {terminal.get('category')}"
+                record["blockers"] = [_blocker("node_blocked", reason)]
+                stopped[name] = record
+        if stopped:
+            # Report every stopped node: one ``clear_block`` releases them all.
+            assert parent is not None
+            parent["blockers"] = [
+                {**blocker, "detail": f"{name}: {blocker['detail']}"}
+                for name, child in stopped.items()
+                for blocker in child["blockers"]
+            ]
+            self._save(stopped, self._project(parent, children))
+            return f"handoff_blocked: node_blocked: {', '.join(stopped)}"
+        for name, run in nodes.items():
+            attempts = children[name]["attempts"]
+            if not attempts or children[name]["phase"] != "ready":
+                continue
+            run.route_id = attempts[-1]["route_id"]
+            settled = max(
+                e.seq
+                for e in entries
+                if e.kind == KIND
+                and any(
+                    a["fence"] == e.fence
+                    for a in e.fields["children"].get(name, {}).get("attempts", [])
+                )
+            )
+            progress = attempts[-1].get("progress")
+            if settled < saved or progress is None:  # None: saved before progress was kept
+                continue
+            try:
+                fields = _decode(progress)
+            except (CheckpointUnrestorableError, KeyError, TypeError, ValueError):
+                exc = HandoffBlockedError("incomplete_record", f"{name}: progress")
+                record = children[name]
+                record["blockers"] = [_blocker(exc.code, exc.detail)]
+                assert parent is not None
+                parent["blockers"] = record["blockers"]
+                self._save({name: record}, self._project(parent, children))
+                return str(exc)
+            fields["attempt"] = max(run.attempt, fields["attempt"])
+            for field_name, value in fields.items():
+                setattr(run, field_name, value)
+        return ""
+
     # -------------------------------------------------------------- workers
 
     def assign(self, run: NodeRun, commits: Mapping[str, str]) -> str:
@@ -511,6 +587,13 @@ class HandoffBook:
             self._own(record, owner)
         except HandoffBlockedError as exc:
             return self._refuse(record, exc)
+        last = record["attempts"][-1] if record["attempts"] else None
+        if last is not None and last["route_id"] != run.route_id:
+            kind = "changed route" if run.escalation_tier_ceiling is None else "escalated"
+            record["decisions"].append(
+                f"attempt {run.attempt}: {kind} from {last['route_id']} (tier {last.get('tier')}) "
+                f"to {run.route_id} (tier {run.last_selected_tier}) after {last['status']}"
+            )
         record.update(phase="assigned", blockers=[], budget=self._budget(entries))
         self._save({node.node_id: record})
         self._held[node.node_id] = (owner, record["generation"])
@@ -542,6 +625,8 @@ class HandoffBook:
             "generation": record["generation"],
             "context": canonical_digest([record["scope"], record["dependencies"], self.target_sha]),
         }
+        for earlier in record["attempts"]:
+            earlier.pop("progress", None)  # only the latest state is ever restored
         record["attempts"].append(
             {
                 "attempt": run.attempt,
@@ -549,6 +634,9 @@ class HandoffBook:
                 "generation": record["generation"],
                 "fence": self.lease.fence,
                 "status": "started",
+                "tier": run.last_selected_tier,
+                "finding": "",
+                "progress": self._progress(run),
             }
         )
         record["phase"] = "dispatched"
@@ -572,6 +660,13 @@ class HandoffBook:
             expected_context = canonical_digest(
                 [record["scope"], record["dependencies"], self.target_sha]
             )
+            sent = {
+                "attempt": run.attempt,
+                "route_id": run.route_id,
+                "generation": record["generation"],
+                "fence": self.lease.fence,
+                "status": "started",
+            }
             if (
                 authorization
                 != {
@@ -580,14 +675,7 @@ class HandoffBook:
                     "context": expected_context,
                 }
                 or not record["attempts"]
-                or record["attempts"][-1]
-                != {
-                    "attempt": run.attempt,
-                    "route_id": run.route_id,
-                    "generation": record["generation"],
-                    "fence": self.lease.fence,
-                    "status": "started",
-                }
+                or {k: record["attempts"][-1].get(k) for k in sent} != sent
             ):
                 raise HandoffBlockedError(
                     "conflicting_ownership", "dispatch authorization mismatch"
@@ -597,8 +685,15 @@ class HandoffBook:
             return self._refuse(record, exc)
         return ""
 
-    def release(self, node_id: str, reason: str) -> None:
+    def _progress(self, run: NodeRun) -> dict[str, Any]:
+        progress = _snapshot(run)
+        for failure in progress["failures"]:
+            failure["evidence"] = _text(failure["evidence"])
+        return progress
+
+    def release(self, run: NodeRun, reason: str) -> None:
         """Take the node back after a failed attempt. Its attempts stay on record."""
+        node_id = run.node.node_id
         _entries, children, _parent = self._state()
         record = children[node_id]
         if not record["owner"] or record["phase"] in ("accepted", "verified"):
@@ -606,15 +701,25 @@ class HandoffBook:
         for attempt in record["attempts"]:
             if attempt["status"] == "started":
                 attempt["status"] = f"failed: {_text(reason)[:80]}"
+                attempt["finding"] = _text(run.failures[-1].evidence) if run.failures else ""
+                attempt["progress"] = self._progress(run)
+        if run.failures and run.failures[-1].action == "BLOCK":
+            # Saved with the release, so a crash before ``blocked`` cannot lose the stop.
+            record["terminal"] = {
+                "category": run.failures[-1].category,
+                "attempt": run.attempt,
+                "fence": self.lease.fence,
+            }
         self._own(record, "")
         record["phase"] = "ready"
         self._held.pop(node_id, None)
         self._save({node_id: record})
 
-    def blocked(self, node_id: str, reason: str) -> None:
+    def blocked(self, run: NodeRun, reason: str) -> None:
         """Record why a node stopped, for whoever continues it."""
+        node_id = run.node.node_id
         try:
-            self.release(node_id, reason)
+            self.release(run, reason)
             _entries, children, parent = self._state()
             record = children[node_id]
             if record["phase"] in ("accepted", "verified"):
@@ -673,10 +778,14 @@ class HandoffBook:
         earlier = [a for a in children[node_id]["attempts"] if a["fence"] != self.lease.fence]
         if not earlier:
             return ""
-        lines = [f"- attempt {a['attempt']} on {a['route_id']}: {a['status']}" for a in earlier]
+        lines = [
+            f"- attempt {a['attempt']} on {a['route_id']}: {a['status']}"
+            + (f"\n  {a['finding'][-600:]}" if a.get("finding") else "")
+            for a in earlier
+        ]
         return (
             "\n\nEARLIER_ATTEMPTS (from a previous run that stopped):\n"
-            + "\n".join(lines[-5:])
+            + "\n".join(lines[-3:])
             + "\n"
         )
 

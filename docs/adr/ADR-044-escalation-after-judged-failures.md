@@ -71,6 +71,10 @@ FREE}` means METERED-capacity and UNKNOWN-capacity tier-0 routes are never
 selected through the escalation path. The `--capacity free` operator filter
 sets this to `{FREE}` only, so only free-tier tier-0 routes qualify.
 
+The restriction applies to tier-0 candidates only, and is set whenever an
+escalation ceiling is set, so a move from a weaker tier is limited too (#1725).
+Routes below tier 0 are not narrowed by capacity here.
+
 ### Fallback on exhaustion
 
 When the escalation path produces no candidates (capacity-restricted or no

@@ -154,7 +154,7 @@ class EscalationSelector:
 
             # Apply capacity class restriction for escalation.
             # Use `is not None` not truthiness: frozenset() means "nothing allowed".
-            if esc_cap is not None and capacity not in esc_cap:
+            if esc_cap is not None and tier == 0 and capacity not in esc_cap:
                 verdicts.append(
                     RouteVerdict(
                         route,
@@ -230,6 +230,12 @@ class CallCountingExecutor:
         elif result == "badcode":
             # Write FAIL so the verification_command check fails (badcode).
             (cwd / f"{node}.txt").write_text("FAIL\n")
+            return WorkerTerminal(
+                ok=True, output="RESULT: DONE", model=route_id, stop_reason="stop"
+            )
+        elif result == "stray":
+            (cwd / f"{node}.txt").write_text(f"{node} by {route_id}\n")
+            (cwd / "outside.txt").write_text("not owned\n")
             return WorkerTerminal(
                 ok=True, output="RESULT: DONE", model=route_id, stop_reason="stop"
             )
@@ -807,3 +813,95 @@ async def test_dispatch_events_record_the_capability_tier_of_each_route(repo: Pa
         row["route_id"]: row.get("capability_tier", "absent") for row in ev.of("dispatch", "n")
     }
     assert tiers == {"cc/haiku": 3, "cc/sonnet": 2}
+
+
+async def test_the_level_follows_the_strongest_rejected_work(repo: Path) -> None:
+    """#1725: a weaker rejection later on does not lower what counts as stronger."""
+
+    def behaviour(node_id: str, route: str, call_num: int) -> str:
+        if route == "a/mid":
+            return "badcode" if call_num == 1 else "quota"
+        return "badcode" if route == "b/weak" else "ok"
+
+    ex = CallCountingExecutor(behaviour)
+    rt, _ev, _sel = make_esc(
+        repo,
+        WorkGraph("g", (node("n"),)),
+        ex,
+        [("a/mid", 1), ("b/weak", 2), ("c/mid", 1), ("d/top", 0)],
+        max_attempts_per_node=6,
+        escalation_fallback=False,
+    )
+
+    await rt.run()
+
+    assert [route for _, route in ex.calls] == ["a/mid", "a/mid", "b/weak", "d/top"]
+
+
+async def test_rejected_top_tier_work_ends_the_node_whatever_the_finding(repo: Path) -> None:
+    """#1725: an ownership violation is judged work too, so no other route follows it."""
+
+    def behaviour(node_id: str, route: str, call_num: int) -> str:
+        return {"cc/weak": "badcode", "cc/top": "stray"}.get(route, "ok")
+
+    ex = CallCountingExecutor(behaviour)
+    rt, ev, _sel = make_esc(
+        repo,
+        WorkGraph("g", (node("n"),)),
+        ex,
+        [("cc/weak", 1), ("cc/top", 0), ("cx/top", 0)],
+        max_attempts_per_node=6,
+        escalation_fallback=False,
+    )
+
+    await rt.run()
+
+    assert [route for _, route in ex.calls] == ["cc/weak", "cc/weak", "cc/top"]
+    assert ev.of("escalation_exhausted")
+
+
+async def test_no_escalation_reaches_a_pay_per_token_top_tier_route(repo: Path) -> None:
+    """#1725: the spend limit on tier 0 holds whichever tier the rejected work ran on."""
+
+    def behaviour(node_id: str, route: str, call_num: int) -> str:
+        return "ok" if route == "cx/top" else "badcode"
+
+    ex = CallCountingExecutor(behaviour)
+    rt, _ev, _sel = make_esc(
+        repo,
+        WorkGraph("g", (node("n"),)),
+        ex,
+        [("cc/weak", 2), ("cx/top", 0, CapacityClass.METERED)],
+        max_attempts_per_node=6,
+        escalation_fallback=False,
+    )
+
+    await rt.run()
+
+    assert [route for _, route in ex.calls] == ["cc/weak", "cc/weak"]
+
+
+@pytest.mark.parametrize(
+    "saved",
+    [None, frozenset({CapacityClass.METERED, CapacityClass.SUBSCRIPTION})],
+    ids=["legacy-no-limit", "older-wider-policy"],
+)
+async def test_a_restored_level_uses_the_current_top_tier_capacity_policy(
+    repo: Path, saved: frozenset[CapacityClass] | None
+) -> None:
+    """#1725: saved state keeps the level, never the spend limit it was saved under."""
+    ex = CallCountingExecutor(lambda node_id, route, call_num: "ok")
+    rt, _ev, _sel = make_esc(
+        repo,
+        WorkGraph("g", (node("n"),)),
+        ex,
+        [("cx/metered", 0, CapacityClass.METERED), ("cc/sub", 1)],
+        escalation_fallback=False,
+    )
+    run = rt.nodes["n"]
+    run.escalation_tier_ceiling, run.rejected_tier, run.judged_failure_count = 1, 2, 2
+    run.escalation_capacity_classes = saved
+
+    await rt.run()
+
+    assert [route for _, route in ex.calls] == ["cc/sub"]

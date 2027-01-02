@@ -1219,6 +1219,7 @@ class EligibilityLadder:
             # _drive will emit 'escalation_exhausted' (e.g. --capacity metered).
             if (
                 requirements.escalation_capacity_classes is not None
+                and a.tier == 0
                 and a.capacity not in requirements.escalation_capacity_classes
             ):
                 a.failed_stage = EligibilityStage.TASK_ELIGIBLE
