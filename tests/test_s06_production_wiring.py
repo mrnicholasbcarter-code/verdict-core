@@ -75,13 +75,16 @@ def test_load_story_evidence_reads_receipt_delivery_and_research(
     home = tmp_path / "home"
     run_dir = home / "repos" / "repo" / "runs" / "story-10-abc"
     run_dir.mkdir(parents=True)
-    receipt = {
-        "outcome": "COMPLETE",
-        "nodes": [
-            {"node_id": "impl", "attempts": [{"attempt": 1, "context_pack": {"context_bytes": 8}}]}
-        ],
-    }
-    (run_dir / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+    from tests.test_deliver_gate import _graph
+    from verdict.orchestration.receipt import EventLog, write_run_receipt
+
+    (run_dir / "graph.json").write_text(json.dumps(_graph().to_dict()))
+    log = EventLog(run_dir / "events.jsonl")
+    log.emit("run_started", run_id=run_dir.name, goal="fixture")
+    log.emit("dispatch", node_id="a", attempt=1, route_id="free/model", capacity_class="free")
+    log.emit("hydrate", node_id="a", attempt=1, context_bytes=8, sources=[])
+    log.emit("run_finished", outcome="FAILED", reason="fixture")
+    write_run_receipt(run_dir)
     (run_dir / "delivery.json").write_text(
         json.dumps({"delivered_at": "2026-12-01T01:00:00Z", "ready": True}), encoding="utf-8"
     )
@@ -91,8 +94,9 @@ def test_load_story_evidence_reads_receipt_delivery_and_research(
 
     monkeypatch.setattr("verdict.repository_identity.resolve_repository", lambda root: Ident())
     evidence = load_story_evidence("story-10-abc", home=home, root=tmp_path)
-    assert evidence["receipt"]["outcome"] == "COMPLETE"
-    assert evidence["ready_at"] == "2026-12-01T01:00:00Z"
+    assert evidence["receipt_verified"] is True
+    assert evidence["receipt"]["outcome"] == "BLOCKED"  # Recomputed from events.
+    assert "ready_at" not in evidence  # No delivery digest.
     assert evidence["research_fetches"][0]["context_bytes"] == 8
 
 

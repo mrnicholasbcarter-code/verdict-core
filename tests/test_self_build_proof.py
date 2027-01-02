@@ -54,7 +54,7 @@ def _ports(
     *,
     doctor_ok: bool = True,
     issues: list[dict[str, object]] | None = None,
-    story_state: str = "ready",
+    story_state: str = "done",
     story_ok: bool = True,
 ) -> ProofPorts:
     catalog = issues or [_issue(10), _issue(11), _issue(12)]
@@ -72,7 +72,9 @@ def _ports(
             "state": story_state,
             "story_id": f"story-{number}-abc",
             "ready_at": "2026-12-01T01:00:00Z",
-            "receipt": _receipt(),
+            "receipt": {**_receipt(), "run_id": f"story-{number}-abc"},
+            "receipt_verified": True,
+            "closeout_issue": number,
             "research_fetches": [{"identity": "pack", "context_bytes": 12}],
         }
 
@@ -158,7 +160,7 @@ def test_supplied_graph_is_assisted() -> None:
             fault_evidence=None,
             authorized_approvals_recorded=True,
             story_ok=True,
-            story_state="ready",
+            story_state="done",
         )
         == "assisted"
     )
@@ -211,10 +213,12 @@ def test_fault_is_wired_into_story_execution(tmp_path: Path) -> None:
             }
         return {
             "ok": True,
-            "state": "ready",
+            "state": "done",
             "story_id": f"story-{number}-abc",
             "ready_at": "2026-12-01T01:00:00Z",
-            "receipt": receipt,
+            "receipt": {**receipt, "run_id": f"story-{number}-abc"},
+            "receipt_verified": True,
+            "closeout_issue": number,
             "research_fetches": [{"identity": "pack", "context_bytes": 12}],
             "fault_fired": fault == "worker_crash",
             "fault_type": fault,
@@ -314,39 +318,105 @@ def test_empty_story_evidence_fails_closed(tmp_path: Path) -> None:
         runner.run_proof(10)
 
 
-def test_load_story_evidence_reads_receipt_and_delivery(tmp_path: Path) -> None:
+def test_load_story_evidence_verifies_same_run_and_pr_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_deliver_gate import _make_run
+    from verdict import repository_identity
+    from verdict.orchestration.deliver_service import DeliveryRecord, write_delivery_record
+    from verdict.story_lifecycle.ledger import StageLedger
+
+    identity = repository_identity.RepositoryIdentity(tmp_path, "acme", "widgets")
+    monkeypatch.setattr(repository_identity, "resolve_repository", lambda root: identity)
     home = tmp_path / "home"
-    run_dir = home / "repos" / "repo" / "runs" / "story-10-abc"
-    run_dir.mkdir(parents=True)
-    (run_dir / "receipt.json").write_text(json.dumps(_receipt()), encoding="utf-8")
-    (run_dir / "delivery.json").write_text(
-        json.dumps({"delivered_at": "2026-12-01T01:00:00Z", "ready": True}), encoding="utf-8"
+    repo = home / "repos" / identity.key
+    run_dir = _make_run(repo)
+    pr = "https://github.com/acme/widgets/pull/123"
+    write_delivery_record(
+        run_dir,
+        DeliveryRecord(
+            run_id=run_dir.name,
+            issue_number=10,
+            pr_url=pr,
+            branch="fix",
+            base_branch="main",
+            integration_commit="a" * 40,
+            receipt_digest="",
+            events_digest="",
+            delivered_at="2026-12-01T01:00:00Z",
+            created=True,
+            ready=True,
+        ),
     )
+    ledger = StageLedger(repo / "lifecycle", run_dir.name)
+    merge = {"head": "a" * 40, "merge_commit": "b" * 40}
+    ledger.append(
+        "transition",
+        {"event": "merge_wait_started", "evidence": {"pr_url": pr, "head": merge["head"]}},
+        fence=1,
+    )
+    ledger.append("merge_observed", {**merge, "pr_url": pr}, fence=1)
+    ledger.append("transition", {"event": "merge_observed", "merge": merge}, fence=1)
 
-    def fake_resolve(root: Path) -> object:
-        class Ident:
-            key = "repo"
+    def load() -> dict[str, object]:
+        return load_story_evidence(run_dir.name, home=home, root=tmp_path)
 
-        return Ident()
-
-    import verdict.orchestration.self_build_proof as mod
-
-    original = None
-    try:
-        from verdict import repository_identity
-
-        original = repository_identity.resolve_repository
-        repository_identity.resolve_repository = fake_resolve  # type: ignore[assignment]
-        evidence = load_story_evidence("story-10-abc", home=home, root=tmp_path)
-    finally:
-        if original is not None:
-            from verdict import repository_identity
-
-            repository_identity.resolve_repository = original
-    del mod
-    assert evidence["receipt"]["outcome"] == "COMPLETE"
+    assert load()["closeout_issue"] is None
+    dod = tmp_path / "dod.json"
+    dod.write_text('{"pr": 124}')
+    ledger.append(
+        "transition",
+        {
+            "event": "closeout_passed",
+            "from": "CLOSEOUT",
+            "to": "DONE",
+            "evidence": {"status": "passed", "dod_check": True, "evidence": str(dod)},
+        },
+        fence=1,
+    )
+    assert load()["closeout_issue"] is None
+    dod.write_text('{"pr": 123}')
+    evidence = load()
+    assert evidence["closeout_issue"] == 10
+    assert evidence["receipt_verified"] is True
     assert evidence["ready_at"] == "2026-12-01T01:00:00Z"
-    assert evidence["research_fetches"][0]["context_bytes"] == 12
+    ports = _ports()
+    ports.story_run = lambda number: {
+        "ok": True,
+        "state": "done",
+        "story_id": run_dir.name,
+        **load(),
+    }
+    runner = _runner(tmp_path, ports=ports)
+    assert runner.run_proof(10)["repeatability"] is True
+
+    events = run_dir / "events.jsonl"
+    original = events.read_bytes()
+    # Still valid JSON lines: only the digest (and rebuilt receipt) can catch this.
+    edited = original.replace(b"add feature x", b"add feature y")
+    assert edited != original
+    events.write_bytes(edited)
+    assert load()["receipt_verified"] is False
+    with pytest.raises(SelfBuildProofError):
+        runner.run_proof(10)
+    assert events.read_bytes() == edited
+
+    receipt = run_dir / "receipt.json"
+    stored = receipt.read_bytes()
+    events.write_bytes(original)
+    receipt.unlink()
+    assert load()["receipt_verified"] is False
+    receipt.write_bytes(stored)
+
+    torn = original + b'{"torn":'
+    events.write_bytes(torn)
+    with pytest.raises(SelfBuildProofError):
+        runner.run_proof(10)
+    assert events.read_bytes() == torn
+    report = json.loads((tmp_path / "proof.json").read_text())
+    assert report["aggregate"]["autonomous_runs"] == 0
+    assert report["repeatability"] is False
+    assert report["runs"][0]["metrics"]["first_pass_rate"] is None
 
 
 def test_armed_fault_that_never_fires_fails_closed(tmp_path: Path) -> None:
@@ -434,7 +504,7 @@ def test_ci_failure_genuine_gate_failure_recovers(tmp_path: Path) -> None:
 
     def story_run(number: int) -> dict[str, object]:
         n["count"] += 1
-        story = _ready_story(number)
+        story = dict(_ports().story_run(number))
         if n["count"] == 1:
             story["ok"] = False
             story["state"] = "blocked"
@@ -473,7 +543,7 @@ def test_network_partition_genuine_refusal_recovers(
 
     def story_run(number: int) -> dict[str, object]:
         n["count"] += 1
-        story = _ready_story(number)
+        story = dict(_ports().story_run(number))
         if n["count"] == 1:
             story["ok"] = False
             story["state"] = "blocked"
@@ -674,3 +744,68 @@ def test_cli_parser_registers_command() -> None:
     assert args.issue == 1438
     assert args.consecutive == 2
     assert args.interventions_manual == 0
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"state": "wait_checks", "ok": False},
+        {"state": "ready"},
+        {"state": "done", "ok": False},
+        {"receipt": None},
+        {"receipt": {**_receipt(), "run_id": "other"}},
+        {"receipt": {**_receipt(), "run_id": "story-10-abc", "outcome": "FAILED"}},
+        {"receipt_verified": False},
+        {"closeout_issue": 11},
+    ],
+)
+def test_unproven_run_breaks_streak_and_fails_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, override: dict[str, object]
+) -> None:
+    import argparse
+
+    from verdict.commands import self_build_proof as cli
+    from verdict.orchestration import self_build_proof as proof
+
+    ports = _ports()
+    run = ports.story_run
+    ports.story_run = lambda number: {**run(number), **(override if number == 10 else {})}
+    monkeypatch.setattr(proof, "production_ports", lambda: ports)
+    args = argparse.Namespace(
+        issue=10, consecutive=2, output=tmp_path, interventions_manual=0, interventions_authorized=0
+    )
+    assert cli.main(args) == 2
+    report = json.loads((tmp_path / "proof.json").read_text())
+    assert report["proof_ok"] is report["repeatability"] is False
+    assert [r["claim"] for r in report["runs"]] == ["pending", "autonomous"]
+    assert report["aggregate"]["autonomous_runs"] == 1
+    unproven = report["runs"][0]["metrics"]
+    assert unproven["accepted_work_per_paid_quota"] is None
+    assert unproven["issue_to_done_seconds"] is None
+    assert (
+        json.loads((tmp_path / "measurements.json").read_text())["aggregate"] == report["aggregate"]
+    )
+
+
+def test_recovered_but_unfinished_fault_drill_is_recorded_pending(tmp_path: Path) -> None:
+    calls = {"count": 0}
+
+    def story_run(number: int) -> dict[str, object]:
+        calls["count"] += 1
+        story = dict(_ports().story_run(number))
+        story.update(
+            ok=False,
+            state="blocked" if calls["count"] == 1 else "wait_merge",
+            fault_fired=calls["count"] == 1,
+            fault_type="worker_crash",
+        )
+        return story
+
+    ports = _ports()
+    ports.story_run = story_run
+    with pytest.raises(SelfBuildProofError):
+        _runner(tmp_path, ports=ports, fault="worker_crash").run_proof(10)
+    report = json.loads((tmp_path / "proof.json").read_text())
+    assert report["fault"]["recovered"] is True
+    assert report["runs"][0]["claim"] == "pending"
+    assert report["proof_ok"] is False

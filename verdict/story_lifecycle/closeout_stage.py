@@ -33,7 +33,7 @@ def make_closeout_port(
         if record is None or record.run_id != ctx.story_id or not record.pr_url:
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         # Closeout evidence must be about the pull request whose merge was accepted.
-        if not _merge_accepted_for(record.pr_url, ctx):
+        if not merge_accepted_for(record.pr_url, ctx.ledger.fold(), ctx.identity.repository):
             return StageResult(StoryEvent.BLOCK, {"reason": "evidence_missing"})
         observed = _observe_closeout(record.pr_url, root=root, deps=injected)
         if not isinstance(observed, Mapping):
@@ -56,11 +56,11 @@ def make_closeout_port(
     return _port
 
 
-def _merge_accepted_for(pr_url: str, ctx: StageContext) -> bool:
+def merge_accepted_for(pr_url: str, entries: list[StageEntry], repository: str) -> bool:
     """True when both the last merge wait and the merge that ended it name this pull request."""
     wait = merge = None
     accepted: StageEntry | None = None
-    for entry in ctx.ledger.fold():
+    for entry in entries:
         event = entry.fields.get("event") if entry.kind == "transition" else None
         if event == StoryEvent.MERGE_WAIT_STARTED.value:
             wait, merge, accepted = entry, None, None
@@ -84,7 +84,7 @@ def _merge_accepted_for(pr_url: str, ctx: StageContext) -> bool:
     if merge.fields.get("pr_url"):
         return bool(merge.fields["pr_url"] == pr_url)
     # An older release recorded the number and repository instead of the URL.
-    repository = ctx.identity.repository.casefold()
+    repository = repository.casefold()
     number = merge.fields.get("pr_number")
     return (
         str(merge.fields.get("repository") or "").casefold() == repository
