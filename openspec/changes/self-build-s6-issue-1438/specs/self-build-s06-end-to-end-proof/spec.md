@@ -47,6 +47,15 @@ A run SHALL be autonomous only when `interventions_manual == 0`, no DAG or route
 - **WHEN** `interventions_manual > 0`
 - **THEN** the run is labeled `assisted` and does not count toward repeatability
 
+### Requirement: A run SHALL count only with verified completion
+
+Before classification and aggregation the runner SHALL require story state `done` with `ok` true, a `COMPLETE` receipt of the same run that verifies against its events without repair, and `CLOSEOUT_PASSED` evidence bound to the delivered and merged pull request of that issue. A run that fails any of these SHALL be `failed` or `pending`, never `autonomous` or `assisted`, SHALL report no accepted work, first-pass rate or issue-to-done time, SHALL break repeatability, and SHALL make the command exit with status 2.
+
+#### Scenario: Unfinished or unverified story
+
+- **WHEN** a story waits for checks, has no receipt, has an events digest mismatch or lacks closeout evidence
+- **THEN** the run is recorded as `pending`, is not counted as autonomous, and the command exits with status 2
+
 ### Requirement: Unauthorized merge SHALL be refused
 
 The proof runner SHALL NOT merge. A merge request without explicit authorization SHALL be refused.

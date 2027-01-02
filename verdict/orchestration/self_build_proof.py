@@ -43,7 +43,12 @@ from verdict.security import redact_text
 
 ELIGIBLE_LABELS = frozenset({"type/story", "horizon:next"})
 SIZE_LABELS = frozenset({"size:S", "size:M"})
-SUCCESS_STATES = frozenset(
+FAILED_STATES = frozenset({"blocked", "failed", "cancelled"})
+# States that show a story got past an injected fault. Most are not terminal:
+# ``story run`` also returns at waits on checks, merge, freshness or confirmation,
+# which a fault drill cannot finish by itself. Recovery is not completion;
+# ``_run_one`` still requires ``done`` and its evidence before a run counts.
+RECOVERED_STATES = frozenset(
     {
         "ready",
         "done",
@@ -54,7 +59,6 @@ SUCCESS_STATES = frozenset(
         "wait_confirmation",
     }
 )
-FAILED_STATES = frozenset({"blocked", "failed", "cancelled"})
 
 
 class SelfBuildProofError(RuntimeError):
@@ -133,7 +137,9 @@ class SelfBuildProof:
         }
         self._write_outputs(report)
         if not proof_ok:
-            raise SelfBuildProofError("proof run failed or blocked")
+            raise SelfBuildProofError(
+                "proof run failed or blocked, or completion evidence is pending"
+            )
         return report
 
     def refuse_unauthorized_merge(self, issue_number: int) -> dict[str, Any]:
@@ -221,20 +227,33 @@ class SelfBuildProof:
         merged_at = story.get("merged_at")
         done_at = closeout.get("done_at") or story.get("done_at")
         receipt = story.get("receipt")
-        if receipt is not None and not isinstance(receipt, Mapping):
-            raise SelfBuildProofError("story receipt must be an object")
+        story_id = story.get("story_id")
+        story_state = str(story.get("state") or "")
+        if not (
+            isinstance(story_id, str)
+            and bool(story_id)
+            and isinstance(receipt, Mapping)
+            and receipt.get("run_id") == story_id
+            and story.get("receipt_verified") is True
+        ):
+            receipt = None
+        proof_ok = (
+            story_state == "done"
+            and story.get("ok") is True
+            and receipt is not None
+            and receipt.get("outcome") == "COMPLETE"
+            and story.get("closeout_issue") == number
+        )
 
         run_input: dict[str, Any] = {
             "issue_created_at": issue.get("created_at"),
             "ready_at": ready_at,
             "merged_at": merged_at,
-            "done_at": done_at,
-            "receipt": receipt if isinstance(receipt, Mapping) else None,
-            "research_fetches": story.get("research_fetches"),
+            "done_at": done_at if proof_ok else None,
+            "receipt": receipt,
+            "research_fetches": story.get("research_fetches") if receipt is not None else None,
             "interventions_manual": self.interventions_manual,
             "interventions_authorized": self.interventions_authorized,
-            "outcome": story.get("outcome")
-            or (receipt.get("outcome") if isinstance(receipt, Mapping) else None),
         }
         try:
             measured = compute_s06_metrics(run_input)
@@ -242,11 +261,11 @@ class SelfBuildProof:
         except S06MetricsError as exc:
             raise SelfBuildProofError(f"metrics failed closed: {exc}") from exc
 
-        story_ok = story.get("ok") is True
-        story_state = str(story.get("state") or "")
-        proof_ok = story_ok or story_state in SUCCESS_STATES
-        if story_state in FAILED_STATES:
-            proof_ok = False
+        if not proof_ok:
+            # An unproven story has accepted no work, whatever its receipt says.
+            for name in ("first_pass_rate", "accepted_work_per_paid_quota"):
+                measured["metrics"][name] = None
+                measured["reasons"][name] = "story completion unverified"
         claim = classify_claim(
             interventions_manual=int(self.interventions_manual or 0),
             supplied_graph=self.supplied_graph,
@@ -254,7 +273,7 @@ class SelfBuildProof:
             fault=self.fault,
             fault_evidence=fault_evidence,
             authorized_approvals_recorded=bool(issue.get("authorized_approvals_recorded")),
-            story_ok=story_ok,
+            story_ok=proof_ok,
             story_state=story_state,
         )
         command = f"verdict self-build-proof --issue {number} --consecutive 1"
@@ -263,7 +282,7 @@ class SelfBuildProof:
         record = {
             "issue": number,
             "command": command,
-            "story": {"state": story.get("state"), "ok": story.get("ok")},
+            "story": {"story_id": story_id, "state": story_state, "ok": story.get("ok")},
             "closeout": closeout,
             "merge": merge,
             "metrics": measured["metrics"],
@@ -359,9 +378,11 @@ def classify_claim(
     story_ok: bool = False,
     story_state: str = "",
 ) -> str:
+    if story_state in FAILED_STATES:
+        return "failed"
+    if not story_ok or story_state != "done":
+        return "pending"
     if interventions_manual > 0 or supplied_graph or supplied_scope:
-        return "assisted"
-    if story_state in FAILED_STATES or (not story_ok and story_state not in SUCCESS_STATES):
         return "assisted"
     if fault is not None:
         if not fault_evidence or fault_evidence.get("fault_injected") is not True:
@@ -519,38 +540,40 @@ def production_ports(*, repo: Path | None = None) -> ProofPorts:
 
 def load_story_evidence(story_id: str, *, home: Path, root: Path) -> dict[str, Any]:
     """Load receipt, ready_at and research fetches from the story run on disk."""
+    from verdict.orchestration.deliver_service import read_delivery_record
+    from verdict.orchestration.receipt import _read_bytes_nofollow, verify_run_receipt_from_bytes
     from verdict.repository_identity import resolve_repository
 
-    evidence: dict[str, Any] = {}
+    evidence: dict[str, Any] = {"closeout_issue": None, "receipt_verified": False}
+    if not story_id or story_id == ".." or Path(story_id).name != story_id:
+        return evidence
     try:
         identity = resolve_repository(root)
     except (OSError, ValueError):
         return evidence
     run_dir = home / "repos" / identity.key / "runs" / story_id
-    receipt_path = run_dir / "receipt.json"
-    if receipt_path.is_file():
-        try:
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            receipt = None
-        if isinstance(receipt, dict):
-            evidence["receipt"] = receipt
-            evidence["outcome"] = receipt.get("outcome")
-            fetches = _research_from_receipt(receipt)
-            if fetches is not None:
-                evidence["research_fetches"] = fetches
-    delivery_path = run_dir / "delivery.json"
-    if delivery_path.is_file():
-        try:
-            delivery = json.loads(delivery_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            delivery = None
-        if isinstance(delivery, dict):
-            delivered = delivery.get("delivered_at")
-            if isinstance(delivered, str) and delivered:
-                evidence["ready_at"] = delivered
-            if delivery.get("ready") is True and not evidence.get("ready_at"):
-                evidence["ready_at"] = delivery.get("delivered_at")
+
+    try:
+        raw = _read_bytes_nofollow(run_dir / "receipt.json")
+        events_raw = _read_bytes_nofollow(run_dir / "events.jsonl")
+        # Same snapshot as verify_run_receipt(repair=False), including torn tails.
+        if not verify_run_receipt_from_bytes(raw, events_raw, run_dir):
+            receipt = json.loads(raw)
+            if receipt.get("run_id") == story_id:
+                evidence["receipt"] = receipt
+                evidence["receipt_verified"] = True
+                evidence["outcome"] = receipt.get("outcome")
+                evidence["research_fetches"] = _research_from_receipt(receipt)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    try:
+        delivery = read_delivery_record(run_dir)
+        if delivery is not None and delivery.run_id == story_id:
+            evidence["ready_at"] = delivery.delivered_at or None
+            if _closeout_passed(run_dir, identity.repository, delivery.pr_url):
+                evidence["closeout_issue"] = delivery.issue_number
+    except (OSError, ValueError):
+        pass
     from verdict.orchestration.s06_faults import load_fault_evidence
 
     events = load_fault_evidence(run_dir=run_dir)
@@ -563,6 +586,37 @@ def load_story_evidence(story_id: str, *, home: Path, root: Path) -> dict[str, A
     if ledger_path.is_file():
         evidence["ledger_fault"] = _fault_from_ledger(ledger_path)
     return evidence
+
+
+def _closeout_passed(run_dir: Path, repository: str, pr_url: str) -> bool:
+    """Bind the terminal ledger transition to the delivered and accepted PR."""
+    from verdict.orchestration.receipt import _read_bytes_nofollow
+    from verdict.story_lifecycle.closeout_stage import merge_accepted_for
+    from verdict.story_lifecycle.ledger import StageLedger
+    from verdict.story_lifecycle.machine import StoryEvent, StoryState
+
+    ledger = StageLedger(run_dir.parent.parent / "lifecycle", run_dir.name, reject_symlinks=True)
+    entries = ledger.fold()
+    last = next((e.fields for e in reversed(entries) if e.kind == "transition"), {})
+    proof = last.get("evidence")
+    if (
+        last.get("event") != StoryEvent.CLOSEOUT_PASSED.value
+        or last.get("from") != StoryState.CLOSEOUT.value
+        or last.get("to") != StoryState.DONE.value
+        or not isinstance(proof, Mapping)
+        or proof.get("status") != "passed"
+        or proof.get("dod_check") is not True
+        or not isinstance(proof.get("evidence"), str)
+        or not merge_accepted_for(pr_url, entries, repository)
+    ):
+        return False
+    dod = json.loads(_read_bytes_nofollow(Path(proof["evidence"])))
+    pr = dod.get("pr") if isinstance(dod, dict) else None
+    return (
+        type(pr) is int
+        and pr > 0
+        and pr_url.casefold() == f"https://github.com/{repository}/pull/{pr}".casefold()
+    )
 
 
 def _fault_from_ledger(path: Path) -> dict[str, Any]:
@@ -629,7 +683,7 @@ def _research_from_receipt(receipt: Mapping[str, Any]) -> list[dict[str, Any]] |
 
 def _story_recovered(story: Mapping[str, Any]) -> bool:
     state = str(story.get("state") or "")
-    return story.get("ok") is True or state in SUCCESS_STATES
+    return story.get("ok") is True or state in RECOVERED_STATES
 
 
 def fault_fired_in_story(story: Mapping[str, Any], fault_type: str) -> bool:

@@ -9,6 +9,13 @@ verdict self-build-proof --consecutive 3 --fault worker_crash --interventions-ma
 
 The runner never merges. Unauthorized merge is refused.
 
+A run counts as complete only when story run returns `done` with `ok=true`, the
+matching `COMPLETE` receipt verifies against the events without repair, and the
+ledger records `CLOSEOUT_PASSED` for the delivered and merged PR with matching
+DoD evidence. An unfinished or unverified run stays visible as `pending` and
+the command exits with status 2. A completed run with manual intervention is
+`assisted`. Both break the autonomous streak.
+
 ## Metrics
 
 | Metric | Formula |
