@@ -163,3 +163,6 @@ contracts/*.tgz
 
 #worktrees
 .worktrees/
+
+# Desktop SSH key for the local-docker Orca recipe
+scripts/orca-vm/.ssh/
