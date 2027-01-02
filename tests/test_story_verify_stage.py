@@ -401,6 +401,8 @@ def test_a_real_run_passes_verify_with_the_commit_delivery_will_publish(
             return CommandResult(1, "", "push refused")
         return run_command(argv, cwd)
 
+    publish.holds_push_lock = True  # type: ignore[attr-defined]
+
     # A commit DELIVER could check out, so only the seal stops it from being pushed.
     other = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
     assert other != sealed["integration_commit"]

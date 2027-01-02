@@ -57,7 +57,7 @@ def test_effect_classes_declare_design_retry_safety(tmp_path: Path) -> None:
     assert EFFECT_RETRY_SAFETY == {
         "design_pr": "none",
         "run_start": "local-proven-by-death",
-        "deliver_publish": "none",
+        "deliver_publish": "local-proven-by-death",
         "ready_mark": "state-set",
         "repair_push": "content-addressed",
     }

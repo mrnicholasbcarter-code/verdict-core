@@ -36,6 +36,8 @@ def _git_repo_at_integration(
 class LocalGitFakeRemote:
     """Runs local git reads on cwd, fakes push and gh without network, tracks remote branch."""
 
+    holds_push_lock = True
+
     def __init__(self, head: str) -> None:
         self.head = head
         self.refs: dict[str, str] = {}

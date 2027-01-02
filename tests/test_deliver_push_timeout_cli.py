@@ -6,6 +6,7 @@ import functools
 import math
 from pathlib import Path
 from typing import Any
+from unittest.mock import ANY
 
 import pytest
 
@@ -130,7 +131,7 @@ def test_without_an_injected_runner_the_publisher_gets_a_push_runner_with_the_re
     assert isinstance(push_runner, functools.partial)
     assert push_runner.func is run_command
     assert push_runner.args == ()
-    assert push_runner.keywords == {"timeout": 2700.0}
+    assert push_runner.keywords == {"timeout": 2700.0, "pass_fds": ANY}
     assert kwargs["runner"] is run_command
 
 
@@ -142,7 +143,10 @@ def test_the_default_request_pushes_with_the_default_push_timeout(
     monkeypatch.setattr(deliver_service, "_publish", publisher)
     monkeypatch.setattr(deliver_service, "_check_worktree", lambda *_a, **_k: None)
     deliver_run(_request(run_dir, run_ready_gate=False, repo_dir=tmp_path), clock=_clock)
-    assert publisher.kwargs[0]["push_runner"].keywords == {"timeout": DEFAULT_PUSH_TIMEOUT_S}
+    assert publisher.kwargs[0]["push_runner"].keywords == {
+        "timeout": DEFAULT_PUSH_TIMEOUT_S,
+        "pass_fds": ANY,
+    }
 
 
 def test_an_injected_runner_runs_the_push_and_the_publisher_gets_no_push_runner(
@@ -186,7 +190,7 @@ def test_cli_push_timeout_reaches_the_publishers_push_runner_in_seconds(
         str(tmp_path),
     )
     (kwargs,) = publisher.kwargs
-    assert kwargs["push_runner"].keywords == {"timeout": 2700.0}
+    assert kwargs["push_runner"].keywords == {"timeout": 2700.0, "pass_fds": ANY}
 
 
 def test_cli_push_timeout_applies_to_the_git_push_call_and_to_no_other_command(

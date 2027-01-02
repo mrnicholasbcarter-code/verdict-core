@@ -4,7 +4,8 @@ Removal happens only after quiescence is unproven nowhere: a holder scan finds n
 process holding the worktree and the caller has not marked push quiescence
 uncertain. Otherwise the worktree is retained and reported. No ``git worktree
 prune`` is ever run. On SIGKILL no cleanup runs: ``owner.json`` stays
-``push_running`` and later deliveries report it without removing it.
+``push_running`` and later deliveries report it without removing it. A new push of
+that run waits until :mod:`.deliver_guard` sees the earlier one is gone.
 """
 
 from __future__ import annotations
@@ -16,12 +17,14 @@ import json
 import os
 import subprocess
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
+from verdict.orchestration.deliver_guard import boot_id, sealed
+from verdict.orchestration.deliver_publish import CommandResult, CommandRunner
 from verdict.repository_identity import resolve_repository
 
 
@@ -80,6 +83,21 @@ class DeliveryWorktree:
         self._holder_scan = holder_scan
         self._started_at = ""
         self._lock_file: BinaryIO | None = None
+        #: ``None``: no push started. ``0``: one was being started. Else its session id.
+        self.push_session: int | None = None
+
+    def tracking(self, push: Callable[..., CommandResult]) -> CommandRunner:
+        """``push``, with the session of what it starts written to this attempt's record."""
+
+        def run(argv: Sequence[str], cwd: Path | None) -> CommandResult:
+            self._record_push(0)
+            return push(argv, cwd, on_spawn=self._record_push)
+
+        return run
+
+    def _record_push(self, session: int) -> None:
+        self.push_session = session
+        self._write_owner("push_running")
 
     def _git(self, cwd: Path, *args: str) -> str:
         argv = ["git", "-C", str(cwd), *args]
@@ -126,10 +144,10 @@ class DeliveryWorktree:
             "started_at": self._started_at or now,
             "updated_at": now,
             "state": state,
+            "push_session": self.push_session,
+            "push_boot": boot_id(),
         }
-        canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
-        record["self_digest"] = hashlib.sha256(canonical).hexdigest()
-        return record
+        return sealed(record)
 
     def _write_owner(self, state: str) -> None:
         data = json.dumps(self._owner_record(state), sort_keys=True).encode() + b"\n"
@@ -239,8 +257,7 @@ class DeliveryWorktree:
 
     def _release_lock(self) -> None:
         if self._lock_file is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+            # Close only: LOCK_UN would also drop the lock for a process still holding it.
             self._lock_file.close()
             self._lock_file = None
 

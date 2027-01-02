@@ -381,6 +381,22 @@ approves or merges the pull request.
 **dry-run.** `--dry-run` runs the same eligibility checks, then prints the plan
 and exits `0`. It runs no `git` or `gh` command and writes no delivery record.
 
+**`delivery_in_progress` after an interrupted delivery.** Delivery refuses while
+an earlier push of the same run may still be live. Records are under
+`<verdict home>/repos/<key>/deliver/<run id>/<attempt id>/owner.json`. A record
+left in state `push_running` by a release that did not record the push session
+refuses every later delivery of that run until its attempt directory is removed.
+Removing only the worktree does not clear it. Once no push or hook of that run is
+running, remove the worktree (`git worktree remove --force <path>`), then delete
+the `<attempt id>` directory.
+
+**Weaker guard without `/proc` (macOS).** Where `/proc` does not exist, delivery
+has only the run lock to stop overlapping pushes. A pre-push hook that closes the
+inherited lock descriptor and outlives `git push` is not detected, so a later
+delivery can start a second push beside it. After an interrupted delivery there,
+check that no push or hook of the run is still running before delivering again.
+Where `/proc` exists but cannot be read, delivery refuses instead.
+
 **Idempotent re-delivery.** After a successful delivery the command writes
 `delivery.json` and `delivery.sha256` in the run directory. Running it again for
 the same run and issue prints the recorded pull request URL and runs no command.

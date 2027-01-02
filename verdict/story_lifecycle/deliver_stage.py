@@ -12,8 +12,10 @@ from verdict.orchestration.deliver import (
     head_branch_name,
     plan_delivery,
 )
+from verdict.orchestration.deliver_guard import delivery_is_quiet
 from verdict.orchestration.deliver_review import DEFAULT_GATEWAY, make_cross_family_reviewer
 from verdict.orchestration.deliver_service import (
+    DELIVERY_FILE,
     DeliverOutcome,
     DeliverRunRequest,
     DeliverStatus,
@@ -25,10 +27,19 @@ from verdict.orchestration.deliver_service import (
 from verdict.orchestration.ready_gate import PrReadyReason
 from verdict.story_lifecycle.binding import ReadRunBindingPort
 from verdict.story_lifecycle.controller import StageContext, StagePort, StageResult
-from verdict.story_lifecycle.effects import Effect, EffectGate
+from verdict.story_lifecycle.effects import (
+    EFFECT_RETRY_SAFETY,
+    Effect,
+    EffectGate,
+    NotPublishedError,
+)
 from verdict.story_lifecycle.machine import StoryEvent, is_pr_of
 from verdict.story_lifecycle.plan_stage import _bound_digest, _fresh_approval, _reserved_run_dir
 from verdict.story_lifecycle.repository import repository_state_dir
+
+DELIVER_RETRY_SAFETY = EFFECT_RETRY_SAFETY["deliver_publish"]
+# Delivery returns these only before it pushes or creates anything.
+_REFUSED_BEFORE_PUBLISH = {"delivery_in_progress", "delivery_protection_unavailable"}
 
 
 def make_deliver_port(
@@ -81,7 +92,20 @@ def make_deliver_port(
                 "issue": issue,
                 "content_digest": str(binding.get("content_digest") or bound or ""),
             },
-            retry_safety="none",
+            retry_safety=DELIVER_RETRY_SAFETY,
+        )
+        # Only an intent recorded under this rule pushed with the protection that proves it.
+        earlier = [
+            entry
+            for entry in ctx.ledger.fold()
+            if entry.kind == "intent" and entry.fields.get("effect_id") == gate.effect_id(effect)
+        ]
+        retry_proof = (
+            bool(earlier)
+            and all(e.fields.get("retry_safety") == "local-proven-by-death" for e in earlier)
+            # A record that cannot be adopted is left for a person, not published over.
+            and not (run_dir / DELIVERY_FILE).exists()
+            and delivery_is_quiet(Path(root), ctx.story_id)
         )
 
         def _reconcile(identity: dict[str, Any]) -> dict[str, Any] | None:
@@ -137,9 +161,12 @@ def make_deliver_port(
                 outcome = deliverer(request, reviewer=reviewer, read_run_binding=reader)
             else:
                 outcome = deliverer(request, read_run_binding=reader)
-            return _outcome_payload(outcome)
+            payload = _outcome_payload(outcome)
+            if payload.get("reason") in _REFUSED_BEFORE_PUBLISH:
+                raise NotPublishedError(payload)
+            return payload
 
-        published = gate.run(effect, _dispatch, _reconcile)
+        published = gate.run(effect, _dispatch, _reconcile, retry_proof=retry_proof)
         if published is None:
             return StageResult(StoryEvent.BLOCK, {"reason": "effect_unconfirmed"})
         if not isinstance(published, Mapping):

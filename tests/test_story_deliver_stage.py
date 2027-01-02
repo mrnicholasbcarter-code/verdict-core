@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import subprocess
@@ -22,10 +23,13 @@ from verdict.orchestration.deliver_service import (
     read_delivery_record,
 )
 from verdict.orchestration.run import GoldenRunResult
+from verdict.paths import verdict_home
 from verdict.repository_identity import resolve_repository
-from verdict.story_lifecycle.controller import Ports, StageResult, advance
+from verdict.story_lifecycle.controller import Ports, StageResult, advance, clear_block
+from verdict.story_lifecycle.lease import StoryLease
 from verdict.story_lifecycle.ledger import StageLedger
 from verdict.story_lifecycle.machine import NotInstalled, StoryEvent, StoryState, transition
+from verdict.story_lifecycle.recovery import pending_intents
 from verdict.story_run import (
     build_ports,
     make_deliver_port,
@@ -327,7 +331,7 @@ def test_deliver_publishes_bound_run_and_records_intent(tmp_path: Path) -> None:
         for entry in ledger.fold()
         if entry.kind == "intent" and entry.fields.get("effect_kind") == "deliver_publish"
     )
-    assert intent.fields["retry_safety"] == "none"
+    assert intent.fields["retry_safety"] == "local-proven-by-death"
     published = next(
         entry
         for entry in reversed(ledger.fold())
@@ -490,33 +494,141 @@ def test_deliver_stale_approval_blocks(tmp_path: Path) -> None:
     assert calls == []
 
 
-def test_deliver_crash_after_intent_without_record_blocks_unconfirmed(tmp_path: Path) -> None:
+def _crash_after_intent(tmp_path: Path) -> tuple[Path, Path]:
+    """A DELIVER whose intent is on the ledger and whose dispatch never returned."""
     repo = tmp_path / "repo"
     _init_repo(repo)
     home = tmp_path / "home"
-    first, ledger = _drive(repo, home, stop_at=StoryState.DELIVER)
+    first, _ledger = _drive(repo, home, stop_at=StoryState.DELIVER)
     assert first.state is StoryState.DELIVER
-    calls: list[dict[str, Any]] = []
 
     def _crash(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
-        calls.append({"run_dir": Path(request.run_dir)})
         raise RuntimeError("crash_after_intent")
 
     crashing = make_deliver_port(
-        root=repo, home=home, issue=42, deps=_deliver_deps(calls, deliverer=_crash)
+        root=repo, home=home, issue=42, deps=_deliver_deps([], deliverer=_crash)
     )
     with pytest.raises(RuntimeError, match="crash_after_intent"):
         _drive(repo, home, deliver_port=crashing, stop_at=StoryState.WAIT_CHECKS)
-    assert len(calls) == 1
-    recovered_calls: list[dict[str, Any]] = []
-    recovered = make_deliver_port(
-        root=repo, home=home, issue=42, deps=_deliver_deps(recovered_calls)
+    return repo, home
+
+
+def _intents(ledger: StageLedger) -> int:
+    return sum(
+        entry.kind == "intent" and entry.fields.get("effect_kind") == "deliver_publish"
+        for entry in ledger.fold()
     )
-    result, ledger = _drive(repo, home, deliver_port=recovered, stop_at=StoryState.BLOCKED)
+
+
+def _push_lock(repo: Path, ledger_story: str) -> Any:
+    """Hold the delivery run lock, as a push that outlived its launcher does."""
+    directory = verdict_home().resolve() / "repos" / resolve_repository(repo).key / "deliver"
+    directory.mkdir(parents=True, exist_ok=True)
+    handle = (directory / f"{ledger_story}.lock").open("a+b")
+    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return handle
+
+
+@pytest.mark.parametrize("dead_lease", [False, True])
+def test_deliver_retries_once_when_the_earlier_push_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dead_lease: bool
+) -> None:
+    if dead_lease:  # a killed launcher never records its lease release
+        with monkeypatch.context() as killed:
+            killed.setattr(StoryLease, "release", lambda self: self._lock_file.close())
+            repo, home = _crash_after_intent(tmp_path)
+    else:
+        repo, home = _crash_after_intent(tmp_path)
+    calls: list[dict[str, Any]] = []
+    port = make_deliver_port(root=repo, home=home, issue=42, deps=_deliver_deps(calls))
+    result, ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    assert result.state is StoryState.WAIT_CHECKS
+    assert len(calls) == 1
+    assert _intents(ledger) == 2
+    assert dead_lease is any(e.fields.get("action") == "takeover" for e in ledger.fold())
+
+
+def test_deliver_blocks_while_the_earlier_push_may_live_then_recovers(tmp_path: Path) -> None:
+    repo, home = _crash_after_intent(tmp_path)
+    story = f"story-42-{DIGEST[:12]}"
+    calls: list[dict[str, Any]] = []
+    port = make_deliver_port(root=repo, home=home, issue=42, deps=_deliver_deps(calls))
+    with _push_lock(repo, story):
+        result, ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.BLOCKED)
     assert result.state is StoryState.BLOCKED
-    assert recovered_calls == []
+    assert calls == []
     block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
     assert block.fields["reason"] == "effect_unconfirmed"
+
+    ports = Ports(
+        FakeIntake(resolve_repository(repo).repository),
+        home,
+        lambda _story: None,
+        resolver=resolve_repository,
+        specify=lambda _ctx: None,
+        stages={},
+    )
+    clear_block(repo, 42, reason="push settled", ports=ports)
+    result, ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    assert result.state is StoryState.WAIT_CHECKS
+    assert len(calls) == 1
+    assert _intents(ledger) == 2
+
+
+@pytest.mark.parametrize("crashed_first", [False, True])
+@pytest.mark.parametrize("reason", ["delivery_in_progress", "delivery_protection_unavailable"])
+def test_deliver_refused_before_publishing_is_not_recorded_as_done(
+    tmp_path: Path, crashed_first: bool, reason: str
+) -> None:
+    """The lock can be taken between the retry proof and the dispatch."""
+    if crashed_first:
+        repo, home = _crash_after_intent(tmp_path)
+    else:
+        repo = tmp_path / "repo"
+        _init_repo(repo)
+        home = tmp_path / "home"
+
+    def _refused(request: Any, *, read_run_binding: Any) -> DeliverOutcome:
+        return DeliverOutcome(DeliverStatus.REFUSED, reason=reason, message=reason)
+
+    refusing = make_deliver_port(
+        root=repo, home=home, issue=42, deps=_deliver_deps([], deliverer=_refused)
+    )
+    result, ledger = _drive(repo, home, deliver_port=refusing, stop_at=StoryState.BLOCKED)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert (result.state, block.fields["reason"]) == (StoryState.BLOCKED, reason)
+    assert "deliver_publish" not in {
+        entry.fields["effect_kind"] for entry in pending_intents(ledger.fold())
+    }
+
+    ports = Ports(
+        FakeIntake(resolve_repository(repo).repository),
+        home,
+        lambda _story: None,
+        resolver=resolve_repository,
+        specify=lambda _ctx: None,
+        stages={},
+    )
+    clear_block(repo, 42, reason="other delivery finished", ports=ports)
+    calls: list[dict[str, Any]] = []
+    port = make_deliver_port(root=repo, home=home, issue=42, deps=_deliver_deps(calls))
+    result, _ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.WAIT_CHECKS)
+    assert result.state is StoryState.WAIT_CHECKS
+    assert len(calls) == 1
+
+
+def test_deliver_does_not_retry_an_intent_recorded_without_retry_safety(tmp_path: Path) -> None:
+    """An older release pushed without the lock descriptor: its intent is never retried."""
+    from verdict.story_lifecycle import deliver_stage
+
+    with pytest.MonkeyPatch.context() as older:
+        older.setattr(deliver_stage, "DELIVER_RETRY_SAFETY", "none")
+        repo, home = _crash_after_intent(tmp_path)
+    calls: list[dict[str, Any]] = []
+    port = make_deliver_port(root=repo, home=home, issue=42, deps=_deliver_deps(calls))
+    result, _ledger = _drive(repo, home, deliver_port=port, stop_at=StoryState.BLOCKED)
+    assert result.state is StoryState.BLOCKED
+    assert calls == []
 
 
 def _shown(request: Any) -> Any:

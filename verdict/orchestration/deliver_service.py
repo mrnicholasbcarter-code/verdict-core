@@ -45,6 +45,7 @@ from verdict.orchestration.deliver import (
     DeliverRequest,
     plan_delivery,
 )
+from verdict.orchestration.deliver_guard import earlier_push_may_be_live, stops_cleanly_on_sigterm
 from verdict.orchestration.deliver_publish import (
     DEFAULT_PUSH_TIMEOUT_S,
     CommandRunner,
@@ -2030,7 +2031,9 @@ def _run_fresh_delivery(
                     rendered.title,
                     rendered.body,
                     runner=active_runner,
-                    push_runner=push_runner,
+                    push_runner=(
+                        wt_owner.tracking(push_runner) if wt_owner and push_runner else push_runner
+                    ),
                     cwd=cwd,
                     intent=run_dir / "pr-create.intent",
                     repository=origin_repo,
@@ -2364,6 +2367,7 @@ def _run_resume_delivery(
     )
 
 
+@stops_cleanly_on_sigterm
 def deliver_run(
     request: DeliverRunRequest | DeliverRequest,
     *,
@@ -2463,9 +2467,6 @@ def deliver_run(
         )
 
     active_runner = runner or run_command
-    push_runner = (
-        None if runner is not None else functools.partial(run_command, timeout=push_timeout_s)
-    )
 
     try:
         with contextlib.ExitStack() as outer_stack:
@@ -2478,7 +2479,14 @@ def deliver_run(
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise DeliveryBusyError("delivery_in_progress") from None
-            outer_stack.callback(lambda: fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN))
+            except OSError:
+                return _outcome(
+                    plan,
+                    DeliverStatus.REFUSED,
+                    reason="delivery_protection_unavailable",
+                    message="the run lock cannot be taken; nothing was published",
+                )
+            # Closed, never unlocked: a push that outlives delivery keeps the lock.
 
             # Reconcile any interrupted journal and read records under the run lock.
             try:
@@ -2669,6 +2677,22 @@ def deliver_run(
                     clock=clock,
                     holder_scan=holder_scan,
                 )
+            if runner is not None and not getattr(runner, "holds_push_lock", False):
+                return _outcome(
+                    plan,
+                    DeliverStatus.REFUSED,
+                    reason="delivery_protection_unavailable",
+                    message="the command runner cannot hand the run lock to the push",
+                )
+            if earlier_push_may_be_live(lock_dir / plan.run_id):
+                raise DeliveryBusyError("delivery_in_progress")
+            push_runner = (
+                None
+                if runner is not None
+                else functools.partial(
+                    run_command, timeout=push_timeout_s, pass_fds=(lock_file.fileno(),)
+                )
+            )
             return _run_fresh_delivery(
                 plan,
                 request,
