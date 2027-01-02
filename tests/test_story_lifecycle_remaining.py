@@ -709,3 +709,62 @@ def test_ready_stage_blocks_non_strict_integration_commit(tmp_path: Path) -> Non
         entry.kind == "transition" and entry.fields.get("event") == "merge_wait_started"
         for entry in entries
     )
+
+
+def test_repaired_head_without_a_recorded_fixer_blocks(tmp_path: Path) -> None:
+    """A pushed repair whose transition was lost has no fixer family to exclude."""
+    repo, home, run_dir, identity = _ready_fixture(tmp_path)
+    repaired = "a" * 40
+    links = [
+        {"head": HEAD, "parent": "", "origin": "delivery", "attempt": 0},
+        {"head": repaired, "parent": HEAD, "origin": "loop_fix", "attempt": 1},
+    ]
+    links.insert(1, links[1] | {"state": "intended"})
+    record = {
+        "schema": "verdict.ci-repair/v1",
+        "head_sha": repaired,
+        "attempts": 1,
+        "attempts_cap": 2,
+        "attempt_state": "idle",
+        "reruns": 0,
+        "reruns_cap": 2,
+        "deadline": "2026-12-28T00:00:00Z",
+        "records": [
+            {"state": "observed", "tree_digest": "sha256:" + ("b" * 64)} | link for link in links
+        ],
+    }
+    raw = (json.dumps(record, sort_keys=True) + "\n").encode()
+    (run_dir / "ci_repair.json").write_bytes(raw)
+    (run_dir / "ci_repair.sha256").write_text(
+        "sha256:" + hashlib.sha256(raw).hexdigest() + "\n", encoding="utf-8"
+    )
+    path = run_dir / "delivery-ready-evidence.json"
+    evidence = json.loads(path.read_bytes())
+    evidence |= {"head_sha": repaired, "head_at_start": repaired, "head_at_end": repaired}
+    # The review itself is sound for the repaired head; only the fixer is unknown.
+    review = Path(evidence["raw_ref"])
+    review = review if review.is_absolute() else run_dir / review
+    body = json.loads(review.read_bytes()) | {"head": repaired}
+    review.write_text(json.dumps(body), encoding="utf-8")
+    evidence["review_digest"] = "sha256:" + hashlib.sha256(review.read_bytes()).hexdigest()
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+    shared = _production_deps(repo, home, tmp_path / "closeout.md")
+    shared["pr_reader"] = lambda _url: {
+        "state": "OPEN",
+        "head_sha": repaired,
+        "url": PR_URL,
+        "is_draft": True,
+    }
+    shared["check_reader"] = lambda head: {"state": "green", "head_sha": head, "checks": []}
+    ports = Ports(
+        FakeIntake(identity.repository),
+        home,
+        lambda _s: (_ for _ in ()).throw(AssertionError("resume")),
+        resolver=resolve_repository,
+        stages={StoryState.READY: make_ready_port(root=repo, home=home, issue=42, deps=shared)},
+    )
+    result = advance(repo, 42, ports=ports)
+    ledger = StageLedger(home / "repos" / identity.key / "lifecycle", result.story_id)
+    block = next(entry for entry in reversed(ledger.fold()) if entry.kind == "transition")
+    assert result.state is StoryState.BLOCKED
+    assert block.fields["reason"] == "no_cross_family_reviewer"

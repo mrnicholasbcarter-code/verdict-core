@@ -485,3 +485,20 @@ def test_recompute_ready_requires_coverage_and_pass(tmp_path: Path) -> None:
     )
     assert ready is False
     assert reason == "evidence_missing"
+
+
+def test_recompute_ready_excludes_fixer_family_whatever_its_case(tmp_path: Path) -> None:
+    head = "1" * 40
+    ledger, run_dir, diff_digest = _repair_ready_inputs(tmp_path, live_head=head, repair_head=head)
+    ready, reason = recompute_ready(
+        ledger=ledger,
+        run_dir=run_dir,
+        repository="acme/widgets",
+        live_head=head,
+        checks={"state": "green", "head_sha": head},
+        coverage_adapter=ReviewCoverageAdapter(root=run_dir),
+        recomputed_diff_digest=diff_digest,
+        fixer_families={"gpt"},
+        reviewer_family="GPT",
+    )
+    assert (ready, reason) == (False, "review_not_passed")

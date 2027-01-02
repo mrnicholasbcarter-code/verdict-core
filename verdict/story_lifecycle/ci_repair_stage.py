@@ -221,12 +221,15 @@ def make_ci_repair_port(
                     "worktree": str(worktree),
                 },
             )
+
+        def flow_field(name: str) -> Any:
+            if isinstance(flow_result, Mapping):
+                return flow_result.get(name)
+            return getattr(flow_result, name, None)
+
         fixer_family = injected.get("fixer_family")
         if fixer_family is None:
-            if isinstance(flow_result, Mapping):
-                fixer_family = flow_result.get("fixer_family")
-            else:
-                fixer_family = getattr(flow_result, "fixer_family", None)
+            fixer_family = flow_field("fixer_family")
         if fixer_family is not None and (
             not isinstance(fixer_family, str) or not fixer_family.strip()
         ):
@@ -244,6 +247,9 @@ def make_ci_repair_port(
         }
         if isinstance(fixer_family, str):
             repair_evidence["fixer_family"] = fixer_family.strip().lower()
+        if flow_field("fixer_families") is not None:
+            # Persisted as reported; READY blocks on any entry it cannot resolve.
+            repair_evidence["fixer_families"] = flow_field("fixer_families")
         return StageResult(StoryEvent.REPAIR_COMPLETED, repair_evidence)
 
     return _port
