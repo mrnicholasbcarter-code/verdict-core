@@ -33,6 +33,6 @@ Run from the repository root. Include untracked preparation files explicitly.
 
 - [x] 4.1 Recheck call paths, impact, critical path and dependency order, and record tool limits and merge evidence in [the reconciliation](design.md#reconciliation-at-391d4b4b).
 - [x] 4.2 Record the #1434/#1435 handover and the supply-chain, diagnostic-secret and restart gaps. No gap is fixed here.
-- [x] 4.3 Rerun 2.1 and 2.2 on the edited files with OpenSpec 1.13.2.
+- [x] 4.3 Verify the edited files by rerunning 2.1 and 2.2 with OpenSpec 1.13.2.
 
 Independent review of this reconciliation is part of 3.1 and has not happened.
