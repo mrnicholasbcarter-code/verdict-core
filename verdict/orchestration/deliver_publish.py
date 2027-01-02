@@ -68,13 +68,21 @@ CommandRunner = Callable[[Sequence[str], Path | None], CommandResult]
 
 
 def run_command(
-    argv: Sequence[str], cwd: Path | None = None, *, timeout: float = DEFAULT_COMMAND_TIMEOUT_S
+    argv: Sequence[str],
+    cwd: Path | None = None,
+    *,
+    timeout: float = DEFAULT_COMMAND_TIMEOUT_S,
+    pass_fds: Sequence[int] = (),
+    on_spawn: Callable[[int], None] | None = None,
 ) -> CommandResult:
     """Default runner: an argv list, no shell, a timeout, and its own process group.
 
     On a timeout, or when the caller is interrupted, the whole group gets SIGTERM, then
     SIGKILL after a short grace period, so a hook or helper the command started cannot
     outlive it.
+
+    ``pass_fds`` stay open in the command and what it starts. ``on_spawn`` is given the
+    child's pid, which is also its session id.
     """
     try:
         proc = subprocess.Popen(
@@ -84,10 +92,13 @@ def run_command(
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
+            pass_fds=tuple(pass_fds),
         )
     except FileNotFoundError as exc:
         return CommandResult(_MISSING_EXECUTABLE_RC, "", f"{exc}")
     try:
+        if on_spawn is not None:
+            on_spawn(proc.pid)
         stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
         _end_process_group(proc)

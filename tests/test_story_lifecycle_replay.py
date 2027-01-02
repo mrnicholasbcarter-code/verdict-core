@@ -45,7 +45,7 @@ CRASH_POINTS = ("before_intent", "after_intent", "after_effect", "after_outcome"
 RETRY = {
     "design_pr": "none",
     "run_start": "local-proven-by-death",
-    "deliver_publish": "none",
+    "deliver_publish": "local-proven-by-death",
     "ready_mark": "state-set",
     "repair_push": "content-addressed",
 }

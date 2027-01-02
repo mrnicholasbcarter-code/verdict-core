@@ -70,6 +70,8 @@ def _make_run(
 
 
 class FakeRunner:
+    holds_push_lock = True
+
     def __init__(self, handlers: dict[tuple[str, ...], CommandResult] | None = None) -> None:
         self.calls: list[list[str]] = []
         #: the ``timeout`` each call was made with (``None``: the runner's own default),
@@ -80,7 +82,7 @@ class FakeRunner:
         self._remote_refs: dict[str, str] = {}
 
     def __call__(
-        self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None
+        self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None, **_push: Any
     ) -> CommandResult:
         self.calls.append(list(argv))
         self.timeouts.append(timeout)
@@ -144,7 +146,7 @@ class ReadyGhRunner(FakeRunner):
         self.repo_slug = repo_slug or resolve_repository(Path.cwd()).repository
 
     def __call__(
-        self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None
+        self, argv: Sequence[str], cwd: Path | None, *, timeout: float | None = None, **_push: Any
     ) -> CommandResult:
         call = list(argv)
         if call[:3] == ["gh", "pr", "ready"] and ("gh", "pr", "ready") not in self.handlers:
@@ -1268,6 +1270,8 @@ def test_run_directory_outside_a_checkout_is_accepted(
     refs: dict[str, str] = {}
 
     class LocalGitRunner:
+        holds_push_lock = True
+
         def __init__(self) -> None:
             self.calls: list[list[str]] = []
 

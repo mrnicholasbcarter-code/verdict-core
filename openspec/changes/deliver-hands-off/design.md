@@ -105,6 +105,12 @@ Ownership. Delivery writes `<home>/repos/<key>/deliver/<run id>/<attempt id>/own
 
 Fail closed. If delivery cannot take the lock, or cannot pass the descriptor to the push, it ends with `delivery_protection_unavailable` and the push does not start (the lock still gives mutual exclusion between deliveries of one run and the liveness veto above). A record that is missing, unreadable, inconclusive or for another repository leaves its worktree alone. The lock also makes a second delivery of one run end with `delivery_in_progress`.
 
+A free lock is also not proof that an earlier push of the same run is gone, because a hook can close the descriptor. The owner record holds the push session id and boot id under a self digest, and before pushing delivery refuses (`delivery_in_progress`) when a record of this run shows that session alive, shows a readable process inside that worktree, or cannot be verified. This check ignores processes it cannot read, unlike the removal scan, which keeps the worktree on any doubt. The lock is only closed, never unlocked, because `LOCK_UN` would release it for every process sharing the descriptor. The first `SIGTERM` raises `KeyboardInterrupt` for the whole delivery and repeats are ignored while it unwinds.
+
+A host with no `/proc` at all (macOS) has only the run lock, by the owner's choice, so delivery keeps working there. The guard is weaker: after the launcher dies, a hook that closed the descriptor and outlived git is not seen, and a later delivery or the story's one retry can run a second push beside it. A `/proc` that exists and cannot be read is not treated as absent.
+
+Known gaps: a hook that starts a new session and also leaves the worktree after closing the descriptor is not seen; `--push-from` has no owner record, so only the descriptor protects it; a record written before sessions were recorded and left `push_running` refuses until its attempt directory is removed.
+
 The limit, stated plainly: after `SIGKILL` the worktree stays until an operator removes it. A background reaper was rejected as more machinery than the problem justifies, and an automatic one is exactly the thing that cannot be made safe without whole-tree evidence.
 
 ### D3. An explicit directory keeps the refusal

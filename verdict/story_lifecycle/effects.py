@@ -23,12 +23,13 @@ RetrySafety = Literal[
     "none",
 ]
 
-# PR creation and publish (which may create a PR) are deliberately not
-# retry-safe. Branch-push sub-effects can opt into create-only by name.
+# PR creation is deliberately not retry-safe. Publish is retried only on proof that the
+# earlier delivery is gone: its push reuses the branch and pr-create.intent guards the
+# create. Branch-push sub-effects can opt into create-only by name.
 EFFECT_RETRY_SAFETY: dict[str, RetrySafety] = {
     "design_pr": "none",
     "run_start": "local-proven-by-death",
-    "deliver_publish": "none",
+    "deliver_publish": "local-proven-by-death",
     "ready_mark": "state-set",
     "repair_push": "content-addressed",
 }
@@ -54,6 +55,14 @@ class Effect:
             "none",
         }:
             raise ValueError("invalid retry-safety declaration")
+
+
+class NotPublishedError(Exception):
+    """A dispatch that refused before publishing anything; ``result`` is what it answered."""
+
+    def __init__(self, result: Any) -> None:
+        super().__init__("not_published")
+        self.result = result
 
 
 class EffectGate:
@@ -223,6 +232,15 @@ class EffectGate:
             **effect.identity,
             "effect_id": effect_id,
         }
+        # An intent whose dispatch refused before publishing spends no attempt.
+        intent_count -= sum(
+            1
+            for entry in entries
+            if entry.kind == "outcome"
+            and entry.fields.get("effect_id") == effect_id
+            and entry.fields.get("status") == "blocked"
+            and (entry.fields.get("result") or {}).get("not_published") is True
+        )
         if intent_count == 0:
             self.lease.append(
                 "intent",
@@ -271,7 +289,12 @@ class EffectGate:
                     "retry_safety": effect.retry_safety,
                 },
             )
-        result = dispatch(identity)
+        try:
+            result = dispatch(identity)
+        except NotPublishedError as refusal:
+            # Not "completed": that is replayed forever.
+            self.outcome(effect, "blocked", {"not_published": True, "value": refusal.result})
+            return refusal.result
         self.outcome(effect, "completed", {"value": result})
         return result
 

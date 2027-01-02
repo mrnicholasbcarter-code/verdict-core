@@ -14,6 +14,8 @@ from verdict.orchestration.receipt import write_run_receipt
 
 
 class Runner:
+    holds_push_lock = True
+
     def __init__(self, head: str = "") -> None:
         self.head = head
         self.calls: list[list[str]] = []

@@ -175,8 +175,32 @@ Unless `--push-from` is given, delivery SHALL create a detached worktree of the 
 - **THEN** the run lock reads free, a later delivery still does not remove or sweep the worktree, reports it as retained, and the surviving process keeps its working tree intact
 
 #### Scenario: Lock cannot be inherited
-- **WHEN** delivery cannot take the run lock or cannot pass it to the push process
+- **WHEN** delivery cannot take the run lock or cannot pass it to the push process, including when a supplied push runner does not declare that it holds the lock
 - **THEN** it ends with `delivery_protection_unavailable` before the push and creates and pushes nothing
+
+#### Scenario: The lock is closed, never unlocked
+- **WHEN** delivery returns while a process the push started still holds the inherited lock descriptor
+- **THEN** delivery only closes its own descriptor, so the run lock stays held until that process ends
+
+#### Scenario: An earlier push of the run may still be live
+- **WHEN** the run lock reads free but an ownership record of this run names a push session that still has a process in the same boot, or a readable process has its working directory or an open file inside that push worktree, or the record cannot be verified or was interrupted without a recorded session
+- **THEN** delivery ends with `delivery_in_progress`, creates, pushes and changes nothing, and keeps the worktree; a process delivery cannot read does not by itself refuse it
+
+#### Scenario: A host with no /proc has only the run lock
+- **WHEN** `/proc` does not exist, as on macOS
+- **THEN** delivery pushes, the owner record and process checks are skipped, and only a held run lock refuses a second delivery or a story retry
+
+#### Scenario: An unreadable /proc is not an absent one
+- **WHEN** `/proc` exists but it, its listing, the boot id or a process's `stat` cannot be read
+- **THEN** delivery treats an earlier push as possibly live and does not push
+
+#### Scenario: A story dispatch refused before publishing
+- **WHEN** delivery answers a story lifecycle dispatch with `delivery_in_progress` or `delivery_protection_unavailable`
+- **THEN** the story records the intent's outcome as blocked and not published, not as completed, and a later dispatch is not answered from that refusal and does not count it as an attempt
+
+#### Scenario: A retry after the earlier push is gone
+- **WHEN** delivery was killed, no process of its push session remains and no readable process is inside its worktree
+- **THEN** a later delivery of the run may push, from a new worktree, and the retained worktree is left in place
 
 #### Scenario: Uncertain ownership is left alone
 - **WHEN** a worktree's lock or ownership record is missing, unreadable or names another repository
